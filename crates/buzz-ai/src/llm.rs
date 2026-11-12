@@ -15,6 +15,10 @@ pub struct ChatOpts {
     /// ([`low_reasoning`]) says: LM Studio gets `reasoning_effort: "none"`, Ollama
     /// `think: false`, the Claude proxy nothing.
     pub no_thinking: bool,
+    /// Cap on the answer's length in tokens (LM Studio `max_tokens`, Ollama
+    /// `num_predict`). A model at temperature 0 can loop in a JSON list until the
+    /// 15-minute request timeout; the cap turns that into a quick, failed call.
+    pub max_tokens: Option<u32>,
 }
 
 /// Trait for interacting with a local language and vision model.
@@ -573,6 +577,9 @@ impl Llm for Backend {
                         if let Some(s) = opts.seed {
                             payload["seed"] = serde_json::json!(s);
                         }
+                        if let Some(n) = opts.max_tokens {
+                            payload["max_tokens"] = serde_json::json!(n);
+                        }
                     }
                     if is_claude {
                         // The proxy defaults to "low"; ask for the user's choice.
@@ -644,6 +651,9 @@ impl Llm for Backend {
                     }
                     if let Some(s) = opts.seed {
                         options.insert("seed".into(), serde_json::json!(s));
+                    }
+                    if let Some(n) = opts.max_tokens {
+                        options.insert("num_predict".into(), serde_json::json!(n));
                     }
                     if !options.is_empty() {
                         payload["options"] = serde_json::Value::Object(options);

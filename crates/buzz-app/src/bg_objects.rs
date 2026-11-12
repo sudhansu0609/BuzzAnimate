@@ -403,7 +403,9 @@ fn candidates(picture: &RgbaImage, opts: &ObjectOptions, notes: &mut Vec<String>
     let route = if opts.small_objects { "artwork" } else { "picture" };
     // No hidden reasoning (S17): gemma-4-12b at temperature 0 can spend its whole token budget thinking
     // and list nothing (194 s); without it the same request answers in about 12 s.
-    let sampling = buzz_ai::llm::ChatOpts { temperature: Some(cache::TEMPERATURE), seed: Some(cache::SEED), no_thinking: true };
+    // A healthy list (<= 16 objects) is a few hundred tokens; Gemma at temperature 0 sometimes loops
+    // in it instead, which held a split for the whole 15-minute request timeout (x3 passes).
+    let sampling = buzz_ai::llm::ChatOpts { temperature: Some(cache::TEMPERATURE), seed: Some(cache::SEED), no_thinking: true, max_tokens: Some(VLM_MAX_TOKENS) };
     // The local VLM server drops a request now and then: a pass that fails is asked once more, but
     // after the others are done (below), not in its own thread.
     let ask = |bytes: &[u8]| buzz_ai::scene_builder::decompose_background_objects_opts(&backend, &model, bytes, opts.small_objects, sampling);
@@ -591,6 +593,8 @@ fn debug_dir() -> Option<std::path::PathBuf> {
 }
 
 /// The smallest share of its box a mask must cover to count as the object.
+/// Answer cap for the object list (see `candidates`).
+const VLM_MAX_TOKENS: u32 = 2048;
 const MASK_MIN_OF_BOX: f64 = 0.35;
 /// With `small_objects`: the smallest box and mask (shares of the picture) kept.
 const SMALL_BOX_MIN: f64 = 0.0015;

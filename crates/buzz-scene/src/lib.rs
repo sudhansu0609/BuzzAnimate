@@ -611,6 +611,25 @@ impl Scene {
         &self.layers
     }
 
+    /// The current view as a document of its own: the open symbol's timeline
+    /// becomes the main timeline (nothing open: a plain copy).
+    ///
+    /// For code that draws "what is being edited" through the exporter, which
+    /// always draws the main timeline: Split into Layers renders each object's
+    /// shapes alone this way, and inside a symbol it used to draw the main
+    /// timeline (the whole picture) instead, so every object's mask became the
+    /// full frame.
+    pub fn view_as_stage(&self) -> Scene {
+        let mut s = self.clone();
+        if let Some(open) = self.editing.last().and_then(|id| self.library.get(*id)) {
+            s.layers = open.layers.clone();
+            s.editing.clear();
+            s.edit_places.clear();
+            s.edit_origins.clear();
+        }
+        s
+    }
+
     /// Symbols open for editing, outermost first. Empty on the main timeline.
     ///
     /// The breadcrumb above the stage is built from this.

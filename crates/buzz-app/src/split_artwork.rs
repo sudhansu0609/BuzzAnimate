@@ -197,7 +197,9 @@ fn render_in(scene: &Scene, layer: LayerId, frame: u32, shapes: &[Arc<Object>], 
 /// renders shares one).
 #[allow(clippy::too_many_arguments)]
 fn render_on(ex: &mut buzz_export::Exporter, scene: &Scene, layer: LayerId, frame: u32, shapes: &[Arc<Object>], region: Rect, size: (u32, u32), transparent: bool) -> Result<RgbaImage, String> {
-    let mut only = scene.clone();
+    // Inside a symbol, `layer` is one of the symbol's layers: draw the symbol's timeline, not the
+    // main one (which would draw the whole picture through its instance).
+    let mut only = scene.view_as_stage();
     let ids: Vec<_> = only.stage_layers().iter().map(|l| l.id).collect();
     for id in ids {
         only.update_stage_layer(id, |l| {

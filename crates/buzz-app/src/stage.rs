@@ -1763,7 +1763,7 @@ fn draw_rulers(ui: &mut Ui, area: egui::Rect, editor: &Editor) -> Option<buzz_ui
 
     let step = editor.view.ruler_step(camera.zoom);
     let visible = camera.visible_doc_rect();
-    let font = FontId::proportional(9.0);
+    let font = FontId::proportional(buzz_ui::theme::Tokens::TEXT_SMALL);
     let tick = Stroke::new(1.0, Palette::ruler_tick());
 
     const MAX_TICKS: i64 = 2_000;

@@ -6851,6 +6851,15 @@ impl Editor {
             // -- camera ------------------------------------------------------
             ToggleCamera => self.toggle_camera(),
             ToggleShadowLayer => self.toggle_shadow_layer(),
+            ToggleTimelineOptions => {
+                self.workspace.timeline_options = !self.workspace.timeline_options;
+                self.workspace.save();
+                self.status = Some(if self.workspace.timeline_options {
+                    "Timeline options shown".into()
+                } else {
+                    "Timeline options hidden \u{2014} Options on the timeline brings them back".into()
+                });
+            }
             AddCameraKeyframe => self.add_camera_key(),
             RemoveCameraKeyframe => {
                 // C1: a locked camera refuses removing a key too.

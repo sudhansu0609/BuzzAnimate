@@ -43,6 +43,7 @@ fn state() -> TimelineState {
         timeline_selection: None,
         camera_selected: false,
         shadow_selected: false,
+        show_options: true,
         master_audio_layer: None,
         reveal_layer: None,
         selected_light: None,

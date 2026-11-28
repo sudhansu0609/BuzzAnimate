@@ -110,33 +110,9 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
     egui::MenuBar::new().ui(ui, |ui| {
         raised = build_menus(&mut MenuUi::Egui(ui), state);
 
-        // **Reset Layout, in plain sight.** It is on the Window menu too, but
-        // the moment somebody wants it is the moment the layout has gone
-        // wrong on them, and a button at the end of the menu bar is there
-        // whatever state the panels are in.
-        //
-        // **Only where it fits.** In a narrow window, or beside a long status
-        // line, the space left after Help is narrower than the button, and a
-        // right-to-left layout then draws it back over Help. There it is
-        // left out; Window ▸ Workspace ▸ Reset Layout is always there.
-        let label = egui::WidgetText::from("Reset Layout").into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Button,
-        );
-        let needed = label.size().x + ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x * 2.0;
-        if ui.available_width() >= needed {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Reset Layout")
-                    .on_hover_text("Put every panel back where it started")
-                    .clicked()
-                {
-                    raised.push(Command::ResetWorkspace);
-                }
-            });
-        }
+        // Reset Layout lives in Window ▸ Workspace only (user 2026-11-28):
+        // a button at the end of the menu bar was one stray click from
+        // throwing the whole layout away.
     });
     raised
 }
@@ -335,6 +311,7 @@ pub fn build_menus(ui: &mut MenuUi<'_>, state: &MenuState<'_>) -> Vec<Command> {
                 }
             };
             toggle(ui, Command::ToggleRulers, view.show_rulers, &mut raised);
+            toggle(ui, Command::ToggleTimelineOptions, workspace.timeline_options, &mut raised);
             toggle(ui, Command::ToggleGrid, view.show_grid, &mut raised);
             toggle(ui, Command::ToggleGuides, view.show_guides, &mut raised);
             toggle(
@@ -1995,7 +1972,9 @@ fn frame_picker(
 
     egui::CollapsingHeader::new(format!("Frame Picker \u{2014} {length} frames"))
         .id_salt("frame-picker")
-        .default_open(true)
+        // Folded until opened (and remembered open after): its pictures took
+        // half the panel for every selected instance.
+        .default_open(false)
         .open(open)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -2057,7 +2036,7 @@ fn frame_picker(
                                     egui::pos2(picture.center().x, picture.bottom() + LABEL / 2.0),
                                     egui::Align2::CENTER_CENTER,
                                     format!("{}", frame + 1),
-                                    egui::FontId::proportional(10.0),
+                                    egui::FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
                                     if picked { visuals.strong_text_color() } else { visuals.weak_text_color() },
                                 );
                             }
@@ -2252,9 +2231,17 @@ fn instance_properties(
     ui.add_space(Tokens::SPACE_2);
     property_section_open(ui, "instance-section", "Symbol Instance", true, force_open, |ui| {
         property_row(ui, "Symbol", None, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&symbol_name).strong())
-                    .on_hover_text(symbol_kind.label());
+            // **Wrapped, never wider than the panel** (user 2026-11-28: Swap
+            // and Include ran off the narrow column, and the row's width
+            // widened the whole panel, cutting off the sliders below it): the
+            // name, shortened with "…" if it must be, and Swap and Include on
+            // the next line when they do not fit beside it.
+            ui.horizontal_wrapped(|ui| {
+                let room = ui.available_width().max(48.0);
+                ui.allocate_ui(egui::vec2(room.min(200.0), Tokens::CONTROL_H), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&symbol_name).strong()).truncate())
+                        .on_hover_text(format!("{symbol_name} \u{2014} {}", symbol_kind.label()));
+                });
 
                 // Animate's **Swap**: point this instance at a different
                 // symbol and keep everything else — where it is, how it is
@@ -2467,25 +2454,30 @@ fn instance_properties(
         // All five modes in view as buttons, as Animate's Looping section shows
         // them, rather than behind a menu: which one is on is read at a glance.
         if symbol_kind.follows_parent_timeline() {
+            // **A dropdown, as Animate's Looping "Options" is** (user
+            // 2026-11-28, "optimise the space"): five choices laid out as
+            // buttons took five rows of a narrow panel.
             property_row(ui, "Looping", None, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for mode in LoopMode::ALL {
-                        let hover = match mode {
-                            LoopMode::Loop => "Play on from the first frame, and start again after the last",
-                            LoopMode::PlayOnce => "Play on from the first frame once, then hold the last",
-                            LoopMode::SingleFrame => "Hold the first frame",
-                            LoopMode::PlayOnceReverse => "Play backwards from the first frame once, then hold frame 1",
-                            LoopMode::LoopReverse => "Play backwards from the first frame, and wrap round to the last",
-                        };
-                        if ui
-                            .selectable_value(&mut new_loop, mode, mode.label())
-                            .on_hover_text(hover)
-                            .clicked()
-                        {
-                            edited = true;
+                egui::ComboBox::from_id_salt("instance-looping")
+                    .selected_text(new_loop.label())
+                    .show_ui(ui, |ui| {
+                        for mode in LoopMode::ALL {
+                            let hover = match mode {
+                                LoopMode::Loop => "Play on from the first frame, and start again after the last",
+                                LoopMode::PlayOnce => "Play on from the first frame once, then hold the last",
+                                LoopMode::SingleFrame => "Hold the first frame",
+                                LoopMode::PlayOnceReverse => "Play backwards from the first frame once, then hold frame 1",
+                                LoopMode::LoopReverse => "Play backwards from the first frame, and wrap round to the last",
+                            };
+                            if ui
+                                .selectable_value(&mut new_loop, mode, mode.label())
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                edited = true;
+                            }
                         }
-                    }
-                });
+                    });
             });
         }
 
@@ -2545,7 +2537,7 @@ fn instance_properties(
             ),
             |ui| {
                 if ui
-                    .checkbox(&mut new_sync_to_root, "Match the stage frame")
+                    .checkbox(&mut new_sync_to_root, "Stage frame")
                     .changed()
                 {
                     edited = true;
@@ -2567,7 +2559,9 @@ fn instance_properties(
             &mut new_loop,
             &mut edited,
             thumbnail,
-            force_open,
+            // Its own open or shut, as left — not forced open with the
+            // instance section each time a new instance is picked.
+            None,
         );
     });
     if reset_whole_layer {
@@ -4182,6 +4176,10 @@ pub(crate) fn property_row<R>(
         if let Some(hover) = hover {
             label_response.on_hover_text(hover);
         }
+        // **A slider fits what is left of the row** (user 2026-11-28: the
+        // Brightness and Alpha values were cut off in a narrow panel): the
+        // track shrinks, the value box beside it stays whole.
+        ui.spacing_mut().slider_width = (ui.available_width() - 64.0).clamp(40.0, 200.0);
         result = Some(add_field(ui));
     });
     result.expect("add_field always runs inside the horizontal closure")
@@ -4345,18 +4343,20 @@ pub fn properties_panel_with(
         // film, not its dimensions.
         changed |= effects_properties(ui, scene);
     } else if let Some(bounds) = selection.bounds_at(scene, at.frame) {
-        property_row(ui, "X", None, |ui| {
-            ui.label(format!("{:.2}", bounds.x0));
-        });
-        property_row(ui, "Y", None, |ui| {
-            ui.label(format!("{:.2}", bounds.y0));
-        });
-        property_row(ui, "W", None, |ui| {
-            ui.label(format!("{:.2}", bounds.width()));
-        });
-        property_row(ui, "H", None, |ui| {
-            ui.label(format!("{:.2}", bounds.height()));
-        });
+        // **Two to a row** (user 2026-11-28, "optimise the space"): position
+        // and size are pairs, read as pairs — four rows for four numbers was
+        // two rows of the Properties panel given to nothing.
+        let pair = |ui: &mut Ui, a: &str, x: f64, b: &str, y: f64| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(Tokens::CONTROL_H);
+                for (name, value) in [(a, x), (b, y)] {
+                    ui.label(RichText::new(name).color(Palette::text_dim()));
+                    ui.add_sized([72.0, Tokens::CONTROL_H], egui::Label::new(format!("{value:.2}")));
+                }
+            });
+        };
+        pair(ui, "X", bounds.x0, "Y", bounds.y0);
+        pair(ui, "W", bounds.width(), "H", bounds.height());
     }
 
     // A single selected instance gets Animate's instance properties. More than

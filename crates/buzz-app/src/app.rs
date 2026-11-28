@@ -323,26 +323,57 @@ fn paint_tip_cursor(painter: &egui::Painter, pos: egui::Pos2, tool: buzz_ui::Too
         egui::Shape::convex_polygon(points.iter().map(|(u, v)| at(*u, *v)).collect(), fill, edge)
     };
     if tool == buzz_ui::ToolId::PaintBucket {
-        // A bucket tipped over, its open mouth towards the tip, its handle
-        // behind it, and the paint — in the fill colour it will lay — poured
-        // in a thin stream down to the tip.
-        let paint = peek.map_or(white, |(c, _)| {
-            let [r, g, b, _] = c.to_rgba8().to_u8_array();
-            egui::Color32::from_rgb(r, g, b)
-        });
-        let handle = vec![at(0.734, 0.563), at(0.939, 0.23), at(0.77, 0.061), at(0.437, 0.266)];
-        painter.line(handle.clone(), egui::Stroke::new(3.0, egui::Color32::BLACK));
-        painter.line(handle, egui::Stroke::new(1.2, white));
-        painter.add(shape(&[(0.614, 0.697), (0.303, 0.386), (0.649, 0.138), (0.862, 0.351)], white));
-        let mouth = [
-            (0.303, 0.386), (0.34, 0.38), (0.4, 0.406), (0.472, 0.459), (0.541, 0.528), (0.594, 0.6), (0.62, 0.66),
-            (0.614, 0.697), (0.577, 0.703), (0.517, 0.677), (0.445, 0.624), (0.376, 0.555), (0.323, 0.483), (0.297, 0.423),
-        ];
-        painter.add(shape(&mouth, egui::Color32::from_gray(55)));
-        // The stream ends in a round drop, not a needle (user 2026-11-17:
-        // "too sharp, make it slightly blunt"), centred on the point.
-        painter.add(shape(&[(0.40, 0.57), (0.49, 0.65), (0.06, 0.97), (0.03, 0.94)], paint));
-        painter.circle(pos, 1.7, paint, edge);
+        // **An ink bucket, plainly** (user 2026-11-28: "make it more visible
+        // and more like an ink bucket, and shorter"): a pail with its rim,
+        // tapered body and handle, tipped so its mouth faces the tip, the
+        // paint — in the fill colour it will lay — in its mouth and in a
+        // short spill ending on the tip. Drawn in screen points about the
+        // tip (14 across, where the old one ran a 20-point stream), and
+        // outlined twice, black then white, so it reads on any artwork.
+        // **White all over, outlined in black** (user 2026-11-28: "the colour
+        // of the ink bucket and eyedropper shall be white so it is easily
+        // visible"): the fill colour about to be laid is in the Tools panel's
+        // well, and a pail painted in it vanished on artwork of that colour.
+        let paint = white;
+        let _ = (at, shape, peek);
+        // The pail upright, its rim's centre at the origin, then turned so
+        // the mouth faces down and to the left, and set up and to the right
+        // of the tip: about 16 points from the tip to the handle.
+        let (sin, cos) = (-135f32).to_radians().sin_cos();
+        let k = 0.95;
+        let place = |x: f32, y: f32| pos + egui::vec2(4.2, -4.2) + egui::vec2(x * cos - y * sin, x * sin + y * cos) * k;
+        let halo = egui::Stroke::new(2.4, egui::Color32::BLACK);
+        let outline = |points: Vec<egui::Pos2>, fill: egui::Color32| {
+            painter.add(egui::Shape::convex_polygon(points.clone(), egui::Color32::TRANSPARENT, halo));
+            painter.add(egui::Shape::convex_polygon(points, fill, egui::Stroke::new(0.8, egui::Color32::BLACK)));
+        };
+        // The handle, swung back behind the pail and showing past its base —
+        // drawn first, so the mouth, the paint and the spill stay clear.
+        let handle: Vec<egui::Pos2> = (0..=12)
+            .map(|a| {
+                let a = std::f32::consts::PI * a as f32 / 12.0;
+                place(-5.4 * a.cos(), 1.0 + 10.5 * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(handle.clone(), egui::Stroke::new(3.0, egui::Color32::BLACK)));
+        painter.add(egui::Shape::line(handle, egui::Stroke::new(1.3, white)));
+        // The body, wider at the rim, with a band round it so it reads as a
+        // pail and not a cup.
+        outline(vec![place(-5.0, 0.0), place(5.0, 0.0), place(3.6, 8.5), place(-3.6, 8.5)], white);
+        painter.line_segment([place(-4.4, 3.8), place(4.4, 3.8)], egui::Stroke::new(1.0, egui::Color32::from_gray(120)));
+        // The rim, full of paint.
+        let rim: Vec<egui::Pos2> = (0..16)
+            .map(|a| {
+                let a = std::f32::consts::TAU * a as f32 / 16.0;
+                place(5.0 * a.cos(), 1.5 * a.sin())
+            })
+            .collect();
+        outline(rim, paint);
+        // The spill: a short run from the lip to a round drop on the tip.
+        let lip = place(0.0, -1.2);
+        painter.line_segment([lip, pos], egui::Stroke::new(3.8, egui::Color32::BLACK));
+        painter.line_segment([lip, pos], egui::Stroke::new(2.0, paint));
+        painter.circle(pos, 2.2, paint, egui::Stroke::new(1.1, egui::Color32::BLACK));
     } else {
         let ink = peek.map_or(egui::Color32::from_gray(140), |(c, _)| {
             let [r, g, b, a] = c.to_rgba8().to_u8_array();
@@ -352,10 +383,13 @@ fn paint_tip_cursor(painter: &egui::Painter, pos: egui::Pos2, tool: buzz_ui::Too
         // eyedropper with one end a small pointed pipe and the other the
         // dropper's end"): a thin glass pipe, holding what it will take,
         // narrowing to a point on the tip; a collar; and a rubber bulb with a
-        // rounded end. Laid along the diagonal from the tip, in a 22-point box.
-        const L: f32 = 22.0 / S;
+        // rounded end. Laid along the diagonal from the tip, 15 points long.
+        // 15 points long (user 2026-11-28: "make it shorter"); it was 22.
+        const L: f32 = 15.0 / S;
+        // Shorter, not thinner: its width is the 22-point dropper's.
+        const W: f32 = 22.0 / S;
         let along = |t: f32, w: f32| {
-            let (t, w) = (t * L, w * L);
+            let (t, w) = (t * L, w * W);
             (std::f32::consts::FRAC_1_SQRT_2 * (t + w), 1.0 - std::f32::consts::FRAC_1_SQRT_2 * (t - w))
         };
         let piece = |points: &[(f32, f32)], fill: egui::Color32| {
@@ -363,9 +397,11 @@ fn paint_tip_cursor(painter: &egui::Painter, pos: egui::Pos2, tool: buzz_ui::Too
             shape(&points, fill)
         };
         // The pipe.
-        painter.add(piece(&[(0.0, 0.0), (0.24, 0.035), (0.80, 0.042), (0.80, -0.042), (0.24, -0.035)], ink));
+        // White, outlined, like the bucket (user 2026-11-28); the colour it
+        // would take is in the chip beside it.
+        painter.add(piece(&[(0.0, 0.0), (0.24, 0.035), (0.80, 0.042), (0.80, -0.042), (0.24, -0.035)], white));
         // The collar.
-        painter.add(piece(&[(0.78, 0.075), (0.90, 0.075), (0.90, -0.075), (0.78, -0.075)], egui::Color32::from_gray(80)));
+        painter.add(piece(&[(0.78, 0.075), (0.90, 0.075), (0.90, -0.075), (0.78, -0.075)], egui::Color32::from_gray(200)));
         // The bulb: straight sides and a round end.
         let mut bulb = vec![(0.90, 0.088), (1.20, 0.088)];
         for i in 1..8 {
@@ -8344,6 +8380,7 @@ impl App {
                     timeline_selection: self.editor.selection.timeline().cloned(),
                     camera_selected: self.editor.camera_selected,
                     shadow_selected: self.editor.shadow_selected,
+                    show_options: self.editor.workspace.timeline_options,
                     master_audio_layer: self
                         .editor
                         .doc
@@ -11980,30 +12017,10 @@ impl App {
             // "text_dim", set once so every label in the strip inherits it.
             ui.visuals_mut().override_text_color = Some(Palette::text_dim());
 
-            // **A fixed-width slot**, as wide as "999.9 ms". The text changes
-            // every frame, and the menu is sized to whatever this strip leaves
-            // over (`bounded_menu`) — so a label sized to its own text moved
-            // the menu's right edge, and Reset Layout pinned to it, on every
-            // repaint: a visible shake whenever the pointer over the bar kept
-            // frames coming.
-            let font = egui::TextStyle::Small.resolve(ui.style());
-            let slot = ui
-                .painter()
-                .layout_no_wrap("999.9 ms".to_owned(), font, Palette::text_dim())
-                .size()
-                .x;
-            ui.add_sized(
-                [slot, ui.available_height()],
-                egui::Label::new(
-                    egui::RichText::new(format!("{:.1} ms", self.frame_ms_display()))
-                        .small()
-                        .weak(),
-                )
-                .extend(),
-            )
-            // The per-section breakdown on hover — the frame watchdog's
-            // numbers, without taking a permanent seat in the strip.
-            .on_hover_text(self.profiler.summary());
+            // **No frame-time readout** (user 2026-11-28, the space and
+            // accessibility pass): a number changing every frame in the
+            // title bar is a developer's gauge, not the animator's. The
+            // profiler's numbers are in the local API's `perf`.
             // BM: the Bone tool's mode, named while the tool is held.
             if self.editor.tool() == buzz_ui::ToolId::Bone {
                 ui.separator();
@@ -12032,16 +12049,15 @@ impl App {
                 );
             }
 
-            ui.separator();
-            // Surface the f64 precision budget: at extreme zoom the user
-            // deserves to know when positions start quantising.
+            // The f64 precision budget, **only when it says something**: at
+            // extreme zoom positions start quantising and the user deserves
+            // to know; "exact" all the rest of the time was clutter.
             let precision = self.editor.camera.screen_precision_px();
-            let (text, color) = crate::hud::describe_precision(precision);
-            ui.label(
-                egui::RichText::new(format!("precision {text}"))
-                    .color(color)
-                    .small(),
-            );
+            if precision >= 0.01 {
+                let (text, color) = crate::hud::describe_precision(precision);
+                ui.separator();
+                ui.label(egui::RichText::new(format!("precision {text}")).color(color).small());
+            }
             ui.separator();
 
             // Zoom, in line with the document's name: out, the unbounded
@@ -12455,7 +12471,17 @@ impl App {
 
     /// Route pointer input over the stage to the active tool.
     fn handle_stage_input(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+        // **Armed this frame**: the press that opened the picker is the
+        // swatch's, not a press "elsewhere" that puts the eyedropper away
+        // (user 2026-11-28: "the colour picker is inconsistent"). A quick
+        // click brings its press and release in one frame; the swatch arms
+        // the dropper on the release, the stage runs after it in the same
+        // frame, saw the press off the stage, and put the dropper straight
+        // back — so only a slow click (press and release a frame apart) got
+        // the eyedropper.
+        let mut just_armed = false;
         if let Some(target) = buzz_ui::screen_color::dropper_request(ui.ctx()) {
+            just_armed = true;
             self.dropper_pick = Some((target, self.editor.tool()));
             self.editor.status = Some("Eyedropper: click the artwork to take its colour \u{2014} Esc to stop".into());
         }
@@ -12468,6 +12494,7 @@ impl App {
             use buzz_ui::ToolId::*;
             let tool = self.editor.tool();
             if matches!(tool, Brush | PaintBucket) && self.dropper_pick.is_none() {
+                just_armed = true;
                 self.dropper_pick = Some((target, tool));
                 let name = if tool == Brush { "Brush" } else { "Paint Bucket" };
                 self.editor.status = Some(format!(
@@ -12683,7 +12710,7 @@ impl App {
         // tool, and a click anywhere off the stage, which then does what it
         // always does.
         if let Some((target, armed_with)) = self.dropper_pick {
-            let pressed_elsewhere = ctx.input(|i| i.pointer.any_pressed()) && !response.hovered();
+            let pressed_elsewhere = !just_armed && ctx.input(|i| i.pointer.any_pressed()) && !response.hovered();
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.dropper_pick = None;
                 self.editor.status = Some("Eyedropper put away".into());
@@ -25921,6 +25948,12 @@ mod idle_tests {
         d.frame(vec![]);
         assert!(d.app.editor.enter_instance_in_place(placed));
         d.frame(vec![]);
+        // Under the timeline's More on the one-line header (user 2026-11-28).
+        if d.find("Copy Stage").is_none() {
+            d.press("More");
+            // The menu opens upward and settles a frame later.
+            d.frame(vec![]);
+        }
         d.press("Copy Stage");
         assert_eq!(d.app.editor.stage_clip.as_ref().map(|c| c.0), Some(3), "copied on the symbol's frame 4");
         d.app.editor.set_frame(10);
@@ -25950,6 +25983,12 @@ mod idle_tests {
             );
         });
         d.frame(vec![]);
+        // Under the timeline's More on the one-line header (user 2026-11-28).
+        if d.find("Copy Stage").is_none() {
+            d.press("More");
+            // The menu opens upward and settles a frame later.
+            d.frame(vec![]);
+        }
         d.press("Copy Stage");
         assert_eq!(d.app.editor.stage_clip.as_ref().map(|c| c.0), Some(0), "copied at frame 1");
         d.frame(vec![]);
@@ -25965,6 +26004,11 @@ mod idle_tests {
         d.press("\u{2715}");
         assert!(d.app.editor.stage_clip.is_none(), "the \u{2715} lets go of it");
         d.frame(vec![]);
+        if d.find("Copy Stage").is_none() {
+            d.press("More");
+            // The menu opens upward and settles a frame later.
+            d.frame(vec![]);
+        }
         assert!(d.find("Copy Stage").is_some(), "and the button says Copy Stage again");
     }
 
@@ -31990,6 +32034,79 @@ mod layer_rig_ui_tests {
         assert_eq!(followed.as_deref(), Some(chest_name.as_str()), "the added part follows the part it is on: {:?}", links(&app));
     }
 
+    /// **Timeline options can be hidden, and the play buttons sit in the
+    /// middle** (user 2026-11-28). On the one-line header the play button is
+    /// centred between the Timeline tab and Dock; Options hides the layer
+    /// tools (Folder…) and the play buttons stay; Options again brings them back.
+    #[test]
+    fn timeline_options_hide_and_the_play_buttons_sit_in_the_middle() {
+        use egui::accesskit::Role;
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            ctx.run_ui(
+                egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), time: Some(t), ..Default::default() },
+                |ui| { app.build_ui(ui); },
+            )
+        };
+        fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+            fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            out.shapes.iter().for_each(|c| collect(&c.shape, &mut v));
+            v
+        }
+        let mut out = frame(&mut app, vec![]);
+        for _ in 0..3 {
+            out = frame(&mut app, vec![]);
+        }
+        let shown = texts(&out);
+        let find = |v: &[(String, egui::Rect)], label: &str| v.iter().rev().find(|(t, _)| t == label).map(|(_, r)| *r);
+        let tab = find(&shown, "Timeline").expect("the Timeline tab");
+        let dock = find(&shown, "Dock").expect("Dock");
+        assert!(find(&shown, "Folder").is_some(), "the layer tools are shown");
+        let play = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|u| u.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Play or pause"))).and_then(|(_, n)| n.bounds()))
+            .expect("the play button");
+        let middle = (tab.max.x + dock.min.x) / 2.0;
+        let centre = ((play.x0 + play.x1) / 2.0) as f32;
+        assert!((centre - middle).abs() < 40.0, "play at {centre}, the header's middle {middle}");
+
+        let options = find(&shown, "Options").expect("Options");
+        let click = |at: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ]
+        };
+        frame(&mut app, click(options.center()));
+        frame(&mut app, vec![]);
+        let hidden = texts(&frame(&mut app, vec![]));
+        assert!(!app.editor.workspace.timeline_options, "Options hid them");
+        assert!(find(&hidden, "Folder").is_none(), "no layer tools");
+        assert!(find(&hidden, "Frame 1").is_some(), "the frame counter stays");
+        let options = find(&hidden, "Options").expect("Options stays to bring them back");
+        frame(&mut app, click(options.center()));
+        frame(&mut app, vec![]);
+        let back = texts(&frame(&mut app, vec![]));
+        assert!(app.editor.workspace.timeline_options && find(&back, "Folder").is_some(), "back again");
+    }
+
     /// **The Shadow layer on screen** (user 2026-11-28): added, its row is on
     /// the timeline under the Camera's (added with the Shadows button beside
     /// the Camera's), and the Properties panel lists each object on the stage with
@@ -33427,7 +33544,7 @@ mod symbol_set_tests {
         let boxes: Vec<_> = tree
             .nodes
             .iter()
-            .filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("Match the stage frame"))
+            .filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("Stage frame"))
             .filter_map(|(_, n)| n.bounds())
             .collect();
         assert_eq!(boxes.len(), 1, "one Sync to root checkbox");
@@ -34486,6 +34603,76 @@ mod tool_follow_tests {
     #[test]
     fn the_brush_colour_swatch_opens_its_picker() {
         colour_swatch_opens_its_picker_with(buzz_ui::ToolId::Brush);
+    }
+
+    /// **A quick click on the colour arms the eyedropper every time** (user
+    /// 2026-11-28: "the colour picker is inconsistent, not sure when it is
+    /// opening"). A real click often brings its press and release in one
+    /// frame; the swatch armed the dropper on the release and the stage, run
+    /// after it in that frame, took the press for a click off the stage and
+    /// put the dropper away again — only a slow click kept it. Clicked the
+    /// quick way, round after round, the picker opens with the dropper armed,
+    /// and a click on the stage takes the colour without pouring any paint.
+    #[test]
+    fn a_quick_click_on_the_bucket_colour_arms_the_eyedropper_every_time() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.workspace = buzz_ui::Workspace::default();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), time: Some(t), ..Default::default() };
+            let mut area = egui::Rect::NOTHING;
+            let out = ctx.run_ui(input, |ui| area = app.build_ui(ui));
+            (out, area)
+        };
+        let quick = |at: egui::Pos2| vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ];
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::PaintBucket));
+        let mut swap = None;
+        let mut area = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            let (out, a) = frame(&mut app, vec![]);
+            area = a;
+            fn find(shape: &egui::Shape, out: &mut Option<egui::Pos2>) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == "X" => *out = Some(t.pos + t.galley.rect.center().to_vec2()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| find(&c.shape, &mut swap));
+        }
+        // The Tools panel's Fill well, just above Swap (X).
+        let well = swap.expect("the Tools panel's Swap button") - egui::vec2(0.0, 27.0);
+        // A red square in the middle of the stage, to pick from.
+        let at_stage = area.center();
+        let under = app.editor.screen_to_edit(buzz_geom::Point::new((at_stage.x - area.min.x) as f64, (at_stage.y - area.min.y) as f64));
+        let red = peniko::Color::from_rgba8(0xC0, 0x20, 0x30, 255);
+        app.editor.apply(ToolAction::AddShape {
+            shape: buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::from_center_size(under, (120.0, 120.0)), 0.1), red),
+            label: "Draw",
+        });
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::PaintBucket));
+        for round in 0..3 {
+            app.editor.style.fill_color = peniko::Color::from_rgba8(0x10, 0x40, 0xF0, 255);
+            frame(&mut app, quick(well));
+            frame(&mut app, vec![]);
+            assert!(egui::Popup::is_any_open(&ctx), "round {round}: the picker is open");
+            assert!(app.dropper_pick.is_some(), "round {round}: and the eyedropper is armed");
+            let edits = app.editor.doc.history().undo_depth();
+            frame(&mut app, quick(at_stage));
+            frame(&mut app, vec![]);
+            assert_eq!(app.editor.style.fill_color.to_rgba8().to_u8_array()[..3], [0xC0, 0x20, 0x30], "round {round}: the colour was taken");
+            assert_eq!(app.editor.doc.history().undo_depth(), edits, "round {round}: and no paint poured");
+            assert!(app.dropper_pick.is_none(), "round {round}: the dropper is put away");
+        }
     }
 
     /// **The Paint Bucket's too** (user 2026-11-22: "for brush it's good but

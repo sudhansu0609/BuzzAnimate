@@ -481,6 +481,10 @@ pub struct Workspace {
     /// Row height, as a multiple of the standard row.
     #[serde(default = "default_row_scale")]
     pub row_scale: f32,
+    /// **The timeline's layer tools shown** on its header (Options; user
+    /// 2026-11-28). Off leaves the play buttons and the frame counter.
+    #[serde(default = "default_true_options")]
+    pub timeline_options: bool,
     /// The row height to go back to when the timeline's **Compact** toggle is
     /// switched off. `Some` while Compact is on. L1 of
     /// `docs/LAYER_MANAGEMENT_PLAN.md`.
@@ -1081,6 +1085,10 @@ fn default_exports_at_once() -> u8 {
 /// 100 % — the middle of Stage 6's 100–200 % UI Size range is 150, but the
 /// range a workspace with no saved preference starts at is the one that
 /// changes nothing until asked.
+fn default_true_options() -> bool {
+    true
+}
+
 fn default_ui_scale() -> f32 {
     1.0
 }
@@ -1492,6 +1500,7 @@ impl Workspace {
             bottom_height: 170.0,
             frame_width: default_frame_width(),
             row_scale: default_row_scale(),
+            timeline_options: true,
             row_scale_before_compact: None,
             layer_filter: crate::timeline_panel::LayerFilter::All,
             auto_tidy_layers: true,

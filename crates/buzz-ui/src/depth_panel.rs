@@ -216,7 +216,7 @@ fn perspective_view(ui: &mut Ui, scene: &Scene, active: Option<LayerId>, out: &m
         egui::pos2(rect.left() + 4.0, axis_y - 14.0),
         egui::Align2::LEFT_CENTER,
         "cam",
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
         Palette::text_dim(),
     );
 
@@ -234,7 +234,7 @@ fn perspective_view(ui: &mut Ui, scene: &Scene, active: Option<LayerId>, out: &m
         egui::pos2(focal_x, rect.bottom() - 6.0),
         egui::Align2::CENTER_CENTER,
         "stage",
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
         Palette::text_dim(),
     );
 
@@ -250,7 +250,7 @@ fn perspective_view(ui: &mut Ui, scene: &Scene, active: Option<LayerId>, out: &m
                 egui::pos2(left, rect.bottom() - 6.0),
                 egui::Align2::LEFT_CENTER,
                 format!("{} is behind the camera", layer.name),
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
                 Color32::from_rgb(0xE0, 0x70, 0x50),
             );
             continue;
@@ -283,7 +283,7 @@ fn perspective_view(ui: &mut Ui, scene: &Scene, active: Option<LayerId>, out: &m
             egui::pos2(x, (above + stagger).max(rect.top() + 6.0)),
             egui::Align2::CENTER_BOTTOM,
             &layer.name,
-            egui::FontId::proportional(9.0),
+            egui::FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
             if selected { Palette::text() } else { colour },
         );
 
@@ -312,7 +312,7 @@ fn perspective_view(ui: &mut Ui, scene: &Scene, active: Option<LayerId>, out: &m
                         format!("{:.0} in front of", -layer.depth)
                     }
                 ),
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
                 Palette::text_dim(),
             );
         }

@@ -818,6 +818,8 @@ pub struct TimelineState {
     pub camera_selected: bool,
     /// The Shadow row is the selected one.
     pub shadow_selected: bool,
+    /// The layer tools are shown on the header (Options).
+    pub show_options: bool,
     /// The layer carrying the film's master audio, on this timeline: its row
     /// is **pinned right under the Camera's**, wherever the layer sits.
     pub master_audio_layer: Option<LayerId>,
@@ -1324,6 +1326,28 @@ pub fn timeline_panel(ui: &mut Ui, scene: &Scene, state: &TimelineState) -> Time
 /// its scope dropdown (shown while protect is on) about 175 more.
 pub const LAYER_TOOLS_INLINE_WIDTH: f32 = 360.0;
 
+/// The header line at least this wide carries the playback controls too, and
+/// the timeline has one toolbar line instead of two. Under it, the controls
+/// keep their own row.
+pub const HEADER_ONE_LINE_WIDTH: f32 = 1100.0;
+
+/// **Options**: the layer tools on the timeline's header shown or hidden
+/// (user 2026-11-28: "the timeline options shall be able to be shown or
+/// hidden"), the play buttons and the frame counter staying either way.
+fn options_toggle(ui: &mut Ui, state: &TimelineState, out: &mut TimelineResponse) {
+    if ui
+        .add(egui::Button::new("Options").selected(state.show_options))
+        .on_hover_text(if state.show_options {
+            "Hide the timeline's layer tools (Folder, Camera, Shadows, Parent, More)"
+        } else {
+            "Show the timeline's layer tools (Folder, Camera, Shadows, Parent, More)"
+        })
+        .clicked()
+    {
+        out.command = Some(crate::Command::ToggleTimelineOptions);
+    }
+}
+
 /// [`timeline_panel`], with the layer tools (New Layer, Folder, Camera,
 /// Parent, Depth, the two size sliders) drawn into `tools_slot` rather than
 /// a strip of their own under the grid.
@@ -1342,8 +1366,14 @@ pub fn timeline_panel_with_tools_slot(
 ) -> TimelineResponse {
     let mut response = TimelineResponse::default();
 
-    transport(ui, scene, state, &mut response);
-    ui.separator();
+    // **One line, not two** (user 2026-11-28, "optimise the space"): with
+    // room on the header line the playback controls go on it, before the
+    // layer tools, and the row they had under it is given to the layers.
+    let one_line = tools_slot.filter(|slot| slot.width() >= HEADER_ONE_LINE_WIDTH);
+    if one_line.is_none() {
+        transport(ui, scene, state, &mut response);
+        ui.separator();
+    }
 
     let frame_count = scene.frame_count().max(1);
     // Always offer some empty frames past the end so the span can be extended
@@ -1382,14 +1412,57 @@ pub fn timeline_panel_with_tools_slot(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             tools.set_clip_rect(slot);
+            if one_line.is_some() {
+                // **The play buttons in the middle** (user 2026-11-28): first,
+                // previous, play, next and last centred on the header line;
+                // the frame counter and the keyframe buttons after them; the
+                // layer tools before them, shown or hidden with Options.
+                let width_id = egui::Id::new("timeline-play-buttons-width");
+                let play_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(134.0);
+                let centre = slot.center().x;
+                let play = egui::Rect::from_min_max(egui::pos2(centre - play_w / 2.0, slot.top()), egui::pos2(centre + play_w / 2.0, slot.bottom()));
+                let mut buttons = ui.new_child(
+                    egui::UiBuilder::new().id_salt("timeline-play-buttons").max_rect(play.expand2(egui::vec2(4.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                transport_controls(&mut buttons, scene, state, &mut response, true, TransportPart::Play);
+                let drawn = buttons.min_rect().width();
+                if (drawn - play_w).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(width_id, drawn));
+                    ui.ctx().request_repaint();
+                }
+                let mut rest = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("timeline-play-rest")
+                        .max_rect(egui::Rect::from_min_max(egui::pos2(play.right() + 8.0, slot.top()), slot.max))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                rest.set_clip_rect(slot);
+                rest.separator();
+                transport_controls(&mut rest, scene, state, &mut response, true, TransportPart::Rest);
+                // The layer tools in what is left before the play buttons.
+                tools = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("timeline-layer-tools-left")
+                        .max_rect(egui::Rect::from_min_max(slot.min, egui::pos2(play.left() - 8.0, slot.bottom())))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                tools.set_clip_rect(slot);
+                options_toggle(&mut tools, state, &mut response);
+            }
             // **On the header line, always**, as Animate keeps its layer
             // buttons on the timeline's top line: what does not fit goes
             // under More (see `layer_tools`) rather than sending them all
             // back to a strip under the layers. It needed 1450 points to come
             // up here at all, which a window with its side columns open never
             // had.
-            layer_tools(&mut tools, scene, state, &mut response, true);
+            if one_line.is_none() {
+                options_toggle(&mut tools, state, &mut response);
+            }
+            if state.show_options {
+                layer_tools_with(&mut tools, scene, state, &mut response, true, one_line.is_some());
+            }
         }
+        None if !state.show_options => {}
         None => {
             egui::Panel::bottom("timeline-layer-tools")
                 .resizable(false)
@@ -1651,6 +1724,12 @@ pub fn timeline_panel_with_tools_slot(
 /// is disabled at one layer, because a document with no layers is not a state
 /// Animate lets you reach and not one worth supporting here.
 fn layer_tools(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut TimelineResponse, inline: bool) {
+    layer_tools_with(ui, scene, state, out, inline, false);
+}
+
+/// [`layer_tools`]; `extras_in_more`: the playback row's stage commands go
+/// under More too (the one-line header, where that row is not drawn).
+fn layer_tools_with(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut TimelineResponse, inline: bool, extras_in_more: bool) {
     // `horizontal_wrapped`, not `horizontal`: Stage 6, item 3 brought every
     // button on this row up to `Tokens::CONTROL_H`/24 px wide-or-taller,
     // which is wider, in total, than the narrowest legal window — wrapping
@@ -1732,47 +1811,14 @@ fn layer_tools(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut Time
             out.toggle_parenting = true;
         }
 
-        // **Layer depth, in the timeline.** Animate keeps this beside the layer
-        // names because depth is a property of a *layer*, read down the stack:
-        // the question is always "which of these is in front", and a panel on
-        // the far side of the window cannot answer it next to the layer it is
-        // about.
-        if ui
-            .add(egui::Button::new("Depth").selected(state.depth_view))
-            .on_hover_text(
-                "Depth view: the layer column shows how far each layer sits \
-                 from the camera. Drag a number to move that layer in space.",
-            )
-            .clicked()
-        {
-            out.toggle_depth = true;
-        }
-
-        // **One click for a whole column**: the playhead frame on every shown
-        // layer, scrolled out of view or not — the same selection as a drag
-        // from the top row to the bottom, or Option-clicking a frame.
-        if ui
-            .button("Column")
-            .on_hover_text(
-                "Select this frame on every layer (Option-click a frame does the same)",
-            )
-            .clicked()
-            && let Some(&anchor) = display_rows(scene, &state.row_filter).first()
-        {
-            out.select_cells = Some(column_selection(
-                scene,
-                &state.row_filter,
-                state.current_frame,
-                state.active_layer.unwrap_or(anchor),
-            ));
-        }
-
         // **The rest, as many as fit.** On the timeline's header line each
         // goes on the line while there is room for it, and whatever does not
         // fit is kept under More at the end — nothing is ever cut off out of
         // reach, as it was when the line scrolled sideways with no bar to
         // say so. In the strip under the layers there is room for them all.
         let items = [
+            ToolItem::Depth,
+            ToolItem::Column,
             ToolItem::Filter,
             ToolItem::Search,
             ToolItem::Compact,
@@ -1788,24 +1834,40 @@ fn layer_tools(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut Time
             }
             return;
         }
-        const MORE: f32 = 64.0;
+        // "More" at full size, spacing and the wrap margin included.
+        const MORE: f32 = 84.0;
+        // Room is always kept for More while it holds the stage commands.
+        // Bring Character is always idle, so More always has something.
+        let extras = extras_in_more;
+        let keep = if extras { MORE } else { 0.0 };
         let mut overflow = Vec::new();
         for (i, item) in items.into_iter().enumerate() {
-            let rest_fits = items[i..].iter().map(|it| it.width(state)).sum::<f32>() <= ui.available_width();
-            if overflow.is_empty() && (rest_fits || item.width(state) + MORE <= ui.available_width()) {
+            // What is left of *this* line: in a wrapping row egui's
+            // `available_width` is the whole line's, so what did not fit
+            // used to wrap onto a second line the header clips away.
+            let left = ui.max_rect().right() - ui.cursor().min.x;
+            let rest_fits = items[i..].iter().map(|it| it.width(state)).sum::<f32>() + keep <= left;
+            if overflow.is_empty() && (rest_fits || item.width(state) + MORE <= left) {
                 tool_item(ui, item, scene, state, out, true);
             } else {
                 overflow.push(item);
             }
         }
-        if !overflow.is_empty() {
+        // **One "More" for everything the one-line header leaves off**: the
+        // layer tools that did not fit, and the playback row's stage
+        // commands (unless one is mid-way, when it is on the row).
+        if !overflow.is_empty() || extras {
             ui.menu_button("More", |ui| {
                 for item in overflow {
                     ui.horizontal(|ui| tool_item(ui, item, scene, state, out, false));
                 }
+                if extras {
+                    ui.separator();
+                    ui.horizontal(|ui| stage_extras(ui, state, out, Extras::Idle));
+                }
             })
             .response
-            .on_hover_text("The rest of the layer tools");
+            .on_hover_text("The rest of the timeline tools: layer tools that did not fit, Talk Range, Copy Stage, Bring Character");
         }
     });
 }
@@ -1814,6 +1876,8 @@ fn layer_tools(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut Time
 /// they are laid down — see [`layer_tools`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolItem {
+    Depth,
+    Column,
     Filter,
     Search,
     Compact,
@@ -1828,6 +1892,8 @@ impl ToolItem {
     /// About how wide it is drawn on the header line, spacing included.
     fn width(self, state: &TimelineState) -> f32 {
         match self {
+            Self::Depth => 58.0,
+            Self::Column => 66.0,
             Self::Filter => 132.0,
             Self::Search => 96.0,
             Self::Compact => 80.0,
@@ -1844,6 +1910,44 @@ impl ToolItem {
 /// menu rather than its two sliders.
 fn tool_item(ui: &mut Ui, item: ToolItem, scene: &Scene, state: &TimelineState, out: &mut TimelineResponse, compact: bool) {
     match item {
+        ToolItem::Depth | ToolItem::Column => {
+            let depth = item == ToolItem::Depth;
+        // **Layer depth, in the timeline.** Animate keeps this beside the layer
+        // names because depth is a property of a *layer*, read down the stack:
+        // the question is always "which of these is in front", and a panel on
+        // the far side of the window cannot answer it next to the layer it is
+        // about.
+        if depth && ui
+            .add(egui::Button::new("Depth").selected(state.depth_view))
+            .on_hover_text(
+                "Depth view: the layer column shows how far each layer sits \
+                 from the camera. Drag a number to move that layer in space.",
+            )
+            .clicked()
+        {
+            out.toggle_depth = true;
+        }
+
+        // **One click for a whole column**: the playhead frame on every shown
+        // layer, scrolled out of view or not — the same selection as a drag
+        // from the top row to the bottom, or Option-clicking a frame.
+        if !depth && ui
+            .button("Column")
+            .on_hover_text(
+                "Select this frame on every layer (Option-click a frame does the same)",
+            )
+            .clicked()
+            && let Some(&anchor) = display_rows(scene, &state.row_filter).first()
+        {
+            out.select_cells = Some(column_selection(
+                scene,
+                &state.row_filter,
+                state.current_frame,
+                state.active_layer.unwrap_or(anchor),
+            ));
+        }
+
+        }
         ToolItem::Count => {
             // The count is the one thing about the layer stack that is not
             // visible when the list is scrolled.
@@ -2036,7 +2140,7 @@ fn transport(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut Timeli
     ui.horizontal(|ui| {
         ui.add_space(leading);
         let start = ui.cursor().min.x;
-        transport_controls(ui, scene, state, out);
+        transport_controls(ui, scene, state, out, false, TransportPart::All);
         let width = ui.cursor().min.x - start;
         if width > 0.0 {
             ui.memory_mut(|m| m.data.insert_temp(id, width));
@@ -2271,11 +2375,23 @@ fn draw_glyph(p: &egui::Painter, r: egui::Rect, g: Glyph, c: Color32) {
     p.extend(glyph_shapes(r, g, c));
 }
 
+/// Which part of the playback row to draw: all of it, or — on the one-line
+/// header, where the play buttons sit in the middle — the five play buttons
+/// or everything after them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransportPart {
+    All,
+    Play,
+    Rest,
+}
+
 fn transport_controls(
     ui: &mut Ui,
     scene: &Scene,
     state: &TimelineState,
     out: &mut TimelineResponse,
+    compact: bool,
+    part: TransportPart,
 ) {
     {
         // Each button names the keys that do the same, from the user's keymap.
@@ -2283,6 +2399,7 @@ fn transport_controls(
             Some(keys) => format!("{label} ({keys})"),
             None => label.to_string(),
         };
+        if part != TransportPart::Rest {
         if icon_button(ui, false, &tip("Go to first frame", crate::Command::FirstFrame), Glyph::First) {
             out.go_to_start = true;
         }
@@ -2306,8 +2423,13 @@ fn transport_controls(
         if icon_button(ui, false, &tip("Go to last frame", crate::Command::LastFrame), Glyph::Last) {
             out.go_to_end = true;
         }
-
-        ui.separator();
+        }
+        if part == TransportPart::Play {
+            return;
+        }
+        if part == TransportPart::All {
+            ui.separator();
+        }
 
         if icon_button(ui, state.onion_enabled, &tip("Onion skinning", crate::Command::ToggleOnionSkin), Glyph::OnionSkin) {
             out.toggle_onion = true;
@@ -2435,6 +2557,28 @@ fn transport_controls(
             }
         }
 
+        if !compact {
+            stage_extras(ui, state, out, Extras::All);
+        } else if stage_extras_busy(state) {
+            stage_extras(ui, state, out, Extras::Busy);
+        }
+    }
+}
+
+/// **Talk Range, Copy Stage and Bring Character** — the playback row's three
+/// stage commands. On the one-line header (`compact`) they live under the
+/// "…" menu, and come out onto the row while one of them is mid-way (a range
+/// being marked, a stage held to paste), so what they wait for is never out
+/// of sight.
+fn stage_extras(ui: &mut Ui, state: &TimelineState, out: &mut TimelineResponse, which: Extras) {
+    let marking = state.talk_range_marking.is_some();
+    let copied = state.stage_copied.is_some();
+    let (talk, copy, bring) = match which {
+        Extras::All => (true, true, true),
+        Extras::Busy => (marking, copied, false),
+        Extras::Idle => (!marking, !copied, true),
+    };
+    if talk {
         // **Talk Range**: one button, two presses, marked by hand — a click
         // marks the start on the playhead; then it reads End Range, and a
         // click after moving the playhead forward marks the end there (on the
@@ -2491,6 +2635,11 @@ fn transport_controls(
             out.command = Some(crate::Command::ClearTalkRanges);
         }
 
+    }
+    if copy {
+        if !talk {
+            ui.separator();
+        }
         // **Copy / Paste Stage**: one button, two presses — here, then on
         // the frame to paste at.
         let (label, tip) = match state.stage_copied {
@@ -2515,6 +2664,8 @@ fn transport_controls(
         {
             out.command = Some(crate::Command::ClearStageCopy);
         }
+    }
+    if bring {
         // **Bring Character Here**, beside it: a character from other frames,
         // another scene or another open file, here with its frames aligned.
         if ui
@@ -2525,6 +2676,21 @@ fn transport_controls(
             out.command = Some(crate::Command::BringCharacterHere);
         }
     }
+}
+
+/// Which of the stage commands to draw: all three (the two-row layout's
+/// playback row), only the one mid-way (on the one-line header, beside the
+/// counter), or the ones that are not (under More).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extras {
+    All,
+    Busy,
+    Idle,
+}
+
+/// A Talk Range being marked, or a stage held to paste.
+fn stage_extras_busy(state: &TimelineState) -> bool {
+    state.talk_range_marking.is_some() || state.stage_copied.is_some()
 }
 
 /// The looping section's controls.
@@ -2615,7 +2781,7 @@ fn ruler(
     // scrub to the hidden frame beneath it (each click on Lock All used to
     // step the playhead back, the view followed, and the next went further).
     let frames_left = grid_left.max(pinned_left + LAYER_COLUMN);
-    let font = FontId::proportional(9.0);
+    let font = FontId::proportional(crate::theme::Tokens::TEXT_SMALL);
 
     // The numbers, loop band and playhead scroll with the grid, clipped to the
     // area right of the pinned layer-names column so none of it draws over the
@@ -2666,7 +2832,7 @@ fn ruler(
         let every = [1u32, 2, 5, 10, 15, 30, 60].into_iter().find(|n| *n as f32 * per_second >= 26.0).unwrap_or(120);
         let first = ((visible.start as f64) / fps).floor().max(1.0) as u32;
         let last = ((visible.end as f64) / fps).ceil() as u32;
-        let seconds_font = FontId::proportional(9.0);
+        let seconds_font = FontId::proportional(crate::theme::Tokens::TEXT_SMALL);
         // The theme's accent, so the seconds read apart from the grey frame numbers.
         let seconds_colour = Palette::active();
         for second in first..=last {
@@ -2972,7 +3138,7 @@ fn draw_talk_ranges(
             egui::pos2(left + 4.0, strip.center().y),
             Align2::LEFT_CENTER,
             &band.label,
-            FontId::proportional(9.0),
+            FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
             Color32::WHITE,
         );
     }
@@ -5733,6 +5899,7 @@ mod tests {
             timeline_selection: None,
             camera_selected: false,
             shadow_selected: false,
+            show_options: true,
             master_audio_layer: None,
             selected_light: None,
             light_row_selected: false,
@@ -6584,9 +6751,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
+                // In a header slot a thousand points wide: what does not fit
+                // goes under More rather than past the slot's end.
                 let mut out = TimelineResponse::default();
-                let row = ui.horizontal(|ui| layer_tools(ui, &scene, &state(), &mut out, true));
-                width = row.response.rect.width();
+                let slot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 30.0));
+                let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                layer_tools(&mut tools, &scene, &state(), &mut out, true);
+                width = tools.min_rect().width();
+                assert!(tools.min_rect().height() <= 30.0, "one line, nothing wrapped onto a hidden second: {:?}", tools.min_rect());
             },
         );
         assert!(

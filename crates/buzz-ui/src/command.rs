@@ -674,6 +674,9 @@ pub enum Command {
     /// **Add or remove the Shadow layer** (user 2026-11-28): its row under
     /// the Camera's gives each object on the stage a shadow of its own.
     ToggleShadowLayer,
+    /// **Show or hide the timeline's layer tools** (user 2026-11-28): the
+    /// play buttons and the frame counter stay either way.
+    ToggleTimelineOptions,
     AddCameraKeyframe,
     RemoveCameraKeyframe,
     ResetCamera,
@@ -1026,6 +1029,7 @@ command_table! {
             ToggleEditMultipleFrames => "toggle_edit_multiple_frames",
             ToggleCamera => "toggle_camera",
             ToggleShadowLayer => "toggle_shadow_layer",
+            ToggleTimelineOptions => "toggle_timeline_options",
             AddCameraKeyframe => "add_camera_keyframe",
             RemoveCameraKeyframe => "remove_camera_keyframe",
             ResetCamera => "reset_camera",
@@ -1528,6 +1532,7 @@ impl Command {
 
             ToggleCamera => "Enable Camera",
             ToggleShadowLayer => "Shadow Layer",
+            ToggleTimelineOptions => "Timeline Options",
             AddCameraKeyframe => "Add Camera Keyframe",
             RemoveCameraKeyframe => "Remove Camera Keyframe",
             AddLightKeyframe => "Add Light Keyframe",
@@ -1826,6 +1831,7 @@ impl Command {
 
             ToggleCamera => None,
             ToggleShadowLayer => None,
+            ToggleTimelineOptions => None,
             AddCameraKeyframe => None,
             RemoveCameraKeyframe => None,
             AddLightKeyframe => None,
@@ -2047,6 +2053,7 @@ pub fn palette_commands() -> Vec<Command> {
         ToggleEditMultipleFrames,
         ToggleCamera,
         ToggleShadowLayer,
+        ToggleTimelineOptions,
         AddCameraKeyframe,
         RemoveCameraKeyframe,
         AddLightKeyframe,
@@ -2318,6 +2325,7 @@ mod tests {
             ToggleEditMultipleFrames,
             ToggleCamera,
             ToggleShadowLayer,
+            ToggleTimelineOptions,
             AddCameraKeyframe,
             RemoveCameraKeyframe,
             AddLightKeyframe,
@@ -2501,7 +2509,7 @@ mod tests {
         }
         assert_eq!(
             Command::unit_commands().len() + Command::data_command_hints().len(),
-            265
+            266
         );
     }
 

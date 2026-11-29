@@ -549,6 +549,31 @@ pub fn character_instance_at(scene: &Scene, talker: &Talker, frame: u32) -> Opti
     })
 }
 
+/// **The one of `talkers` standing on the stage at `frame` for `who`**:
+/// `who` itself when it is there, else another placing of the same
+/// character there: "DeepakFront" picked for a range where only
+/// "DeepakFront (2)" stands (user 2026-11-29: Shift+A over a talk range
+/// "no movement was made"; it said "not on the stage" and ran nothing).
+/// Which talker, and the character's instance.
+pub fn talker_at<'a>(scene: &Scene, talkers: &'a [Talker], who: &str, frame: u32) -> Option<(&'a Talker, ObjectId)> {
+    let named = talkers.iter().find(|t| t.name == who)?;
+    if let Some(id) = character_instance_at(scene, named, frame) {
+        return Some((named, id));
+    }
+    let base = |name: &str| -> String {
+        let trimmed = match name.rsplit_once(" (") {
+            Some((head, tail)) if tail.ends_with(')') && tail[..tail.len() - 1].chars().all(|c| c.is_ascii_digit()) => head,
+            _ => name,
+        };
+        normal(trimmed)
+    };
+    let wanted = base(who);
+    talkers
+        .iter()
+        .filter(|t| t.name != who && base(&t.name) == wanted)
+        .find_map(|t| character_instance_at(scene, t, frame).map(|id| (t, id)))
+}
+
 /// **Everybody on the stage who can talk**: the Cast characters, then the
 /// character symbols on other stage layers, in stack order.
 pub fn talkers(scene: &Scene) -> Vec<Talker> {
@@ -774,5 +799,39 @@ mod tests {
         assert_eq!(found.len(), 1, "the character, not the tree: {found:?}");
         assert!(found[0].names.contains(&"Ramesh".to_string()));
         assert_eq!(character_instance_at(&scene, &found[0], 0), Some(id));
+    }
+
+    /// **A character placed twice is found where it stands** (user
+    /// 2026-11-29: a talk range ticked for "DeepakFront" when only
+    /// "DeepakFront (2)" stood there ran nothing). The name picked is used
+    /// where it stands; elsewhere the other placing of it is.
+    #[test]
+    fn a_character_placed_twice_is_found_where_it_stands() {
+        let mut scene = Scene::default();
+        let deepak = scene.add_symbol("Deepak", buzz_scene::SymbolKind::Graphic, None);
+        scene.library_mut().update(deepak, |s| {
+            let first = s.layers.iter().next().unwrap().id;
+            s.layers.update(first, |l| l.name = "head".into());
+        });
+        let early = scene.layers().iter().next().unwrap().id;
+        let first_id = scene.add_instance_at(early, 0, deepak, buzz_geom::Affine::IDENTITY).unwrap();
+        let late = scene.add_layer("Deepak later", LayerKind::Normal);
+        scene.update_layer(late, |l| {
+            l.frames.insert_frame(25);
+            l.frames.insert_keyframe(20);
+        });
+        let later_id = scene.add_instance_at(late, 20, deepak, buzz_geom::Affine::IDENTITY).expect("placed at 20");
+        assert!(scene.layers().get(late).unwrap().objects_at(0).is_empty() && scene.layers().get(early).unwrap().objects_at(20).is_empty(), "one placing at a time");
+
+        let found = talkers(&scene);
+        let mut names: Vec<&str> = found.iter().map(|t| t.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Deepak", "Deepak (2)"]);
+        // Whichever name each placing got, either name finds the one standing there.
+        for who in ["Deepak", "Deepak (2)"] {
+            assert_eq!(talker_at(&scene, &found, who, 0).map(|(_, id)| id), Some(first_id), "{who} at frame 0");
+            assert_eq!(talker_at(&scene, &found, who, 20).map(|(_, id)| id), Some(later_id), "{who} at frame 20");
+        }
+        assert!(talker_at(&scene, &found, "Ramesh", 0).is_none(), "nobody of that name");
     }
 }

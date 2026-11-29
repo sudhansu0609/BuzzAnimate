@@ -511,6 +511,10 @@ fn cast<'js>(ctx: &Ctx<'js>, host: &JsObject<'js>, state: &Rc<RefCell<State>>) -
                     lag: get("lag", 0.18),
                     root: get("root", 0.0),
                 },
+                "bob" => Modifier::Bob {
+                    amplitude: get("amplitude", 10.0),
+                    frequency: get("frequency", 0.5),
+                },
                 "drift" => Modifier::Drift {
                     dx: get("dx", 10.0),
                     dy: get("dy", 0.0),

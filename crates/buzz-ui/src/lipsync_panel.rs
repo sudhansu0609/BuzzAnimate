@@ -56,6 +56,9 @@ pub struct LipSyncState {
     pub chart_frames: u32,
     /// The viseme whose frame is being picked from the thumbnails, if one.
     pub picking: Option<usize>,
+    /// `visemes` as last filled in or put on the mouth: anything else shown
+    /// is a change, and goes onto the mouth (the app keeps it).
+    pub visemes_kept: Option<[u32; 12]>,
 }
 
 impl LipSyncState {

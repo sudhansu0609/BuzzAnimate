@@ -1876,6 +1876,13 @@ impl ModifierDto {
                 frequency: Some(phase),
                 ..base
             },
+            // The height on `amount`, the bobs a second on `frequency`.
+            Modifier::Bob { amplitude, frequency } => Self {
+                kind: "bob".to_string(),
+                amount: Some(amplitude),
+                frequency: Some(frequency),
+                ..base
+            },
             // The pivot offset rides on the `x`/`y` the look-at already uses.
             Modifier::Pendulum {
                 period,
@@ -1972,6 +1979,10 @@ impl ModifierDto {
                 dy: self.y.unwrap_or(0.0),
                 span: self.amount.unwrap_or(0.0),
                 phase: self.frequency.unwrap_or(0.0),
+            }),
+            "bob" => Some(Modifier::Bob {
+                amplitude: self.amount.unwrap_or(10.0),
+                frequency: self.frequency.unwrap_or(0.5),
             }),
             "pendulum" => Some(Modifier::Pendulum {
                 period: self.period.unwrap_or(1.6),
@@ -4378,6 +4389,7 @@ mod tests {
                 span: 600.0,
                 phase: 0.4,
             });
+            o.modifiers.push(buzz_scene::Modifier::Bob { amplitude: 18.0, frequency: 1.25 });
             o.modifiers.push(buzz_scene::Modifier::Pendulum {
                 period: 2.2,
                 damping: 0.2,
@@ -4435,6 +4447,7 @@ mod tests {
                     span: 600.0,
                     phase: 0.4
                 },
+                buzz_scene::Modifier::Bob { amplitude: 18.0, frequency: 1.25 },
                 buzz_scene::Modifier::Pendulum {
                     period: 2.2,
                     damping: 0.2,

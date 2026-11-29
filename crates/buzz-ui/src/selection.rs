@@ -199,6 +199,17 @@ impl Selection {
         self.timeline.as_ref()
     }
 
+    /// **The layers a script's `getSelectedLayers()` answers with**: the
+    /// layers picked in the layer column and those the frame selection spans,
+    /// as Animate counts both as selected. Empty when neither is.
+    pub fn script_layers(&self) -> Vec<LayerId> {
+        let mut out = self.selected_layers.clone();
+        if let Some(t) = &self.timeline {
+            out.extend(t.layers.iter().copied().filter(|l| !self.selected_layers.contains(l)));
+        }
+        out
+    }
+
     /// The layers picked by their names — every frame on them — or `None`
     /// when the layers in hand came some other way. See `whole_layers`.
     pub fn whole_layers(&self) -> Option<&[LayerId]> {

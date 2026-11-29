@@ -401,7 +401,7 @@ fn filters_apply(app: &mut App, target: &Target, req: &Req) -> Result<Value, Str
 // -- modifiers --------------------------------------------------------------------------
 
 const MODIFIER_KINDS: &[&str] =
-    &["wiggle", "spring", "look_at", "squash_stretch", "breathe", "blink", "turn", "sway", "hair_flow", "drift", "pendulum", "hair"];
+    &["wiggle", "spring", "look_at", "squash_stretch", "breathe", "blink", "turn", "sway", "hair_flow", "drift", "bob", "pendulum", "hair"];
 
 fn modifier_fields(m: &Modifier) -> (&'static str, Vec<(&'static str, f64)>) {
     match *m {
@@ -432,6 +432,7 @@ fn modifier_fields(m: &Modifier) -> (&'static str, Vec<(&'static str, f64)>) {
         Modifier::Drift { dx, dy, span, phase } => {
             ("drift", vec![("dx", dx), ("dy", dy), ("span", span), ("phase", phase)])
         }
+        Modifier::Bob { amplitude, frequency } => ("bob", vec![("amplitude", amplitude), ("frequency", frequency)]),
         Modifier::Pendulum { period, damping, reaction, initial_angle, sway, max_angle, pivot_dx, pivot_dy } => (
             "pendulum",
             vec![
@@ -481,6 +482,7 @@ fn modifier_default(kind: &str) -> Option<Modifier> {
             root: 0.0,
         },
         "drift" => Modifier::Drift { dx: 12.0, dy: 0.0, span: 0.0, phase: 0.0 },
+        "bob" | "bobbing" => Modifier::Bob { amplitude: 10.0, frequency: 0.5 },
         "pendulum" => Modifier::pendulum(),
         "hair" | "cloth" | "haircloth" => Modifier::hair(),
         _ => return None,
@@ -565,6 +567,7 @@ fn build_modifier(item: &Map<String, Value>, base: Option<&Modifier>) -> Result<
         "blink" => Modifier::Blink { rate: f("rate"), duration: f("duration") },
         "turn" => Modifier::Turn { round: f("round") },
         "sway" => Modifier::Sway { amount: f("amount"), rate: f("rate") },
+        "bob" => Modifier::Bob { amplitude: f("amplitude").max(0.0), frequency: f("frequency").clamp(0.0, 30.0) },
         "pendulum" => Modifier::Pendulum {
             period: f("period").clamp(0.1, 30.0),
             damping: f("damping").clamp(0.0, 2.0),

@@ -91,7 +91,7 @@ fn main() -> anyhow::Result<()> {
     }
     let undo_before = editor.doc.can_undo();
     let layers_before = editor.doc.scene().layers().len();
-    let report = editor.lip_sync_all_apply(&hearing.lines, &hearing.visemes, start)?;
+    let report = editor.lip_sync_all_apply(&hearing.lines, &hearing.visemes, start, &Default::default())?;
     let layers_after = editor.doc.scene().layers().len();
     // One undo step: undoing once removes everything it wrote; redo restores it.
     editor.doc.undo();
@@ -99,7 +99,7 @@ fn main() -> anyhow::Result<()> {
     editor.doc.redo();
     let one_undo_step = layers_undone == layers_before && editor.doc.scene().layers().len() == layers_after;
     // Re-running replaces what it wrote (no second caption layer, same layer count).
-    let again = editor.lip_sync_all_apply(&hearing.lines, &hearing.visemes, start)?;
+    let again = editor.lip_sync_all_apply(&hearing.lines, &hearing.visemes, start, &Default::default())?;
     let rerun_replaces = editor.doc.scene().layers().len() == layers_after && again.matched == report.matched;
     let scene = editor.doc.scene().clone();
     let mut ex = Exporter::new(&GpuPreference::Automatic)?;

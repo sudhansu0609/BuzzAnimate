@@ -320,6 +320,19 @@ pub fn filter_panel(
                     });
                     ui.close();
                 }
+                // Ten units up and down, once every two seconds: a boat at rest.
+                if ui
+                    .button("Bob")
+                    .on_hover_text(
+                        "Goes up and down, smoothly and for ever: a boat on water, a \
+                         balloon, a floating ghost. Set how high (amplitude) and how \
+                         often (frequency).",
+                    )
+                    .clicked()
+                {
+                    out.add_modifier = Some(Modifier::Bob { amplitude: 10.0, frequency: 0.5 });
+                    ui.close();
+                }
                 if ui
                     .button("Pendulum")
                     .on_hover_text(
@@ -494,6 +507,22 @@ pub fn filter_panel(
                                  different values and they scatter instead of crossing in \
                                  formation.",
                             )
+                            .changed();
+                    }
+                    Modifier::Bob { amplitude, frequency } => {
+                        changed |= ui
+                            .add(egui::DragValue::new(amplitude).prefix("amplitude ").speed(0.5).range(0.0..=10_000.0))
+                            .on_hover_text("How far it goes up, and down, from where it is placed (stage units)")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(frequency)
+                                    .prefix("frequency ")
+                                    .suffix(" /s")
+                                    .speed(0.01)
+                                    .range(0.0..=30.0),
+                            )
+                            .on_hover_text("How many times a second it goes up and down")
                             .changed();
                     }
                     Modifier::Pendulum {

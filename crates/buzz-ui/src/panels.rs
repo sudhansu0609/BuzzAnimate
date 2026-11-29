@@ -1972,9 +1972,9 @@ fn frame_picker(
 
     egui::CollapsingHeader::new(format!("Frame Picker \u{2014} {length} frames"))
         .id_salt("frame-picker")
-        // Folded until opened (and remembered open after): its pictures took
-        // half the panel for every selected instance.
-        .default_open(false)
+        // **Open by default** (user 2026-11-29); folded once shut, for the
+        // rest of the session.
+        .default_open(true)
         .open(open)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -4400,7 +4400,8 @@ pub fn properties_panel_with(
     // selection rather than with whichever tool happens to be held.
 
     ui.add_space(Tokens::SPACE_2);
-    property_section(ui, "stroke-fill-section", "Stroke and Fill", true, |ui| {
+    // Folded by default (user 2026-11-29), like View and 3D.
+    property_section(ui, "stroke-fill-section", "Stroke and Fill", false, |ui| {
         property_row(ui, "Width", None, |ui| {
             let mut width = style.stroke_width;
             if ui
@@ -6539,7 +6540,8 @@ fn spatial_properties(
     let turned = !spatial.is_flat();
 
     ui.add_space(Tokens::SPACE_2);
-    property_section(ui, "spatial-section", "3D", true, |ui| {
+    // Folded by default (user 2026-11-29): opened when a part is to be turned.
+    property_section(ui, "spatial-section", "3D", false, |ui| {
         if turned {
             ui.label(RichText::new("turned").small().weak());
         }

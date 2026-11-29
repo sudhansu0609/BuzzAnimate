@@ -293,6 +293,19 @@ fn reveal_in_folder(path: &std::path::Path) {
 }
 
 /// What to call a file in front of a person: its name, not its whole path.
+/// `folder/base.extension`, or with " 2", " 3"\u{2026} after `base` while that
+/// is taken, so an export offered by default never replaces an earlier one.
+fn free_export_name(folder: &std::path::Path, base: &str, extension: Option<&str>) -> std::path::PathBuf {
+    let named = |n: u32| {
+        let base = if n == 1 { base.to_string() } else { format!("{base} {n}") };
+        folder.join(match extension {
+            Some(e) => format!("{base}.{e}"),
+            None => base,
+        })
+    };
+    (1..10_000).map(named).find(|p| !p.exists()).unwrap_or_else(|| named(1))
+}
+
 fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -559,6 +572,10 @@ const VISEME_THUMB_PIXELS: u32 = 88;
 /// square: an instance frozen on that frame, every frame framed alike — on
 /// the bounds of them all — so the shapes compare at one size. At most 120
 /// frames; none when no exporter can be had (no GPU).
+/// How fast a Cast character breathes when placed: at rest (the Breathe
+/// modifier's own default).
+const CAST_BREATHS_PER_MINUTE: f64 = 14.0;
+
 fn mouth_chart_pictures(scene: &buzz_scene::Scene, mouth: buzz_scene::SymbolId, side: u32) -> Vec<buzz_export::Frame> {
     let Some(length) = scene.library().get(mouth).map(|s| s.length().clamp(1, 120)) else {
         return Vec::new();
@@ -790,6 +807,9 @@ pub enum Pick {
     AnimateAssets,
     /// Where an export should be written.
     Export(buzz_ui::ExportKind),
+    /// The export dialog's Choose\u{2026}: where it will write, kept in the
+    /// dialog until Export is pressed.
+    ExportDestination(buzz_ui::ExportKind),
     /// Where to write the document as an Animate `.fla`.
     ExportFla,
     /// A subtitle file to read onto the timeline.
@@ -1440,6 +1460,9 @@ pub struct App {
     editor: Editor,
     jobs: Arc<JobSystem>,
     preference: GpuPreference,
+    /// Where the last export from the dialog went, so the next is offered
+    /// beside it. This session only.
+    last_export_folder: Option<std::path::PathBuf>,
     /// Each font family traced in its own face, for the picker. View state, and
     /// built lazily: a family is outlined the first time its row is drawn.
     font_previews: buzz_ui::FontPreviews,
@@ -2087,6 +2110,7 @@ impl App {
             editor,
             jobs: Arc::clone(&jobs),
             preference,
+            last_export_folder: None,
             font_previews: buzz_ui::FontPreviews::default(),
             proxy: None,
             egui_repaint: None,
@@ -5624,6 +5648,36 @@ impl App {
         ));
     }
 
+    /// **A Cast character placed as one symbol breathes** (user 2026-11-29:
+    /// "all the cast and poses shall have breath enabled by default"): the
+    /// placed instance gets a live Breathe modifier on every keyframe, so it
+    /// keeps breathing whichever pose it is switched to — a pose switch keeps
+    /// the object and changes only its symbol. The Cast panel's "Add breath +
+    /// blinks" (ticked by default) turns it off. Folded into the placing's
+    /// undo step; an instance already breathing is left as it is.
+    fn breathe_placed_cast(&mut self) {
+        let ids: Vec<buzz_scene::ObjectId> = self.editor.selection.iter().collect();
+        let mut breathing = 0;
+        self.editor.doc.edit("Place Asset", |scene| {
+            for id in ids {
+                if !scene.find_object(id).is_some_and(|(_, o)| o.instance().is_some()) {
+                    continue;
+                }
+                breathing += 1;
+                scene.update_object_across(0, u32::MAX, id, |o| {
+                    if !o.modifiers.iter().any(|m| matches!(m, buzz_scene::Modifier::Breathe { .. })) {
+                        o.modifiers.push(buzz_scene::Modifier::Breathe { rate: CAST_BREATHS_PER_MINUTE, depth: 1.0 });
+                    }
+                });
+            }
+        });
+        if breathing > 0
+            && let Some(status) = self.editor.status.as_mut()
+        {
+            status.push_str(" \u{2014} breathing");
+        }
+    }
+
     fn cast_into_shot(&mut self, asset: buzz_doc::Asset) {
         let library = self.editor.assets.clone();
         let life = !self.editor.cast_panel.life_off;
@@ -5727,6 +5781,9 @@ impl App {
                 self.apply_asset_action(buzz_ui::AssetAction::Place(asset.clone()));
                 if combined {
                     self.line_up_placed_poses(&asset);
+                }
+                if !self.editor.cast_panel.life_off {
+                    self.breathe_placed_cast();
                 }
             }
             // Unpacked as a layer rig with its own head, given breath and blinks (E2).
@@ -9213,10 +9270,16 @@ impl App {
             return;
         }
         let (first, last) = (first.min(last), first.max(last));
-        let who = talkers
+        // Only who stands on the stage where the range starts: a character
+        // placed three times was offered as DeepakFront, (2) and (3), and
+        // the plain name, ticked, was not the one there (user 2026-11-29).
+        let here: Vec<&crate::scene_life::Talker> =
+            talkers.iter().filter(|t| crate::scene_life::character_instance_at(scene, t, first).is_some()).collect();
+        let offered: Vec<&crate::scene_life::Talker> = if here.is_empty() { talkers.iter().collect() } else { here };
+        let who = offered
             .iter()
             .map(|t| {
-                let on = talkers.len() == 1 || crate::scene_life::character_instance_at(scene, t, first).is_some_and(|id| picked.contains(&id));
+                let on = offered.len() == 1 || crate::scene_life::character_instance_at(scene, t, first).is_some_and(|id| picked.contains(&id));
                 (t.name.clone(), on)
             })
             .collect();
@@ -9407,16 +9470,24 @@ impl App {
         for range in &ranges {
             for who in &range.who {
                 let at = format!("{who}, frames {}\u{2013}{}", range.start + 1, range.end + 1);
-                let Some(talker) = talkers.iter().find(|t| &t.name == who) else {
+                if !talkers.iter().any(|t| &t.name == who) {
                     warnings.push(format!("{at}: not on the stage any more"));
                     continue;
-                };
+                }
                 to_main(self);
                 self.editor.set_frame(range.start);
-                let Some(id) = crate::scene_life::character_instance_at(self.editor.doc.scene(), talker, range.start) else {
-                    warnings.push(format!("{at}: not on the stage at frame {}", range.start + 1));
+                // Another placing of the same character, when the one
+                // picked is not standing there then; and from the first
+                // frame of the range it stands on, when it comes on later.
+                let found = (range.start..=range.end)
+                    .find_map(|f| crate::scene_life::talker_at(self.editor.doc.scene(), &talkers, who, f).map(|(_, id)| (f, id)));
+                let Some((start, id)) = found else {
+                    warnings.push(format!("{at}: not on the stage in these frames"));
                     continue;
                 };
+                if start != range.start {
+                    self.editor.set_frame(start);
+                }
                 self.editor.selection.set([id]);
                 // Who this one looks at: the range's Talks to (not itself),
                 // else the nearest character.
@@ -9425,7 +9496,7 @@ impl App {
                     .as_ref()
                     .filter(|to| *to != who)
                     .and_then(|to| talkers.iter().find(|t| &t.name == to))
-                    .and_then(|t| crate::scene_life::character_instance_at(self.editor.doc.scene(), t, range.start));
+                    .and_then(|t| crate::scene_life::character_instance_at(self.editor.doc.scene(), t, start));
                 let outcome = self.editor.run_script_source(&name, &source, vec![range.end.to_string()], false);
                 self.editor.script_listener = None;
                 if let Some(e) = &outcome.error {
@@ -9441,10 +9512,10 @@ impl App {
                 // The mouth, on this range only: where the command left it,
                 // else reached from the character picked.
                 let Some((keys, heard_from)) = &heard else { continue };
-                let (from, to) = outcome.context.lip_sync.unwrap_or((range.start, range.end));
+                let (from, to) = outcome.context.lip_sync.unwrap_or((start, range.end));
                 if outcome.context.lip_sync.is_none() {
                     to_main(self);
-                    self.editor.set_frame(range.start);
+                    self.editor.set_frame(start);
                     self.editor.selection.set([id]);
                 }
                 let open = self.editor.lip_sync.open;
@@ -11730,7 +11801,7 @@ impl App {
         }
         let at = self.editor.screen_to_edit(local);
         let pivot = self.editor.pivot().unwrap_or_else(|| frame.center());
-        let grab = crate::tools::TRANSFORM_GRAB_PX / self.editor.camera.zoom.max(f64::MIN_POSITIVE);
+        let grab = self.editor.transform_grab_at(local);
 
         // **The arrow points the way the handle does, on screen.** The box
         // turns with the selection, so "top-left" no longer means the screen's
@@ -13952,6 +14023,11 @@ impl App {
             Pick::ImportInto(target) => self.import_file(target, path),
             Pick::AnimateAssets => self.import_animate_assets_from(path),
             Pick::Export(kind) => self.start_export(kind, path),
+            Pick::ExportDestination(kind) => {
+                if self.editor.export.open == Some(kind) {
+                    self.editor.export.destination = Some(path);
+                }
+            }
             Pick::ExportFla => self.export_fla_to(path),
             Pick::AiSceneImage => self.ai_scene_from_image_from(path),
             Pick::GenerateWorkflow => self.generate_image.set_workflow(path),
@@ -14031,6 +14107,7 @@ impl App {
             current_frame: self.editor.current_frame,
             selection: self.editor.selection.ids(),
             active_layer: self.editor.selection.active_layer(),
+            selected_layers: self.editor.selection.script_layers(),
             config_dir,
             // The Assets panel's own folder. A script filing a cast there
             // is filing it where the panel will show it, which is the
@@ -18038,6 +18115,40 @@ impl App {
             ),
             length,
         );
+        self.editor.export.destination = Some(self.default_export_destination(kind));
+    }
+
+    /// **Where an export goes unless another place is chosen**: beside the
+    /// last export (else the document, else Movies/Pictures/home), named after
+    /// the document. A name that is taken gets " 2", " 3"\u{2026} so pressing
+    /// Export never silently writes over an earlier file — a place chosen with
+    /// Choose\u{2026} was already confirmed by the save panel.
+    fn default_export_destination(&self, kind: buzz_ui::ExportKind) -> std::path::PathBuf {
+        let stem = self
+            .editor
+            .doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "untitled".to_string());
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        let folder = self
+            .last_export_folder
+            .clone()
+            .filter(|f| f.is_dir())
+            .or_else(|| self.editor.doc.path().and_then(|p| p.parent()).map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| {
+                let movies = home.join(if kind == buzz_ui::ExportKind::Image { "Pictures" } else { "Movies" });
+                if movies.is_dir() { movies } else { home.clone() }
+            });
+        let (base, extension) = match kind {
+            buzz_ui::ExportKind::Image => (format!("{stem}-{:04}", self.editor.current_frame), Some("png")),
+            buzz_ui::ExportKind::Sequence => (format!("{stem} frames"), None),
+            buzz_ui::ExportKind::Video => (stem, Some(self.editor.export.video.container.extension())),
+            buzz_ui::ExportKind::Gif => (stem, Some("gif")),
+            buzz_ui::ExportKind::Webp => (stem, Some("webp")),
+        };
+        free_export_name(&folder, &base, extension)
     }
 
     /// Draw the Set the Scene and Animate Selection dialogs, and act on them.
@@ -18157,6 +18268,32 @@ impl App {
             }
         }
 
+        // A video's name follows the container picked for it (.mp4 to .mov).
+        if let (Some(buzz_ui::ExportKind::Video), Some(path)) = (self.editor.export.open, self.editor.export.destination.as_mut()) {
+            let extension = self.editor.export.video.container.extension();
+            if path.extension().and_then(|e| e.to_str()) != Some(extension) {
+                path.set_extension(extension);
+            }
+        }
+
+        if response.choose_destination
+            && let Some(kind) = self.editor.export.open
+        {
+            let mut request = self.export_path_request(kind);
+            if let Some(path) = &self.editor.export.destination {
+                // A sequence's folder may not exist yet: open where it would be.
+                if let Some(folder) = path.parent().filter(|f| f.is_dir()) {
+                    request = request.directory(folder.to_path_buf());
+                }
+                if kind != buzz_ui::ExportKind::Sequence
+                    && let Some(name) = path.file_name()
+                {
+                    request = request.file_name(name.to_string_lossy().to_string());
+                }
+            }
+            self.ask_for_path(request, Pick::ExportDestination(kind));
+        }
+
         // Cancel just closes the dialog now — there is no inline job to stop,
         // because the dialog configures and enqueues rather than running the
         // export itself. A running export is stopped from the Tasks panel.
@@ -18167,6 +18304,25 @@ impl App {
         let Some(kind) = self.editor.export.open else {
             return;
         };
+        // **Export closes the dialog and starts** (user 2026-11-29), at the
+        // place shown in it. The settings stay in `editor.export` for
+        // `start_export` to read; only the window goes.
+        if let Some(path) = self.editor.export.destination.take() {
+            // The next export is offered beside this one (a sequence: beside
+            // its folder).
+            self.last_export_folder = path.parent().map(|f| f.to_path_buf());
+            self.editor.export.close();
+            self.start_export(kind, path);
+            return;
+        }
+        self.editor.export.close();
+        let request = self.export_path_request(kind);
+        self.ask_for_path(request, Pick::Export(kind));
+    }
+
+    /// The save panel (or, for a sequence, folder panel) for this kind of
+    /// export, named after the document.
+    fn export_path_request(&self, kind: buzz_ui::ExportKind) -> crate::dialogs::Request {
         let stem = self
             .editor
             .doc
@@ -18202,7 +18358,7 @@ impl App {
                 .filter("Animated WebP", &["webp"])
                 .file_name(format!("{stem}.webp")),
         };
-        self.ask_for_path(request, Pick::Export(kind));
+        request
     }
 
     /// The user has said where the export goes. Start it.
@@ -18753,6 +18909,7 @@ impl App {
         let frames = self.editor.doc.scene().library().get(id).map_or(1, |s| s.length());
         let visemes = self.visemes_for(id).map(|f| f.min(frames.saturating_sub(1)));
         self.editor.lip_sync.visemes = Some(visemes);
+        self.editor.lip_sync.visemes_kept = Some(visemes);
         self.editor.lip_sync.visemes_for = Some(mouth);
         self.editor.lip_sync.chart_frames = frames;
     }
@@ -18769,12 +18926,21 @@ impl App {
     /// talk ranges (Shift+A) opens no window, and uses what the mouth
     /// carries. One undo step.
     fn save_visemes(&mut self) {
+        self.keep_visemes(true);
+    }
+
+    /// The visemes the window shows, put on the chosen mouth (one "Set
+    /// Visemes" undo step; `done` ends it, else the next change joins it).
+    fn keep_visemes(&mut self, done: bool) {
         let (Some(id), Some(mapping)) = (self.editor.lip_sync.mouth.map(buzz_scene::SymbolId), self.editor.lip_sync.visemes) else {
             return;
         };
         let name = self.editor.doc.scene().library().get(id).map(|s| s.name.clone()).unwrap_or_default();
         if buzz_act::face::animate_chart_of(self.editor.doc.scene(), id) != Some(mapping) {
             self.editor.doc.edit("Set Visemes", |scene| buzz_act::face::set_animate_chart(scene, id, mapping));
+        }
+        self.editor.lip_sync.visemes_kept = Some(mapping);
+        if done {
             self.editor.doc.end_gesture();
         }
         self.editor.lip_sync.result = Some(format!("Visemes saved on {name}: every lip sync of it uses them"));
@@ -18829,6 +18995,7 @@ impl App {
                 }
                 None => self.editor.lip_sync.visemes = None,
             }
+            self.editor.lip_sync.visemes_kept = self.editor.lip_sync.visemes;
         }
 
         let thumbs = self.viseme_thumbnails(ctx);
@@ -18858,6 +19025,19 @@ impl App {
         {
             let map = buzz_act::face::analyse_mouth_chart(self.editor.doc.scene(), id);
             self.editor.lip_sync.visemes = Some(buzz_act::face::animate_from_map(&map));
+        }
+        // **A viseme changed is a viseme kept** (user 2026-11-29: "I tried
+        // setting it from the command but it was not saved and it reset"):
+        // a drawing picked, a frame typed, My Animate mapping or Read from
+        // drawings goes onto the mouth at once. Waiting for Save on mouth
+        // lost every change made by someone who closed the window instead,
+        // and the next lip sync (Shift+A) keyed with the old mapping and
+        // wrote it back. A drag of a frame number is one undo step.
+        let edited = self.editor.lip_sync.mouth == self.editor.lip_sync.visemes_for
+            && self.editor.lip_sync.visemes.is_some()
+            && self.editor.lip_sync.visemes != self.editor.lip_sync.visemes_kept;
+        if edited {
+            self.keep_visemes(!ctx.input(|i| i.pointer.any_down()));
         }
         if response.visemes_save {
             self.save_visemes();
@@ -25455,6 +25635,106 @@ mod idle_tests {
         assert_eq!(app.visemes_for(mouth), mine, "and shown again next time");
     }
 
+    /// **A viseme changed in the window is kept without Save on mouth**
+    /// (user 2026-11-29: "I tried setting it from the command but it was not
+    /// saved and it reset"). The window is drawn, a viseme given another
+    /// drawing, the window closed: the mouth has it, the window shows it
+    /// again, and a lip sync with the window reset keys with it.
+    /// **Export closes the dialog and starts** (user 2026-11-29): the place
+    /// to write is shown and chosen in the dialog, before Export, and Export
+    /// no longer opens a save panel after it. A default name that is taken
+    /// gets a number rather than being written over.
+    #[test]
+    fn export_starts_at_the_place_shown_and_closes_the_dialog() {
+        use egui::accesskit::{Action, Role};
+        let dir = std::env::temp_dir().join(format!("buzz-export-here-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.last_export_folder = Some(dir.clone());
+        std::fs::write(dir.join("untitled-0000.png"), b"earlier").unwrap();
+
+        app.dispatch(Command::ExportImage);
+        let shown = app.editor.export.destination.clone().expect("a place is offered as the dialog opens");
+        assert_eq!(shown, dir.join("untitled-0000 2.png"), "beside the last export, not over the earlier file");
+
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput { events, screen_rect: Some(screen), time: Some(t), ..Default::default() };
+            ctx.run_ui(input, |ui| { app.build_ui(ui); })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let update = output.platform_output.accesskit_update.expect("tree");
+        let button = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.supports_action(Action::Click) && n.label().as_deref() == Some("Export"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("the dialog has a plain Export button");
+        let at = egui::pos2(((button.x0 + button.x1) / 2.0) as f32, ((button.y0 + button.y1) / 2.0) as f32);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![press(true)]);
+        frame(&mut app, vec![press(false)]);
+
+        assert_eq!(app.editor.export.open, None, "Export closes the dialog");
+        assert!(!app.picker.busy(), "and asks for no location after it");
+        assert!(
+            app.editor.status.as_deref().is_some_and(|s| s.contains("untitled-0000 2.png")),
+            "the export started at the place shown: {:?}",
+            app.editor.status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_viseme_changed_in_the_window_is_kept_without_saving() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let mut made = None;
+        app.editor.doc.edit("Head", |scene| {
+            let chart = scene.add_symbol("manMouthFront", buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(chart, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| { l.frames.insert_frame(11); });
+            });
+            let layer = scene.add_layer("mouth", buzz_scene::LayerKind::Normal);
+            let id = scene.add_instance_at(layer, 0, chart, buzz_geom::Affine::IDENTITY).unwrap();
+            made = Some((chart, id));
+        });
+        let (chart, id) = made.unwrap();
+        app.editor.selection.select_one(id);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut frame = |app: &mut App| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        app.dispatch(Command::LipSync);
+        frame(&mut app);
+        let shown = app.editor.lip_sync.visemes.expect("Set Visemes is filled");
+        let mut changed = shown;
+        changed[11] = (shown[11] + 1) % 12; // W-Oo: another drawing.
+        app.editor.lip_sync.visemes = Some(changed);
+        frame(&mut app);
+        assert_eq!(buzz_act::face::animate_chart_of(app.editor.doc.scene(), chart), Some(changed), "on the mouth at once");
+        app.editor.lip_sync.close();
+        frame(&mut app);
+        app.open_lip_sync();
+        frame(&mut app);
+        assert_eq!(app.editor.lip_sync.visemes, Some(changed), "shown again when the window opens");
+        assert_eq!(app.visemes_for(chart), changed, "and what a lip sync without the window keys with");
+    }
+
     /// **Every lip sync keys the frames the Lip Sync window shows.** A
     /// talking command over talk ranges opens no window, and keyed with a
     /// mapping guessed from the drawings even where the window showed
@@ -26331,6 +26611,11 @@ mod idle_tests {
         });
         d.app.editor.set_frame(6);
         d.frame(vec![]);
+        // Under More on the header line (user 2026-11-28).
+        if d.find("Column").is_none() {
+            d.press("More");
+            d.frame(vec![]);
+        }
         d.press("Column");
         let sel = d.app.editor.selection.timeline().cloned().expect("a column");
         assert_eq!(sel.layers.len(), 3, "{sel:?}");
@@ -32076,6 +32361,10 @@ mod layer_rig_ui_tests {
         let tab = find(&shown, "Timeline").expect("the Timeline tab");
         let dock = find(&shown, "Dock").expect("Dock");
         assert!(find(&shown, "Folder").is_some(), "the layer tools are shown");
+        for always in ["Talk Range", "Copy Stage", "Bring Character"] {
+            assert!(find(&shown, always).is_some(), "{always} is on the row");
+        }
+        assert!(find(&shown, "Parent").is_none(), "Parent is under More, not on the row");
         let play = out
             .platform_output
             .accesskit_update
@@ -32100,6 +32389,9 @@ mod layer_rig_ui_tests {
         assert!(!app.editor.workspace.timeline_options, "Options hid them");
         assert!(find(&hidden, "Folder").is_none(), "no layer tools");
         assert!(find(&hidden, "Frame 1").is_some(), "the frame counter stays");
+        for always in ["Talk Range", "Copy Stage", "Bring Character"] {
+            assert!(find(&hidden, always).is_some(), "{always} stays with the options hidden");
+        }
         let options = find(&hidden, "Options").expect("Options stays to bring them back");
         frame(&mut app, click(options.center()));
         frame(&mut app, vec![]);
@@ -34858,6 +35150,60 @@ mod tool_follow_tests {
         assert_eq!(docks(&app.editor.workspace.slots), docks(&layout), "the layout is as it was");
     }
 
+    /// **A Cast character breathes from the moment it is placed, in every
+    /// pose** (user 2026-11-29): the instance carries a Breathe modifier, a
+    /// pose switch keeps it, and unticking "Add breath + blinks" places it
+    /// still.
+    #[test]
+    fn a_placed_cast_character_breathes_in_every_pose() {
+        use kurbo::Shape as _;
+        let dir = tempfile::tempdir().expect("temp asset folder");
+        let mut library = buzz_doc::AssetLibrary::at(dir.path());
+        for (name, x) in [("Raju", 0.0), ("Raju Side", 400.0)] {
+            let mut scene = buzz_scene::Scene::default();
+            let layer = scene.layers().iter().next().unwrap().id;
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(kurbo::Rect::new(x, 0.0, x + 10.0, 30.0).to_path(1e-9), peniko::Color::WHITE));
+            library.save(name, "Cast/Series", &scene).expect("saved");
+        }
+        let (done, failed) = crate::cast_combine::combine_many(&mut library, None, "2026-11-17_000000");
+        assert!(failed.is_empty() && done.len() == 1, "{failed:?}");
+        let breathes = |app: &App, id: buzz_scene::ObjectId, frame: u32| {
+            let scene = app.editor.doc.scene();
+            let (layer, _) = scene.find_object(id).expect("placed");
+            scene.layers().get(layer).unwrap().objects_at(frame).iter().find(|o| o.id == id).expect("on the frame").modifiers.iter().any(|m| matches!(m, buzz_scene::Modifier::Breathe { .. }))
+        };
+
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        let raju = app.editor.assets.assets().iter().find(|a| a.name == "Raju").cloned().expect("Raju");
+        app.apply_cast_action(buzz_ui::CastAction::Cast(raju.clone()));
+        let id = app.editor.selection.ids()[0];
+        assert!(breathes(&app, id, 0), "placed breathing: {:?}", app.editor.status);
+
+        // Switched to its other pose from frame 5: still breathing there.
+        app.editor.doc.edit("length", |scene| {
+            let (layer, _) = scene.find_object(id).unwrap();
+            scene.update_layer(layer, |l| { l.frames.insert_frame(20); });
+        });
+        app.editor.set_frame(5);
+        app.editor.run(Command::NextPose);
+        let scene = app.editor.doc.scene();
+        let (layer, _) = scene.find_object(id).unwrap();
+        let shown = scene.layers().get(layer).unwrap().objects_at(5).iter().find(|o| o.id == id).and_then(|o| o.instance().map(|i| i.symbol));
+        let first = scene.layers().get(layer).unwrap().objects_at(0).iter().find(|o| o.id == id).and_then(|o| o.instance().map(|i| i.symbol));
+        assert_ne!(shown, first, "the pose switched: {:?}", app.editor.status);
+        assert!(breathes(&app, id, 5), "breathing in the new pose");
+
+        let mut still = App::new(GpuPreference::Automatic);
+        still.recovery.found.clear();
+        still.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        still.editor.cast_panel.life_off = true;
+        still.apply_cast_action(buzz_ui::CastAction::Cast(raju));
+        let id = still.editor.selection.ids()[0];
+        assert!(!breathes(&still, id, 0), "unticked: no breath");
+    }
+
     /// **Cast places a character with poses as one symbol** (user 2026-11-16):
     /// one instance whose set holds every pose, the poses lined up on the main
     /// pose's feet; right-click ▸ Cast as Layers still unpacks it into a folder.
@@ -34896,6 +35242,51 @@ mod tool_follow_tests {
             "Cast as Layers unpacks it: {:?}",
             app.editor.status
         );
+    }
+
+    /// **A mouth's visemes set in the film survive the Cast** (user
+    /// 2026-11-29: they "reset"). Taking the Cast's version back (Reset;
+    /// Update does the same redraw) copied each symbol's tags from the Cast,
+    /// and a Cast mouth never set carries no visemes, so the film's went.
+    #[test]
+    fn visemes_set_in_the_film_survive_taking_the_cast_back() {
+        use kurbo::Shape as _;
+        let dir = tempfile::tempdir().expect("temp asset folder");
+        let mut library = buzz_doc::AssetLibrary::at(dir.path());
+        for (name, x) in [("Raju", 0.0), ("Raju Side", 400.0)] {
+            let mut scene = buzz_scene::Scene::default();
+            let layer = scene.add_stage_layer("Body", buzz_scene::LayerKind::Normal);
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(kurbo::Rect::new(x, 0.0, x + 10.0, 30.0).to_path(1e-9), peniko::Color::WHITE));
+            library.save(name, "Cast/Series", &scene).expect("saved");
+        }
+        let (done, failed) = crate::cast_combine::combine_many(&mut library, None, "2026-11-29_000001");
+        assert!(failed.is_empty() && done.len() == 1, "{failed:?}");
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        let raju = app.editor.assets.assets().iter().find(|a| a.name == "Raju").cloned().expect("Raju");
+        app.apply_cast_action(buzz_ui::CastAction::Cast(raju.clone()));
+        app.note_cast_prints();
+
+        // The visemes set on one of the character's symbols here (the mouth,
+        // in a real head), and its drawing changed so there is something
+        // for Reset to take back.
+        let side = app.editor.doc.scene().library().find_by_name("Raju Side").map(|s| s.id).expect("Raju Side");
+        let mine = [3, 9, 6, 6, 2, 0, 4, 1, 1, 6, 8, 5];
+        app.editor.doc.edit("Set Visemes", |scene| {
+            buzz_act::face::set_animate_chart(scene, side, mine);
+            let layer = scene.library().get(side).unwrap().layers.iter().next().unwrap().id;
+            let mut objects: Vec<_> = scene.library().get(side).unwrap().layers.get(layer).unwrap().objects_at(0).to_vec();
+            let id = scene.next_object_id();
+            objects.push(std::sync::Arc::new(buzz_scene::Object::shape(id, buzz_scene::ShapeData::filled(kurbo::Rect::new(0.0, 0.0, 5.0, 5.0).to_path(1e-9), peniko::Color::BLACK))));
+            scene.library_mut().update(side, |s| { s.layers.update(layer, |l| { l.frames.set_objects(0, objects); }); });
+        });
+        app.apply_cast_action(buzz_ui::CastAction::ResetHere(raju.clone()));
+        let scene = app.editor.doc.scene();
+        let side_now = scene.library().find_by_name("Raju Side").map(|s| s.id).expect("Raju Side");
+        let shapes: usize = scene.library().get(side_now).unwrap().layers.iter().map(|l| l.objects_at(0).len()).sum();
+        assert_eq!(shapes, 1, "the drawing is the Cast's again: {:?}", app.editor.status);
+        assert_eq!(buzz_act::face::animate_chart_of(scene, side_now), Some(mine), "the visemes set here are kept");
     }
 
     /// **Changed here, Reset, Keep, Restore** (user 2026-11-18): a Cast

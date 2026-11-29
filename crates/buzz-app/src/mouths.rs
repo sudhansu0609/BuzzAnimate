@@ -39,6 +39,13 @@ const LEAD_FRAMES: f64 = 1.0;
 /// soon: a vowel at the end of a word, not the pause after it.
 const LONGEST_SOUND_SECONDS: f64 = 0.35;
 
+/// How quiet a frame is, as a share of how loud the line is spoken, to count
+/// as a pause (about -24 dB). It was 3%, under the room noise of the user's
+/// recordings (alaxmi3, 2026-11-29: pauses sat at 1–2% of the speaking level
+/// with breaths to 3–4%), so the mouth hung open, or opened again, through
+/// pauses. Their own Animate importer gated at -21 dB.
+const QUIET_SHARE: f32 = 0.06;
+
 /// Whether lip sync can hear dialogue here: the model or Rhubarb.
 pub fn available() -> bool {
     buzz_ai::phonemes::available() || crate::rhubarb::binary().is_some()
@@ -76,8 +83,9 @@ pub fn heard_keys(clip: &buzz_audio::Clip, fps: f64, cancelled: &dyn Fn() -> boo
 /// - each sound shows its viseme from the frame it starts until the next
 ///   sound starts (no longer than [`LONGEST_SOUND_SECONDS`]), and a sound
 ///   with no shape of its own (`h`, a glottal stop) takes the next one's;
-/// - true silence — under 3% of how loud the line is spoken, three frames or
-///   more — closes the mouth to Neutral;
+/// - true silence — under [`QUIET_SHARE`] of how loud the line is spoken,
+///   three frames or more — closes the mouth to Neutral, and it stays shut
+///   until the next sound starts;
 /// - each shape leads its sound by [`LEAD_FRAMES`], as an animator sets it;
 /// - a tongue consonant (D, S, L, R) held one frame gives way to the vowel
 ///   beside it — never to the silence, which would keep the mouth shut while
@@ -130,7 +138,15 @@ pub fn keys_from_phones(phones: &[buzz_ai::phonemes::Phone], fps: f64, levels: &
     let mut audible: Vec<f32> = levels.iter().copied().filter(|l| *l > 1e-4).collect();
     audible.sort_by(|a, b| a.total_cmp(b));
     let speaking = audible.get(((audible.len().max(1) - 1) as f64 * 0.9) as usize).copied().unwrap_or(0.0);
-    let quiet = speaking * 0.03;
+    let quiet = speaking * QUIET_SHARE;
+    // The frames a sound starts on: only these open the mouth again after a
+    // pause has closed it.
+    let onsets: std::collections::HashSet<usize> = phones
+        .iter()
+        .zip(&visemes)
+        .filter(|(_, v)| v.is_some())
+        .map(|(p, _)| (((p.start - lead) * fps).round().max(0.0) as usize).min(frames - 1))
+        .collect();
     let mut f = 0;
     while f < levels.len().min(frames) {
         if levels[f] > quiet {
@@ -142,7 +158,15 @@ pub fn keys_from_phones(phones: &[buzz_ai::phonemes::Phone], fps: f64, levels: &
             f += 1;
         }
         if f - start >= 3 {
+            let held = slots[start];
             slots[start..f].fill(NEUTRAL);
+            // **A pause stays shut** (user 2026-11-29, alaxmi3 f2807): the rest
+            // of the sound held over it (up to LONGEST_SOUND_SECONDS) used to
+            // open the mouth again on room noise, with nothing said.
+            while f < frames && held != NEUTRAL && slots[f] == held && !onsets.contains(&f) {
+                slots[f] = NEUTRAL;
+                f += 1;
+            }
         }
     }
 
@@ -267,6 +291,29 @@ mod tests {
         let levels = vec![0.5f32; 10];
         let keys = keys_from_phones(&[phone(0.0, 0.1, "a"), phone(0.41, 0.45, "m"), phone(0.9, 0.95, "o")], 24.0, &levels);
         assert!(keys.iter().all(|(f, _)| *f < 24), "{keys:?}");
+    }
+
+    /// **A pause over room noise closes the mouth and keeps it shut** until
+    /// the next sound (alaxmi3 f2801–2812: "n" then a pause at 1–4% of the
+    /// line's level; the mouth sat on D, shut, then opened again on D).
+    #[test]
+    fn a_noisy_pause_closes_and_stays_closed() {
+        let fps = 24.0;
+        let mut levels = vec![0.4f32; 30];
+        for (i, l) in levels[6..14].iter_mut().enumerate() {
+            *l = [0.004, 0.009, 0.011, 0.015, 0.015, 0.014, 0.009, 0.001][i];
+        }
+        // "an" ending at frame 5, the pause, then "a" again from frame 14.
+        let phones = [phone(0.0, 0.1, "a"), phone(0.17, 0.19, "n"), phone(0.625, 0.7, "a")];
+        let keys = keys_from_phones(&phones, fps, &levels);
+        let names: Vec<(u32, &str)> = keys.iter().map(|(f, s)| (*f, buzz_audio::ANIMATE_VISEMES[*s])).collect();
+        let shut = names.iter().find(|(_, n)| *n == "Neutral").map(|(f, _)| *f);
+        assert_eq!(shut, Some(6), "shut on the pause's first frame: {names:?}");
+        assert!(
+            !names.iter().any(|(f, n)| (7..14).contains(f) && *n != "Neutral"),
+            "nothing opens the mouth during the pause: {names:?}"
+        );
+        assert!(names.iter().any(|(f, n)| *f == 14 && *n == "Ah"), "opens on the next sound: {names:?}");
     }
 
     /// h takes the vowel after it, as the mouth already shapes it.

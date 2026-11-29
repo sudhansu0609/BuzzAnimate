@@ -259,6 +259,15 @@ pub enum Modifier {
         span: f64,
         phase: f64,
     },
+    /// **Bobbing** (user 2026-11-29): the object goes up and down, smoothly,
+    /// for ever — a boat on water, a balloon, a floating ghost, a character
+    /// bouncing on the spot.
+    ///
+    /// `amplitude` is how far it rises above (and sinks below) where it is
+    /// placed, in stage units; `frequency` is how many times a second it goes
+    /// up and down. It starts where it is placed and rises first, so frame 0
+    /// is the pose as drawn. A placement move only: the drawing is not bent.
+    Bob { amplitude: f64, frequency: f64 },
     /// **A pendulum.** The object hangs from a pivot and swings about it like
     /// a lamp, an earring or a shop sign.
     ///
@@ -390,6 +399,7 @@ impl Modifier {
             Modifier::Sway { .. } => "Sway",
             Modifier::HairFlow { .. } => "Hair Flow",
             Modifier::Drift { .. } => "Drift",
+            Modifier::Bob { .. } => "Bob",
             Modifier::Pendulum { .. } => "Pendulum",
             Modifier::Hair { .. } => "Hair / Cloth",
         }
@@ -412,6 +422,16 @@ use buzz_geom::{Affine, Point};
 use buzz_physics::{Spring, Wiggle, wiggle_at};
 
 use crate::{LayerId, Object, ObjectId, ObjectKind, Scene};
+
+/// **How high a bob has lifted the object** at `t_seconds`, in stage units:
+/// a sine, starting at rest and rising, `amplitude` either side of rest and
+/// `frequency` times a second. Nothing for a zero or nonsense setting.
+pub fn bob_at(amplitude: f64, frequency: f64, t_seconds: f64) -> f64 {
+    if !(amplitude.is_finite() && frequency.is_finite()) || frequency <= 0.0 {
+        return 0.0;
+    }
+    amplitude * (std::f64::consts::TAU * frequency * t_seconds).sin()
+}
 
 /// **One breath, in `-1..=1`.**
 ///
@@ -1595,6 +1615,13 @@ impl Scene {
                         let step = travelled / speed;
                         prepend = Affine::translate((dx * step, dy * step)) * prepend;
                     }
+                }
+                Modifier::Bob { amplitude, frequency } => {
+                    // Continuous in time, like the drift: sampling it per
+                    // frame rather than per shutter would step a slow bob.
+                    // `y` grows downwards, so up is negative.
+                    let lift = bob_at(amplitude, frequency, time / fps);
+                    prepend = Affine::translate((0.0, -lift)) * prepend;
                 }
                 Modifier::Pendulum {
                     period,
@@ -2881,6 +2908,33 @@ mod tests {
     fn hair_flow_has_a_label_and_changes_the_artwork() {
         assert_eq!(hair_modifier().label(), "Hair Flow");
         assert!(hair_modifier().changes_pose());
+    }
+
+    /// **Bob goes up and down by its amplitude, at its frequency** (user
+    /// 2026-11-29): at rest on frame 0, `amplitude` up a quarter of the way
+    /// through each bob, back at half, `amplitude` down at three quarters —
+    /// and only up and down.
+    #[test]
+    fn a_bob_goes_up_and_down_by_its_amplitude_at_its_frequency() {
+        let mut scene = Scene::empty();
+        let (layer, id) = standing_square(&mut scene, 13);
+        scene.update_object_across(0, 200, id, |o| {
+            o.modifiers.push(Modifier::Bob { amplitude: 20.0, frequency: 0.5 });
+        });
+        let fps = scene.stage().frame_rate.max(1.0);
+        let at = |frame: u32| {
+            let obj = resolved(&scene, layer, id, frame);
+            scene.modified_object_at(layer, &obj, frame).unwrap().prepend.translation()
+        };
+        // Half a bob a second: one up-and-down every two seconds.
+        let quarter = (0.5 * fps) as u32;
+        assert!(at(0).hypot() < 1e-9, "at rest on frame 0: {:?}", at(0));
+        assert!((at(quarter).y + 20.0).abs() < 1e-6, "20 up after half a second: {:?}", at(quarter));
+        assert!(at(2 * quarter).y.abs() < 1e-6, "back after a second: {:?}", at(2 * quarter));
+        assert!((at(3 * quarter).y - 20.0).abs() < 1e-6, "20 down after a second and a half: {:?}", at(3 * quarter));
+        assert!(at(4 * quarter).y.abs() < 1e-6, "round again after two seconds");
+        assert!((0..=4 * quarter).all(|f| at(f).x.abs() < 1e-9), "never sideways");
+        assert_eq!(Modifier::Bob { amplitude: 1.0, frequency: 1.0 }.label(), "Bob");
     }
 
     /// **A drift loops, and its phase says where in the loop it starts.**

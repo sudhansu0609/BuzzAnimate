@@ -293,6 +293,7 @@ fn build(job: &RenderJob, report: &mut Vec<String>) -> Result<Document> {
             current_frame: 0,
             selection: Vec::new(),
             active_layer: None,
+            selected_layers: Vec::new(),
             config_dir: buzz_script::default_config_dir(),
             // The folder, not a scan of it (`AssetLibrary::user` opens every asset).
             asset_root: Some(buzz_doc::assets::default_root()),

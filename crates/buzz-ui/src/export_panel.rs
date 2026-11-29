@@ -91,6 +91,12 @@ pub struct ExportState {
     /// user's own, so saving or removing one shifts every index after it and a
     /// remembered number would start pointing at a different preset.
     pub selected_preset: Option<String>,
+    /// **Where this export will be written**, chosen in the dialog before
+    /// Export is pressed (user 2026-11-29: the location was asked only after
+    /// Export, then the dialog stayed open). A file, or for a sequence the
+    /// folder its frames go in. The shell fills a default in when the dialog
+    /// opens; `None` means Export asks for one.
+    pub destination: Option<std::path::PathBuf>,
 }
 
 /// The video choices the dialog offers.
@@ -244,6 +250,7 @@ impl Default for ExportState {
             ffmpeg: true,
             preset_name: String::new(),
             selected_preset: None,
+            destination: None,
         }
     }
 }
@@ -263,6 +270,7 @@ impl ExportState {
         self.from_frame = 0;
         self.to_frame = frame_count.saturating_sub(1);
         self.progress = None;
+        self.destination = None;
         // The size has just been reset to the stage, so whatever preset was
         // showing no longer describes these settings.
         self.selected_preset = None;
@@ -370,6 +378,8 @@ pub struct ExportResponse {
     pub save_preset: bool,
     /// **Render a test strip** at these settings, without writing anything.
     pub preview: bool,
+    /// Choose… beside the destination: ask where the export should go.
+    pub choose_destination: bool,
 }
 
 /// One frame of a test render, ready to draw.
@@ -756,13 +766,68 @@ fn settings_view(
         });
     }
 
+    ui.add_space(4.0);
+    ui.separator();
+    destination_row(ui, kind, state, response);
+
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        if ui.button("Export…").clicked() {
+        // Plain "Export": with a destination it starts at once, and the
+        // dialog closes; only with none does it still ask where.
+        let label = if state.destination.is_some() { "Export" } else { "Export\u{2026}" };
+        if ui
+            .button(label)
+            .on_hover_text("Close this and start the export (watch it in Tasks)")
+            .clicked()
+        {
             response.confirmed = true;
         }
         if ui.button("Cancel").clicked() {
             response.cancelled = true;
+        }
+    });
+}
+
+/// **Save to**: the file (or a sequence's folder) the export will write, and
+/// Choose… to pick another, before Export rather than after it.
+fn destination_row(ui: &mut Ui, kind: ExportKind, state: &ExportState, response: &mut ExportResponse) {
+    ui.horizontal(|ui| {
+        ui.label(if kind == ExportKind::Sequence { "Save in" } else { "Save to" });
+        let (name, full) = match &state.destination {
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                let folder = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let shown = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+                (shown, path.display().to_string())
+            }
+            None => ("not chosen yet".to_string(), "Export will ask where to save".to_string()),
+        };
+        // Long paths would widen the dialog: the end of it, which is the
+        // part that differs, with the whole path on hover.
+        let shown = if name.chars().count() > 42 {
+            let tail: String = name.chars().rev().take(41).collect::<Vec<_>>().into_iter().rev().collect();
+            format!("\u{2026}{tail}")
+        } else {
+            name
+        };
+        ui.label(RichText::new(shown).monospace()).on_hover_text(full);
+        if ui
+            .button("Choose\u{2026}")
+            .on_hover_text(if kind == ExportKind::Sequence {
+                "Pick the folder the frames go in"
+            } else {
+                "Pick where the file is saved"
+            })
+            .clicked()
+        {
+            response.choose_destination = true;
         }
     });
 }

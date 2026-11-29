@@ -1020,7 +1020,14 @@ pub fn refresh_placed_character(scene: &mut Scene, cast: &Scene, folder: &str, n
                 s.kind = drawn.kind.clone();
                 s.layers = drawn.layers.clone();
                 s.registration = drawn.registration;
+                // A mouth's visemes set in this film stay, unless the Cast
+                // has its own (user 2026-11-29: they "reset"): a Cast mouth
+                // never set carries none, and taking its tags wiped them.
+                let ours: Vec<String> = s.tags.iter().filter(|t| buzz_act::face::is_viseme_tag(t)).cloned().collect();
                 s.tags = drawn.tags.clone();
+                if !s.tags.iter().any(|t| buzz_act::face::is_viseme_tag(t)) {
+                    s.tags.extend(ours);
+                }
             });
         }
         for (copy, here) in &pairs {

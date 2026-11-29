@@ -545,6 +545,10 @@
   // What `removeFrames`, `clearKeyframes`, `copyFrames`, `pasteFrames` and
   // `createMotionTween` below all act on, exactly as their JSFL originals
   // act on Animate's own timeline selection rather than on an argument.
+  // Animate's `getSelectedLayers()`: the indices of the selected layers.
+  Timeline.prototype.getSelectedLayers = function () {
+    return JSON.parse(host.selectedLayerIndices());
+  };
   Timeline.prototype.setSelectedLayers = function (indexOrArray) {
     var arr = Array.isArray(indexOrArray) ? indexOrArray : [indexOrArray];
     host.setSelectedLayers(JSON.stringify(arr.map(Number)));

@@ -198,7 +198,49 @@ pub fn write_settings(text: &str, settings: &[Setting]) -> String {
 struct Asking {
     name: String,
     questions: Vec<String>,
+    /// What the command itself offered for each question.
+    offered: Vec<String>,
     answers: Vec<String>,
+}
+
+/// The last answers given to one command's questions, with the defaults the
+/// command offered at the time.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Remembered {
+    answers: Vec<String>,
+    #[serde(default)]
+    offered: Vec<String>,
+}
+
+/// The answers file as written: each command's [`Remembered`]. An entry from
+/// before the offers were kept (a bare list of answers) has none, so none of
+/// its answers is reused.
+fn read_remembered(text: &str) -> BTreeMap<String, Remembered> {
+    let Ok(raw) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(text) else {
+        return BTreeMap::new();
+    };
+    raw.into_iter()
+        .filter_map(|(name, value)| {
+            let entry = match value {
+                serde_json::Value::Array(_) => Remembered { answers: serde_json::from_value(value).ok()?, offered: Vec::new() },
+                value => serde_json::from_value(value).ok()?,
+            };
+            Some((name, entry))
+        })
+        .collect()
+}
+
+/// **The answer a question starts with**: the one given last time — but only
+/// while the command still offers what it offered then. A default that moved
+/// (the end frame of a talking range, worked out from the playhead) means the
+/// old answer was about somewhere else: an end frame typed at 3200 is behind
+/// a playhead now at 4154, and the command would refuse it (user 2026-11-29:
+/// Shift+A "did not work" — the box held 3295).
+fn starting_answer(remembered: Option<&Remembered>, index: usize, default: &str) -> String {
+    remembered
+        .filter(|r| r.offered.get(index).map(String::as_str) == Some(default))
+        .and_then(|r| r.answers.get(index).cloned())
+        .unwrap_or_else(|| default.to_string())
 }
 
 #[derive(Default)]
@@ -211,7 +253,7 @@ pub struct CommandsPanel {
     settings_dirty: bool,
     asking: Option<Asking>,
     /// The last answers given to each command's questions.
-    remembered: BTreeMap<String, Vec<String>>,
+    remembered: BTreeMap<String, Remembered>,
 }
 
 impl CommandsPanel {
@@ -229,27 +271,24 @@ impl CommandsPanel {
         self.settings_dirty = false;
         self.remembered = config
             .and_then(|c| std::fs::read_to_string(Self::answers_file(c)).ok())
-            .and_then(|t| serde_json::from_str(&t).ok())
+            .map(|t| read_remembered(&t))
             .unwrap_or_default();
     }
 
     /// A command asked `questions` (with their defaults): ask the person.
     pub fn ask(&mut self, name: &str, questions: Vec<(String, String)>) {
-        let remembered = self.remembered.get(name).cloned().unwrap_or_default();
+        let remembered = self.remembered.get(name);
         let answers = questions
             .iter()
             .enumerate()
-            .map(|(i, (_, default))| remembered.get(i).cloned().unwrap_or_else(|| default.clone()))
+            .map(|(i, (_, default))| starting_answer(remembered, i, default))
             .collect();
-        self.asking = Some(Asking {
-            name: name.to_string(),
-            questions: questions.into_iter().map(|(q, _)| q).collect(),
-            answers,
-        });
+        let (questions, offered) = questions.into_iter().unzip();
+        self.asking = Some(Asking { name: name.to_string(), questions, offered, answers });
     }
 
-    fn remember(&mut self, name: &str, answers: &[String]) {
-        self.remembered.insert(name.to_string(), answers.to_vec());
+    fn remember(&mut self, name: &str, answers: &[String], offered: &[String]) {
+        self.remembered.insert(name.to_string(), Remembered { answers: answers.to_vec(), offered: offered.to_vec() });
         if let Some(config) = &self.config_of
             && let Ok(text) = serde_json::to_string_pretty(&self.remembered)
         {
@@ -292,7 +331,7 @@ impl CommandsPanel {
         if close {
             let done = self.asking.take();
             if let (Some(done), Some(_)) = (done, &action) {
-                self.remember(&done.name, &done.answers);
+                self.remember(&done.name, &done.answers, &done.offered);
             }
         }
         action
@@ -465,6 +504,31 @@ mod tests {
     use super::*;
 
     const COMMON: &str = "// common.jsfl\r\n\r\n//✅ Global variables\r\nvar moveFrames = 6;\r\nvar CONFIG = {\r\n    moveFrames: moveFrames,\r\n    moveAmount: 5,\r\n    alertOnMissingLayer: true,\r\n    blinkStartOffset: 20,// relative to start frame\r\n    blinkFrames: 5\r\n\r\n};\r\n\r\nfunction getDoc() {\r\n    var doc = fl.getDocumentDOM();\r\n}\r\n";
+
+    /// **An end frame typed for one playhead is not offered at another**
+    /// (user 2026-11-29: Shift+A at frame 4154 "did not work" — its box held
+    /// 3295, typed for an earlier line, and the script refused an end before
+    /// its start). A default that did not move keeps the person's answer.
+    #[test]
+    fn a_remembered_answer_is_reused_only_while_the_command_offers_the_same() {
+        let mut panel = CommandsPanel::default();
+        panel.ask("autoTalkingAnimation", vec![("END frame?".into(), "3300".into())]);
+        panel.asking.as_mut().unwrap().answers[0] = "3295".into();
+        let done = panel.asking.take().unwrap();
+        panel.remember(&done.name, &done.answers, &done.offered);
+
+        panel.ask("autoTalkingAnimation", vec![("END frame?".into(), "3300".into())]);
+        assert_eq!(panel.asking.take().unwrap().answers, ["3295"], "same playhead: the answer typed last time");
+        panel.ask("autoTalkingAnimation", vec![("END frame?".into(), "4319".into())]);
+        assert_eq!(panel.asking.take().unwrap().answers, ["4319"], "the playhead moved: the command's own end frame");
+
+        // The file as it was written before the offers were kept: a bare
+        // list of answers, offered nothing, so it is not reused.
+        let old = read_remembered(r#"{"autoTalkingAnimation": ["3295"], "extendFrames": {"answers": ["185"], "offered": ["24"]}}"#);
+        assert_eq!(old["autoTalkingAnimation"], Remembered { answers: vec!["3295".into()], offered: Vec::new() });
+        assert_eq!(starting_answer(old.get("autoTalkingAnimation"), 0, "4319"), "4319");
+        assert_eq!(starting_answer(old.get("extendFrames"), 0, "24"), "185");
+    }
 
     #[test]
     fn the_shelf_settings_are_read() {

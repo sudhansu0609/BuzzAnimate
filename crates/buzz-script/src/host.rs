@@ -1352,13 +1352,22 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
         }
         Ok(())
     });
+    // **Only the keyframes inside the selected frames** (user 2026-11-29:
+    // Alt+X, `clearAllKeyFrames.jsfl`, "is also clearing the previous frames,
+    // it shall only clear the frames after the pointer"). This called
+    // `clear_keyframe` on every selected frame, and that removes the keyframe
+    // *governing* a frame — so a frame of a span that began before the
+    // selection removed that earlier keyframe, the next frame the one before
+    // it, and so on back to frame 1. Animate's `clearKeyframes` turns the
+    // selection's own keyframes into frames and leaves everything before it.
     host_fn!(ctx, host, state, "clearKeyframes", |state| {
         let mut s = state.borrow_mut();
         let ranges = s.selected_ranges.clone();
         for (layer_idx, start, end) in ranges {
             let id = layer_id(&s, layer_idx)?;
             s.scene_mut().update_layer(id, |l| {
-                for frame in start..end {
+                let inside: Vec<u32> = l.frames.keyframes().iter().map(|k| k.start).filter(|f| (start..end).contains(f)).collect();
+                for frame in inside {
                     l.frames.clear_keyframe(frame);
                 }
             });

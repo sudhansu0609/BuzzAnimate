@@ -232,6 +232,14 @@ pub struct Editor {
     /// [`Self::refresh_tool_style`]. Equal to `style` whenever both flags are
     /// on, which is the default.
     pub tool_style: DrawStyle,
+    /// **Screen pixels per edit-space unit under the pointer**, refreshed
+    /// with [`Self::tool_style`] — what every tool's screen-pixel reach (the
+    /// Free Transform handles and rotate ring, anchor and click tolerances)
+    /// is divided by. It was the view's zoom alone, so inside a scaled symbol
+    /// or under a framed-in film camera the ring sat far off the corners
+    /// (user 2026-11-29, alaxmi3 DeepakFront: 3.6 px per unit against a view
+    /// zoom of 0.56, the rotate ring 52–156 px out instead of 8–24).
+    pub tool_zoom: f64,
     pub view: ViewSettings,
     pub machine: ToolMachine,
     /// The playhead. Everything the user sees and edits is at this frame.
@@ -917,6 +925,7 @@ impl Editor {
             stage_detail: None,
             selection,
             tool_style: style.clone(),
+            tool_zoom: 1.0,
             style,
             view: ViewSettings::default(),
             machine: ToolMachine::new(ToolId::Selection),
@@ -2477,7 +2486,7 @@ impl Editor {
     fn tool_context(&self) -> ToolContext<'_> {
         ToolContext {
             style: &self.tool_style,
-            zoom: self.camera.zoom,
+            zoom: self.tool_zoom,
             selection_bounds: self.selection_bounds_drawn(),
             selection_box: self.selection_box(),
             anchors: &[],
@@ -2856,6 +2865,13 @@ impl Editor {
         }
     }
 
+    /// [`crate::tools::TRANSFORM_GRAB_PX`] in edit-space units at `screen`:
+    /// the reach of the Free Transform handles and rotate ring as they are
+    /// drawn, through the place, the film camera and the view.
+    pub fn transform_grab_at(&self, screen: Point) -> f64 {
+        crate::tools::TRANSFORM_GRAB_PX / self.edit_scale_on_screen(screen).max(f64::MIN_POSITIVE)
+    }
+
     /// Recompute [`Self::tool_style`] from [`Self::style`] at `screen`.
     ///
     /// Animate's "Zoom size with stage": off, a brush or eraser's size is
@@ -2869,6 +2885,7 @@ impl Editor {
     fn refresh_tool_style(&mut self, screen: Point) {
         let mut style = self.style.clone();
         let scale = self.edit_scale_on_screen(screen);
+        self.tool_zoom = scale;
         if scale.is_finite() && scale > 0.0 {
             if !self.style.brush_zoom_size {
                 style.brush.size = self.style.brush.size / scale;
@@ -2948,7 +2965,7 @@ impl Editor {
         // it. A pivot can be outside its selection or over another object.
         self.machine.set_pivot_snapping(self.view.snap.any());
         if self.pointer_on_pivot(screen) && let Some(pivot) = self.pivot() {
-            let reach = crate::tools::TRANSFORM_GRAB_PX / self.camera.zoom.max(f64::MIN_POSITIVE);
+            let reach = self.transform_grab_at(screen);
             self.machine.begin_pivot_drag_in(self.screen_to_edit(screen), screen, pivot, self.selection_box(), reach);
             return;
         }
@@ -3004,7 +3021,7 @@ impl Editor {
         let on_gizmo = tool == ToolId::FreeTransform && {
             let ctx = ToolContext {
                 style: &self.tool_style,
-                zoom: self.camera.zoom,
+                zoom: self.tool_zoom,
                 selection_bounds: self.selection_bounds_drawn(),
                 selection_box: self.selection_box(),
                 anchors: &[],
@@ -3060,7 +3077,7 @@ impl Editor {
         // the gizmo's, click or drag, as in Animate.
         let open_zone = self.selection_box().is_some_and(|frame| {
             let pivot = self.pivot().unwrap_or_else(|| frame.center());
-            let grab = crate::tools::TRANSFORM_GRAB_PX / self.camera.zoom.max(f64::MIN_POSITIVE);
+            let grab = self.transform_grab_at(screen);
             matches!(
                 crate::tools::effective_zone(self.machine.rotate_only(), frame, pivot, doc, grab),
                 crate::tools::TransformZone::Rotate | crate::tools::TransformZone::Edge(_)
@@ -3118,7 +3135,7 @@ impl Editor {
         if just_grabbed && tool == ToolId::FreeTransform && !self.machine.rotate_only() {
             self.machine.press_moves();
         }
-        let zoom = self.camera.zoom;
+        let zoom = self.tool_zoom;
         let gradient = self.selected_gradient_handles();
 
         // **The handles a press can meet**: those of the selected anchors,
@@ -3276,7 +3293,7 @@ impl Editor {
         let selection_bounds = self.selection_bounds_drawn();
         let selection_box = self.selection_box();
         let pivot = self.pivot();
-        let zoom = self.camera.zoom;
+        let zoom = self.tool_zoom;
         let gradient = self.selected_gradient_handles();
         let selected_anchors = if self.machine.tool() == ToolId::Subselection {
             self.selected_anchor_elements()
@@ -3466,7 +3483,7 @@ impl Editor {
         }
         let ctx = ToolContext {
             style: &self.tool_style,
-            zoom: self.camera.zoom,
+            zoom: self.tool_zoom,
             selection_bounds: self.selection_bounds_drawn(),
             selection_box: self.selection_box(),
             anchors: &[],
@@ -3485,7 +3502,10 @@ impl Editor {
             return point;
         }
         // Only nearby geometry is worth considering as a snap target.
-        let reach = 64.0 / self.camera.zoom.max(f64::MIN_POSITIVE);
+        // In screen pixels as drawn: through the place and the film camera too
+        // (`tool_zoom`), or inside a symbol drawn larger the snap reached that
+        // much further and pulled a press beside a corner onto it.
+        let reach = 64.0 / self.tool_zoom.max(f64::MIN_POSITIVE);
         let around = Rect::new(
             point.x - reach,
             point.y - reach,
@@ -3504,7 +3524,7 @@ impl Editor {
             .take(256)
             .collect();
 
-        self.view.snap_point(point, self.camera.zoom, &edges).point
+        self.view.snap_point(point, self.tool_zoom, &edges).point
     }
 
     // -- applying tool actions ----------------------------------------------
@@ -9902,6 +9922,7 @@ impl Editor {
             current_frame: self.current_frame,
             selection: self.selection.ids(),
             active_layer: self.selection.active_layer(),
+            selected_layers: self.selection.script_layers(),
             config_dir: buzz_script::default_config_dir(),
             // The Assets panel's own folder. A script filing a cast there
             // is filing it where the panel will show it, which is the
@@ -16557,10 +16578,18 @@ impl Editor {
             return;
         }
         let ids = self.selection.ids();
+        let frame = self.current_frame;
         let mut created = Vec::new();
         self.doc.edit(label, |scene| {
             for id in ids {
-                let Some((layer, original)) = scene.find_object(id).map(|(l, o)| (l, o.clone()))
+                // **On the frame being looked at** (user 2026-11-29: "Alt and
+                // drag to copy is not working"). `find_object` meets the
+                // earliest keyframe holding this id and `add_object` puts the
+                // copy on frame 0, so on any later keyframe the copy was made
+                // from the frame-0 pose and landed on frame 0, out of sight,
+                // while the drag carried nothing visible.
+                let Some((layer, original)) =
+                    scene.find_object_at(frame, id).map(|(l, o)| (l, o.clone()))
                 else {
                     continue;
                 };
@@ -16570,7 +16599,7 @@ impl Editor {
                 if offset != Vec2::ZERO {
                     copy.transform = Affine::translate(offset) * copy.transform;
                 }
-                if scene.add_object(layer, copy).is_some() {
+                if scene.add_object_at(layer, frame, copy).is_some() {
                     created.push(new_id);
                 }
             }
@@ -17979,9 +18008,46 @@ impl Editor {
     /// round its centre and the door being worked on slid away. The view
     /// never jumps back to the stage either, so zooming in on a character's
     /// hand, or into a symbol's artwork far from the stage, stays on it.
+    ///
+    /// **A selection that fits on screen is the focus** (user 2026-11-29:
+    /// "when something is selected, zoom in or out shall keep that thing in
+    /// focus and in the centre of the screen"): it is brought to the middle
+    /// and the zoom goes about it, so step after step it stays there. A
+    /// selection bigger than the view — the whole background symbol of the
+    /// 2026-11-17 report — is no thing to focus on, and the middle of the view
+    /// is kept as before.
     pub fn zoom_by(&mut self, factor: f64) {
         let middle = Point::new(self.camera.viewport.width / 2.0, self.camera.viewport.height / 2.0);
+        if let Some(focus) = self.selection_focus_on_screen() {
+            self.camera.pan_screen(middle - focus);
+        }
         self.camera.zoom_by_at(factor, middle);
+    }
+
+    /// The middle of the selection on screen, when the selection is small
+    /// enough to be looked at whole — no wider and no taller than the view.
+    fn selection_focus_on_screen(&self) -> Option<Point> {
+        let bounds = self.selection_bounds_drawn()?;
+        let to_stage = self.edit_to_stage();
+        let corners = [
+            Point::new(bounds.x0, bounds.y0),
+            Point::new(bounds.x1, bounds.y0),
+            Point::new(bounds.x1, bounds.y1),
+            Point::new(bounds.x0, bounds.y1),
+        ];
+        let mut on_screen = Vec::with_capacity(4);
+        for corner in corners {
+            on_screen.push(self.camera.doc_to_screen(to_stage.map_point(corner)?));
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in &on_screen {
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+        let fits = x1 - x0 <= self.camera.viewport.width && y1 - y0 <= self.camera.viewport.height;
+        (fits && x0.is_finite() && y1.is_finite()).then(|| Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0))
     }
 
     /// Zoom about a point on screen — the pointer's, for a pinch or
@@ -25245,6 +25311,47 @@ mod tests {
         }
     }
 
+    /// **Alt-drag copies on the frame being looked at** (user 2026-11-29:
+    /// "press Alt and drag to copy is not working"). An object keyed again on
+    /// frame 30 keeps its id there; the copy used to be read from frame 0 and
+    /// put on frame 0, so on frame 30 nothing new appeared. Every other
+    /// Alt-drag test ran on frame 0, which is why none caught it.
+    #[test]
+    fn alt_dragging_on_a_later_keyframe_copies_there() {
+        let alt = Mods { alt: true, ..Mods::default() };
+        for tool in [ToolId::Selection, ToolId::FreeTransform] {
+            let mut e = editor();
+            let id = draw_square(&mut e, 100.0, 100.0, 100.0, Color::WHITE).expect("a square");
+            let layer = e.scene().find_object(id).unwrap().0;
+            e.set_frame_count(60);
+            e.set_frame(30);
+            e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 30, 30, layer, 30));
+            e.run(Command::InsertKeyframe);
+            // Moved on frame 30 only, so frame 0 and frame 30 differ.
+            e.selection.select_one(id);
+            e.set_tool(ToolId::Selection);
+            drag_with(&mut e, Point::new(150.0, 150.0), Point::new(350.0, 150.0), Mods::default());
+            let on_30 = |e: &Editor| e.scene().layers().get(layer).unwrap().objects_at(30).len();
+            let on_0 = |e: &Editor| e.scene().layers().get(layer).unwrap().objects_at(0).len();
+            assert_eq!((on_0(&e), on_30(&e)), (1, 1));
+            let before = e.scene().find_object_at(30, id).unwrap().1.transform;
+
+            e.set_tool(tool);
+            e.selection.clear();
+            drag_with(&mut e, Point::new(350.0, 150.0), Point::new(350.0, 250.0), alt);
+
+            assert_eq!(on_30(&e), 2, "[{tool:?}] the copy is on frame 30");
+            assert_eq!(on_0(&e), 1, "[{tool:?}] frame 0 is untouched");
+            assert_eq!(e.scene().find_object_at(30, id).unwrap().1.transform, before, "[{tool:?}] the original stayed");
+            let copy = e.selection.iter().next().expect("the copy is selected");
+            assert_ne!(copy, id);
+            assert!(
+                is_translation(e.scene().find_object_at(30, copy).unwrap().1.transform * before.inverse(), Vec2::new(0.0, 100.0)),
+                "[{tool:?}] the copy starts from frame 30's pose and went where the pointer did"
+            );
+        }
+    }
+
     /// **E4. Alt on an object that is not selected selects it first**, then
     /// copies it — and the objects beside it are left alone.
     #[test]
@@ -31988,6 +32095,51 @@ mod tests {
         );
     }
 
+    /// **The rotate ring hugs the corner inside a scaled symbol** (user
+    /// 2026-11-29: "the rotate widget is too far away from the object"). The
+    /// ring's reach was screen pixels over the view's zoom alone, so inside a
+    /// symbol drawn 4x the ring sat 4x further out on screen than drawn. Now a
+    /// grab 12 screen px off the corner turns the part, and one 60 px off is
+    /// empty stage.
+    #[test]
+    fn the_rotate_ring_stays_by_the_corner_inside_a_scaled_symbol() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let square = draw_square(&mut e, 100.0, 100.0, 40.0, Color::WHITE).expect("a square");
+        e.selection.select_one(square);
+        e.convert_selection_to_symbol_as(Some("part"), buzz_scene::SymbolKind::Graphic);
+        let instance = e.selection.iter().next().expect("the instance");
+        e.doc.edit("scale", |scene| {
+            scene.update_object(instance, |o| o.transform = Affine::scale(4.0) * o.transform);
+        });
+        assert!(e.enter_instance_in_place(instance), "into the part");
+        let inner = e.scene().layers().iter().flat_map(|l| l.objects_at(0).iter().map(|o| o.id).collect::<Vec<_>>()).next().expect("the square inside");
+        e.set_tool(ToolId::FreeTransform);
+        e.selection.select_one(inner);
+        let frame = e.selection_box().expect("a box");
+        let to_screen = |e: &Editor, p: Point| e.camera.doc_to_screen(e.edit_to_stage().map_point(p).unwrap());
+        let corner = to_screen(&e, frame.corners()[2]);
+        let angle_of = |e: &Editor| {
+            let (_, o) = e.scene().find_object(inner).expect("the square");
+            o.transform.as_coeffs()[1].atan2(o.transform.as_coeffs()[0])
+        };
+
+        // 60 px out on the diagonal: beyond the ring, nothing turns.
+        let far = corner + Vec2::new(42.0, 42.0);
+        e.pointer_down(far, Mods::default());
+        e.pointer_move(far + Vec2::new(-60.0, 40.0), Mods::default());
+        e.pointer_up(far + Vec2::new(-60.0, 40.0));
+        assert!(angle_of(&e).abs() < 1e-6, "60 px off the corner is not the ring");
+
+        // 12 px out: the ring, as drawn. (The marquee above let the square go.)
+        e.selection.select_one(inner);
+        let near = corner + Vec2::new(8.5, 8.5);
+        e.pointer_down(near, Mods::default());
+        e.pointer_move(near + Vec2::new(-60.0, 40.0), Mods::default());
+        e.pointer_up(near + Vec2::new(-60.0, 40.0));
+        assert!(angle_of(&e).abs() > 0.05, "12 px off the corner turns the square");
+    }
+
     /// And a rotate followed by a resize: the corner the second drag grabs
     /// must be found on the *rotated* box, not the original axis-aligned one.
     #[test]
@@ -34465,18 +34617,32 @@ mod tests {
         e.set_zoom_centred(250.0);
         assert!((e.camera.zoom_percent() - 250.0).abs() < 1e-9);
 
+        // **A selection that fits on screen comes to the middle and stays
+        // there** (user 2026-11-29), step after step, in and out.
         let mut e = editor();
         e.run(Command::ZoomActual);
         let id = draw_square(&mut e, 100.0, 100.0, 140.0, Color::WHITE).expect("a square");
         e.selection.select_one(id);
         let middle = Point::new(e.camera.viewport.width / 2.0, e.camera.viewport.height / 2.0);
-        let shown = e.camera.screen_to_doc(middle);
-        for command in [Command::ZoomIn, Command::ZoomIn, Command::ZoomOut, Command::ZoomActual] {
+        let centre = Point::new(170.0, 170.0);
+        assert!((e.camera.doc_to_screen(centre) - middle).hypot() > 50.0, "the square starts off-centre");
+        for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomOut, Command::ZoomIn, Command::ZoomActual] {
             e.run(command);
-            assert!((e.camera.doc_to_screen(shown) - middle).hypot() < 1e-6, "{command:?} slid the middle away");
+            assert!((e.camera.doc_to_screen(centre) - middle).hypot() < 1e-6, "{command:?}: the selection is not in the middle");
         }
         e.set_zoom_centred(333.0);
-        assert!((e.camera.doc_to_screen(shown) - middle).hypot() < 1e-6, "the zoom box too");
+        assert!((e.camera.doc_to_screen(centre) - middle).hypot() < 1e-6, "the zoom box too");
+
+        // **A selection bigger than the view** (a whole background, user
+        // 2026-11-17) is no focus: the middle of the view stays.
+        e.set_zoom_centred(100.0);
+        let w = e.camera.viewport.width.max(e.camera.viewport.height) * 3.0;
+        let big = draw_square(&mut e, -w / 2.0, -w / 2.0, w, Color::WHITE).expect("a big square");
+        e.selection.select_one(big);
+        e.camera.center = Point::new(300.0, -200.0);
+        let shown = e.camera.screen_to_doc(middle);
+        e.run(Command::ZoomIn);
+        assert!((e.camera.doc_to_screen(shown) - middle).hypot() < 1e-6, "a huge selection slid the middle away");
         // A pinch or the wheel keeps what is under the pointer, selection or not.
         let pointer = Point::new(30.0, 40.0);
         let under = e.camera.screen_to_doc(pointer);

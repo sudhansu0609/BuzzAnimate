@@ -87,6 +87,10 @@ pub struct ScriptContext {
     pub current_frame: u32,
     pub selection: Vec<ObjectId>,
     pub active_layer: Option<LayerId>,
+    /// The layers selected on the timeline when the script started, for
+    /// `timeline.getSelectedLayers()` (user 2026-11-29: Alt+X "shall only
+    /// clear the selected layers").
+    pub selected_layers: Vec<LayerId>,
     /// The Configuration folder `fl.configURI` points at, and the only place
     /// `fl.runScript` will read from.
     ///
@@ -1004,6 +1008,57 @@ mod tests {
         assert!(out.error.is_none(), "{:?}", out.error);
         let first = scene.layers().get(layer).unwrap().objects_at(12)[0].instance().unwrap().first_frame;
         assert_eq!(first, 12, "frame 12 shows the body's 12");
+    }
+
+    /// **Alt+X (`clearAllKeyFrames.jsfl`) clears only from the playhead on**
+    /// (user 2026-11-29): `setSelectedFrames(current, end)` then
+    /// `clearKeyframes()` turns the keyframes in that range into frames and
+    /// leaves every keyframe before the playhead — even the one whose span the
+    /// playhead stands in. It used to remove the keyframe governing each
+    /// selected frame, one more step back each frame, down to frame 1.
+    #[test]
+    fn clear_keyframes_leaves_the_keyframes_before_the_selection() {
+        let mut scene = Scene::default();
+        let layer = scene.layers().iter().next().unwrap().id;
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(99);
+            for k in [10, 20, 30, 40, 50, 60] {
+                l.frames.insert_keyframe(k);
+            }
+        });
+        // The playhead on 35, inside the span that starts on 30.
+        let out = run_source(
+            &mut scene,
+            "var t = fl.getDocumentDOM().getTimeline(); t.setSelectedLayers(0); t.setSelectedFrames(35, t.frameCount - 1); t.clearKeyframes();",
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let keys: Vec<u32> = scene.layers().get(layer).unwrap().frames.keyframes().iter().map(|k| k.start).collect();
+        assert_eq!(keys, vec![0, 10, 20, 30], "only 40, 50 and 60 go");
+        assert_eq!(scene.layers().get(layer).unwrap().frames.length(), 100, "no frames removed");
+    }
+
+    /// **`getSelectedLayers()` answers with the timeline's selected layers**
+    /// (user 2026-11-29: Alt+X "shall only clear the selected layers"), as
+    /// indices; with none selected, the current layer.
+    #[test]
+    fn a_script_reads_the_selected_layers() {
+        let mut scene = Scene::default();
+        let first = scene.layers().iter().next().unwrap().id;
+        let second = scene.add_layer("two", buzz_scene::LayerKind::Normal);
+        let third = scene.add_layer("three", buzz_scene::LayerKind::Normal);
+        let index = |scene: &Scene, id: LayerId| scene.layers().iter().position(|l| l.id == id).unwrap();
+        let want = {
+            let mut v = vec![index(&scene, first), index(&scene, third)];
+            v.sort();
+            format!("{v:?}").replace(' ', "")
+        };
+        let context = ScriptContext { selected_layers: vec![third, first], active_layer: Some(second), ..Default::default() };
+        let out = run(&mut scene, context, "fl.trace(JSON.stringify(fl.getDocumentDOM().getTimeline().getSelectedLayers()));", &Limits::default());
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.trace.join(""), want);
+        let context = ScriptContext { active_layer: Some(second), ..Default::default() };
+        let out = run(&mut scene, context, "fl.trace(JSON.stringify(fl.getDocumentDOM().getTimeline().getSelectedLayers()));", &Limits::default());
+        assert_eq!(out.trace.join(""), format!("[{}]", index(&scene, second)));
     }
 
     /// **Shift+S's "keyframe on all layers" keys the camera too**, as Animate's

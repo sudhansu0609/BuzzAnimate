@@ -163,6 +163,32 @@ pub(crate) fn install<'js>(
             .unwrap_or(0))
     });
 
+    // `getSelectedLayers()`: the layers the script last named with
+    // `setSelectedLayers`, else those selected on the timeline when it
+    // started, else the current layer — indices, as Animate gives them.
+    host_fn!(ctx, host, state, "selectedLayerIndices", |state| {
+        let s = state.borrow();
+        let picked: Vec<i32> = match s.selected_layer {
+            Some(i) => vec![i],
+            None => {
+                let layers = s.scene().layers();
+                let mut found: Vec<i32> = s
+                    .context
+                    .selected_layers
+                    .iter()
+                    .filter_map(|id| layers.iter().position(|l| l.id == *id))
+                    .map(|p| p as i32)
+                    .collect();
+                if found.is_empty() {
+                    found.extend(s.context.active_layer.and_then(|a| layers.iter().position(|l| l.id == a)).map(|p| p as i32));
+                }
+                found.sort_unstable();
+                found
+            }
+        };
+        Ok(serde_json::to_string(&picked).unwrap_or_else(|_| "[]".into()))
+    });
+
     host_fn!(ctx, host, state, "sceneRevision", |state| {
         Ok(state.borrow().scene().revision() as f64)
     });

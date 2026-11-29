@@ -328,6 +328,12 @@ pub type AnimateChart = [u32; 12];
 /// The tag an Animate-style viseme mapping is stored under (`animate-visemes:3,0,6,...`).
 const ANIMATE_TAG: &str = "animate-visemes:";
 
+/// Is `tag` one of the tags a mouth chart keeps its visemes in (Set Visemes'
+/// frames, or the map derived from them)?
+pub fn is_viseme_tag(tag: &str) -> bool {
+    tag.starts_with(ANIMATE_TAG) || tag.starts_with(MAP_TAG)
+}
+
 /// The chart's Animate-style mapping, when one was set on it.
 pub fn animate_chart_of(scene: &Scene, chart: SymbolId) -> Option<AnimateChart> {
     scene.library().get(chart).and_then(|s| {

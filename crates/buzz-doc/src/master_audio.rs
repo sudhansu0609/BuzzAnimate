@@ -824,3 +824,190 @@ fn plan_scene(
         notes,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_scene::SymbolKind;
+
+    fn asset(data: Vec<u8>, rate: u32, length: u64) -> SoundAsset {
+        SoundAsset {
+            id: SoundId(1),
+            name: "m.wav".into(),
+            data: Arc::new(data),
+            format: "wav".into(),
+            sample_rate: rate,
+            channels: 1,
+            length,
+        }
+    }
+
+    /// 16-bit mono PCM WAV bytes.
+    fn wav(rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        b
+    }
+
+    /// Time labels are `m:ss.s`, with negative input clamped to zero so a
+    /// bad slice start never prints a minus sign.
+    #[test]
+    fn format_time_minutes_and_clamp() {
+        assert_eq!(format_time(0.0), "0:00.0");
+        assert_eq!(format_time(5.25), "0:05.2");
+        assert_eq!(format_time(65.5), "1:05.5");
+        assert_eq!(format_time(-3.0), "0:00.0");
+    }
+
+    /// A cut taken from inside the master is located at exactly its lag with
+    /// correlation ~1; this is what places a scene's slice.
+    #[test]
+    fn best_offset_finds_embedded_cut() {
+        let master: Vec<f32> = (0..200).map(|i| ((i * 37 % 23) as f32) / 23.0 + (i % 7) as f32 * 0.1).collect();
+        let cut = master[60..100].to_vec();
+        let (lag, r) = best_offset(&master, &cut).unwrap();
+        assert_eq!(lag, 60);
+        assert!(r > 0.999, "r = {r}");
+    }
+
+    /// Too-short cuts (< 10 envelope steps), cuts longer than the master,
+    /// and constant (zero-variance) cuts cannot be aligned: `None`, not a guess.
+    #[test]
+    fn best_offset_rejects_degenerate_input() {
+        let master = vec![0.5f32; 100];
+        assert!(best_offset(&master, &[]).is_none());
+        assert!(best_offset(&master, &[1.0; 9]).is_none());
+        assert!(best_offset(&[1.0; 5], &[1.0; 20]).is_none());
+        // flat cut: zero norm after centring
+        assert!(best_offset(&master, &[0.3; 20]).is_none());
+        // flat master windows are skipped, so nothing matches
+        let varied: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        assert!(best_offset(&master, &varied).is_none());
+    }
+
+    /// A cut exactly as long as the master has one candidate lag, 0.
+    #[test]
+    fn best_offset_equal_length_is_lag_zero() {
+        let m: Vec<f32> = (0..30).map(|i| (i % 5) as f32 + i as f32 * 0.01).collect();
+        let (lag, r) = best_offset(&m, &m).unwrap();
+        assert_eq!(lag, 0);
+        assert!(r > 0.999);
+    }
+
+    /// Master identity: the same Arc, or equal bytes plus equal metadata;
+    /// any differing metadata field means a different clip.
+    #[test]
+    fn is_master_clip_rules() {
+        let m = asset(vec![1, 2, 3], 44100, 3);
+        let shared = SoundAsset { id: SoundId(2), ..m.clone() };
+        assert!(is_master_clip(&shared, &m));
+        let copy = asset(vec![1, 2, 3], 44100, 3);
+        assert!(is_master_clip(&copy, &m));
+        assert!(!is_master_clip(&asset(vec![1, 2, 4], 44100, 3), &m));
+        assert!(!is_master_clip(&asset(vec![1, 2, 3], 48000, 3), &m));
+        assert!(!is_master_clip(&asset(vec![1, 2, 3], 44100, 4), &m));
+    }
+
+    /// The envelope is ~100 values/s of RMS; silence is 0 and a constant
+    /// full-scale-half signal gives ~0.5. Undecodable bytes give `None`.
+    #[test]
+    fn decode_envelope_rate_and_values() {
+        let mut s = vec![0i16; 1000];
+        s.extend(vec![16384i16; 1000]);
+        let a = asset(wav(1000, &s), 1000, 2000);
+        let env = decode_envelope(&a).unwrap();
+        assert_eq!(env.len(), 200, "window = rate/100 = 10 samples");
+        assert!(env[..100].iter().all(|&x| x == 0.0));
+        assert!(env[100..].iter().all(|&x| (x - 0.5).abs() < 1e-3));
+        assert!(decode_envelope(&asset(vec![0, 1, 2], 1000, 1)).is_none());
+    }
+
+    /// Sample rates under 100 Hz must not make a zero-length window (would
+    /// panic in `chunks`).
+    #[test]
+    fn decode_envelope_low_rate_window_is_one() {
+        let a = asset(wav(50, &[1000, -1000, 1000, -1000]), 50, 4);
+        assert_eq!(decode_envelope(&a).unwrap().len(), 4);
+    }
+
+    /// Invalid/zero frame rates fall back to 24 fps.
+    #[test]
+    fn scene_fps_falls_back() {
+        let mut scene = Scene::default();
+        let default = scene.stage().frame_rate;
+        assert_eq!(scene_fps(&scene), if default.is_finite() && default > 0.0 { default } else { 24.0 });
+        scene.stage_mut().frame_rate = 0.0;
+        assert_eq!(scene_fps(&scene), 24.0);
+        scene.stage_mut().frame_rate = f64::NAN;
+        assert_eq!(scene_fps(&scene), 24.0);
+        scene.stage_mut().frame_rate = 30.0;
+        assert_eq!(scene_fps(&scene), 30.0);
+    }
+
+    /// `set_length` grows and shrinks to the exact frame count and never
+    /// goes below one frame.
+    #[test]
+    fn set_length_grows_shrinks_and_floors_at_one() {
+        let mut layer = Layer::new(LayerId(1), "L", LayerKind::Normal);
+        set_length(&mut layer, 10);
+        assert_eq!(layer.length(), 10);
+        set_length(&mut layer, 4);
+        assert_eq!(layer.length(), 4);
+        set_length(&mut layer, 0);
+        assert_eq!(layer.length(), 1);
+    }
+
+    fn symbol(name: &str, tags: &[&str], folder: Option<&str>, layers: &[&str]) -> Symbol {
+        let mut s = Symbol::new(SymbolId(1), name, SymbolKind::Graphic);
+        s.tags = tags.iter().map(|t| t.to_string()).collect();
+        s.folder = folder.map(|f| f.to_string());
+        for (i, n) in layers.iter().enumerate() {
+            s.layers.push_front(Layer::new(LayerId(i as u64 + 1), *n, LayerKind::Normal));
+        }
+        s
+    }
+
+    /// Characters are recognised by tag (case-insensitive), `Cast` folder,
+    /// two+ limb layers or two+ face layers; plain props are not.
+    #[test]
+    fn wants_guide_rules() {
+        assert!(wants_guide(&symbol("x", &["Character"], None, &[])));
+        assert!(wants_guide(&symbol("x", &["HEAD"], None, &[])));
+        assert!(wants_guide(&symbol("x", &[], Some("Cast"), &[])));
+        assert!(wants_guide(&symbol("x", &[], Some("Cast/Raju"), &[])));
+        assert!(!wants_guide(&symbol("x", &[], Some("Castle"), &[])));
+        assert!(wants_guide(&symbol("x", &[], None, &["Left Arm", "Right Arm"])));
+        assert!(!wants_guide(&symbol("x", &[], None, &["Left Arm"])));
+        assert!(wants_guide(&symbol("x", &[], None, &["mouth", "eyes"])));
+        assert!(wants_guide(&symbol("rajuFace", &[], None, &["a", "b", "c"])));
+        assert!(!wants_guide(&symbol("rajuFace", &[], None, &["a", "b"])));
+        assert!(!wants_guide(&symbol("tree", &["prop"], None, &["leaves", "trunk"])));
+    }
+
+    /// With no master set, preview only reports a note and Enforce /
+    /// add-guides return an error, changing nothing.
+    #[test]
+    fn no_master_means_note_and_error() {
+        let mut doc = Document::default();
+        let p = doc.master_audio_preview();
+        assert_eq!(p.notes.len(), 1);
+        assert_eq!((p.sounds_removed, p.layers_removed, p.scenes_touched, p.symbols_given_guide), (0, 0, 0, 0));
+        assert!(doc.enforce_master_audio().is_err());
+        assert!(doc.add_master_audio_guides().is_err());
+    }
+}

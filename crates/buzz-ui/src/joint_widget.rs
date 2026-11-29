@@ -334,3 +334,144 @@ pub fn joint_limits(ui: &mut Ui, bone: &Bone, index: usize) -> Option<JointEdit>
     });
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::FRAC_PI_2;
+
+    const EPS: f64 = 1e-9;
+
+    fn approx(a: f64, b: f64) -> bool {
+        (a - b).abs() < EPS
+    }
+
+    /// A free bone shows as Free/Both/0/0; a locked one as Locked; a limited
+    /// one shows its range relative to the rest angle in degrees, whatever
+    /// angle it was drawn at.
+    #[test]
+    fn spec_of_reads_mode_and_relative_degrees() {
+        let free = Bone::new("a", None, 10.0, 0.7);
+        assert_eq!(spec_of(&free), (RotationMode::Free, Direction::Both, 0.0, 0.0));
+
+        let mut locked = Bone::new("a", None, 10.0, 0.7);
+        locked.limits = Some(JointLimits::new(0.7, 0.7));
+        assert_eq!(spec_of(&locked), (RotationMode::Locked, Direction::Both, 0.0, 0.0));
+
+        let rest = 1.0;
+        let elbow = Bone::new("e", None, 10.0, rest).with_limits(rest - 2.0 * FRAC_PI_2, rest);
+        let (mode, dir, min, max) = spec_of(&elbow);
+        assert_eq!((mode, dir), (RotationMode::Limited, Direction::CounterClockwise));
+        assert!((min + 180.0).abs() < 1e-6 && max.abs() < 1e-6, "{min} {max}");
+    }
+
+    /// A free joint has no limits; a locked one is exactly 0..0.
+    #[test]
+    fn relative_limits_free_and_locked() {
+        assert_eq!(relative_limits((RotationMode::Free, Direction::Both, -30.0, 30.0)), None);
+        assert_eq!(
+            relative_limits((RotationMode::Locked, Direction::Clockwise, -30.0, 30.0)),
+            Some(JointLimits::new(0.0, 0.0))
+        );
+    }
+
+    /// A limited spec converts degrees to radians; reversed min/max are put
+    /// in order; a one-way direction keeps only its own side of the range.
+    #[test]
+    fn relative_limits_limited_and_directions() {
+        let both = relative_limits((RotationMode::Limited, Direction::Both, 90.0, -45.0)).unwrap();
+        assert!(approx(both.min, -FRAC_PI_2 / 2.0) && approx(both.max, FRAC_PI_2));
+        let cw = relative_limits((RotationMode::Limited, Direction::Clockwise, -45.0, 90.0)).unwrap();
+        assert!(approx(cw.min, 0.0) && approx(cw.max, FRAC_PI_2));
+        let ccw = relative_limits((RotationMode::Limited, Direction::CounterClockwise, -45.0, 90.0)).unwrap();
+        assert!(approx(ccw.min, -FRAC_PI_2 / 2.0) && approx(ccw.max, 0.0));
+        // One-way with the range entirely on the wrong side collapses to a point.
+        let wrong = relative_limits((RotationMode::Limited, Direction::Clockwise, -90.0, -10.0)).unwrap();
+        assert!(approx(wrong.min, 0.0) && approx(wrong.max, 0.0));
+    }
+
+    /// `limits_about` stores the relative range about the rest angle, and
+    /// `spec_of` reads it back: the widget round-trips through a bone.
+    #[test]
+    fn limits_about_round_trips_through_a_bone() {
+        let rest = 0.8;
+        let spec = (RotationMode::Limited, Direction::Both, -60.0, 20.0);
+        let limits = limits_about(rest, spec).unwrap();
+        assert!(approx(limits.min, rest - 60f64.to_radians()));
+        assert!(approx(limits.max, rest + 20f64.to_radians()));
+        let mut bone = Bone::new("b", None, 5.0, rest);
+        bone.limits = Some(limits);
+        let (mode, dir, min, max) = spec_of(&bone);
+        assert_eq!((mode, dir), (RotationMode::Limited, Direction::Both));
+        assert!((min + 60.0).abs() < 1e-6 && (max - 20.0).abs() < 1e-6);
+        assert_eq!(limits_about(rest, (RotationMode::Free, Direction::Both, 0.0, 0.0)), None);
+    }
+
+    /// Turning Limited on for a joint with no range gives a quarter turn
+    /// either way; one that already had a range keeps it; other modes just
+    /// switch.
+    #[test]
+    fn set_mode_defaults_to_quarter_turn() {
+        let mut spec = (RotationMode::Free, Direction::Both, 0.0, 0.0);
+        set_mode(&mut spec, RotationMode::Limited);
+        assert_eq!(spec.0, RotationMode::Limited);
+        assert!((spec.2 + 90.0).abs() < 1e-9 && (spec.3 - 90.0).abs() < 1e-9);
+
+        let mut had = (RotationMode::Free, Direction::Both, -10.0, 30.0);
+        set_mode(&mut had, RotationMode::Limited);
+        assert_eq!(had, (RotationMode::Limited, Direction::Both, -10.0, 30.0));
+
+        let mut already = (RotationMode::Limited, Direction::Both, 0.0, 0.0);
+        set_mode(&mut already, RotationMode::Limited);
+        assert_eq!(already.0, RotationMode::Limited);
+        assert_eq!((already.2, already.3), (0.0, 0.0), "already limited: untouched");
+
+        let mut lim = (RotationMode::Limited, Direction::Both, -45.0, 45.0);
+        set_mode(&mut lim, RotationMode::Locked);
+        assert_eq!(lim, (RotationMode::Locked, Direction::Both, -45.0, 45.0));
+    }
+
+    /// Switching direction keeps the range's own side, borrows the other
+    /// side's reach for a side that has to be made up, and zeroes the side
+    /// that is shut.
+    #[test]
+    fn set_direction_keeps_and_borrows_reach() {
+        let mut s = (RotationMode::Limited, Direction::Both, -30.0, 60.0);
+        set_direction(&mut s, Direction::Clockwise);
+        assert_eq!(s, (RotationMode::Limited, Direction::Clockwise, 0.0, 60.0));
+        set_direction(&mut s, Direction::CounterClockwise);
+        assert_eq!(s.1, Direction::CounterClockwise);
+        assert_eq!((s.2, s.3), (-60.0, 0.0), "the far side borrows the reach");
+        set_direction(&mut s, Direction::Both);
+        assert_eq!((s.2, s.3), (-60.0, 60.0));
+        assert_eq!(s.1, Direction::Both);
+    }
+
+    /// With no range at all, a direction change falls back to a quarter turn
+    /// so the joint is not left stuck at 0..0.
+    #[test]
+    fn set_direction_from_empty_range_uses_quarter_turn() {
+        let mut s = (RotationMode::Limited, Direction::Both, 0.0, 0.0);
+        set_direction(&mut s, Direction::Clockwise);
+        assert_eq!((s.2, s.3), (0.0, 90.0));
+        let mut s = (RotationMode::Limited, Direction::Both, 0.0, 0.0);
+        set_direction(&mut s, Direction::CounterClockwise);
+        assert_eq!((s.2, s.3), (-90.0, 0.0));
+        let mut s = (RotationMode::Limited, Direction::Both, 0.0, 0.0);
+        set_direction(&mut s, Direction::Both);
+        assert_eq!((s.2, s.3), (-90.0, 90.0));
+    }
+
+    /// For any range the drag values offer (`min ≤ 0 ≤ max`, in either order
+    /// of entry), the stored range contains the bone's rest angle.
+    #[test]
+    fn rest_angle_always_inside_the_range() {
+        for dir in [Direction::Both, Direction::Clockwise, Direction::CounterClockwise] {
+            for (min, max) in [(-30.0, 60.0), (60.0, -30.0), (-180.0, 0.0), (0.0, 180.0), (0.0, 0.0)] {
+                let rest = -0.4;
+                let l = limits_about(rest, (RotationMode::Limited, dir, min, max)).unwrap();
+                assert!(l.min <= rest + EPS && rest <= l.max + EPS, "{dir:?} {min} {max}");
+            }
+        }
+    }
+}

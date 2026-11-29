@@ -679,3 +679,141 @@ pub(crate) fn blur_radii(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `w` x `h` picture whose grey follows `f(x, y)`, plus the regions made
+    /// by cutting it into vertical bands `band` columns wide (as the colour
+    /// quantiser would).
+    fn banded(w: usize, h: usize, band: usize, f: impl Fn(usize, usize) -> u8) -> (Vec<u8>, Vec<(u8, Vec<usize>)>, Vec<u32>) {
+        let mut px = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let v = f(x, y);
+                px.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let n = w.div_ceil(band);
+        let mut regions: Vec<(u8, Vec<usize>)> = (0..n).map(|i| (i as u8, Vec::new())).collect();
+        let mut region_of = vec![0u32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                regions[x / band].1.push(y * w + x);
+                region_of[y * w + x] = (x / band) as u32;
+            }
+        }
+        (px, regions, region_of)
+    }
+
+    /// The texture verdict flips exactly at the two thresholds (mean error 6,
+    /// bad share 12%), either one is enough.
+    #[test]
+    fn is_textured_thresholds() {
+        assert!(!is_textured(TEXTURE_MEAN_ERR, TEXTURE_BAD_SHARE));
+        assert!(is_textured(TEXTURE_MEAN_ERR + 0.01, 0.0));
+        assert!(is_textured(0.0, TEXTURE_BAD_SHARE + 0.01));
+        assert!(!is_textured(0.0, 0.0));
+    }
+
+    /// Flat error: zero on an exact flat colour; the channel sum for a uniform
+    /// offset; the bad share counts pixels off by more than 24.
+    #[test]
+    fn flat_error_measures_distance() {
+        let px: Vec<u8> = [[100u8, 100, 100, 255]; 4].concat();
+        assert_eq!(flat_error(&[0, 1, 2, 3], &px, [100, 100, 100]), (0.0, 0.0));
+        assert_eq!(flat_error(&[0, 1, 2, 3], &px, [110, 100, 100]), (10.0, 0.0));
+        assert_eq!(flat_error(&[0, 1, 2, 3], &px, [150, 100, 100]), (50.0, 1.0));
+        // Empty cell list: no samples, no NaN.
+        assert_eq!(flat_error(&[], &px, [0, 0, 0]), (0.0, 0.0));
+    }
+
+    /// `step` is the colour jump (alpha-weighted) or the alpha jump,
+    /// whichever is bigger; symmetric; zero for equal pixels.
+    #[test]
+    fn step_is_symmetric_and_alpha_aware() {
+        let a = [100u8, 100, 100, 255];
+        let b = [110u8, 100, 100, 255];
+        assert_eq!(step(&a, &a), 0.0);
+        assert_eq!(step(&a, &b), 10.0);
+        assert_eq!(step(&b, &a), 10.0);
+        let t = [100u8, 100, 100, 0];
+        assert_eq!(step(&a, &t), 255.0);
+        // Colour change under a transparent pixel is weighted away.
+        assert_eq!(step(&[0, 0, 0, 0], &[255, 255, 255, 0]), 0.0);
+    }
+
+    /// Union-find returns a stable root and compresses paths.
+    #[test]
+    fn find_follows_parents() {
+        let mut p = vec![0, 0, 1, 2];
+        assert_eq!(find(&mut p, 3), 0);
+        assert!(p[3] < 2, "path halving shortens the chain");
+        let mut single = vec![0];
+        assert_eq!(find(&mut single, 0), 0);
+    }
+
+    /// Fewer than two regions: nothing to group, no panic.
+    #[test]
+    fn plan_needs_two_regions() {
+        let (px, regions, of) = banded(8, 8, 8, |_, _| 100);
+        assert!(plan(&regions, &of, &px, 8, 8, 1.0, None).is_empty());
+        assert!(plan(&[], &[], &[], 0, 0, 1.0, None).is_empty());
+        assert!(blur_radii(&regions, &of, &px, 8, 8, 1.0, &[false]).iter().all(|&r| r == 0.0));
+    }
+
+    /// A smooth ramp cut into flat bands is ONE soft group (all bands) with
+    /// a gradient; a hard-edged poster (big jumps) is not grouped.
+    #[test]
+    fn plan_groups_a_ramp_but_not_hard_edges() {
+        let (px, regions, of) = banded(40, 40, 8, |x, _| 100 + x as u8);
+        let groups = plan(&regions, &of, &px, 40, 40, 1.0, None);
+        assert_eq!(groups.len(), 1, "one gradient over the five bands");
+        assert_eq!(groups[0].members.len(), 5);
+        assert!(groups[0].gradient.is_some());
+        assert!(!groups[0].textured);
+
+        let (px, regions, of) = banded(40, 40, 20, |x, _| if x < 20 { 20 } else { 220 });
+        assert!(plan(&regions, &of, &px, 40, 40, 1.0, None).is_empty());
+    }
+
+    /// Groups smaller than 48 px (scaled by factor squared) are ignored.
+    #[test]
+    fn plan_ignores_tiny_groups() {
+        let (px, regions, of) = banded(6, 6, 3, |x, _| 100 + x as u8);
+        assert!(plan(&regions, &of, &px, 6, 6, 1.0, None).is_empty());
+    }
+
+    /// Blur radii: bands of a smooth ramp blur (positive radius, within the
+    /// 1..24 px limits scaled by factor); a hard edge stays sharp; `skip`
+    /// forces sharp.
+    #[test]
+    fn blur_radii_soft_vs_hard_vs_skipped() {
+        let (px, regions, of) = banded(40, 40, 20, |x, _| 100 + (x / 4) as u8);
+        let r = blur_radii(&regions, &of, &px, 40, 40, 1.0, &[false, false]);
+        assert!(r.iter().all(|&v| v == 0.0 || (0.8..=24.0 * 0.8 + 1.0).contains(&v)), "{r:?}");
+        let (px, regions, of) = banded(40, 40, 20, |x, _| if x < 20 { 20 } else { 220 });
+        assert_eq!(blur_radii(&regions, &of, &px, 40, 40, 1.0, &[false, false]), vec![0.0, 0.0]);
+        let (px, regions, of) = banded(40, 40, 20, |x, _| 100 + (x / 20) as u8 * 3);
+        let blurred = blur_radii(&regions, &of, &px, 40, 40, 1.0, &[false, false]);
+        assert!(blurred.iter().any(|&v| v > 0.0), "a 3-level step is soft: {blurred:?}");
+        assert_eq!(blur_radii(&regions, &of, &px, 40, 40, 1.0, &[true, true]), vec![0.0, 0.0]);
+    }
+
+    /// The linear solver recovers the solution of a well-posed system and
+    /// returns zeros for a singular one instead of NaN.
+    #[test]
+    fn solve_identity_and_singular() {
+        let mut a = [[0.0; KNOTS]; KNOTS];
+        for i in 0..KNOTS {
+            a[i][i] = 2.0;
+        }
+        let x = solve(a, [2.0, 4.0, 6.0, 8.0]);
+        for (i, v) in x.iter().enumerate() {
+            assert!((v - (i as f64 + 1.0)).abs() < 1e-9);
+        }
+        let z = solve([[0.0; KNOTS]; KNOTS], [1.0; KNOTS]);
+        assert!(z.iter().all(|v| v.is_finite()));
+    }
+}

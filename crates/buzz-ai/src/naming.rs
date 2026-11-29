@@ -288,3 +288,188 @@ fn unique_name(name: &str, taken: &std::collections::HashSet<String>) -> String 
         n += 1;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_scene::SymbolKind;
+    use std::collections::HashSet;
+
+    /// A canned model: returns the given JSON for every call (or an error),
+    /// recording how many calls were made. No network, no inference.
+    struct Canned {
+        reply: Option<serde_json::Value>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Llm for Canned {
+        fn chat_json<T: serde::de::DeserializeOwned>(
+            &self,
+            _model: &str,
+            _system: &str,
+            _user: &str,
+            _images: &[&[u8]],
+            _schema: serde_json::Value,
+        ) -> Result<T, LlmError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.reply {
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| LlmError::InvalidJson { raw: v.to_string(), error: e.to_string() }),
+                None => Err(LlmError::Connection("down".into())),
+            }
+        }
+
+        fn embed(&self, _model: &str, _texts: &[&str]) -> Result<Vec<Vec<f32>>, LlmError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn item(id: &str, old: &str) -> AssetThumbnailItem {
+        AssetThumbnailItem { id: id.into(), old_name: old.into(), png_bytes: vec![0] }
+    }
+
+    /// Pins the serde wire names of category and view, which the model's JSON
+    /// schema promises: a mismatch would make every reply fail to parse.
+    #[test]
+    fn category_and_view_use_the_schema_wire_names() {
+        let got: IdentifiedAsset = serde_json::from_str(
+            r#"{"id":"1","name":"x","category":"vehicle","view":"3q","tags":["a"]}"#,
+        )
+        .unwrap();
+        assert_eq!(got.category, AssetCategory::Vehicle);
+        assert_eq!(got.view, AssetView::ThreeQuarter);
+        let na: AssetView = serde_json::from_str("\"na\"").unwrap();
+        assert_eq!(na.as_str(), "na");
+        // as_str and the schema's enum agree.
+        let schema = asset_identification_schema();
+        let cats: Vec<String> = schema["items"]["properties"]["category"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        for c in [
+            AssetCategory::Character,
+            AssetCategory::Prop,
+            AssetCategory::Background,
+            AssetCategory::Vehicle,
+            AssetCategory::Animal,
+            AssetCategory::Effect,
+            AssetCategory::Other,
+        ] {
+            assert!(cats.contains(&c.as_str().to_string()), "{c:?}");
+        }
+    }
+
+    /// Pins the name de-duplication: a free name is kept, a taken one gets the
+    /// lowest free " N" suffix starting at 2.
+    #[test]
+    fn unique_name_appends_the_lowest_free_suffix() {
+        let mut taken: HashSet<String> = HashSet::new();
+        assert_eq!(unique_name("tree", &taken), "tree");
+        taken.insert("tree".into());
+        assert_eq!(unique_name("tree", &taken), "tree 2");
+        taken.insert("tree 2".into());
+        taken.insert("tree 4".into());
+        assert_eq!(unique_name("tree", &taken), "tree 3");
+    }
+
+    /// Pins batching: ids missing from the model's reply come back as
+    /// unselected "keep the old name" proposals, so nothing is renamed blindly.
+    #[test]
+    fn missing_replies_fall_back_to_unselected_old_names() {
+        let llm = Canned {
+            reply: Some(serde_json::json!([
+                {"id":"1","name":"hero_front","category":"character","view":"front","tags":["hero"]}
+            ])),
+            calls: Default::default(),
+        };
+        let items = vec![item("1", "Symbol 1"), item("2", "Symbol 2")];
+        let mut seen = Vec::new();
+        let out = identify_all_assets(&llm, "m", &items, |d, t| seen.push((d, t))).unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out[0].selected && out[0].new_name == "hero_front");
+        assert!(!out[1].selected && out[1].new_name == "Symbol 2");
+        assert_eq!(out[1].category, AssetCategory::Other);
+        assert_eq!(seen, vec![(2, 2)]);
+    }
+
+    /// Pins that more than eight items are split into batches of eight with
+    /// progress reported after each, matching the model's batch limit.
+    #[test]
+    fn items_are_chunked_by_eight_with_progress() {
+        let llm = Canned { reply: Some(serde_json::json!([])), calls: Default::default() };
+        let items: Vec<_> = (0..19).map(|i| item(&i.to_string(), "n")).collect();
+        let mut seen = Vec::new();
+        let out = identify_all_assets(&llm, "m", &items, |d, t| seen.push((d, t))).unwrap();
+        assert_eq!(out.len(), 19);
+        assert_eq!(llm.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(seen, vec![(8, 19), (16, 19), (19, 19)]);
+    }
+
+    /// Pins that a failing model never aborts the run: the batch falls back to
+    /// unselected proposals with the old names.
+    #[test]
+    fn a_failing_model_yields_unselected_fallbacks() {
+        let llm = Canned { reply: None, calls: Default::default() };
+        let out = identify_all_assets(&llm, "m", &[item("7", "old")], |_, _| {}).unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].selected);
+        assert_eq!(out[0].new_name, "old");
+    }
+
+    /// Pins that an empty batch makes no model call at all.
+    #[test]
+    fn an_empty_batch_makes_no_call() {
+        let llm = Canned { reply: None, calls: Default::default() };
+        assert!(identify_batch(&llm, "m", &[]).unwrap().is_empty());
+        assert_eq!(llm.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn proposal(id: String, old: &str, new: &str, selected: bool, tags: &[&str]) -> RenameProposal {
+        RenameProposal {
+            id,
+            old_name: old.into(),
+            new_name: new.into(),
+            category: AssetCategory::Prop,
+            view: AssetView::Na,
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            selected,
+        }
+    }
+
+    /// Pins applying renames: only selected, parseable ids are renamed; names
+    /// stay unique in the library; tags are merged without duplicates.
+    #[test]
+    fn applying_renames_keeps_names_unique_and_merges_tags() {
+        let mut scene = Scene::default();
+        let a = scene.add_symbol("Alpha", SymbolKind::Graphic, None);
+        let b = scene.add_symbol("Beta", SymbolKind::Graphic, None);
+        let c = scene.add_symbol("Gamma", SymbolKind::Graphic, None);
+        scene.library_mut().update(a, |s| s.tags.push("old".into()));
+        let proposals = vec![
+            proposal(a.0.to_string(), "Alpha", "sword", true, &["old", "steel"]),
+            proposal(b.0.to_string(), "Beta", "sword", true, &[]),
+            proposal(c.0.to_string(), "Gamma", "ignored", false, &[]),
+            proposal("not-a-number".into(), "x", "y", true, &[]),
+            proposal("999999".into(), "ghost", "z", true, &[]),
+        ];
+        let n = apply_renames_to_scene(&mut scene, &proposals);
+        assert_eq!(n, 2);
+        assert_eq!(scene.library().get(a).unwrap().name, "sword");
+        assert_eq!(scene.library().get(b).unwrap().name, "sword 2");
+        assert_eq!(scene.library().get(c).unwrap().name, "Gamma");
+        assert_eq!(scene.library().get(a).unwrap().tags, vec!["old", "steel"]);
+    }
+
+    /// Pins that a symbol may be renamed to the name it already had (its own
+    /// old name is freed first), instead of being suffixed " 2".
+    #[test]
+    fn renaming_to_its_own_name_does_not_suffix() {
+        let mut scene = Scene::default();
+        let a = scene.add_symbol("Alpha", SymbolKind::Graphic, None);
+        let n = apply_renames_to_scene(&mut scene, &[proposal(a.0.to_string(), "Alpha", "Alpha", true, &[])]);
+        assert_eq!(n, 1);
+        assert_eq!(scene.library().get(a).unwrap().name, "Alpha");
+    }
+}

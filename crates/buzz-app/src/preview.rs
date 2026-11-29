@@ -292,3 +292,51 @@ pub(crate) fn render_export_frame(
         .ok()?;
     Some(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request { scenes: vec![(Scene::default(), 24)], range: 0..24, width: 1920, height: 1080 }
+    }
+
+    /// Asking for a strip marks one as pending and says it is rendering, so the
+    /// dialog shows progress and the shell raises its frame rate.
+    #[test]
+    fn requesting_marks_pending_with_a_message() {
+        let mut p = Preview::default();
+        assert!(!p.pending());
+        assert!(p.shots().is_empty());
+        p.request(request());
+        assert!(p.pending());
+        assert!(p.message.as_deref().unwrap().starts_with("Rendering"));
+    }
+
+    /// Clearing (the document changed, or the dialog closed) drops the wanted
+    /// render and its message, so a stale strip never reappears.
+    #[test]
+    fn clear_forgets_the_request_and_the_message() {
+        let mut p = Preview::default();
+        p.request(request());
+        p.clear();
+        assert!(!p.pending());
+        assert!(p.message.is_none());
+        assert!(p.shots().is_empty());
+    }
+
+    /// A newer request replaces the older one rather than queueing behind it.
+    #[test]
+    fn a_new_request_replaces_the_old_one() {
+        let mut p = Preview::default();
+        p.request(request());
+        p.request(Request { range: 5..9, ..request() });
+        assert_eq!(p.wanted.as_ref().unwrap().range, 5..9);
+    }
+
+    /// The strip is a handful of frames: enough to cross shots, not a wall.
+    #[test]
+    fn the_strip_is_a_handful_of_frames() {
+        assert!((2..=12).contains(&SHOTS));
+    }
+}

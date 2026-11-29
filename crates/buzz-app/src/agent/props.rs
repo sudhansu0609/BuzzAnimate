@@ -2001,3 +2001,289 @@ pub fn inspect_properties(app: &App, args: &Value) -> AgentResult {
     }
     AgentResult::ok(json!({"target": target_text, "kind": target.kind(), "fields": fields}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_scene::LayerKind;
+
+    fn scene_with_layers(names: &[&str]) -> Scene {
+        let mut scene = Scene::default();
+        for id in scene.stage_layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+            scene.remove_layer(id);
+        }
+        for n in names {
+            scene.add_stage_layer(*n, LayerKind::Normal);
+        }
+        scene
+    }
+
+    /// Layers are found by exact name first (even a numeric name), then by
+    /// index from the top; an unknown one lists the layers so the AI can pick.
+    #[test]
+    fn layer_by_ref_prefers_names_then_indexes() {
+        let scene = scene_with_layers(&["Hero", "1", "Sky"]);
+        let layers: Vec<_> = scene.layers().iter().collect();
+        let by_name = |n: &str| layer_by_ref(&scene, n).unwrap();
+        assert_eq!(by_name("Hero"), layers.iter().find(|l| l.name == "Hero").unwrap().id);
+        assert_eq!(by_name("1"), layers.iter().find(|l| l.name == "1").unwrap().id, "a layer NAMED 1 beats index 1");
+        assert_eq!(by_name(" 0 "), layers[0].id);
+        let err = layer_by_ref(&scene, "Moon").unwrap_err();
+        assert!(err.contains("no layer 'Moon'") && err.contains("Hero") && err.contains("Sky"), "{err}");
+        assert!(layer_by_ref(&scene, "9").is_err());
+    }
+
+    /// The single-word targets parse; unknown words and malformed forms say
+    /// what the valid forms are.
+    #[test]
+    fn parse_target_reads_the_forms() {
+        let scene = scene_with_layers(&["A"]);
+        assert_eq!(parse_target(&scene, " camera ").unwrap(), Target::Camera);
+        assert_eq!(parse_target(&scene, "document").unwrap(), Target::Document);
+        assert_eq!(parse_target(&scene, "scene").unwrap(), Target::Scene);
+        assert_eq!(parse_target(&scene, "light:rig").unwrap(), Target::LightRig);
+        for bad in ["", "nonsense", "element", "element:x", "frame:A", "wibble:1"] {
+            let err = parse_target(&scene, bad).unwrap_err();
+            assert!(err.contains("valid:"), "{bad}: {err}");
+        }
+    }
+
+    /// Layer and frame targets resolve through names and indexes; a frame past
+    /// the layer's end is refused with its length; an element that is not in the
+    /// scene is refused.
+    #[test]
+    fn parse_target_checks_layers_frames_and_elements() {
+        let mut scene = scene_with_layers(&["A"]);
+        let layer = layer_by_ref(&scene, "A").unwrap();
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(9);
+        });
+        let id = scene.add_shape(layer, buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 5.0, 5.0), 1e-9), Color::BLACK));
+        let id = id.unwrap();
+        assert_eq!(parse_target(&scene, "layer:A").unwrap(), Target::Layer(layer));
+        assert_eq!(parse_target(&scene, "layer:0").unwrap(), Target::Layer(layer));
+        assert_eq!(parse_target(&scene, "frame:A:9").unwrap(), Target::Frame(layer, 9));
+        assert_eq!(parse_target(&scene, "frame:0: 3").unwrap(), Target::Frame(layer, 3));
+        let past = parse_target(&scene, "frame:A:10").unwrap_err();
+        assert!(past.contains("past the end") && past.contains("10 frames"), "{past}");
+        assert_eq!(parse_target(&scene, &format!("element:{}", id.0)).unwrap(), Target::Element(id));
+        assert!(parse_target(&scene, "element:99999").unwrap_err().contains("no element 99999"));
+        assert!(parse_target(&scene, "light:7").unwrap_err().contains("no light 7"));
+        assert!(parse_target(&scene, "layer:Nope").is_err());
+    }
+
+    /// Each target says which property table it is looked up in.
+    #[test]
+    fn targets_name_their_property_kind() {
+        assert_eq!(Target::Camera.kind(), "camera");
+        assert_eq!(Target::LightRig.kind(), "light_rig");
+        assert_eq!(Target::Frame(LayerId(1), 0).kind(), "frame");
+        assert_eq!(Target::Element(ObjectId(1)).kind(), "element");
+    }
+
+    /// `CamelCase` becomes `snake_case`, for enum names the AI reads and writes.
+    #[test]
+    fn snake_and_name_of_lower_camel_case() {
+        assert_eq!(snake("InOut"), "in_out");
+        assert_eq!(snake("Linear"), "linear");
+        assert_eq!(name_of(Easing::Linear), json!("linear"));
+        assert_eq!(name_of(EaseForm::InOut), json!("in_out"));
+    }
+
+    /// Numbers may arrive as JSON numbers or numeric text; NaN-like text and
+    /// everything else is not a number.
+    #[test]
+    fn as_number_accepts_numbers_and_numeric_text() {
+        assert_eq!(as_number(&json!(2.5)), Some(2.5));
+        assert_eq!(as_number(&json!(" 7 ")), Some(7.0));
+        assert_eq!(as_number(&json!("inf")), None);
+        assert_eq!(as_number(&json!("NaN")), None);
+        assert_eq!(as_number(&json!(true)), None);
+        assert_eq!(as_number(&json!(null)), None);
+    }
+
+    /// Ranges are inclusive, and the message names the field and the range.
+    #[test]
+    fn num_enforces_an_inclusive_range() {
+        assert_eq!(num(&json!(0), "alpha", 0.0, 100.0), Ok(0.0));
+        assert_eq!(num(&json!(100), "alpha", 0.0, 100.0), Ok(100.0));
+        let over = num(&json!(101), "alpha", 0.0, 100.0).unwrap_err();
+        assert!(over.contains("'alpha'") && over.contains("between 0 and 100") && over.contains("101"), "{over}");
+        assert!(num(&json!("abc"), "alpha", 0.0, 100.0).unwrap_err().contains("needs a number"));
+    }
+
+    /// Booleans accept only true/false (or exactly those words as text).
+    #[test]
+    fn boolean_accepts_only_true_or_false() {
+        assert_eq!(boolean(&json!(true), "f"), Ok(true));
+        assert_eq!(boolean(&json!("false"), "f"), Ok(false));
+        assert!(boolean(&json!("yes"), "f").is_err());
+        assert!(boolean(&json!(1), "f").is_err());
+    }
+
+    /// Colours are hex text only, and "none"/empty/null mean no colour.
+    #[test]
+    fn colour_and_none_values() {
+        assert_eq!(colour(&json!("#ff0000"), "tint").unwrap(), Color::from_rgba8(255, 0, 0, 255));
+        assert!(colour(&json!("red"), "tint").unwrap_err().contains("#rrggbb"));
+        assert!(colour(&json!(5), "tint").is_err());
+        assert!(is_none_value(&json!(null)) && is_none_value(&json!("None")) && is_none_value(&json!("")));
+        assert!(!is_none_value(&json!("#fff")) && !is_none_value(&json!(0)));
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Mode {
+        InOut,
+        Normal,
+        MultiplyAll,
+    }
+
+    /// Names are matched ignoring case and punctuation ("in-out", "IN_OUT",
+    /// "inout"), and a miss lists the valid names in snake case.
+    #[test]
+    fn pick_matches_names_loosely_and_lists_the_valid_ones() {
+        let all = [Mode::InOut, Mode::Normal, Mode::MultiplyAll];
+        assert_eq!(pick(&all, &json!("in-out"), "mode"), Ok(Mode::InOut));
+        assert_eq!(pick(&all, &json!("MULTIPLY ALL"), "mode"), Ok(Mode::MultiplyAll));
+        assert_eq!(pick(&all, &json!("normal"), "mode"), Ok(Mode::Normal));
+        let err = pick(&all, &json!("screen"), "mode").unwrap_err();
+        assert!(err.contains("'mode' must be one of: in_out, normal, multiply_all"), "{err}");
+        assert!(pick(&all, &json!(3), "mode").is_err());
+    }
+
+    /// The typed accessors read the current value on Get and validate before
+    /// writing on Set, leaving the value alone on an error.
+    #[test]
+    fn accessors_get_and_set_with_validation() {
+        let mut flag = false;
+        assert_eq!(b(&mut flag, Op::Set(&json!("true")), "f"), Ok(Value::Null));
+        assert_eq!(b(&mut flag, Op::Get, "f"), Ok(json!(true)));
+        assert!(b(&mut flag, Op::Set(&json!("maybe")), "f").is_err() && flag);
+
+        // A scale lets a 0..1 field be edited as 0..100 percent.
+        let mut alpha = 0.5;
+        assert_eq!(f64f(&mut alpha, Op::Get, "alpha", 100.0, 0.0, 100.0), Ok(json!(50.0)));
+        f64f(&mut alpha, Op::Set(&json!(25)), "alpha", 100.0, 0.0, 100.0).unwrap();
+        assert_eq!(alpha, 0.25);
+        assert!(f64f(&mut alpha, Op::Set(&json!(250)), "alpha", 100.0, 0.0, 100.0).is_err());
+        assert_eq!(alpha, 0.25);
+
+        let mut small = 0.1f32;
+        assert_eq!(f32f(&mut small, Op::Get, "x", 1.0, 0.0, 1.0), Ok(json!(0.1)), "no f32 noise in the answer");
+
+        let mut frames = 12u32;
+        u32f(&mut frames, Op::Set(&json!(24)), "frames", 1, 100).unwrap();
+        assert_eq!(frames, 24);
+        assert!(u32f(&mut frames, Op::Set(&json!(2.5)), "frames", 1, 100).unwrap_err().contains("whole number"));
+        assert!(u32f(&mut frames, Op::Set(&json!(0)), "frames", 1, 100).is_err());
+        assert_eq!(frames, 24);
+    }
+
+    /// Colour and text accessors round-trip; an optional colour can be cleared
+    /// with "none"; empty text is refused unless allowed.
+    #[test]
+    fn colour_and_text_accessors() {
+        let mut c = Color::BLACK;
+        col(&mut c, Op::Set(&json!("#00ff00")), "tint").unwrap();
+        assert_eq!(col(&mut c, Op::Get, "tint"), Ok(json!("#00ff00")));
+        let mut o: Option<Color> = None;
+        assert_eq!(opt_col(&mut o, Op::Get, "t"), Ok(Value::Null));
+        opt_col(&mut o, Op::Set(&json!("#0000ff")), "t").unwrap();
+        assert!(o.is_some());
+        opt_col(&mut o, Op::Set(&json!("none")), "t").unwrap();
+        assert!(o.is_none());
+
+        let mut name = String::from("old");
+        string(&mut name, Op::Set(&json!("new")), "name", false).unwrap();
+        assert_eq!(name, "new");
+        assert!(string(&mut name, Op::Set(&json!("  ")), "name", false).unwrap_err().contains("cannot be empty"));
+        string(&mut name, Op::Set(&json!("")), "name", true).unwrap();
+        assert_eq!(name, "");
+        assert!(string(&mut name, Op::Set(&json!(5)), "name", true).unwrap_err().contains("needs text"));
+    }
+
+    /// Enum accessors report snake names and take any loose spelling.
+    #[test]
+    fn enum_accessor_round_trips_names() {
+        let all = [Mode::InOut, Mode::Normal, Mode::MultiplyAll];
+        let mut m = Mode::Normal;
+        assert_eq!(en(&mut m, &all, Op::Get, "mode"), Ok(json!("normal")));
+        en(&mut m, &all, Op::Set(&json!("multiply-all")), "mode").unwrap();
+        assert_eq!(m, Mode::MultiplyAll);
+        assert!(en(&mut m, &all, Op::Set(&json!("zzz")), "mode").is_err());
+        assert_eq!(m, Mode::MultiplyAll);
+    }
+
+    /// Bone fields are addressed `bone.<index>.<field>`: the index is read, and
+    /// the hint lookup uses the `<n>` form.
+    #[test]
+    fn bone_fields_parse_their_index() {
+        assert_eq!(bone_index("bone.3.angle"), Some((3, "angle")));
+        assert_eq!(bone_index("bone.x.angle"), None);
+        assert_eq!(bone_index("bone.3"), None);
+        assert_eq!(bone_index("angle"), None);
+        assert_eq!(bone_key("bone.12.pinned").as_deref(), Some("bone.<n>.pinned"));
+        assert_eq!(bone_key("bone.x.pinned"), None);
+        assert_eq!(bone_key("alpha"), None);
+    }
+
+    /// Easings parse from every documented form, and their JSON form parses
+    /// back to the same easing.
+    #[test]
+    fn easing_forms_parse_and_round_trip() {
+        assert_eq!(parse_easing(&json!("linear")).unwrap(), Easing::Linear);
+        assert_eq!(parse_easing(&json!("LINEAR")).unwrap(), Easing::Linear);
+        assert_eq!(parse_easing(&json!(50)).unwrap(), Easing::Strength(50.0));
+        assert_eq!(parse_easing(&json!("-30")).unwrap(), Easing::Strength(-30.0));
+        assert_eq!(parse_easing(&json!([0.2, 0.0, 0.8, 1.0])).unwrap(), Easing::CubicBezier { x1: 0.2, y1: 0.0, x2: 0.8, y2: 1.0 });
+        assert_eq!(parse_easing(&json!("back-out")).unwrap(), Easing::BACK_OUT);
+        assert_eq!(parse_easing(&json!("back-in")).unwrap(), Easing::BACK_IN);
+        assert_eq!(parse_easing(&json!("bounce")).unwrap(), Easing::bounce(EaseForm::Out));
+        assert_eq!(parse_easing(&json!("elastic-in-out")).unwrap(), Easing::elastic(EaseForm::InOut));
+        for e in [
+            Easing::Linear,
+            Easing::Strength(25.0),
+            Easing::CubicBezier { x1: 0.1, y1: 0.2, x2: 0.3, y2: 0.4 },
+            Easing::Elastic { form: EaseForm::In, oscillations: 3.0 },
+            Easing::Bounce { form: EaseForm::InOut, bounces: 4 },
+        ] {
+            assert_eq!(parse_easing(&easing_json(e)).unwrap(), e, "{e:?}");
+        }
+    }
+
+    /// Bad easings are refused with the usage text: strength out of range, a
+    /// Bezier whose x leaves 0..1, a short list, an unknown preset or type.
+    #[test]
+    fn bad_easings_are_refused() {
+        for bad in [
+            json!(150),
+            json!(-101),
+            json!([0.2, 0.0, 1.5, 1.0]),
+            json!([0.2, 0.0, 0.8]),
+            json!("wobble"),
+            json!({"type": "spring"}),
+            json!({"type": "elastic", "form": "sideways"}),
+            json!(true),
+        ] {
+            let err = parse_easing(&bad).unwrap_err();
+            assert!(err.contains("'ease' needs"), "{bad}: {err}");
+        }
+    }
+
+    /// Elastic oscillations and bounce counts are clamped into playable ranges.
+    #[test]
+    fn easing_parameters_are_clamped() {
+        match parse_easing(&json!({"type": "elastic", "oscillations": 100})).unwrap() {
+            Easing::Elastic { form, oscillations } => assert_eq!((form, oscillations), (EaseForm::Out, 12.0)),
+            other => panic!("{other:?}"),
+        }
+        match parse_easing(&json!({"type": "bounce", "form": "in", "bounces": 99})).unwrap() {
+            Easing::Bounce { form, bounces } => assert_eq!((form, bounces), (EaseForm::In, 10)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(parse_form(None), Some(EaseForm::Out));
+        assert_eq!(parse_form(Some(&json!("inout"))), Some(EaseForm::InOut));
+        assert_eq!(parse_form(Some(&json!("up"))), None);
+        assert!(named_easing("back-sideways").is_none());
+    }
+}

@@ -1849,3 +1849,7 @@ pub(crate) fn parse_color(text: &str) -> JsResult<Color> {
         ))
     })
 }
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+mod tests;

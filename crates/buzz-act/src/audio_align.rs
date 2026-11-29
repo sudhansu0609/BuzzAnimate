@@ -529,3 +529,234 @@ pub fn wav_bytes(clip: &Clip) -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screenplay::Voice;
+
+    const RATE: u32 = 8000;
+
+    fn line(scene: u32, item: usize, text: &str) -> SpokenRef {
+        SpokenRef { scene, item, words: word_count(text), text: text.to_string() }
+    }
+
+    fn dialogue(text: &str) -> Item {
+        Item::Dialogue(Dialogue { speaker: "A".into(), voice: Voice::OnScreen, text: text.into() })
+    }
+
+    fn scene(number: u32, items: Vec<Item>) -> ScriptScene {
+        ScriptScene { number, title: String::new(), slugline: None, items }
+    }
+
+    /// Mono clip: `(start, end)` seconds are a 220 Hz tone, the rest silence.
+    fn clip(total: f64, speech: &[(f64, f64)]) -> Clip {
+        let n = (total * RATE as f64) as usize;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / RATE as f64;
+                if speech.iter().any(|&(s, e)| t >= s && t < e) {
+                    (0.5 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        Clip::new("t", RATE, 1, samples).unwrap()
+    }
+
+    /// Silence has no utterances, and a sub-0.3 s blip is dropped as a cough;
+    /// real stretches come back in seconds, in order.
+    #[test]
+    fn utterances_drop_silence_and_blips() {
+        assert!(utterances(&clip(2.0, &[])).is_empty());
+        assert!(utterances(&clip(2.0, &[(0.5, 0.65)])).is_empty());
+        let u = utterances(&clip(5.0, &[(0.5, 1.5), (3.0, 4.0)]));
+        assert_eq!(u.len(), 2, "{u:?}");
+        assert!((u[0].0 - 0.5).abs() < 0.1 && (u[0].1 - 1.5).abs() < 0.1);
+        assert!((u[1].0 - 3.0).abs() < 0.1 && (u[1].1 - 4.0).abs() < 0.1);
+    }
+
+    /// Gaps shorter than 0.25 s inside a line do not split it.
+    #[test]
+    fn utterances_merge_short_gaps() {
+        let u = utterances(&clip(4.0, &[(0.5, 1.2), (1.35, 2.2)]));
+        assert_eq!(u.len(), 1, "{u:?}");
+    }
+
+    /// Only dialogue items are spoken refs, and `item` is the index into
+    /// `items` (not into the filtered list).
+    #[test]
+    fn spoken_refs_keep_item_indices() {
+        let s = scene(7, vec![Item::Action("walks".into()), dialogue("hello there world"), Item::Break, dialogue("bye")]);
+        let r = spoken_refs(&s);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].scene, r[0].item, r[0].words), (7, 1, 3));
+        assert_eq!((r[1].item, r[1].words), (3, 1));
+        assert!(spoken_refs(&scene(1, vec![])).is_empty());
+    }
+
+    /// Nothing to align means nothing returned (no panic on empty axes).
+    #[test]
+    fn align_empty_inputs() {
+        assert!(align(&[], &[(0.0, 1.0)], None).is_empty());
+        assert!(align(&[line(1, 0, "hello")], &[], None).is_empty());
+    }
+
+    /// Lines map to utterances one-to-one, in order, with the utterance's
+    /// own times.
+    #[test]
+    fn align_one_to_one() {
+        let lines = [line(1, 0, "one two three"), line(1, 1, "four five six")];
+        let utts = [(0.0, 1.1), (2.0, 3.1)];
+        let a = align(&lines, &utts, None);
+        assert_eq!(a.len(), 2);
+        assert_eq!((a[0].item, a[0].start, a[0].end), (0, 0.0, 1.1));
+        assert_eq!((a[1].item, a[1].start, a[1].end), (1, 2.0, 3.1));
+    }
+
+    /// An utterance holding two lines is split by word share (1 : 3).
+    #[test]
+    fn align_packs_lines_into_one_utterance_by_word_share() {
+        let lines = [line(1, 0, "Hi"), line(1, 1, "how are you")];
+        let a = align(&lines, &[(0.0, 4.0)], None);
+        assert_eq!(a.len(), 2);
+        assert!((a[0].end - 1.0).abs() < 1e-9, "{a:?}");
+        assert!((a[1].start - 1.0).abs() < 1e-9 && (a[1].end - 4.0).abs() < 1e-9);
+    }
+
+    /// A stray utterance (a door slam) is skipped, not matched to a line.
+    #[test]
+    fn align_skips_a_stray_utterance() {
+        let lines = [line(1, 0, "one two three four"), line(1, 1, "five six seven eight")];
+        let utts = [(0.0, 1.5), (2.0, 2.2), (3.0, 4.5)];
+        let a = align(&lines, &utts, None);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].start, 0.0);
+        assert_eq!(a[1].start, 3.0);
+    }
+
+    /// The transcript decides between two equally plausible utterances: the
+    /// one whose words were heard claims the line.
+    #[test]
+    fn align_prefers_transcript_matches() {
+        let lines = [line(1, 0, "zebra yak xylophone")];
+        let utts = [(0.0, 1.5), (30.0, 31.5)];
+        let heard = [
+            Heard { start: 0.0, end: 1.5, text: "something else entirely".into() },
+            Heard { start: 30.0, end: 31.5, text: "Zebra, yak, xylophone!".into() },
+        ];
+        let a = align(&lines, &utts, Some(&heard));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].start, 30.0);
+    }
+
+    /// Plan spans: lead-in is clamped at 0 s, tail at the clip length, and
+    /// overlapping neighbours are split at the middle between their lines.
+    #[test]
+    fn plan_spans_clamp_and_do_not_overlap() {
+        let s1 = scene(1, vec![dialogue("one two three")]);
+        let s2 = scene(2, vec![dialogue("four five six")]);
+        let c = clip(3.0, &[(0.2, 1.2), (1.5, 2.6)]);
+        let p = plan(&[&s1, &s2], Path::new("r.wav"), &c, None);
+        assert_eq!(p.lines.len(), 2, "{:?}", p.notes);
+        let (a, b) = (p.scene_spans[&1], p.scene_spans[&2]);
+        assert_eq!(a.0, 0.0, "lead-in clamps at zero");
+        assert!(a.1 <= b.0 + 1e-9, "no overlap: {a:?} {b:?}");
+        assert!(b.1 <= c.duration_seconds() + 1e-9, "tail clamps at the clip end");
+        assert!(a.1 >= p.lines[0].end - 1e-9 && b.0 <= p.lines[1].start + 1e-9);
+    }
+
+    /// An unaligned line is reported in the notes and its scene gets no span.
+    #[test]
+    fn plan_notes_missing_audio() {
+        let s = scene(3, vec![dialogue("never recorded")]);
+        let p = plan(&[&s], Path::new("r.wav"), &clip(2.0, &[]), None);
+        assert!(p.lines.is_empty() && p.scene_spans.is_empty());
+        assert!(p.notes.iter().any(|n| n.contains("scene 3 item 0: no audio")));
+    }
+
+    /// `path_for`, `scene_lines` and `merge`: a merged plan routes its
+    /// scenes to their own file and keeps the base file for the rest.
+    #[test]
+    fn audio_plan_merge_and_lookup() {
+        let mut base = AudioPlan { path: "all.wav".into(), ..Default::default() };
+        base.lines.push(AudioLine { scene: 1, item: 0, start: 0.0, end: 1.0 });
+        let mut other = AudioPlan { path: "s2.wav".into(), ..Default::default() };
+        other.lines.push(AudioLine { scene: 2, item: 0, start: 0.0, end: 2.0 });
+        other.scene_spans.insert(2, (0.0, 2.5));
+        base.merge(other);
+        assert_eq!(base.path_for(1), Path::new("all.wav"));
+        assert_eq!(base.path_for(2), Path::new("s2.wav"));
+        assert_eq!(base.scene_lines(2).len(), 1);
+        assert_eq!(base.scene_spans[&2], (0.0, 2.5));
+        assert!(base.scene_lines(9).is_empty());
+    }
+
+    /// No span for the scene means no schedule; with one, the spoken line is
+    /// placed where it was heard, offset by the span start and pre-roll.
+    #[test]
+    fn schedule_scene_places_the_heard_line() {
+        let timing = Timing::default();
+        let sc = scene(1, vec![dialogue("one two three")]);
+        assert!(schedule_scene(&timing, &sc, &AudioPlan::default()).is_none());
+        let mut plan = AudioPlan::default();
+        plan.lines.push(AudioLine { scene: 1, item: 0, start: 5.0, end: 6.0 });
+        plan.scene_spans.insert(1, (4.5, 7.0));
+        let s = schedule_scene(&timing, &sc, &plan).unwrap();
+        assert_eq!(s.pre_roll, 0.0);
+        assert_eq!(s.from_audio, vec![0]);
+        assert!(s.from_text.is_empty());
+        // heard at 0.5 s into the span → frame 12, one second long → 24 frames
+        assert_eq!((s.schedule.slots[0].start, s.schedule.slots[0].frames), (12, 24));
+        assert!(s.schedule.total_frames >= 36);
+    }
+
+    /// Action before the first line that does not fit before it adds pre-roll;
+    /// an unheard dialogue line is reported as timed from text.
+    #[test]
+    fn schedule_scene_pre_roll_and_text_fallback() {
+        let timing = Timing::default();
+        let sc = scene(1, vec![Item::Action("a".repeat(60)), dialogue("heard line"), dialogue("lost line")]);
+        let mut plan = AudioPlan::default();
+        plan.lines.push(AudioLine { scene: 1, item: 1, start: 1.0, end: 2.0 });
+        plan.scene_spans.insert(1, (1.0, 3.0));
+        let s = schedule_scene(&timing, &sc, &plan).unwrap();
+        assert!(s.pre_roll > 0.0, "3 s of action cannot fit before a line at 0 s");
+        assert_eq!(s.from_audio, vec![1]);
+        assert_eq!(s.from_text, vec![2]);
+        assert_eq!(s.schedule.slots.len(), 3);
+        let starts: Vec<u32> = s.schedule.slots.iter().map(|x| x.start).collect();
+        assert!(starts.windows(2).all(|w| w[0] <= w[1]), "{starts:?}");
+    }
+
+    /// `cut` pads silence either side of the trimmed span; negative padding
+    /// counts as zero; an empty span leaves nothing (`None`).
+    #[test]
+    fn cut_pads_and_handles_empty() {
+        let c = clip(2.0, &[(0.0, 2.0)]);
+        let out = cut(&c, (0.5, 1.0), 0.25, 0.5).unwrap();
+        assert_eq!(out.samples.len(), (RATE as f64 * (0.5 + 0.25 + 0.5)) as usize);
+        assert!(out.samples[..100].iter().all(|&x| x == 0.0));
+        let tight = cut(&c, (0.5, 1.0), -1.0, -1.0).unwrap();
+        assert_eq!(tight.samples.len(), RATE as usize / 2);
+        assert!(cut(&c, (1.0, 1.0), 0.0, 0.0).is_none());
+        assert!(cut(&c, (5.0, 6.0), 0.0, 0.0).is_none(), "span past the end");
+    }
+
+    /// WAV export is a valid 16-bit PCM file: header sizes are consistent,
+    /// out-of-range samples clamp, and it decodes back to the same shape.
+    #[test]
+    fn wav_bytes_round_trip_and_clamp() {
+        let c = Clip::new("x", 8000, 1, vec![0.0, 0.5, -0.5, 2.0, -2.0]).unwrap();
+        let b = wav_bytes(&c);
+        assert_eq!(&b[0..4], b"RIFF");
+        assert_eq!(b.len(), 44 + 10);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize, b.len() - 8);
+        assert_eq!(i16::from_le_bytes([b[44 + 6], b[44 + 7]]), 32767, "clamped high");
+        assert_eq!(i16::from_le_bytes([b[44 + 8], b[44 + 9]]), -32767, "clamped low");
+        let back = Clip::decode(&b, "x").unwrap();
+        assert_eq!((back.sample_rate, back.channels, back.samples.len()), (8000, 1, 5));
+        assert!((back.samples[1] - 0.5).abs() < 1e-3);
+    }
+}

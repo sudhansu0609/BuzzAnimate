@@ -281,3 +281,88 @@ pub fn wiggle(
         message: format!("Wiggle: {written} keyframe(s) over {frame_count} frame(s)"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::{Rect, Shape as _};
+    use buzz_scene::{LayerKind, Object};
+    use peniko::Color;
+
+    fn scene_with_shape() -> (Scene, buzz_scene::LayerId, ObjectId) {
+        let mut scene = Scene::default();
+        let layer = scene.add_layer("L", LayerKind::Normal);
+        let obj = Object::shape(
+            ObjectId(7),
+            buzz_scene::ShapeData::filled(Rect::new(0.0, 0.0, 4.0, 4.0).to_path(1e-9), Color::WHITE),
+        );
+        let id = scene.add_object(layer, obj).unwrap();
+        (scene, layer, id)
+    }
+
+    /// Error text tells the animator what to do for each failure.
+    #[test]
+    fn error_messages() {
+        assert!(PhysicsError::NoObject.to_string().contains("select an object"));
+        assert!(PhysicsError::NotRigged.to_string().contains("rigged"));
+        assert!(PhysicsError::NoChain.to_string().contains("not part of this rig"));
+        assert!(PhysicsError::NoFrames.to_string().contains("no frames"));
+    }
+
+    /// An empty or reversed range is refused for both bakers before the
+    /// object is even looked up.
+    #[test]
+    fn empty_range_is_no_frames() {
+        let (mut scene, _, id) = scene_with_shape();
+        assert_eq!(wiggle(&mut scene, id, Wiggle::breath(), 5..5, 2).unwrap_err(), PhysicsError::NoFrames);
+        assert_eq!(wiggle(&mut scene, ObjectId(99), Wiggle::breath(), 9..3, 2).unwrap_err(), PhysicsError::NoFrames);
+        assert_eq!(
+            bake(&mut scene, ObjectId(99), 0, Spring::hair(), 4..4, 2, 0.0).unwrap_err(),
+            PhysicsError::NoFrames
+        );
+    }
+
+    /// A missing object is `NoObject`; a plain shape is `NotRigged` for bake.
+    #[test]
+    fn missing_and_unrigged_objects() {
+        let (mut scene, _, id) = scene_with_shape();
+        assert_eq!(wiggle(&mut scene, ObjectId(99), Wiggle::breath(), 0..4, 2).unwrap_err(), PhysicsError::NoObject);
+        assert_eq!(
+            bake(&mut scene, ObjectId(99), 0, Spring::hair(), 0..4, 2, 0.0).unwrap_err(),
+            PhysicsError::NoObject
+        );
+        assert_eq!(bake(&mut scene, id, 0, Spring::hair(), 0..4, 2, 0.0).unwrap_err(), PhysicsError::NotRigged);
+    }
+
+    /// A wiggle keys every `step` frames starting at frame 0 of the range
+    /// (no extra final key, unlike motion paths), reports no bones, and is
+    /// deterministic per object id.
+    #[test]
+    fn wiggle_keys_and_determinism() {
+        let (mut scene, layer, id) = scene_with_shape();
+        let r = wiggle(&mut scene, id, Wiggle::new(10.0, 1.0), 0..7, 3).unwrap();
+        assert_eq!((r.keyframes, r.frames, r.bones), (3, 7, 0));
+        assert!(r.message.contains("3 keyframe(s) over 7 frame(s)"));
+        let l = scene.layers().get(layer).unwrap();
+        for f in [0, 3, 6] {
+            assert!(l.frames.is_keyframe(f));
+        }
+        let t3 = l.objects_at(3)[0].transform.translation();
+
+        let (mut again, layer2, id2) = scene_with_shape();
+        wiggle(&mut again, id2, Wiggle::new(10.0, 1.0), 0..7, 3).unwrap();
+        let u3 = again.layers().get(layer2).unwrap().objects_at(3)[0].transform.translation();
+        assert_eq!((t3.x, t3.y), (u3.x, u3.y));
+    }
+
+    /// Zero amplitude adds no offset: the object's own placement survives.
+    /// Step 0 acts as step 1.
+    #[test]
+    fn zero_amplitude_is_a_no_op_and_step_zero_is_one() {
+        let (mut scene, layer, id) = scene_with_shape();
+        let r = wiggle(&mut scene, id, Wiggle::new(0.0, 1.0), 0..3, 0).unwrap();
+        assert_eq!(r.keyframes, 3);
+        let t = scene.layers().get(layer).unwrap().objects_at(2)[0].transform.translation();
+        assert_eq!((t.x, t.y), (0.0, 0.0));
+    }
+}

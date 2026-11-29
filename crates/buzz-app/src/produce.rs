@@ -1891,3 +1891,289 @@ fn report_md(
     o.push_str(build["report_md"].as_str().unwrap_or(""));
     o
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("buzz-produce-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The steps run in one fixed order, each with a distinct key that finds it
+    /// again (case and spaces forgiven), and an index that matches its place.
+    #[test]
+    fn steps_are_ordered_and_round_trip_through_their_keys() {
+        for (i, step) in Step::ALL.into_iter().enumerate() {
+            assert_eq!(step.index(), i);
+            assert_eq!(Step::from_key(step.key()), Some(step));
+            assert_eq!(Step::from_key(&format!("  {}  ", step.key().to_uppercase())), Some(step));
+        }
+        assert!(Step::Parse < Step::Render && Step::Render < Step::Report);
+        assert_eq!(Step::from_key("nonsense"), None);
+        assert_eq!(Step::Backgrounds.label(), "Background");
+        let keys: BTreeSet<&str> = Step::ALL.iter().map(|s| s.key()).collect();
+        assert_eq!(keys.len(), Step::ALL.len());
+    }
+
+    /// The request defaults: all scenes, comic style, 1080p 24 fps, nothing
+    /// forced to redo and ComfyUI backgrounds on.
+    #[test]
+    fn request_defaults_are_what_the_dialog_starts_from() {
+        let r = ProduceRequest::new("script.md".into(), "out".into());
+        assert_eq!(r.script, PathBuf::from("script.md"));
+        assert_eq!((r.size, r.fps, r.height), ((1920.0, 1080.0), 24.0, 1080));
+        assert!(r.scenes.is_none() && r.redo.is_none() && !r.fresh);
+        assert!(r.backgrounds && r.mp4 && r.angle_pictures && !r.allow_generated_cast);
+        assert_eq!(r.style.name, "comic");
+    }
+
+    /// Hashes are stable, and split the input at part boundaries: ("ab","c")
+    /// and ("a","bc") must not collide, or a changed input would be missed.
+    #[test]
+    fn hash_parts_is_stable_and_length_prefixed() {
+        assert_eq!(hash_parts(&[b"ab", b"c"]), hash_parts(&[b"ab", b"c"]));
+        assert_ne!(hash_parts(&[b"ab", b"c"]), hash_parts(&[b"a", b"bc"]));
+        assert_eq!(hash_parts(&[b"x"]).len(), 16);
+    }
+
+    /// A file's hash changes with its contents and with its being missing, so
+    /// editing the script re-runs the steps that read it.
+    #[test]
+    fn hash_file_changes_with_content_and_presence() {
+        let dir = scratch("hash-file");
+        let f = dir.join("script.md");
+        let missing = hash_file(&f);
+        std::fs::write(&f, "one").unwrap();
+        let one = hash_file(&f);
+        std::fs::write(&f, "two").unwrap();
+        let two = hash_file(&f);
+        assert!(missing != one && one != two);
+        std::fs::write(&f, "one").unwrap();
+        assert_eq!(hash_file(&f), one);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The characters folder hash notices a picture added in a sub-folder and
+    /// treats "no folder" as its own value.
+    #[test]
+    fn hash_dir_notices_added_pictures_two_levels_down() {
+        let dir = scratch("hash-dir");
+        let none = hash_dir(None);
+        std::fs::create_dir_all(dir.join("Guddu")).unwrap();
+        let empty = hash_dir(Some(&dir));
+        std::fs::write(dir.join("Guddu/front.png"), b"png").unwrap();
+        let one = hash_dir(Some(&dir));
+        std::fs::write(dir.join("Guddu/back.png"), b"png").unwrap();
+        let two = hash_dir(Some(&dir));
+        assert!(none != empty && empty != one && one != two);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A finished step is "done" only for the same inputs' hash; finishing is
+    /// written to produce.json and read back by a later run; `fresh` ignores it;
+    /// forgetting a step undoes it.
+    #[test]
+    fn state_remembers_finished_steps_by_hash() {
+        let out = scratch("state");
+        let mut s = State::load(&out, false);
+        assert!(!s.done(Step::Cast, "h1"));
+        s.finish(Step::Cast, "h1", 12.34, "3 rigs").unwrap();
+        assert!(s.done(Step::Cast, "h1"));
+        assert!(!s.done(Step::Cast, "h2"), "different inputs: not done");
+        assert!(!s.done(Step::Audio, "h1"), "a different step: not done");
+        assert_eq!(s.note(Step::Cast), "3 rigs");
+
+        let later = State::load(&out, false);
+        assert!(later.done(Step::Cast, "h1"));
+        assert_eq!(later.value["steps"]["cast"]["seconds"], json!(12.3));
+        assert!(!State::load(&out, true).done(Step::Cast, "h1"), "--fresh redoes everything");
+
+        let mut again = State::load(&out, false);
+        again.forget(Step::Cast);
+        assert!(!again.done(Step::Cast, "h1"));
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// A damaged produce.json is treated as an empty record, never an error.
+    #[test]
+    fn state_with_a_damaged_file_starts_empty() {
+        let out = scratch("state-bad");
+        std::fs::write(out.join("produce.json"), "{not json").unwrap();
+        assert!(!State::load(&out, false).done(Step::Parse, "x"));
+        std::fs::write(out.join("produce.json"), r#"{"steps": 5}"#).unwrap();
+        assert!(!State::load(&out, false).done(Step::Parse, "x"));
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// Json helpers create parent folders, write pretty text and read a file
+    /// with a byte-order mark; unreadable or missing files read as None.
+    #[test]
+    fn json_helpers_round_trip() {
+        let dir = scratch("json");
+        let path = dir.join("a/b/data.json");
+        write_json(&path, &json!({"k": [1, 2]})).unwrap();
+        assert_eq!(read_json(&path), Some(json!({"k": [1, 2]})));
+        std::fs::write(&path, "\u{feff}{\"k\": 1}").unwrap();
+        assert_eq!(read_json(&path), Some(json!({"k": 1})));
+        std::fs::write(&path, "nope").unwrap();
+        assert_eq!(read_json(&path), None);
+        assert_eq!(read_json(&dir.join("missing.json")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// File-safe names keep letters, digits, `-` and `_`, fold the rest to `_`,
+    /// trim the edges and never come out empty.
+    #[test]
+    fn file_safe_makes_names_safe_for_disk() {
+        assert_eq!(file_safe("Chirailiya"), "Chirailiya");
+        assert_eq!(file_safe("  My Show: Part 1! "), "My_Show__Part_1");
+        assert_eq!(file_safe("a/b\\c"), "a_b_c");
+        assert_eq!(file_safe("???"), "episode");
+        assert_eq!(file_safe(""), "episode");
+        assert_eq!(file_safe("\u{91c}\u{93e}\u{92f}"), "\u{91c}\u{93e}\u{92f}".to_string(), "letters of any script are kept");
+        assert_eq!(norm("SHARMA JI"), norm("Sharmaji"));
+    }
+
+    /// The audio plan survives being written into produce.json and read back,
+    /// including per-scene recordings and notes.
+    #[test]
+    fn audio_plan_round_trips_through_json() {
+        let mut plan = AudioPlan { path: PathBuf::from("ep.wav"), ..AudioPlan::default() };
+        plan.lines.push(AudioLine { scene: 2, item: 3, start: 1.5, end: 4.25 });
+        plan.lines.push(AudioLine { scene: 5, item: 0, start: 0.0, end: 0.5 });
+        plan.scene_spans.insert(2, (0.5, 5.0));
+        plan.scene_spans.insert(5, (5.0, 9.0));
+        plan.scene_paths.insert(5, PathBuf::from("scene5.wav"));
+        plan.notes.push("aligned by words".into());
+        let back = plan_from_json(&plan_json(&plan)).expect("reads back");
+        assert_eq!(back, plan);
+    }
+
+    /// A damaged plan reads as None instead of a half-filled plan: a missing
+    /// field anywhere discards the cached alignment so it is redone.
+    #[test]
+    fn a_damaged_audio_plan_is_none() {
+        assert!(plan_from_json(&json!({})).is_none());
+        assert!(plan_from_json(&json!({"path": "a.wav", "lines": [{"scene": 1}], "scene_spans": {}})).is_none());
+        assert!(plan_from_json(&json!({"path": "a.wav", "lines": [], "scene_spans": {"x": [0.0, 1.0]}})).is_none());
+        assert!(plan_from_json(&json!({"path": "a.wav", "lines": [], "scene_spans": {}})).is_some());
+    }
+
+    /// Views sort front, 3-4, back, side, and every view of one character has
+    /// the same base name.
+    #[test]
+    fn view_rank_and_base_name_follow_the_rig_suffix() {
+        assert_eq!(view_rank("Guddu"), 0);
+        assert_eq!(view_rank("Guddu 3-4"), 1);
+        assert_eq!(view_rank("Guddu Back"), 2);
+        assert_eq!(view_rank("Guddu Side"), 3);
+        for rig in ["Guddu", "Guddu 3-4", "Guddu Back", "Guddu Side"] {
+            assert_eq!(base_name(rig), "Guddu");
+        }
+        assert_eq!(base_name("Backstage"), "Backstage", "only a trailing view word is a view");
+    }
+
+    /// A rig counts as the series' cast when it is in `Cast/` or in
+    /// `Cast/<Series>/` (case-insensitively), and not in somebody else's.
+    #[test]
+    fn in_cast_accepts_the_series_folder_only() {
+        let asset = |folder: &str| buzz_doc::Asset {
+            name: "Guddu".into(),
+            folder: folder.into(),
+            path: PathBuf::from("Guddu.buzz"),
+            animated: false,
+            rig_kind: None,
+            tags: vec![],
+        };
+        assert!(in_cast(&asset("Cast"), "Chirailiya"));
+        assert!(in_cast(&asset("Cast/chirailiya"), "Chirailiya"));
+        assert!(!in_cast(&asset("Cast/Other"), "Chirailiya"));
+        assert!(!in_cast(&asset("Props"), "Chirailiya"));
+    }
+
+    /// Cancelling is an error that stops the producer between steps.
+    #[test]
+    fn check_turns_cancel_into_an_error() {
+        assert!(check(&|| false).is_ok());
+        assert_eq!(check(&|| true).unwrap_err().to_string(), "cancelled");
+    }
+
+    fn report_for(request: &ProduceRequest, report: &ProduceReport, cast: &Value, bgs: &Value, build: &Value) -> String {
+        report_md(request, "Chirailiya", &Screenplay::default(), &[1, 3], report, cast, bgs, None, build)
+    }
+
+    /// The report names the series, the chosen scenes, lists every step with
+    /// its seconds (a skipped one marked), and says "None." under empty
+    /// sections instead of leaving a heading bare.
+    #[test]
+    fn report_md_lists_steps_and_marks_skipped_ones() {
+        let request = ProduceRequest::new("ep.md".into(), "out".into());
+        let mut report = ProduceReport::default();
+        report.seconds.insert("cast".into(), 12.5);
+        report.skipped_steps.push("parse".into());
+        let md = report_for(&request, &report, &json!({}), &json!({}), &json!({}));
+        assert!(md.starts_with("# Produced: Chirailiya"));
+        assert!(md.contains("(scenes [1, 3])"));
+        assert!(md.contains("| parse | 0.0 | unchanged, skipped |"));
+        assert!(md.contains("| cast | 12.5 |  |"));
+        assert!(md.contains("Nobody cast."));
+        assert!(md.contains("No recording: every line is timed from its words."));
+        assert!(md.contains("## Skipped names\n\nNone."));
+        assert!(md.contains("## Warnings\n\nNone."));
+        assert!(md.contains("Off: sets dressed") || md.contains("None generated."));
+    }
+
+    /// Cast lines say which view stood in when there is no front picture, and
+    /// warnings are listed.
+    #[test]
+    fn report_md_describes_cast_views_and_warnings() {
+        let request = ProduceRequest::new("ep.md".into(), "out".into());
+        let mut report = ProduceReport::default();
+        report.cast.insert("GUDDU".into(), "Guddu".into());
+        report.cast.insert("RAJU".into(), "Raju Back".into());
+        report.warnings.push("no mouth on Raju".into());
+        let cast = json!({"views": {"GUDDU": ["Guddu", "Guddu Back"]}, "how": {"GUDDU": "from folder"}});
+        let md = report_for(&request, &report, &cast, &json!({}), &json!({}));
+        assert!(md.contains("* **GUDDU** \u{2192} `Cast/Guddu` (front; from folder); views in Cast: Guddu, Guddu Back"));
+        assert!(md.contains("`Cast/Raju Back` (back (no front);"));
+        assert!(md.contains("## Warnings\n\n* no mouth on Raju"));
+        assert!(!md.contains("Nobody cast."));
+    }
+
+    /// A failed background is reported by location with its error; a made one
+    /// by its asset, and a trace below the threshold is flagged.
+    #[test]
+    fn report_md_reports_background_results_and_flags() {
+        let mut request = ProduceRequest::new("ep.md".into(), "out".into());
+        request.backgrounds = true;
+        let bgs = json!({"backgrounds": {
+            "market": {"asset": "Backgrounds/market", "seed": 7, "generate_s": 3, "total_s": 5, "horizon_row": 400, "prompt": "a market",
+                       "trace_score": {"colour_error": 9.0, "ssim": 0.5, "ok": false}, "trace_tries": 2},
+            "river": {"error": "ComfyUI did not answer"}
+        }});
+        let md = report_for(&request, &ProduceReport::default(), &json!({}), &bgs, &json!({}));
+        assert!(md.contains("* **market** \u{2192} `Backgrounds/market` (seed 7"));
+        assert!(md.contains("FLAG: below the trace threshold, best kept"));
+        assert!(md.contains("(2 traces)"));
+        assert!(md.contains("* **river**: FAILED \u{2014} ComfyUI did not answer"));
+    }
+
+    /// Props placed and props not placed are listed by scene.
+    #[test]
+    fn report_md_lists_props_by_scene() {
+        let request = ProduceRequest::new("ep.md".into(), "out".into());
+        let bgs = json!({"backgrounds": {"market": {"error": "x"}}});
+        let build = json!({"scenes": [
+            {"number": 1, "props": ["chair at 0.4"], "props_not_placed": ["kettle (needs a surface)"], "cuts": [{"frame": 48, "kind": "close", "on": "GUDDU"}]},
+            {"number": 2}
+        ]});
+        let md = report_for(&request, &ProduceReport::default(), &json!({}), &bgs, &build);
+        assert!(md.contains("* scene 1: chair at 0.4"));
+        assert!(md.contains("* scene 1: kettle (needs a surface)"));
+        assert!(md.contains("* scene 1: f48 close GUDDU"));
+    }
+}

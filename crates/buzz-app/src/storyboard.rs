@@ -1619,3 +1619,430 @@ pub fn make(req: &StoryboardRequest, progress: &mut dyn FnMut(&str)) -> Result<S
     report.warnings.extend(bench.warnings.iter().skip(first_warning).cloned());
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::episode::{CastEntry, CastNote};
+
+    fn panel(id: &str) -> Panel {
+        Panel {
+            id: id.into(),
+            scene: 1,
+            shot: 0,
+            beat: "shot".into(),
+            kind: "wide".into(),
+            from_line: 0,
+            to_line: 2,
+            start_frame: 24,
+            frame: 30,
+            duration_s: 4.0,
+            action: "Guddu walks in.".into(),
+            dialogue: vec![("GUDDU".into(), "Hello".into()), ("RAJU".into(), "Hi".into()), ("GUDDU".into(), "Bye".into())],
+            ..Panel::default()
+        }
+    }
+
+    fn board(ids: &[&str]) -> Board {
+        Board { title: "Ep".into(), panels: ids.iter().map(|i| panel(i)).collect(), removed: vec![] }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("buzz-storyboard-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A made board the user has not touched (every panel stamped, as `merge`
+    /// does) -- what is on disk after the first run.
+    fn on_disk(ids: &[&str]) -> Board {
+        let mut b = board(ids);
+        stamp(&mut b);
+        b
+    }
+
+    /// A board saves and loads back identical, including the snapshot, and a
+    /// byte-order mark at the start of the file (Windows editors) is tolerated.
+    #[test]
+    fn board_round_trips_through_json_and_tolerates_a_bom() {
+        let dir = scratch("roundtrip");
+        let b = on_disk(&["s1-sh0-l0-shot", "s1-sh1-l1-shot"]);
+        let path = dir.join("nested/storyboard.json");
+        b.save(&path).unwrap();
+        assert_eq!(Board::load(&path).unwrap(), b);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        assert_eq!(Board::load(&path).unwrap(), b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Loading something that is not a storyboard, or a missing file, is an
+    /// error naming the file rather than an empty board that would overwrite
+    /// the user's work.
+    #[test]
+    fn loading_garbage_or_a_missing_file_is_an_error() {
+        let dir = scratch("garbage");
+        std::fs::write(dir.join("x.json"), "not json").unwrap();
+        let e = Board::load(&dir.join("x.json")).unwrap_err();
+        assert!(format!("{e:#}").contains("not a storyboard"));
+        assert!(Board::load(&dir.join("missing.json")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Making the board again with nothing edited just gives the fresh board.
+    #[test]
+    fn merge_with_no_edits_takes_the_fresh_board() {
+        let old = on_disk(&["a", "b"]);
+        let mut fresh = board(&["a", "b"]);
+        fresh.panels[0].duration_s = 9.0;
+        let merged = merge(&old, fresh);
+        assert_eq!(merged.panels[0].duration_s, 9.0, "an untouched field follows the script");
+        assert_eq!(merged.panels.len(), 2);
+    }
+
+    /// A field the user changed survives a re-make, while the fields they did
+    /// not touch still follow the script: re-running must not lose edits.
+    #[test]
+    fn merge_keeps_user_edits_and_updates_the_rest() {
+        let mut old = on_disk(&["a"]);
+        old.panels[0].notes = "make it moodier".into();
+        old.panels[0].look = Look::Sketch;
+        let mut fresh = board(&["a"]);
+        fresh.panels[0].action = "Guddu runs in.".into();
+        let merged = merge(&old, fresh);
+        let p = &merged.panels[0];
+        assert_eq!(p.notes, "make it moodier");
+        assert_eq!(p.look, Look::Sketch);
+        assert_eq!(p.action, "Guddu runs in.");
+        assert!(p.generated.is_some(), "restamped with the fresh snapshot");
+    }
+
+    /// A panel the user deleted stays deleted (its id is in `removed`), and the
+    /// list of removed ids is carried forward.
+    #[test]
+    fn merge_does_not_resurrect_deleted_panels() {
+        let mut old = on_disk(&["a", "b"]);
+        let gone = delete_panel(&mut old, 0).unwrap();
+        assert_eq!(gone.id, "a");
+        let merged = merge(&old, board(&["a", "b"]));
+        assert_eq!(merged.panels.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+        assert_eq!(merged.removed, vec!["a".to_string()]);
+    }
+
+    /// A panel the user added goes back after the panel it followed, even when
+    /// the script's own panels are re-made, and first when it had no
+    /// predecessor.
+    #[test]
+    fn merge_keeps_user_added_panels_after_the_one_they_followed() {
+        let mut old = on_disk(&["a", "b", "c"]);
+        let added = new_panel_after(&old, Some(&old.panels[1].clone()));
+        old.panels.insert(2, added.clone());
+        let first = new_panel_after(&old, None);
+        old.panels.insert(0, first.clone());
+        let merged = merge(&old, board(&["a", "b", "c"]));
+        let ids: Vec<&str> = merged.panels.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec![first.id.as_str(), "a", "b", added.id.as_str(), "c"]);
+    }
+
+    /// The user's title wins unless it is blank, in which case the fresh one
+    /// is used.
+    #[test]
+    fn merge_title_prefers_the_users_unless_blank() {
+        let mut old = on_disk(&["a"]);
+        old.title = "My Title".into();
+        assert_eq!(merge(&old, board(&["a"])).title, "My Title");
+        old.title = "  ".into();
+        assert_eq!(merge(&old, board(&["a"])).title, "Ep");
+    }
+
+    /// New panels get the first free `user-N` id even when some are taken, a
+    /// two-second hold on the same moment, and no lines, so re-making keeps
+    /// them but they do not repeat the original's dialogue.
+    #[test]
+    fn new_panel_after_gets_a_free_id_and_a_clean_slate() {
+        let mut b = on_disk(&["a"]);
+        b.panels.push(Panel { id: "user-1".into(), ..Panel::default() });
+        b.panels.push(Panel { id: "user-3".into(), ..Panel::default() });
+        let p = new_panel_after(&b, Some(&b.panels[0].clone()));
+        assert_eq!(p.id, "user-2");
+        assert_eq!(p.beat, "added");
+        assert!(p.dialogue.is_empty() && p.action.is_empty());
+        assert_eq!(p.duration_s, 2.0);
+        assert_eq!(p.start_frame, 30, "starts at the moment the original showed");
+        assert_eq!(p.from_line, p.to_line);
+        assert!(p.generated.is_none());
+        assert_eq!(new_panel_after(&Board::default(), None).kind, "wide");
+    }
+
+    /// Splitting shares the lines and time between two panels, the first keeps
+    /// its id, and the second starts where the first's time ends (a later
+    /// frame, not frame 0).
+    #[test]
+    fn split_panel_shares_lines_and_time() {
+        let mut b = on_disk(&["a", "b"]);
+        let at = split_panel(&mut b, 0, 24.0).unwrap();
+        assert_eq!(at, 1);
+        assert_eq!(b.panels.len(), 3);
+        let (first, second) = (&b.panels[0], &b.panels[1]);
+        assert_eq!(first.id, "a");
+        assert_eq!(first.dialogue.len(), 2);
+        assert_eq!(second.dialogue, vec![("GUDDU".to_string(), "Bye".to_string())]);
+        assert_eq!(first.duration_s, 2.0);
+        assert_eq!(second.duration_s, 2.0);
+        assert_eq!(second.start_frame, 24 + 48);
+        assert!(second.frame >= second.start_frame);
+        assert_eq!(second.beat, "split");
+        assert!(second.generated.is_none());
+        assert_eq!(b.panels[2].id, "b");
+        assert_eq!(first.to_line, second.from_line);
+    }
+
+    /// Splitting a missing panel does nothing.
+    #[test]
+    fn split_panel_out_of_range_is_none() {
+        let mut b = board(&["a"]);
+        assert_eq!(split_panel(&mut b, 5, 24.0), None);
+        assert_eq!(b.panels.len(), 1);
+    }
+
+    /// Splitting a very short panel keeps both halves at least a tenth of a
+    /// second long: a zero-length panel cannot be shown.
+    #[test]
+    fn split_panel_never_makes_a_zero_length_panel() {
+        let mut b = board(&["a"]);
+        b.panels[0].duration_s = 0.0;
+        b.panels[0].dialogue.clear();
+        split_panel(&mut b, 0, 24.0).unwrap();
+        assert!(b.panels[0].duration_s >= 0.1 && b.panels[1].duration_s >= 0.1);
+    }
+
+    /// Deleting a made panel is remembered; deleting one the user added is not
+    /// (nothing would bring it back); an index past the end is ignored.
+    #[test]
+    fn delete_panel_remembers_only_made_panels() {
+        let mut b = on_disk(&["a"]);
+        let added = new_panel_after(&b, None);
+        b.panels.push(added);
+        assert!(delete_panel(&mut b, 1).is_some());
+        assert!(b.removed.is_empty());
+        assert!(delete_panel(&mut b, 0).is_some());
+        assert_eq!(b.removed, vec!["a".to_string()]);
+        assert!(delete_panel(&mut b, 0).is_none());
+    }
+
+    /// Framing a panel records the camera on a hold, and moves the snapshot with
+    /// it so a re-made board does not mistake it for a user edit (and pin it).
+    #[test]
+    fn adopt_camera_on_an_untouched_panel_sets_a_hold_and_moves_the_snapshot() {
+        let mut b = on_disk(&["a"]);
+        let cam = CameraFrame { x: 10.0, y: 20.0, zoom: 1.5 };
+        adopt_camera(&mut b.panels[0], cam);
+        assert_eq!(b.panels[0].camera.from, Some(cam));
+        assert_eq!(b.panels[0].camera.movement, CameraMove::Hold);
+        assert_eq!(b.panels[0].camera.to, None);
+        // Not an edit: a re-made board takes the fresh camera, it is not pinned.
+        let snapshot = b.panels[0].generated.as_ref().unwrap().get("camera").unwrap().clone();
+        assert_eq!(snapshot, serde_json::to_value(&b.panels[0].camera).unwrap());
+        let mut fresh = board(&["a"]);
+        fresh.panels[0].camera.from = Some(CameraFrame { x: 1.0, y: 1.0, zoom: 1.0 });
+        let merged = merge(&b, fresh);
+        assert_eq!(merged.panels[0].camera.from, Some(CameraFrame { x: 1.0, y: 1.0, zoom: 1.0 }));
+    }
+
+    /// A push keeps pushing: the end frame is the framed one zoomed in a touch.
+    #[test]
+    fn adopt_camera_on_a_push_zooms_in_a_little() {
+        let mut p = panel("a");
+        p.camera.movement = CameraMove::Push;
+        adopt_camera(&mut p, CameraFrame { x: 1.0, y: 2.0, zoom: 2.0 });
+        assert_eq!(p.camera.movement, CameraMove::Push);
+        let to = p.camera.to.unwrap();
+        assert!((to.zoom - 2.06).abs() < 1e-9);
+        assert_eq!((to.x, to.y), (1.0, 2.0));
+    }
+
+    /// A camera the user set by hand is never overwritten by framing.
+    #[test]
+    fn adopt_camera_leaves_a_hand_set_camera_alone() {
+        let mut b = on_disk(&["a"]);
+        let mine = CameraFrame { x: 99.0, y: 99.0, zoom: 3.0 };
+        b.panels[0].camera.from = Some(mine);
+        adopt_camera(&mut b.panels[0], CameraFrame { x: 0.0, y: 0.0, zoom: 1.0 });
+        assert_eq!(b.panels[0].camera.from, Some(mine));
+    }
+
+    /// Page size follows the panel size: three columns by two rows plus margins,
+    /// captions and header, so bigger panels give a bigger sheet.
+    #[test]
+    fn page_size_grows_with_the_panels() {
+        let (w, h) = page_size(PANEL_SIZE);
+        assert_eq!(w, (50.0 * 2.0 + 960.0 * 3.0 + 40.0 * 2.0) as u32);
+        assert_eq!(h, (110.0 + (540.0 + 330.0) * 2.0 + 40.0 + 50.0) as u32);
+        assert!(page_size((1920, 1080)).0 > w);
+    }
+
+    /// The sketch seed is a stable function of the panel id: the same panel
+    /// gets the same painting on a re-run, different panels differ.
+    #[test]
+    fn seeds_are_stable_per_panel() {
+        assert_eq!(seed_of("s1-sh0-l0-shot"), seed_of("s1-sh0-l0-shot"));
+        assert_ne!(seed_of("s1-sh0-l0-shot"), seed_of("s1-sh1-l0-shot"));
+        assert!(seed_of("x") < (1 << 47));
+    }
+
+    /// Medium and close shots show part of a standing figure; a wide (or
+    /// anything else) shows all of it, which is `None`.
+    #[test]
+    fn shows_of_maps_shot_kinds() {
+        assert_eq!(shows_of("medium"), Some(0.74));
+        assert_eq!(shows_of("  CLOSE "), Some(0.36));
+        assert_eq!(shows_of("wide"), None);
+    }
+
+    /// The sketch prompt names the shot, the set, who is in it with their
+    /// description (voice-only characters left out) and the action; with no
+    /// action the characters "talk".
+    #[test]
+    fn sketch_prompt_describes_the_shot() {
+        let mut p = panel("a");
+        p.kind = "close".into();
+        p.on = "GUDDU".into();
+        let text = sketch_prompt(&p, None, None);
+        assert!(text.contains("close shot on GUDDU"));
+        assert!(text.contains("Characters: none named"));
+        assert!(text.contains("Action: Guddu walks in"));
+        p.action.clear();
+        assert!(sketch_prompt(&p, None, None).contains("Action: they talk"));
+    }
+
+    fn solid(w: u32, h: u32, c: [u8; 4]) -> image::RgbaImage {
+        image::RgbaImage::from_pixel(w, h, image::Rgba(c))
+    }
+
+    /// A figure is found as the box of pixels that differ between the picture
+    /// with it and without it.
+    #[test]
+    fn figure_box_finds_what_changed() {
+        let without = solid(100, 100, [200, 200, 200, 255]);
+        let mut with = without.clone();
+        for y in 20..60 {
+            for x in 30..50 {
+                with.put_pixel(x, y, image::Rgba([20, 60, 200, 255]));
+            }
+        }
+        let b = figure_box(&with, &without, (0.0, 0.3)).expect("a figure");
+        assert_eq!((b.x0, b.y0, b.x1, b.y1), (30.0, 20.0, 50.0, 60.0));
+        assert_eq!(b.pixels, 20 * 40);
+        assert!((b.band_x - 40.0).abs() < 0.01);
+    }
+
+    /// Nothing changed, a few stray pixels, or pictures of different sizes
+    /// give no figure.
+    #[test]
+    fn figure_box_ignores_specks_and_mismatched_pictures() {
+        let a = solid(50, 50, [100, 100, 100, 255]);
+        assert!(figure_box(&a, &a, (0.0, 1.0)).is_none());
+        let mut speck = a.clone();
+        speck.put_pixel(3, 3, image::Rgba([255, 0, 0, 255]));
+        assert!(figure_box(&speck, &a, (0.0, 1.0)).is_none());
+        assert!(figure_box(&a, &solid(40, 50, [100, 100, 100, 255]), (0.0, 1.0)).is_none());
+    }
+
+    /// A cast shadow darkens the background evenly and is not the figure.
+    #[test]
+    fn figure_box_does_not_count_a_cast_shadow() {
+        let without = solid(100, 100, [200, 180, 160, 255]);
+        let mut with = without.clone();
+        for y in 70..90 {
+            for x in 10..90 {
+                with.put_pixel(x, y, image::Rgba([130, 117, 104, 255])); // ~0.65 of each channel
+            }
+        }
+        assert!(figure_box(&with, &without, (0.0, 1.0)).is_none());
+    }
+
+    fn report(set: &str, cast: &[(&str, &str)]) -> SceneReport {
+        SceneReport {
+            set: set.into(),
+            cast: cast
+                .iter()
+                .map(|(n, by)| CastNote {
+                    name: (*n).into(),
+                    played_by: (*by).into(),
+                    lines: 1,
+                    performs: true,
+                    lip_synced: true,
+                    blinks: true,
+                    enters: false,
+                    exits: false,
+                    body: None,
+                })
+                .collect(),
+            ..SceneReport::default()
+        }
+    }
+
+    /// A look the user chose on the panel is never second-guessed.
+    #[test]
+    fn auto_look_honours_a_chosen_look() {
+        let mut p = panel("a");
+        p.look = Look::Sketch;
+        let (look, why) = auto_look(&p, &report("forest", &[("GUDDU", "Cast \"Guddu\"")]), &Casting::default());
+        assert_eq!(look, Look::Sketch);
+        assert!(why.contains("chosen"));
+    }
+
+    /// With no set built the panel falls back to a sketch and says why.
+    #[test]
+    fn auto_look_without_a_set_is_a_sketch() {
+        let (look, why) = auto_look(&panel("a"), &report("  ", &[]), &Casting::default());
+        assert_eq!(look, Look::Sketch);
+        assert!(why.contains("set is not built"));
+    }
+
+    /// When every speaker has a Cast rig and the set exists, the real scene is
+    /// rendered.
+    #[test]
+    fn auto_look_is_real_when_everyone_has_a_cast_rig() {
+        let r = report("forest", &[("GUDDU", "Cast \"Guddu\""), ("RAJU", "Cast \"Raju\"")]);
+        let (look, _) = auto_look(&panel("a"), &r, &Casting::default());
+        assert_eq!(look, Look::Real);
+    }
+
+    /// A character played by a puppet or a static asset, or a speaker who is
+    /// not on stage at all, sends the panel to a sketch and is named in the
+    /// reason; voice-over and voice-only speakers do not.
+    #[test]
+    fn auto_look_names_who_is_missing_and_excuses_voice_only() {
+        let mut p = panel("a");
+        let r = report("forest", &[("GUDDU", "Cast \"Guddu\""), ("RAJU", "puppet")]);
+        let (look, why) = auto_look(&p, &r, &Casting::default());
+        assert_eq!(look, Look::Sketch);
+        assert!(why.contains("RAJU (puppet)"), "{why}");
+
+        // A third speaker nobody cast.
+        p.dialogue.push(("MAA".into(), "Come".into()));
+        let r = report("forest", &[("GUDDU", "Cast \"Guddu\""), ("RAJU", "Cast \"Raju\"")]);
+        let (look, why) = auto_look(&p, &r, &Casting::default());
+        assert_eq!(look, Look::Sketch);
+        assert!(why.contains("MAA (no Cast rig)"), "{why}");
+
+        // Voice-over, and a voice_only character from the casting file, are fine.
+        p.dialogue = vec![("MAA (V.O.)".into(), "Come".into()), ("RADIO".into(), "News".into())];
+        let mut casting = Casting::default();
+        casting.characters.insert("RADIO".into(), CastEntry { voice_only: true, ..CastEntry::default() });
+        let (look, _) = auto_look(&p, &r, &casting);
+        assert_eq!(look, Look::Real);
+    }
+
+    /// A background that failed to build counts as no set.
+    #[test]
+    fn auto_look_a_skipped_background_is_a_sketch() {
+        let mut r = report("forest", &[]);
+        r.skipped.push("background: no such asset".into());
+        let mut p = panel("a");
+        p.dialogue.clear();
+        assert_eq!(auto_look(&p, &r, &Casting::default()).0, Look::Sketch);
+    }
+}

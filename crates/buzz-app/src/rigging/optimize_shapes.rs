@@ -270,3 +270,160 @@ pub fn optimize_shapes(input: &[(Affine, ShapeData)], settings: &OptimizeSetting
     let segments_after = pieces.iter().map(|p| segment_count(&p.shape.path)).sum();
     Optimized { pieces, segments_before, segments_after, shapes_before: n }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peniko::Color;
+
+    fn square(x: f64, y: f64, size: f64, color: Color) -> (Affine, ShapeData) {
+        (Affine::IDENTITY, ShapeData::filled(Rect::new(x, y, x + size, y + size).to_path(1e-9), color))
+    }
+
+    fn off() -> OptimizeSettings {
+        OptimizeSettings { smoothing: 0.0, merge_same_colour: false, remove_tiny: 0.0 }
+    }
+
+    fn red() -> Color {
+        Color::from_rgba8(255, 0, 0, 255)
+    }
+
+    fn blue() -> Color {
+        Color::from_rgba8(0, 0, 255, 255)
+    }
+
+    /// Everything off is the identity: the same shapes in the same order, so
+    /// "Optimize" with no boxes ticked never changes the drawing.
+    #[test]
+    fn nothing_enabled_changes_nothing() {
+        let input = vec![square(0.0, 0.0, 10.0, red()), square(5.0, 5.0, 10.0, blue())];
+        let out = optimize_shapes(&input, &off(), &|| false);
+        assert_eq!(out.pieces.len(), 2);
+        assert_eq!(out.pieces[0].sources, vec![0]);
+        assert_eq!(out.pieces[1].sources, vec![1]);
+        assert_eq!(out.segments_before, out.segments_after);
+        assert_eq!(out.shapes_before, 2);
+    }
+
+    /// `segment_count` counts drawing segments, not moves or closes: a square
+    /// is three (the fourth edge is the close).
+    #[test]
+    fn segment_count_ignores_moves_and_closes() {
+        assert_eq!(segment_count(&Rect::new(0.0, 0.0, 1.0, 1.0).to_path(1e-9)), 3);
+        assert_eq!(segment_count(&BezPath::new()), 0);
+    }
+
+    /// Two touching shapes of one colour are unioned into one piece that keeps
+    /// the first source's paint-order slot, so a trace comes out as fewer shapes.
+    #[test]
+    fn touching_same_colour_shapes_merge_into_one() {
+        let input = vec![square(0.0, 0.0, 10.0, red()), square(10.0, 0.0, 10.0, red())];
+        let s = OptimizeSettings { merge_same_colour: true, ..off() };
+        let out = optimize_shapes(&input, &s, &|| false);
+        assert_eq!(out.pieces.len(), 1);
+        assert_eq!(out.pieces[0].sources, vec![0, 1]);
+        let b = out.pieces[0].shape.path.bounding_box();
+        assert!((b.width() - 20.0).abs() < 0.01 && (b.height() - 10.0).abs() < 0.01, "{b:?}");
+    }
+
+    /// Different colours never merge even when they touch: merging them would
+    /// repaint one with the other.
+    #[test]
+    fn touching_shapes_of_different_colours_stay_apart() {
+        let input = vec![square(0.0, 0.0, 10.0, red()), square(10.0, 0.0, 10.0, blue())];
+        let s = OptimizeSettings { merge_same_colour: true, ..off() };
+        assert_eq!(optimize_shapes(&input, &s, &|| false).pieces.len(), 2);
+    }
+
+    /// Same colour but far apart stays two shapes (the union of separate islands
+    /// would not be an optimisation of either).
+    #[test]
+    fn distant_same_colour_shapes_stay_apart() {
+        let input = vec![square(0.0, 0.0, 10.0, red()), square(100.0, 0.0, 10.0, red())];
+        let s = OptimizeSettings { merge_same_colour: true, ..off() };
+        assert_eq!(optimize_shapes(&input, &s, &|| false).pieces.len(), 2);
+    }
+
+    /// Shapes on different transforms (different symbols' placements) are not
+    /// merged: their paths live in different coordinate systems.
+    #[test]
+    fn same_colour_on_different_transforms_stay_apart() {
+        let a = square(0.0, 0.0, 10.0, red());
+        let mut b = square(0.0, 0.0, 10.0, red());
+        b.0 = Affine::translate((10.0, 0.0));
+        let s = OptimizeSettings { merge_same_colour: true, ..off() };
+        assert_eq!(optimize_shapes(&[a, b], &s, &|| false).pieces.len(), 2);
+    }
+
+    /// A speck with nothing touching it is dropped; with remove-tiny at zero it
+    /// is kept.
+    #[test]
+    fn an_isolated_tiny_shape_is_dropped() {
+        let input = vec![square(0.0, 0.0, 20.0, red()), square(200.0, 200.0, 0.5, blue())];
+        let s = OptimizeSettings { remove_tiny: 1.0, ..off() };
+        let out = optimize_shapes(&input, &s, &|| false);
+        assert_eq!(out.pieces.len(), 1);
+        assert_eq!(out.pieces[0].sources, vec![0]);
+        assert_eq!(optimize_shapes(&input, &off(), &|| false).pieces.len(), 2);
+    }
+
+    /// A speck touching a bigger shape takes that shape's colour and, with merge
+    /// on, vanishes into it: a stray pixel inside a red patch does not survive.
+    #[test]
+    fn a_tiny_shape_next_to_a_big_one_is_absorbed_into_its_colour() {
+        let input = vec![square(0.0, 0.0, 20.0, red()), square(5.0, 5.0, 0.5, blue())];
+        let s = OptimizeSettings { remove_tiny: 1.0, merge_same_colour: true, ..off() };
+        let out = optimize_shapes(&input, &s, &|| false);
+        assert_eq!(out.pieces.len(), 1);
+        let ShapeData { fill: Some(fill), .. } = &out.pieces[0].shape else { panic!("filled") };
+        assert_eq!(fill.paint, Paint::Solid(red()));
+    }
+
+    /// Stroke-only shapes are never recoloured, merged or dropped.
+    #[test]
+    fn stroked_shapes_are_left_alone() {
+        let mut stroked = square(0.0, 0.0, 0.5, red());
+        stroked.1.stroke = Some(buzz_scene::StrokeSpec::new(red(), 1.0));
+        let input = vec![stroked, square(0.0, 0.0, 0.5, red())];
+        let s = OptimizeSettings { remove_tiny: 5.0, merge_same_colour: true, smoothing: 0.0 };
+        let out = optimize_shapes(&input, &s, &|| false);
+        assert!(out.pieces.iter().any(|p| p.sources == vec![0]), "the stroked shape survives alone");
+    }
+
+    /// Smoothing refits a many-sided polyline of a circle with far fewer
+    /// segments, which is the point of optimizing a trace.
+    #[test]
+    fn smoothing_reduces_segments_of_a_dense_polyline() {
+        let mut path = BezPath::new();
+        let n = 200;
+        for i in 0..n {
+            let a = i as f64 / n as f64 * std::f64::consts::TAU;
+            let p = (50.0 * a.cos(), 50.0 * a.sin());
+            if i == 0 { path.move_to(p) } else { path.line_to(p) }
+        }
+        path.close_path();
+        let input = vec![(Affine::IDENTITY, ShapeData::filled(path, red()))];
+        let s = OptimizeSettings { smoothing: 0.75, ..off() };
+        let out = optimize_shapes(&input, &s, &|| false);
+        assert_eq!(out.segments_before, 199);
+        assert!(out.segments_after < out.segments_before / 4, "{} -> {}", out.segments_before, out.segments_after);
+    }
+
+    /// A cancelled run returns no pieces (callers throw it away) but still
+    /// reports how many shapes it was given.
+    #[test]
+    fn a_cancelled_run_returns_no_pieces() {
+        let input = vec![square(0.0, 0.0, 10.0, red())];
+        let out = optimize_shapes(&input, &OptimizeSettings::default(), &|| true);
+        assert!(out.pieces.is_empty());
+        assert_eq!(out.shapes_before, 1);
+    }
+
+    /// Empty input gives empty output without panicking.
+    #[test]
+    fn empty_input_gives_empty_output() {
+        let out = optimize_shapes(&[], &OptimizeSettings::default(), &|| false);
+        assert!(out.pieces.is_empty());
+        assert_eq!((out.segments_before, out.segments_after, out.shapes_before), (0, 0, 0));
+    }
+}

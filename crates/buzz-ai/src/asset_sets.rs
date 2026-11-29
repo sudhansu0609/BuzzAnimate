@@ -986,3 +986,350 @@ pub fn plan_set_coloured(
     }
     plan
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asset_index::{AssetIndex, INDEX_VERSION, TAXONOMY_VERSION};
+    use crate::naming::{AssetCategory, AssetView};
+
+    fn rec(name: &str, kind: AssetKind, aspect: f64, fill: Option<f32>) -> IndexRecord {
+        IndexRecord {
+            id: format!("lib/{name}.buzz"),
+            path: format!("lib/{name}.buzz"),
+            symbol: None,
+            name: name.to_string(),
+            folder: "lib".into(),
+            thumb: String::new(),
+            embedding: vec![],
+            category: AssetCategory::Prop,
+            kind,
+            view: AssetView::Na,
+            tags: vec![],
+            label: None,
+            bounds: [0.0, 0.0, 10.0, 10.0 / aspect],
+            aspect,
+            mtime: 0,
+            guessed: false,
+            taxonomy: TAXONOMY_VERSION,
+            blank: None,
+            part: None,
+            thumb_frame: None,
+            fill,
+            tone: None,
+        }
+    }
+
+    fn index(records: Vec<IndexRecord>) -> AssetIndex {
+        AssetIndex { version: INDEX_VERSION, records, ..Default::default() }
+    }
+
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    /// Pins scene-word extraction: stop words, short words, numbers and
+    /// screenplay jargon are dropped, possessives are stripped, and Hinglish
+    /// synonyms are added alongside the English word.
+    #[test]
+    fn query_words_filter_noise_and_add_synonyms() {
+        let w = query_words("EXT. RAJU'S HOUSE - NIGHT, the 12 dogs");
+        assert!(w.contains(&"raju".to_string()), "{w:?}");
+        assert!(w.contains(&"house".to_string()) && w.contains(&"ghar".to_string()), "{w:?}");
+        assert!(w.contains(&"dogs".to_string()));
+        for noise in ["ext", "the", "12", "night"] {
+            assert!(!w.contains(&noise.to_string()), "{noise} in {w:?}");
+        }
+        let tea = query_words("tea stall");
+        assert!(tea.contains(&"chai".to_string()) && tea.contains(&"dukan".to_string()), "{tea:?}");
+        assert_eq!(tea.iter().filter(|x| *x == "stall").count(), 1, "no duplicates");
+    }
+
+    /// Pins how a record's own words are gathered: name tokens, tags and VLM
+    /// label words, split on separators and lower-cased.
+    #[test]
+    fn record_words_gather_name_tags_and_label() {
+        let mut r = rec("BigHouse2", AssetKind::House, 1.0, None);
+        r.tags = vec!["Old_Town".into()];
+        r.label = Some("red-brick house".into());
+        let w = record_words(&r);
+        for want in ["big", "house", "old", "town", "red", "brick"] {
+            assert!(w.contains(&want.to_string()), "{want} in {w:?}");
+        }
+    }
+
+    /// Pins word matching: equal words match; containment counts only when
+    /// the shorter word has 4+ letters (so "man" does not hit "mango").
+    #[test]
+    fn word_hits_need_four_letters_for_partial_matches() {
+        assert_eq!(word_hits(&words("house tree"), &words("house")), 1);
+        assert_eq!(word_hits(&words("haveli"), &words("havelis")), 1);
+        assert_eq!(word_hits(&words("man"), &words("mango")), 0);
+        assert_eq!(word_hits(&words("man"), &words("man")), 1);
+        assert_eq!(word_hits(&[], &words("x")), 0);
+    }
+
+    /// Pins the near-copy name rule: " copy N" suffixes are one family.
+    #[test]
+    fn family_strips_copy_suffixes() {
+        assert_eq!(family("Oak Copy 2"), "oak");
+        assert_eq!(family(" Oak "), "oak");
+        assert_eq!(family("Oak"), family("oak copy"));
+        assert_ne!(family("Oak"), family("Elm"));
+    }
+
+    /// Pins seeding: the same text always gives the same seed and unit value,
+    /// units stay in [0,1), and different text/keys give different values.
+    #[test]
+    fn seeds_are_deterministic_and_units_are_in_range() {
+        assert_eq!(seed_of("Scene 1 - village"), seed_of("Scene 1 - village"));
+        assert_ne!(seed_of("Scene 1"), seed_of("Scene 2"));
+        for i in 0..200 {
+            let u = unit(seed_of("s"), &format!("k{i}"));
+            assert!((0.0..1.0).contains(&u), "{u}");
+        }
+        assert_eq!(unit(7, "a"), unit(7, "a"));
+        assert_ne!(unit(7, "a"), unit(7, "b"));
+    }
+
+    /// Pins the Lab conversion at its anchors: black L=0, white L=100 with
+    /// no chroma, and pure red has the well-known Lab of about (53, 80, 67).
+    #[test]
+    fn srgb_to_lab_matches_known_colours() {
+        let black = srgb_to_lab([0, 0, 0]);
+        assert!(black[0].abs() < 0.01);
+        let white = srgb_to_lab([255, 255, 255]);
+        assert!((white[0] - 100.0).abs() < 0.1 && white[1].abs() < 0.1 && white[2].abs() < 0.1, "{white:?}");
+        let red = srgb_to_lab([255, 0, 0]);
+        assert!((red[0] - 53.2).abs() < 1.0 && (red[1] - 80.1).abs() < 1.5 && (red[2] - 67.2).abs() < 1.5, "{red:?}");
+    }
+
+    /// Pins the thumbnail swatch: transparent pixels are ignored, a grey one
+    /// has ~0 chroma, a saturated one has plenty, and a fully transparent
+    /// image has no swatch.
+    #[test]
+    fn thumb_swatch_measures_only_opaque_pixels() {
+        let clear = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 0]));
+        assert!(thumb_swatch(&clear).is_none());
+        let grey = image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 128, 255]));
+        assert!(thumb_swatch(&grey).unwrap().chroma < 1.0);
+        let mut half = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
+        half.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let s = thumb_swatch(&half).unwrap();
+        assert!(s.chroma > 90.0, "only the red pixel counts: {s:?}");
+    }
+
+    /// Pins the palette and the colour gate: the palette is the per-channel
+    /// median; a candidate far from it is dropped, but never below `need`.
+    #[test]
+    fn palette_is_a_median_and_the_gate_keeps_a_minimum() {
+        assert!(palette_of(&[]).is_none());
+        let sw = |l: f32, c: f32| Swatch { lab: [l, 0.0, 0.0], chroma: c };
+        let p = palette_of(&[sw(10.0, 1.0), sw(30.0, 5.0), sw(20.0, 3.0)]).unwrap();
+        assert_eq!((p.lab[0], p.chroma), (20.0, 3.0));
+        let even = palette_of(&[sw(10.0, 0.0), sw(20.0, 0.0)]).unwrap();
+        assert_eq!(even.lab[0], 15.0);
+
+        assert!(off_palette(&sw(20.0, 3.0), &p) < 1e-6);
+        assert!(off_palette(&sw(20.0 + COLOUR_MAX_DE, 3.0), &p) >= 1.0 - 1e-6);
+
+        let near = rec("near", AssetKind::Tree, 1.0, None);
+        let far = rec("far", AssetKind::Tree, 1.0, None);
+        let words = vec![];
+        let (cn, cf) = (Cand { r: &near, words: words.clone() }, Cand { r: &far, words });
+        let colour = |r: &IndexRecord| Some(if r.name == "near" { sw(20.0, 3.0) } else { sw(90.0, 40.0) });
+        let pool = [&cn, &cf];
+        let (kept, dropped) = colour_gate(&pool, Some(&p), &colour, 1);
+        assert_eq!((kept.len(), dropped), (1, 1));
+        assert_eq!(kept[0].r.name, "near");
+        let (kept, dropped) = colour_gate(&pool, Some(&p), &colour, 2);
+        assert_eq!((kept.len(), dropped), (2, 0), "too few pass, so the nearest are topped up");
+        let (kept, dropped) = colour_gate(&pool, None, &colour, 1);
+        assert_eq!((kept.len(), dropped), (2, 0), "no palette, no gate");
+    }
+
+    /// Pins the time-of-day tone rules: blue bright skies are day, red ones
+    /// evening, dark ones night, and unmeasured skies are always allowed.
+    #[test]
+    fn tone_allows_the_right_sky_for_the_time() {
+        let day = Some([120, 180, 240]);
+        let evening = Some([240, 130, 90]);
+        let night = Some([10, 10, 40]);
+        assert!(tone_allows(day, TimeOfDay::Day) && !tone_allows(evening, TimeOfDay::Day) && !tone_allows(night, TimeOfDay::Day));
+        assert!(tone_allows(evening, TimeOfDay::Evening) && !tone_allows(day, TimeOfDay::Evening));
+        assert!(tone_allows(night, TimeOfDay::Night) && !tone_allows(day, TimeOfDay::Night));
+        assert!(tone_allows(None, TimeOfDay::Night));
+        assert_eq!(tone_fit(None, TimeOfDay::Day).0, 0.0);
+        assert!(tone_fit(night, TimeOfDay::Night).0 > tone_fit(Some([60, 60, 60]), TimeOfDay::Night).0);
+    }
+
+    /// Pins role geometry: depth shrinks toward the camera, and only sky and
+    /// room are covers.
+    #[test]
+    fn roles_have_ordered_depths_and_two_covers() {
+        let order = [SetRole::Sky, SetRole::Room, SetRole::Far, SetRole::Mid, SetRole::Near, SetRole::Ground];
+        for w in order.windows(2) {
+            assert!(w[0].depth() > w[1].depth(), "{:?} vs {:?}", w[0], w[1]);
+        }
+        assert_eq!(order.iter().filter(|r| r.covers()).count(), 2);
+        assert_eq!(SetRole::Far.label(), "far");
+    }
+
+    /// Pins the height fitter: a piece wider than the cap is scaled down to
+    /// exactly the cap's width, a narrower one is untouched.
+    #[test]
+    fn fit_height_caps_the_width() {
+        assert_eq!(fit_height(0.5, 1.0, 2.0, 0.9), 0.5);
+        let h = fit_height(0.5, 4.0, 1.0, 0.3);
+        assert!((h * 4.0 / 1.0 - 0.3).abs() < 1e-9, "{h}");
+    }
+
+    /// Pins exclusions: Cast, characters, blank thumbnails and vehicles are
+    /// never part of a set; a symbol whose kind is only a guess needs its own
+    /// name to back it.
+    #[test]
+    fn excluded_records_never_enter_a_set() {
+        assert!(!excluded(&rec("hut", AssetKind::House, 1.0, None)));
+        assert!(excluded(&rec("hero", AssetKind::Character, 1.0, None)));
+        assert!(excluded(&rec("bus", AssetKind::Vehicle, 1.0, None)));
+        let mut cast = rec("hut", AssetKind::House, 1.0, None);
+        cast.folder = "Cast/Hero".into();
+        assert!(excluded(&cast));
+        let mut blank = rec("hut", AssetKind::House, 1.0, None);
+        blank.blank = Some(true);
+        assert!(excluded(&blank));
+        let mut sym = rec("stove", AssetKind::Shop, 1.0, None);
+        sym.symbol = Some(3);
+        sym.guessed = true;
+        assert!(excluded(&sym), "a guessed symbol with a name that says nothing is out");
+        sym.name = "dukan".into();
+        assert!(!excluded(&sym), "its own name names a shop");
+    }
+
+    fn outdoor_library() -> AssetIndex {
+        let mut v = vec![
+            rec("day_sky", AssetKind::Sky, 2.0, Some(1.0)),
+            rec("night_sky", AssetKind::Sky, 2.0, Some(1.0)),
+            rec("hut", AssetKind::House, 1.0, Some(0.5)),
+            rec("haveli", AssetKind::House, 1.2, Some(0.5)),
+            rec("dukan", AssetKind::Shop, 1.1, Some(0.5)),
+            rec("hero", AssetKind::Character, 0.5, Some(0.5)),
+        ];
+        for i in 0..12 {
+            v.push(rec(&format!("tree{i}"), AssetKind::Tree, 0.6, Some(0.4)));
+            v.push(rec(&format!("bush{i}"), AssetKind::Bush, 1.5, Some(0.4)));
+        }
+        index(v)
+    }
+
+    /// Pins the exterior plan's shape: a sky first, buildings, trees and
+    /// bushes in their roles at their depths, no character, no piece twice (with enough to go round),
+    /// and every ground piece clear of the cast's marks.
+    #[test]
+    fn an_exterior_plan_fills_every_role_without_repeats() {
+        let idx = outdoor_library();
+        let q = SetQuery { text: "EXT. VILLAGE LANE".into(), seed: 5, marks: vec![0.5], ..Default::default() };
+        let plan = plan_set(&idx, &q, 16.0 / 9.0);
+        assert!(!plan.procedural, "{:?}", plan.notes);
+        assert_eq!(plan.pieces[0].role, SetRole::Sky);
+        assert_eq!(plan.pieces[0].base, q.horizon);
+        let roles: Vec<SetRole> = plan.pieces.iter().map(|p| p.role).collect();
+        for want in [SetRole::Far, SetRole::Mid, SetRole::Ground] {
+            assert!(roles.contains(&want), "{want:?} missing from {roles:?}");
+        }
+        let mut ids: Vec<&str> = plan.pieces.iter().map(|p| p.id.as_str()).collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "no piece is used twice");
+        assert!(!plan.pieces.iter().any(|p| p.name == "hero"));
+        for p in &plan.pieces {
+            assert_eq!(p.depth, p.role.depth());
+            if p.role == SetRole::Ground {
+                assert!((p.x - 0.5).abs() >= 0.1, "ground piece on a mark: {}", p.x);
+                assert!(p.base > q.ground);
+            }
+            if p.role == SetRole::Sky {
+                assert_eq!(p.height, 0.0);
+            }
+        }
+        assert_eq!(plan.lines().len(), plan.pieces.len());
+        assert!(plan.lines()[0].starts_with("sky"));
+    }
+
+    /// Pins determinism: the same query gives the identical plan.
+    #[test]
+    fn the_same_scene_gets_the_same_set() {
+        let idx = outdoor_library();
+        let q = SetQuery { text: "village".into(), seed: seed_of("scene 4"), ..Default::default() };
+        assert_eq!(plan_set(&idx, &q, 1.78), plan_set(&idx, &q, 1.78));
+    }
+
+    /// Pins the time-of-day sky choice: day and night queries pick the sky
+    /// named for their time.
+    #[test]
+    fn the_sky_follows_the_time_of_day() {
+        let idx = outdoor_library();
+        let sky = |t| {
+            let q = SetQuery { text: "lane".into(), time: t, ..Default::default() };
+            plan_set(&idx, &q, 1.78).pieces.iter().find(|p| p.role == SetRole::Sky).map(|p| p.name.clone())
+        };
+        assert_eq!(sky(TimeOfDay::Day).as_deref(), Some("day_sky"));
+        assert_eq!(sky(TimeOfDay::Night).as_deref(), Some("night_sky"));
+        // An unmeasured sky whose name does not refuse the time is allowed (the
+        // words decide); only the night sky is refused for an evening.
+        assert_eq!(sky(TimeOfDay::Evening).as_deref(), Some("day_sky"));
+    }
+
+    /// Pins that the script naming a shop puts a shop in the middle row.
+    #[test]
+    fn a_named_shop_is_chosen_for_the_middle() {
+        let idx = outdoor_library();
+        let q = SetQuery { text: "tea stall by the road".into(), ..Default::default() };
+        let plan = plan_set(&idx, &q, 1.78);
+        assert!(plan.pieces.iter().any(|p| p.role == SetRole::Mid && p.name == "dukan"), "{:?}", plan.lines());
+    }
+
+    /// Pins the empty and unfit cases: an empty index asks for procedural
+    /// scenery with a note, as does an interior request with no room.
+    #[test]
+    fn nothing_to_use_means_procedural() {
+        let plan = plan_set(&index(vec![]), &SetQuery::default(), 1.78);
+        assert!(plan.procedural && plan.pieces.is_empty() && !plan.notes.is_empty());
+        let q = SetQuery { interior: true, text: "INT. HOUSE".into(), ..Default::default() };
+        let plan = plan_set(&outdoor_library(), &q, 1.78);
+        assert!(plan.procedural);
+        assert!(plan.notes.iter().any(|n| n.contains("interior")));
+    }
+
+    /// Pins the interior plan: a wide room backdrop becomes one covering
+    /// Room piece at base 1; a palace room is refused unless the words say so.
+    #[test]
+    fn an_interior_picks_one_covering_room() {
+        let mut room = rec("ghar_room", AssetKind::Interior, 1.6, Some(1.0));
+        room.tags = vec!["interior".into()];
+        let palace = rec("mahal_room", AssetKind::Interior, 1.6, Some(1.0));
+        let idx = index(vec![room, palace]);
+        let q = SetQuery { interior: true, text: "INT. RAJU'S HOUSE - DAY".into(), ..Default::default() };
+        let plan = plan_set(&idx, &q, 1.78);
+        assert_eq!(plan.pieces.len(), 1);
+        assert_eq!(plan.pieces[0].role, SetRole::Room);
+        assert_eq!(plan.pieces[0].name, "ghar_room");
+        assert_eq!((plan.pieces[0].x, plan.pieces[0].base), (0.5, 1.0));
+        let q = SetQuery { interior: true, text: "INT. MAHAL".into(), ..Default::default() };
+        let plan = plan_set(&idx, &q, 1.78);
+        assert_eq!(plan.pieces[0].name, "mahal_room", "the words ask for a palace");
+    }
+
+    /// Pins that an unknown style name is reported rather than silently
+    /// ignored, and a known one anchors the set.
+    #[test]
+    fn a_style_is_anchored_or_reported() {
+        let mut idx = outdoor_library();
+        idx.records.iter_mut().for_each(|r| r.embedding = vec![1.0, 0.0]);
+        let q = SetQuery { style: Some("zzzz".into()), ..Default::default() };
+        assert!(plan_set(&idx, &q, 1.78).notes.iter().any(|n| n.contains("no asset matches the style")));
+        let q = SetQuery { style: Some("HUT".into()), ..Default::default() };
+        assert!(plan_set(&idx, &q, 1.78).notes.iter().any(|n| n.contains("style anchored on \"hut\"")));
+    }
+}

@@ -1459,3 +1459,210 @@ pub fn head_target(scene: &Scene, symbol: Option<SymbolId>) -> Option<SymbolId> 
         .and_then(|s| head_symbol_for(scene, s))
         .or_else(|| super::head_symbol_on(scene, scene.layers()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::Rect;
+
+    fn symbol_with_layers(scene: &mut Scene, name: &str, layers: &[(&str, Vec<ShapeData>)]) -> SymbolId {
+        let id = scene.add_symbol(name, SymbolKind::Graphic, None);
+        let mut stack = LayerStack::new();
+        for (i, (layer_name, shapes)) in layers.iter().enumerate() {
+            let objects: Vec<Arc<Object>> = shapes.iter().cloned().map(|s| shape_object(scene, s)).collect();
+            stack.insert(i, new_layer(scene, layer_name, LayerKind::Normal, objects, 1));
+        }
+        scene.library_mut().update(id, |s| s.layers = stack);
+        id
+    }
+
+    fn circle(cx: f64, cy: f64, r: f64, c: Color) -> ShapeData {
+        ShapeData::filled(kurbo::Circle::new((cx, cy), r).to_path(0.01), c)
+    }
+
+    fn layer_named(name: &str) -> Layer {
+        Layer::new(LayerId(1), name, LayerKind::Normal)
+    }
+
+    /// Layer and object names are read as face parts by the words in them, so
+    /// an animator's own naming ("leftBrow", "Pagdi") still rigs.
+    #[test]
+    fn classify_reads_face_part_words() {
+        assert_eq!(classify("eyeWhite"), Some(Part::Eye));
+        assert_eq!(classify("Pupil_L"), Some(Part::Eye));
+        assert_eq!(classify("leftBrow"), Some(Part::Brow));
+        assert_eq!(classify("upper lid"), Some(Part::Lid));
+        assert_eq!(classify("Moustache"), Some(Part::Moustache));
+        assert_eq!(classify("MOOCH"), Some(Part::Moustache));
+        assert_eq!(classify("lips"), Some(Part::Mouth));
+        assert_eq!(classify("nose"), Some(Part::Nose));
+        assert_eq!(classify("Pagdi"), Some(Part::Hair));
+        assert_eq!(classify("headBase"), Some(Part::Base));
+        assert_eq!(classify("voice"), Some(Part::Sound));
+        assert_eq!(classify("Layer 7"), None);
+        assert_eq!(classify(""), None);
+    }
+
+    /// The more specific word wins: brows before lids, lids before eyes, so
+    /// "eyebrow" is a brow and "eyelid" a lid, not an eye.
+    #[test]
+    fn classify_prefers_the_more_specific_word() {
+        assert_eq!(classify("eyebrow"), Some(Part::Brow));
+        assert_eq!(classify("eyelid"), Some(Part::Lid));
+        assert_eq!(classify("eyeBall"), Some(Part::Lid).filter(|_| false).or(Some(Part::Eye)));
+        assert_eq!(classify("hair_cap"), Some(Part::Hair));
+    }
+
+    /// The Shift+R command's names: sided eye whites and brows, "eyeBall" for
+    /// any ball, masks, and Rig Head's own reading for the rest.
+    #[test]
+    fn head_layer_names_follow_the_rename_command() {
+        assert_eq!(head_layer_name(&layer_named("eye white")).as_deref(), Some("eyeWhite"));
+        assert_eq!(head_layer_name(&layer_named("left eye white")).as_deref(), Some("leftEyeWhite"));
+        assert_eq!(head_layer_name(&layer_named("R_eyewhite")).as_deref(), Some("rightEyeWhite"));
+        assert_eq!(head_layer_name(&layer_named("eyeball copy")).as_deref(), Some("eyeBall"));
+        assert_eq!(head_layer_name(&layer_named("brow")).as_deref(), Some("eyebrow"));
+        assert_eq!(head_layer_name(&layer_named("right brow")).as_deref(), Some("rightEyebrow"));
+        assert_eq!(head_layer_name(&layer_named("eye mask")).as_deref(), Some("eyeMask"));
+        assert_eq!(head_layer_name(&layer_named("lashes")).as_deref(), Some("eyeLid"));
+        assert_eq!(head_layer_name(&layer_named("mouth")).as_deref(), Some("mouth"));
+        assert_eq!(head_layer_name(&layer_named("mooch")).as_deref(), Some("moustacheFront"));
+        assert_eq!(head_layer_name(&layer_named("turban")).as_deref(), Some("hair"));
+        assert_eq!(head_layer_name(&layer_named("face skin")).as_deref(), Some("base"));
+        assert_eq!(head_layer_name(&layer_named("shoes")), None);
+        assert_eq!(head_layer_name(&Layer::new(LayerId(2), "anything", LayerKind::Mask)).as_deref(), Some("eyeMask"));
+    }
+
+    /// A layer inside a folder, or still called "Layer N", is not renamed by
+    /// the sided/eye rules; it falls back to the plain reading.
+    #[test]
+    fn layers_in_folders_and_default_names_skip_the_rename_rules() {
+        let mut inside = layer_named("left eye white");
+        inside.parent = Some(LayerId(9));
+        // The plain reading of "left eye white" is an eye, which Rig Head does not rename.
+        assert_eq!(head_layer_name(&inside), None);
+        assert_eq!(head_layer_name(&layer_named("Layer 3 brow")), None);
+    }
+
+    /// Points on a circle give back its centre and radius, any which way round;
+    /// too few, or collinear, points give nothing.
+    #[test]
+    fn fit_circle_recovers_a_circle() {
+        let pts: Vec<Point> = (0..12)
+            .map(|i| {
+                let a = i as f64 / 12.0 * std::f64::consts::TAU;
+                Point::new(30.0 + 10.0 * a.cos(), -5.0 + 10.0 * a.sin())
+            })
+            .collect();
+        let (c, r) = fit_circle(&pts).expect("a circle");
+        assert!((c.x - 30.0).abs() < 1e-6 && (c.y + 5.0).abs() < 1e-6 && (r - 10.0).abs() < 1e-6);
+        assert!(fit_circle(&pts[..5]).is_none());
+        let line: Vec<Point> = (0..10).map(|i| Point::new(i as f64, 2.0 * i as f64)).collect();
+        assert!(fit_circle(&line).is_none());
+    }
+
+    /// A partial arc is enough to complete the circle it came from (an iris cut
+    /// by the lid).
+    #[test]
+    fn fit_circle_completes_an_arc() {
+        let pts: Vec<Point> = (0..10)
+            .map(|i| {
+                let a = i as f64 / 10.0 * std::f64::consts::PI;
+                Point::new(5.0 * a.cos(), 5.0 * a.sin())
+            })
+            .collect();
+        let (c, r) = fit_circle(&pts).unwrap();
+        assert!(c.distance(Point::ORIGIN) < 1e-6 && (r - 5.0).abs() < 1e-6);
+    }
+
+    /// Boundary sampling walks every edge at about the asked spacing, corners
+    /// included, and never leaves the shape's box.
+    #[test]
+    fn boundary_points_stay_on_the_outline_and_include_corners() {
+        let square = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9);
+        let pts = boundary_points(&square, 2.0);
+        assert!(pts.iter().any(|p| p.distance(Point::new(10.0, 10.0)) < 1e-9));
+        assert!(pts.iter().all(|p| (0.0..=10.0).contains(&p.x) && (0.0..=10.0).contains(&p.y)));
+        assert!(boundary_points(&BezPath::new(), 2.0).is_empty());
+    }
+
+    /// The closing edge of a closed outline (the `ClosePath` back to the start)
+    /// is part of the boundary too, so a closed square is sampled all round.
+    #[test]
+    #[ignore = "BUG: boundary_points skips the implicit closing edge of a closed path (flatten's ClosePath is ignored), so the fourth side of a square gets no samples"]
+    fn boundary_points_include_the_closing_edge() {
+        let square = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9);
+        let pts = boundary_points(&square, 2.0);
+        assert!(pts.iter().any(|p| p.x.abs() < 1e-9 && p.y > 1.0 && p.y < 9.0), "the left edge has samples");
+    }
+
+    /// Light means a pale, near-grey, opaque colour (an eye white), not a
+    /// pale yellow or a transparent white.
+    #[test]
+    fn is_light_means_pale_grey_and_opaque() {
+        assert!(is_light(Color::WHITE));
+        assert!(is_light(Color::from_rgba8(235, 235, 240, 255)));
+        assert!(!is_light(Color::from_rgba8(255, 230, 120, 255)));
+        assert!(!is_light(Color::from_rgba8(255, 255, 255, 40)));
+        assert!(!is_light(Color::from_rgba8(60, 60, 60, 255)));
+    }
+
+    /// Rig Head on a symbol that is not there is an error and changes nothing.
+    #[test]
+    fn rig_head_of_a_missing_symbol_is_an_error() {
+        let mut scene = Scene::default();
+        let err = rig_head(&mut scene, SymbolId(404), &HeadStyle::default()).unwrap_err();
+        assert!(err.contains("no such symbol"));
+    }
+
+    /// A head with no eye parts to rig and no head-shaped drawing gets no
+    /// "eyes from eye holes" flag, and is not a head target by its parts.
+    #[test]
+    fn a_plain_symbol_is_not_flagged_or_a_head() {
+        let mut scene = Scene::default();
+        let body = symbol_with_layers(&mut scene, "Torso", &[("shirt", vec![circle(0.0, 0.0, 20.0, Color::BLACK)])]);
+        assert!(head_rig_flag(&scene, body).is_none());
+        assert_eq!(head_symbol_for(&scene, body), None);
+        assert_eq!(head_symbol_for(&scene, SymbolId(404)), None);
+    }
+
+    /// A symbol with an eye layer, or one named for a head, is the head to rig.
+    #[test]
+    fn a_symbol_with_eyes_or_a_head_name_is_the_head_target() {
+        let mut scene = Scene::default();
+        let with_eyes = symbol_with_layers(&mut scene, "Thing", &[("eyeWhite", vec![circle(0.0, 0.0, 5.0, Color::WHITE)])]);
+        assert_eq!(head_symbol_for(&scene, with_eyes), Some(with_eyes));
+        let named = symbol_with_layers(&mut scene, "Guddu Head", &[("art", vec![circle(0.0, 0.0, 30.0, Color::BLACK)])]);
+        assert_eq!(head_symbol_for(&scene, named), Some(named));
+        assert_eq!(head_target(&scene, Some(with_eyes)), Some(with_eyes));
+    }
+
+    /// Rig Head on a head with separate eyes builds the user's structure (an
+    /// eye mask over the eyeballs, whites, mouth, base) and rigging it again
+    /// is a no-op reported as already rigged.
+    #[test]
+    fn rig_head_builds_the_structure_and_is_idempotent() {
+        let mut scene = Scene::default();
+        let skin = Color::from_rgba8(230, 180, 140, 255);
+        let ink = Color::from_rgba8(20, 20, 20, 255);
+        let head = symbol_with_layers(
+            &mut scene,
+            "Head",
+            &[
+                ("mouth", vec![ShapeData::filled(Rect::new(-10.0, 25.0, 10.0, 32.0).to_path(1e-9), Color::from_rgba8(200, 60, 60, 255))]),
+                ("eyeBall", vec![circle(-20.0, -5.0, 5.0, ink), circle(20.0, -5.0, 5.0, ink)]),
+                ("eyeWhite", vec![circle(-20.0, -5.0, 11.0, Color::WHITE), circle(20.0, -5.0, 11.0, Color::WHITE)]),
+                ("base", vec![circle(0.0, 0.0, 55.0, skin)]),
+            ],
+        );
+        let report = rig_head(&mut scene, head, &HeadStyle::default()).expect("a rig");
+        assert!(!report.already_rigged);
+        assert_eq!(report.eyes, 2, "{report:?}");
+        for expected in ["eyeMask", "eyeBall", "eyeWhite", "mouth", "base"] {
+            assert!(report.layers.iter().any(|l| l == expected), "{expected} in {:?}", report.layers);
+        }
+        let again = rig_head(&mut scene, head, &HeadStyle::default()).unwrap();
+        assert!(again.already_rigged);
+        assert_eq!(again.layers, report.layers);
+    }
+}

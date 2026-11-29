@@ -474,3 +474,112 @@ pub fn remove_background_specks(scene: &mut Scene, scope: &EvenLinesScope, optio
     }
     report
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::{Rect, Shape as _};
+    use buzz_scene::LayerKind;
+    use peniko::Color;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64, c: Color) -> ShapeData {
+        ShapeData::filled(Rect::new(x, y, x + w, y + h).to_path(1e-9), c)
+    }
+
+    fn paper() -> Option<[u8; 3]> {
+        Some([255, 255, 255])
+    }
+
+    fn options() -> SpeckOptions {
+        SpeckOptions { colour: paper(), rim_reach: 0.0, ..SpeckOptions::default() }
+    }
+
+    fn whole() -> EvenLinesScope {
+        EvenLinesScope { whole_timeline: true, ..Default::default() }
+    }
+
+    /// A stage with a dark body, and the given extra layers' shapes drawn over it.
+    fn scene_with(layers: &[(&str, ShapeData)]) -> Scene {
+        let mut scene = Scene::default();
+        for id in scene.stage_layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+            scene.remove_layer(id);
+        }
+        let body = scene.add_stage_layer("body", LayerKind::Normal);
+        scene.add_shape(body, rect(0.0, 0.0, 100.0, 100.0, Color::BLACK));
+        for (name, shape) in layers {
+            let layer = scene.add_stage_layer(*name, LayerKind::Normal);
+            scene.add_shape(layer, shape.clone());
+        }
+        scene
+    }
+
+    fn shape_count(scene: &Scene) -> usize {
+        scene.stage_layers().iter().map(|l| l.objects_at(0).len()).sum()
+    }
+
+    /// Eyes, eyelids and mouths are protected by name (white of the eye is
+    /// white on purpose); nothing else is.
+    #[test]
+    fn eyes_lids_and_mouths_are_protected_by_name() {
+        for n in ["eyeWhite", "left eye", "eyeLid", "Mouth", "lips", "blink"] {
+            assert!(is_protected_name(n), "{n}");
+        }
+        for n in ["hair", "body", "nose", "Layer_1"] {
+            assert!(!is_protected_name(n), "{n}");
+        }
+    }
+
+    /// Only shapes (or groups holding a shape) count as paintable.
+    #[test]
+    fn holds_shape_looks_inside_groups() {
+        let shape = Object::shape(ObjectId(1), rect(0.0, 0.0, 1.0, 1.0, Color::BLACK));
+        assert!(holds_shape(&shape));
+        let mut group = Object::shape(ObjectId(2), rect(0.0, 0.0, 1.0, 1.0, Color::BLACK));
+        group.kind = ObjectKind::Group(vec![Arc::new(shape.clone())]);
+        assert!(holds_shape(&group));
+        group.kind = ObjectKind::Group(vec![]);
+        assert!(!holds_shape(&group));
+    }
+
+    /// A small paper-white patch on the figure's edge is a speck of the sheet
+    /// and is deleted; the figure itself stays.
+    #[test]
+    fn a_white_speck_on_the_edge_is_removed() {
+        let mut scene = scene_with(&[("hair", rect(0.0, 0.0, 8.0, 8.0, Color::WHITE))]);
+        assert_eq!(shape_count(&scene), 2);
+        let report = remove_background_specks(&mut scene, &whole(), &options());
+        assert_eq!(report.shapes_removed, 1, "{report:?}");
+        assert_eq!(shape_count(&scene), 1);
+        assert!(report.keyframes >= 1);
+    }
+
+    /// The same white patch on an eye layer is the white of an eye, and stays.
+    #[test]
+    fn a_white_patch_on_a_protected_layer_is_kept() {
+        let mut scene = scene_with(&[("eyeWhite", rect(0.0, 0.0, 8.0, 8.0, Color::WHITE))]);
+        let report = remove_background_specks(&mut scene, &whole(), &options());
+        assert_eq!(report.shapes_removed, 0);
+        assert_eq!(shape_count(&scene), 2);
+    }
+
+    /// A coloured patch, or one too big to be a speck, is artwork and stays.
+    #[test]
+    fn coloured_and_large_patches_are_kept() {
+        let mut scene = scene_with(&[
+            ("a", rect(0.0, 0.0, 8.0, 8.0, Color::from_rgba8(200, 30, 30, 255))),
+            ("b", rect(40.0, 0.0, 60.0, 60.0, Color::WHITE)),
+        ]);
+        let report = remove_background_specks(&mut scene, &whole(), &options());
+        assert_eq!(report.shapes_removed, 0);
+        assert_eq!(shape_count(&scene), 3);
+    }
+
+    /// An empty scope changes nothing and reports nothing.
+    #[test]
+    fn an_empty_scope_does_nothing() {
+        let mut scene = scene_with(&[("hair", rect(0.0, 0.0, 8.0, 8.0, Color::WHITE))]);
+        let report = remove_background_specks(&mut scene, &EvenLinesScope::default(), &options());
+        assert_eq!(report, SpecksReport::default());
+        assert_eq!(shape_count(&scene), 2);
+    }
+}

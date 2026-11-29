@@ -486,3 +486,185 @@ impl VoiceProfile {
             || self.roughness > 0.01
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every preset is already inside every slider's range (so `clamped` does
+    /// nothing to it), carries its label as its name, and `ALL` lists each
+    /// exactly once.
+    #[test]
+    fn presets_are_in_range_and_named() {
+        let mut seen = std::collections::HashSet::new();
+        for p in Preset::ALL {
+            assert!(seen.insert(p), "{p:?} listed twice");
+            let prof = p.profile();
+            assert_eq!(prof.name, p.label());
+            assert_eq!(prof.clamped(), prof, "{p:?} sits outside a slider range");
+        }
+        assert_eq!(Preset::Natural.profile(), VoiceProfile { name: Preset::Natural.label().into(), ..Default::default() });
+    }
+
+    /// An untouched profile asks for no re-voicing; each of pitch, formant,
+    /// intonation, tempo, vibrato and roughness beyond its dead zone does.
+    #[test]
+    fn moves_pitch_or_time_thresholds() {
+        let d = VoiceProfile::default();
+        assert!(!d.moves_pitch_or_time());
+        assert!(!VoiceProfile { pitch: 0.01, ..d.clone() }.moves_pitch_or_time());
+        assert!(VoiceProfile { pitch: 0.5, ..d.clone() }.moves_pitch_or_time());
+        assert!(VoiceProfile { pitch: -0.5, ..d.clone() }.moves_pitch_or_time());
+        assert!(VoiceProfile { formant: 1.01, ..d.clone() }.moves_pitch_or_time());
+        assert!(VoiceProfile { intonation: 0.9, ..d.clone() }.moves_pitch_or_time());
+        assert!(VoiceProfile { tempo: 1.1, ..d.clone() }.moves_pitch_or_time());
+        assert!(VoiceProfile { vibrato: 0.2, ..d.clone() }.moves_pitch_or_time());
+        assert!(VoiceProfile { roughness: 0.2, ..d.clone() }.moves_pitch_or_time());
+        // effects-only knobs never trigger re-voicing
+        assert!(!VoiceProfile { gain: 6.0, room: 0.5, warmth: 3.0, ..d }.moves_pitch_or_time());
+    }
+
+    /// Out-of-range numbers are pulled to the slider ends; in-range ones, the
+    /// name and the flags are left alone.
+    #[test]
+    fn clamped_pulls_to_slider_ends() {
+        let wild = VoiceProfile {
+            name: "wild".into(),
+            pitch: 99.0,
+            formant: 0.0,
+            intonation: -3.0,
+            tempo: 10.0,
+            breathiness: 5.0,
+            roughness: -1.0,
+            vibrato: 9.0,
+            vibrato_rate: 0.0,
+            tremolo: 2.0,
+            warmth: -50.0,
+            brightness: 50.0,
+            nasal: 13.0,
+            telephone: 2.0,
+            gain: -99.0,
+            compression: 3.0,
+            room: -2.0,
+            normalize: false,
+            emotion_push: 4.0,
+        };
+        let c = wild.clamped();
+        assert_eq!((c.pitch, c.formant, c.intonation, c.tempo), (12.0, 0.7, 0.0, 1.6));
+        assert_eq!((c.breathiness, c.roughness, c.vibrato, c.vibrato_rate, c.tremolo), (1.0, 0.0, 1.5, 3.0, 0.8));
+        assert_eq!((c.warmth, c.brightness, c.nasal, c.telephone), (-12.0, 12.0, 12.0, 1.0));
+        assert_eq!((c.gain, c.compression, c.room, c.emotion_push), (-24.0, 1.0, 0.0, 1.0));
+        assert_eq!(c.name, "wild");
+        assert!(!c.normalize);
+        assert_eq!(c.clamped(), c, "idempotent");
+    }
+
+    /// Saved profiles round-trip through JSON, and a file from an older build
+    /// that lacks knobs loads with those knobs at their defaults.
+    #[test]
+    fn json_round_trip_and_old_files() {
+        let p = Preset::Giant.profile();
+        let back: VoiceProfile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+
+        let old: VoiceProfile = serde_json::from_str(r#"{"name":"Old","pitch":3.0}"#).unwrap();
+        assert_eq!(old, VoiceProfile { name: "Old".into(), pitch: 3.0, ..Default::default() });
+        let empty: VoiceProfile = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, VoiceProfile::default());
+    }
+
+    /// Plain emotion words, case-insensitively, with the default 0.65
+    /// intensity; unknown text is not an emotion; `neutral` is intensity 0.
+    #[test]
+    fn parse_basic_and_unknown() {
+        assert_eq!(Emotion::parse("angry"), Some((Emotion::Angry, 0.65)));
+        assert_eq!(Emotion::parse("  SAD "), Some((Emotion::Sad, 0.65)));
+        assert_eq!(Emotion::parse("neutral"), Some((Emotion::Neutral, 0.0)));
+        assert_eq!(Emotion::parse(""), None);
+        assert_eq!(Emotion::parse("banana"), None);
+        assert_eq!(Emotion::parse("   "), None);
+    }
+
+    /// Intensity modifiers and Roman-Hindi words map as the script writers use
+    /// them.
+    #[test]
+    fn parse_intensity_and_hinglish() {
+        assert_eq!(Emotion::parse("very angry"), Some((Emotion::Angry, 1.0)));
+        assert_eq!(Emotion::parse("slightly scared"), Some((Emotion::Scared, 0.35)));
+        assert_eq!(Emotion::parse("thoda dukhi"), Some((Emotion::Sad, 0.35)));
+        assert_eq!(Emotion::parse("horrified"), Some((Emotion::Scared, 1.0)));
+        assert_eq!(Emotion::parse("gussa"), Some((Emotion::Angry, 0.65)));
+        assert_eq!(Emotion::parse("khush"), Some((Emotion::Happy, 0.65)));
+        assert_eq!(Emotion::parse("dheere se"), Some((Emotion::Whisper, 0.65)));
+        assert_eq!(Emotion::parse("(angry)!"), Some((Emotion::Angry, 0.65)), "punctuation is ignored");
+    }
+
+    /// Every emotion's label parses back to itself (except Neutral, which
+    /// parses to intensity 0), so labels written to scripts are readable.
+    #[test]
+    fn labels_parse_back() {
+        for e in Emotion::ALL {
+            let (got, _) = Emotion::parse(e.label()).unwrap_or_else(|| panic!("{} did not parse", e.label()));
+            assert_eq!(got, e, "{}", e.label());
+        }
+    }
+
+    /// With `emotion_push` at 0 (the default), or a neutral emotion, or zero
+    /// intensity, a line's voice is exactly the profile.
+    #[test]
+    fn for_line_is_identity_when_push_is_off() {
+        let base = Preset::Woman.profile();
+        assert_eq!(base.for_line(Emotion::Angry, 1.0), base);
+        let pushy = VoiceProfile { emotion_push: 1.0, ..base.clone() };
+        assert_eq!(pushy.for_line(Emotion::Neutral, 1.0), pushy);
+        assert_eq!(pushy.for_line(Emotion::Angry, 0.0), pushy);
+        assert_eq!(pushy.for_line(Emotion::Angry, -1.0), pushy);
+    }
+
+    /// At full push and intensity an emotion adds its `Push`; at half it adds
+    /// half of the additive parts and the square root of the multiplicative.
+    #[test]
+    fn for_line_scales_with_push_and_intensity() {
+        let base = VoiceProfile { emotion_push: 1.0, ..Default::default() };
+        let full = base.for_line(Emotion::Happy, 1.0);
+        assert_eq!(full.pitch, 2.0);
+        assert_eq!(full.tempo, 1.06);
+        assert!((full.intonation - 1.25).abs() < 1e-6);
+        let half = base.for_line(Emotion::Happy, 0.25);
+        assert!((half.pitch - 0.5).abs() < 1e-6);
+        assert!((half.intonation - 1.25f32.powf(0.25)).abs() < 1e-6);
+        let weak = VoiceProfile { emotion_push: 0.5, ..Default::default() }.for_line(Emotion::Happy, 1.0);
+        assert!((weak.pitch - 1.0).abs() < 1e-6, "emotion_push scales like intensity");
+        // untouched fields survive
+        assert_eq!(full.name, base.name);
+        assert_eq!(full.formant, base.formant);
+    }
+
+    /// Pushes cap breathiness/roughness/compression at 1, and a trembling
+    /// emotion lifts a slow vibrato rate to at least 6.5 Hz.
+    #[test]
+    fn for_line_caps_and_vibrato_rate() {
+        let base = VoiceProfile { emotion_push: 1.0, breathiness: 0.95, vibrato_rate: 4.0, ..Default::default() };
+        let scared = base.for_line(Emotion::Scared, 1.0);
+        assert_eq!(scared.breathiness, 1.0);
+        assert!(scared.vibrato_rate >= 6.5);
+        let happy = base.for_line(Emotion::Happy, 1.0);
+        assert_eq!(happy.vibrato_rate, 4.0, "no vibrato push leaves the rate");
+    }
+
+    /// Only Neutral has no push at all; every other emotion moves something.
+    #[test]
+    fn only_neutral_pushes_nothing() {
+        for e in Emotion::ALL {
+            assert_eq!(e.push() == Push::default(), e == Emotion::Neutral, "{e:?}");
+        }
+    }
+
+    /// A word merely *starting* with a short keyword is not that emotion:
+    /// "darling" is not scared (`dar`).
+    #[test]
+    #[ignore = "BUG: Emotion::parse matches keywords by prefix, so \"darling\" (starts with \"dar\") reads as Scared"]
+    fn parse_darling_is_not_scared() {
+        assert_eq!(Emotion::parse("darling"), None);
+    }
+}

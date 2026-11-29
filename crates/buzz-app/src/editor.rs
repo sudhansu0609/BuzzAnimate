@@ -22050,6 +22050,10 @@ pub(crate) fn start_at_playhead(scene: &mut buzz_scene::Scene, frame: u32, id: O
 }
 
 #[cfg(test)]
+#[path = "editor/later_frame_tests.rs"]
+mod later_frame_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use buzz_geom::Vec2;

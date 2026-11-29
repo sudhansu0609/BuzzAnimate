@@ -1832,3 +1832,108 @@ pub(super) fn split_merged_styled(
         },
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cut parents follow the biped's skeleton: arms, legs and the head
+    /// turn from the body (slot 1), forearms from upper arms, feet from shins;
+    /// the hips (midCloth) turn from nothing.
+    #[test]
+    fn cut_parents_follow_the_skeleton() {
+        for limb in [2, 3, 5, 7, 9] {
+            assert_eq!(cut_parent(limb), Some(1), "slot {limb} hangs off the body");
+        }
+        assert_eq!(cut_parent(4), Some(3));
+        assert_eq!(cut_parent(6), Some(5));
+        assert_eq!(cut_parent(8), Some(7));
+        assert_eq!(cut_parent(10), Some(9));
+        assert_eq!(cut_parent(11), Some(4));
+        assert_eq!(cut_parent(12), Some(6));
+        assert_eq!(cut_parent(13), Some(8));
+        assert_eq!(cut_parent(14), Some(10));
+        assert_eq!(cut_parent(0), None);
+        assert_eq!(cut_parent(1), None);
+        assert_eq!(cut_parent(99), None);
+    }
+
+    /// No slot is its own ancestor: following parents always reaches the root.
+    #[test]
+    fn cut_parents_never_loop() {
+        for slot in 0..15 {
+            let mut at = slot;
+            for _ in 0..16 {
+                match cut_parent(at) {
+                    Some(p) => at = p,
+                    None => break,
+                }
+            }
+            assert!(cut_parent(at).is_none(), "slot {slot} loops");
+        }
+    }
+
+    /// Each slot has a part key, left and right sharing one; unknown slots
+    /// have none.
+    #[test]
+    fn part_keys_pair_left_and_right() {
+        assert_eq!(part_key(0), "Hips");
+        assert_eq!(part_key(2), "Head");
+        assert_eq!(part_key(3), part_key(5));
+        assert_eq!(part_key(4), part_key(6));
+        assert_eq!(part_key(7), part_key(9));
+        assert_eq!(part_key(8), part_key(10));
+        assert_eq!(part_key(11), "Wrist");
+        assert_eq!(part_key(14), "Ankle");
+        assert_eq!(part_key(15), "");
+        for slot in 0..15 {
+            assert!(!part_key(slot).is_empty(), "slot {slot}");
+        }
+    }
+
+    /// The hull of a square with interior and duplicate points is its four
+    /// corners; too few points come back as they are.
+    #[test]
+    fn convex_hull_keeps_only_the_outer_corners() {
+        let pts = vec![
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(10.0, 10.0),
+            Point::new(0.0, 10.0),
+            Point::new(5.0, 5.0),
+            Point::new(5.0, 0.0), // on an edge: dropped
+            Point::new(0.0, 0.0), // duplicate
+        ];
+        let hull = convex_hull(pts);
+        assert_eq!(hull.len(), 4, "{hull:?}");
+        for corner in [Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0), Point::new(0.0, 10.0)] {
+            assert!(hull.contains(&corner));
+        }
+        assert_eq!(convex_hull(vec![Point::new(1.0, 1.0), Point::new(2.0, 2.0)]).len(), 2);
+        assert!(convex_hull(vec![]).is_empty());
+    }
+
+    /// The hull winds the same way for any input order (counter-clockwise).
+    #[test]
+    fn convex_hull_is_independent_of_input_order() {
+        let mut a = vec![Point::new(0.0, 0.0), Point::new(4.0, 0.0), Point::new(2.0, 3.0), Point::new(2.0, 1.0)];
+        let one = convex_hull(a.clone());
+        a.reverse();
+        assert_eq!(convex_hull(a), one);
+        assert_eq!(one.len(), 3);
+    }
+
+    /// A polygon path closes itself, has one move and a line per further
+    /// point; no points make an empty path.
+    #[test]
+    fn polygon_makes_a_closed_path() {
+        use buzz_geom::PathEl;
+        let p = polygon(&[Point::new(0.0, 0.0), Point::new(4.0, 0.0), Point::new(4.0, 4.0)]);
+        let els = p.elements();
+        assert!(matches!(els[0], PathEl::MoveTo(_)));
+        assert!(matches!(els[1], PathEl::LineTo(_)) && matches!(els[2], PathEl::LineTo(_)));
+        assert!(matches!(els[3], PathEl::ClosePath));
+        assert!((p.area().abs() - 8.0).abs() < 1e-9);
+        assert!(polygon(&[]).elements().is_empty());
+    }
+}

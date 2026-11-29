@@ -312,3 +312,160 @@ pub fn record_shape(jsfl: &crate::jsfl_menu::JsflMenu, mut build: impl FnMut(&mu
     let _ = build(&mut MenuUi::Record(&mut rec));
     rec.stack.pop().unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jsfl_menu::{JsflAction, JsflMenu, JsflMenuEntry};
+
+    /// A menu written against `MenuUi`, as `panels::menu_bar` is.
+    fn build(ui: &mut MenuUi<'_>) -> Vec<Command> {
+        let mut raised = Vec::new();
+        ui.menu_button("File", |ui| {
+            if ui.button("New").clicked() {
+                raised.push(Command::New);
+            }
+            ui.separator();
+            ui.separator(); // a doubled separator is collapsed
+            if ui.button_with("Save", "\u{2318}S", false).clicked() {
+                raised.push(Command::Save);
+            }
+            if ui.button("\u{2714} Quit").clicked() {
+                raised.push(Command::Quit);
+            }
+            ui.menu_button("More", |ui| {
+                ui.label("a note");
+                ui.add_enabled_ui(false, |ui| {
+                    if ui.button("Open").clicked() {
+                        raised.push(Command::Open);
+                    }
+                });
+            });
+        });
+        raised
+    }
+
+    /// The leading tick is stripped from a label and reported; untouched
+    /// labels only lose leading whitespace.
+    #[test]
+    fn split_tick_strips_leading_tick() {
+        assert_eq!(split_tick("\u{2714} Grid"), (true, "Grid".to_string()));
+        assert_eq!(split_tick("\u{2714}Grid"), (true, "Grid".to_string()));
+        assert_eq!(split_tick("\u{2714}   Grid"), (true, "Grid".to_string()));
+        assert_eq!(split_tick("  Grid"), (false, "Grid".to_string()));
+        assert_eq!(split_tick(""), (false, String::new()));
+        assert_eq!(split_tick("Grid \u{2714}"), (false, "Grid \u{2714}".to_string()));
+    }
+
+    /// Recording learns each button's command by walking once per button, so
+    /// every button gets the command its own click raises, in order, with
+    /// ticks, enabled state, notes and nested submenus kept.
+    #[test]
+    fn record_menus_binds_commands_to_buttons() {
+        let menus = record_menus(&JsflMenu::default(), build);
+        assert_eq!(menus.len(), 1);
+        let MenuNode::Menu { title, enabled, items } = &menus[0] else { panic!("{menus:?}") };
+        assert_eq!((title.as_str(), *enabled), ("File", true));
+        // New, separator (once), Save, Quit, More
+        assert_eq!(items.len(), 5, "{items:?}");
+        assert_eq!(
+            items[0],
+            MenuNode::Item { label: "New".into(), enabled: true, checked: false, action: Some(MenuAction::Command(Command::New)) }
+        );
+        assert_eq!(items[1], MenuNode::Separator);
+        assert_eq!(
+            items[2],
+            MenuNode::Item { label: "Save".into(), enabled: false, checked: false, action: Some(MenuAction::Command(Command::Save)) }
+        );
+        assert_eq!(
+            items[3],
+            MenuNode::Item { label: "Quit".into(), enabled: true, checked: true, action: Some(MenuAction::Command(Command::Quit)) }
+        );
+        let MenuNode::Menu { title, items: inner, .. } = &items[4] else { panic!() };
+        assert_eq!(title, "More");
+        assert_eq!(inner[0], MenuNode::Note("a note".into()));
+        assert_eq!(
+            inner[1],
+            MenuNode::Item { label: "Open".into(), enabled: false, checked: false, action: Some(MenuAction::Command(Command::Open)) },
+            "add_enabled_ui(false) disables what it wraps"
+        );
+    }
+
+    /// `record_shape` records the same tree but leaves every action blank —
+    /// the cheap per-frame comparison — and an empty menu records nothing.
+    #[test]
+    fn record_shape_has_no_actions() {
+        let shape = record_shape(&JsflMenu::default(), build);
+        let full = record_menus(&JsflMenu::default(), build);
+        fn strip(nodes: &mut [MenuNode]) {
+            for n in nodes {
+                match n {
+                    MenuNode::Menu { items, .. } => strip(items),
+                    MenuNode::Item { action, .. } => *action = None,
+                    _ => {}
+                }
+            }
+        }
+        let mut stripped = full;
+        strip(&mut stripped);
+        assert_eq!(shape, stripped);
+        assert!(record_shape(&JsflMenu::default(), |_| Vec::new()).is_empty());
+        assert!(record_menus(&JsflMenu::default(), |_| Vec::new()).is_empty());
+    }
+
+    /// A separator never opens a menu or follows another separator.
+    #[test]
+    fn leading_separator_is_dropped() {
+        let menus = record_shape(&JsflMenu::default(), |ui| {
+            ui.menu_button("M", |ui| {
+                ui.separator();
+                ui.button("A");
+            });
+            Vec::new()
+        });
+        let MenuNode::Menu { items, .. } = &menus[0] else { panic!() };
+        assert_eq!(items.len(), 1);
+    }
+
+    /// The Commands menu lists the published scripts, then the import and
+    /// settings items; with no scripts it says so.
+    #[test]
+    fn jsfl_commands_lists_scripts_and_fixed_items() {
+        let none = record_shape(&JsflMenu::default(), |ui| {
+            ui.menu_button("Commands", |ui| ui.jsfl_commands());
+            Vec::new()
+        });
+        let MenuNode::Menu { items, .. } = &none[0] else { panic!() };
+        assert_eq!(items[0], MenuNode::Note("No Animate commands found".into()));
+        assert_eq!(items[1], MenuNode::Separator);
+        assert_eq!(items.len(), 5);
+
+        let jsfl = JsflMenu {
+            entries: vec![JsflMenuEntry { name: "wave".into(), label: "Wave".into(), enabled: true, ..Default::default() }],
+        };
+        let one = record_shape(&jsfl, |ui| {
+            ui.menu_button("Commands", |ui| ui.jsfl_commands());
+            Vec::new()
+        });
+        let MenuNode::Menu { items, .. } = &one[0] else { panic!() };
+        assert_eq!(
+            items[0],
+            MenuNode::Item {
+                label: "Wave".into(),
+                enabled: true,
+                checked: false,
+                action: Some(MenuAction::Jsfl(JsflAction::Run("wave".into()))),
+            }
+        );
+        assert_eq!(items.len(), 5, "script + separator + three fixed items");
+    }
+
+    /// The recorder has no shortcut text (the OS menu owns the keys).
+    #[test]
+    fn recorder_shortcuts_are_empty() {
+        let mut rec = Recorder::default();
+        let ui = MenuUi::Record(&mut rec);
+        assert_eq!(ui.shortcut(None), "");
+        assert_eq!(ui.command_shortcut(Command::Save), "");
+    }
+}

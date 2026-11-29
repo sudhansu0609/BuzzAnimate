@@ -1426,3 +1426,411 @@ fn now_secs() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    fn record(path: &str, kind: AssetKind, emb: Vec<f32>) -> IndexRecord {
+        IndexRecord {
+            id: path.to_string(),
+            path: path.to_string(),
+            symbol: None,
+            name: stem_of(path),
+            folder: folder_of(path),
+            thumb: format!("{path}.png"),
+            embedding: emb,
+            category: AssetCategory::Prop,
+            kind,
+            view: AssetView::Na,
+            tags: vec![],
+            label: None,
+            bounds: [0.0, 0.0, 10.0, 10.0],
+            aspect: 1.0,
+            mtime: 1,
+            guessed: false,
+            taxonomy: TAXONOMY_VERSION,
+            blank: None,
+            part: None,
+            thumb_frame: None,
+            fill: None,
+            tone: None,
+        }
+    }
+
+    fn asset(path: &str) -> (String, String, String) {
+        (path.to_string(), stem_of(path), folder_of(path))
+    }
+
+    /// Pins the word splitter: separators, digits and camelCase boundaries
+    /// split; pure numbers are dropped; everything lower-cases.
+    #[test]
+    fn name_tokens_split_on_separators_digits_and_case() {
+        assert_eq!(name_tokens("palm1Anim"), ["palm", "anim"]);
+        assert_eq!(name_tokens("old_oak-tree 22"), ["old", "oak", "tree"]);
+        assert_eq!(name_tokens("HaveliIn1"), ["haveli", "in"]);
+        assert!(name_tokens("123").is_empty());
+        assert!(name_tokens("").is_empty());
+    }
+
+    /// Pins the caps-lock repair: a stray lower-case letter at the end of an
+    /// all-caps word belongs to the next all-caps word ("DOGnEW" is dog+new).
+    #[test]
+    fn name_tokens_repair_a_stuck_caps_lock() {
+        assert_eq!(name_tokens("DOGnEW"), ["dog", "new"]);
+    }
+
+    /// Pins the keyword guesser on representative names, including the
+    /// whole-word `=` keywords and the Hindi-transliterated ones.
+    #[test]
+    fn guess_from_name_picks_kind_category_and_tag() {
+        let g = guess_from_name("palm1Anim");
+        assert_eq!((g.kind, g.category), (AssetKind::Tree, AssetCategory::Prop));
+        assert!(g.tags.contains(&"palm".to_string()) && g.tags.contains(&"animated".to_string()), "{g:?}");
+        assert_eq!(guess_from_name("bushesLatest").kind, AssetKind::Bush);
+        assert_eq!(guess_from_name("riverWave").kind, AssetKind::Ground);
+        assert_eq!(guess_from_name("dukan_night").kind, AssetKind::Shop);
+        assert!(guess_from_name("dukan_night").tags.contains(&"night".to_string()));
+        let dog = guess_from_name("DogSide");
+        assert_eq!((dog.kind, dog.category, dog.view), (AssetKind::Animal, AssetCategory::Animal, AssetView::Side));
+    }
+
+    /// Pins that `=` keywords match whole words only: "man" must not fire for
+    /// "mandir" (a temple, i.e. House), and plural tokens still match.
+    #[test]
+    fn whole_word_keywords_do_not_match_inside_other_words() {
+        assert_eq!(guess_from_name("mandir").kind, AssetKind::House);
+        assert_eq!(guess_from_name("man_walking").kind, AssetKind::Character);
+        assert_eq!(guess_from_name("Cars").kind, AssetKind::Vehicle, "plural of =car");
+        assert_eq!(guess_from_name("scarf").kind, AssetKind::Other, "=car must not hit inside scarf");
+    }
+
+    /// Pins that a bare "In" word turns a house or shop into its interior.
+    #[test]
+    fn in_turns_a_house_into_an_interior() {
+        let g = guess_from_name("HaveliIn1");
+        assert_eq!(g.kind, AssetKind::Interior);
+        assert_eq!(g.category, AssetCategory::Background);
+        assert!(g.tags.contains(&"interior".to_string()));
+    }
+
+    /// Pins that "background" is a category, not the Ground kind: a name that
+    /// only says "background" must not be filed under Ground & Roads.
+    #[test]
+    fn background_is_not_ground() {
+        let g = guess_from_name("village_background");
+        assert_eq!(g.kind, AssetKind::Other);
+        assert_eq!(g.category, AssetCategory::Background);
+        assert!(g.tags.contains(&"background".to_string()) && g.tags.contains(&"village".to_string()));
+    }
+
+    /// Pins that a palm with "hand" in the name is a hand (Character), not a tree.
+    #[test]
+    fn a_palm_hand_is_not_a_tree() {
+        assert_eq!(guess_from_name("palmHand").kind, AssetKind::Character);
+        assert_eq!(guess_from_name("palm_tree").kind, AssetKind::Tree);
+    }
+
+    /// Pins the view words, which apply only to characters, animals,
+    /// vehicles and groups.
+    #[test]
+    fn views_are_read_from_the_name_for_living_things_only() {
+        assert_eq!(guess_from_name("man_front").view, AssetView::Front);
+        assert_eq!(guess_from_name("man_back").view, AssetView::Back);
+        assert_eq!(guess_from_name("man_3q").view, AssetView::ThreeQuarter);
+        assert_eq!(guess_from_name("man").view, AssetView::Na);
+        assert_eq!(guess_from_name("tree_side").view, AssetView::Na);
+    }
+
+    /// Pins the "confident" guess: only a real kind hit counts, so a blank
+    /// thumbnail with an uninformative name goes to Check, not to a guess.
+    #[test]
+    fn a_confident_guess_needs_a_kind_hit() {
+        assert!(confident_name_guess("untitled").is_none());
+        assert_eq!(confident_name_guess("palm1Anim").unwrap().kind, AssetKind::Tree);
+    }
+
+    /// Pins the Type-folder mapping: every kind lands in a listed folder, and
+    /// `Other` falls back on the coarse category.
+    #[test]
+    fn every_kind_files_under_a_listed_type_folder() {
+        for kind in AssetKind::ALL {
+            for cat in [AssetCategory::Prop, AssetCategory::Other, AssetCategory::Background] {
+                assert!(TYPE_FOLDERS.contains(&type_folder(kind, cat)), "{kind:?} {cat:?}");
+            }
+        }
+        assert_eq!(type_folder(AssetKind::Other, AssetCategory::Prop), "Props");
+        assert_eq!(type_folder(AssetKind::Other, AssetCategory::Background), "Other");
+        assert_eq!(type_folder(AssetKind::Group, AssetCategory::Other), "Characters");
+        assert_eq!(type_folder(AssetKind::Road, AssetCategory::Other), type_folder(AssetKind::Ground, AssetCategory::Other));
+    }
+
+    /// Pins the path helpers used to follow files across moves.
+    #[test]
+    fn path_helpers_split_folder_and_stem() {
+        assert_eq!(folder_of("Nature/Trees/oak.buzz"), "Nature/Trees");
+        assert_eq!(folder_of("oak.buzz"), "");
+        assert_eq!(stem_of("Nature/Trees/oak.buzz"), "oak");
+        assert_eq!(stem_of("oak"), "oak");
+        assert_eq!(relative(Path::new("/lib"), Path::new("/lib/a/b.buzz")), "a/b.buzz");
+        assert!(is_cast("Cast") && is_cast("Cast/Hero") && !is_cast("Castle") && !is_cast("A/Cast"));
+    }
+
+    /// Pins cosine: identical is 1, orthogonal 0, opposite -1, and mismatched
+    /// or zero vectors are 0 (never NaN).
+    #[test]
+    fn cosine_handles_degenerate_vectors() {
+        assert!((cosine(&[1.0, 2.0], &[2.0, 4.0]) - 1.0).abs() < 1e-6);
+        assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-6);
+        assert!((cosine(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-6);
+        assert_eq!(cosine(&[1.0], &[1.0, 2.0]), 0.0);
+        assert_eq!(cosine(&[], &[]), 0.0);
+        assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+    }
+
+    fn solid(w: u32, h: u32, px: Rgba<u8>) -> RgbaImage {
+        RgbaImage::from_pixel(w, h, px)
+    }
+
+    /// Pins thumbnail measurements: transparent is empty/blank, a solid
+    /// opaque box is blank, a small multi-colour cut-out is not; fill and
+    /// tone are measured over opaque pixels.
+    #[test]
+    fn thumbnail_measures_tell_blank_from_artwork() {
+        let empty = solid(20, 20, Rgba([0, 0, 0, 0]));
+        assert!(thumb_is_empty(&empty) && thumb_is_blank(&empty));
+        assert_eq!(thumb_ink(&empty), 0.0);
+        assert_eq!(thumb_fill(&empty), 0.0);
+        assert_eq!(thumb_tone(&empty), [0, 0, 0]);
+
+        let boxed = solid(20, 20, Rgba([200, 10, 10, 255]));
+        assert!(thumb_is_blank(&boxed), "a flat solid box is blank");
+        assert_eq!(thumb_fill(&boxed), 1.0);
+        assert_eq!(thumb_tone(&boxed), [200, 10, 10]);
+
+        // A two-colour disc-ish cut-out on transparency.
+        let mut art = solid(20, 20, Rgba([0, 0, 0, 0]));
+        for y in 4..16 {
+            for x in 4..16 {
+                let inside = (x as i32 - 10).pow(2) + (y as i32 - 10).pow(2) <= 36;
+                if inside {
+                    art.put_pixel(x, y, if x < 10 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
+                }
+            }
+        }
+        assert!(!thumb_is_blank(&art));
+        assert!(!thumb_is_empty(&art));
+        let fill = thumb_fill(&art);
+        assert!(fill > 0.5 && fill < 0.95, "a round cut-out fills part of its box: {fill}");
+    }
+
+    /// Pins flattening: transparent pixels take the background colour, opaque
+    /// ones stay, and the result is fully opaque.
+    #[test]
+    fn flatten_on_composites_over_the_background() {
+        let mut img = solid(2, 1, Rgba([0, 0, 0, 0]));
+        img.put_pixel(1, 0, Rgba([10, 20, 30, 255]));
+        let out = flatten_on(&img, [255, 255, 255]);
+        assert_eq!(*out.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
+        assert_eq!(*out.get_pixel(1, 0), Rgba([10, 20, 30, 255]));
+        let half = flatten_on(&solid(1, 1, Rgba([0, 0, 0, 128])), [255, 255, 255]);
+        let v = half.get_pixel(0, 0)[0];
+        assert!((126..=128).contains(&v), "{v}");
+    }
+
+    /// Pins box clustering: boxes within the gap join transitively, and group
+    /// labels are numbered left to right by each group's leftmost box.
+    #[test]
+    fn cluster_boxes_joins_near_boxes_and_labels_left_to_right() {
+        let boxes = [
+            [100.0, 0.0, 110.0, 10.0], // far right group
+            [0.0, 0.0, 10.0, 10.0],    // left group a
+            [12.0, 0.0, 22.0, 10.0],   // left group b (gap 2)
+            [24.0, 0.0, 34.0, 10.0],   // chains on to b
+        ];
+        assert_eq!(cluster_boxes(&boxes, 5.0), vec![1, 0, 0, 0]);
+        assert_eq!(cluster_boxes(&boxes, 0.0), vec![3, 0, 1, 2], "no gap tolerance keeps boxes apart");
+        assert!(cluster_boxes(&[], 5.0).is_empty());
+    }
+
+    /// Pins style clustering: similar embeddings merge, dissimilar do not,
+    /// and labels are numbered largest cluster first.
+    #[test]
+    fn cluster_styles_groups_similar_embeddings_largest_first() {
+        let a1 = [1.0f32, 0.0];
+        let a2 = [0.99f32, 0.05];
+        let b1 = [0.0f32, 1.0];
+        let b2 = [0.02f32, 1.0];
+        let b3 = [0.05f32, 0.99];
+        let embs: Vec<&[f32]> = vec![&a1, &b1, &a2, &b2, &b3];
+        assert_eq!(cluster_styles(&embs, 0.8), vec![1, 0, 1, 0, 0]);
+        let mut apart = cluster_styles(&embs, 2.0);
+        apart.sort_unstable();
+        assert_eq!(apart, vec![0, 1, 2, 3, 4], "above 1.0 nothing merges");
+        assert!(cluster_styles(&[], 0.8).is_empty());
+    }
+
+    /// Pins the cap: when more than `max_big` clusters are big enough, the
+    /// nearest keep merging even below the threshold.
+    #[test]
+    fn capped_clustering_merges_down_to_the_cap() {
+        let v: Vec<[f32; 2]> = vec![
+            [1.0, 0.0], [1.0, 0.01], [0.9, 0.3], [0.9, 0.31],
+            [0.0, 1.0], [0.01, 1.0], [0.3, 0.9], [0.31, 0.9],
+        ];
+        let embs: Vec<&[f32]> = v.iter().map(|e| e.as_slice()).collect();
+        let tight = cluster_styles_capped(&embs, 0.99, usize::MAX, 2);
+        let n_tight = tight.iter().max().unwrap() + 1;
+        let capped = cluster_styles_capped(&embs, 0.99, 1, 2);
+        let n_capped = capped.iter().max().unwrap() + 1;
+        assert!(n_capped < n_tight, "{n_capped} vs {n_tight}");
+    }
+
+    /// Pins the style key: stable, order-independent in its members, and
+    /// distinct per Type folder and per member set.
+    #[test]
+    fn style_key_is_stable_and_order_independent() {
+        let k = style_key("Props", &["a.buzz", "b.buzz"]);
+        assert_eq!(k, style_key("Props", &["b.buzz", "a.buzz"]));
+        assert!(k.starts_with("Props|v2|"));
+        assert_ne!(k, style_key("Vehicles", &["a.buzz", "b.buzz"]));
+        assert_ne!(k, style_key("Props", &["a.buzz", "c.buzz"]));
+        assert_ne!(style_key("P", &["ab", "c"]), style_key("P", &["a", "bc"]), "members are delimited");
+    }
+
+    /// Pins the style-name cleaner: at most three alphanumeric words, each
+    /// capitalised, punctuation dropped.
+    #[test]
+    fn clean_style_name_limits_and_capitalises() {
+        assert_eq!(clean_style_name("flat COLOUR."), "Flat Colour");
+        assert_eq!(clean_style_name("bold, ink-outline style extra"), "Bold Ink Outline");
+        assert_eq!(clean_style_name("!!!"), "");
+    }
+
+    /// Pins the on-disk index: round-trips (embeddings via base64), and a
+    /// missing file, garbage, or a different version loads as an empty index
+    /// at the current version rather than failing.
+    #[test]
+    fn the_index_round_trips_and_ignores_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = AssetIndex { version: INDEX_VERSION, ..Default::default() };
+        index.records.push(record("a/tree.buzz", AssetKind::Tree, vec![0.25, -1.5, 3.0]));
+        index.style_names.insert("k".into(), "Flat".into());
+        index.save(dir.path()).unwrap();
+        assert_eq!(AssetIndex::load(dir.path()), index);
+
+        let empty = AssetIndex::load(&dir.path().join("nowhere"));
+        assert!(empty.records.is_empty() && empty.version == INDEX_VERSION);
+
+        std::fs::write(AssetIndex::path_in(dir.path()), "{ not json").unwrap();
+        assert!(AssetIndex::load(dir.path()).records.is_empty());
+
+        let mut old = index.clone();
+        old.version = INDEX_VERSION + 1;
+        old.save(dir.path()).unwrap();
+        assert!(AssetIndex::load(dir.path()).records.is_empty(), "other version is discarded");
+    }
+
+    /// Pins that moved files drag all of their records along (asset, symbol
+    /// and part records), with ids rebuilt from the new path.
+    #[test]
+    fn follow_moves_updates_every_record_of_a_moved_asset() {
+        let mut index = AssetIndex { version: INDEX_VERSION, ..Default::default() };
+        let mut sym = record("old/x.buzz", AssetKind::Tree, vec![]);
+        sym.symbol = Some(7);
+        sym.id = "old/x.buzz#7".into();
+        sym.name = "Leaf".into();
+        let mut part = record("old/x.buzz", AssetKind::Tree, vec![]);
+        part.part = Some(2);
+        part.id = "old/x.buzz#part2".into();
+        index.records = vec![record("old/x.buzz", AssetKind::Tree, vec![]), sym, part, record("keep/y.buzz", AssetKind::Bush, vec![])];
+        let moves: HashMap<String, String> = [("old/x.buzz".to_string(), "Nature/Trees/x.buzz".to_string())].into();
+        index.follow_moves(&moves);
+        let r = &index.records;
+        assert_eq!((r[0].path.as_str(), r[0].folder.as_str(), r[0].id.as_str()), ("Nature/Trees/x.buzz", "Nature/Trees", "Nature/Trees/x.buzz"));
+        assert_eq!(r[1].id, "Nature/Trees/x.buzz#7");
+        assert_eq!(r[1].name, "Leaf", "a symbol keeps its own name");
+        assert_eq!(r[2].id, "Nature/Trees/x.buzz#part2");
+        assert_eq!(r[3].path, "keep/y.buzz");
+        assert!(index.asset_record("Nature/Trees/x.buzz").is_some());
+        assert_eq!(index.symbol_records("Nature/Trees/x.buzz").count(), 1);
+    }
+
+    /// Pins arrange planning: Cast is never moved, unindexed assets are
+    /// filed by name, an asset already in place is left out, and moves come
+    /// ordered by destination.
+    #[test]
+    fn plan_arrange_files_by_kind_and_leaves_cast_and_settled_assets() {
+        let mut index = AssetIndex { version: INDEX_VERSION, ..Default::default() };
+        index.records.push(record("loose/oak.buzz", AssetKind::Tree, vec![]));
+        index.records.push(record("Nature/Trees/elm.buzz", AssetKind::Tree, vec![]));
+        let assets = vec![
+            asset("loose/oak.buzz"),
+            asset("Nature/Trees/elm.buzz"),
+            asset("Cast/hero.buzz"),
+            asset("loose/dukan.buzz"),
+        ];
+        let plan = plan_arrange(&index, &assets, 0.8);
+        assert_eq!(plan.cast_kept, 1);
+        assert_eq!(plan.unindexed, 1, "only dukan has no record; Cast is skipped before the lookup");
+        let dests: Vec<(&str, &str)> = plan.moves.iter().map(|m| (m.name.as_str(), m.to.as_str())).collect();
+        assert_eq!(dests, vec![("oak", "Nature/Trees"), ("dukan", "Buildings/Shops")].into_iter().rev().collect::<Vec<_>>());
+        assert!(plan.moves.iter().find(|m| m.name == "dukan").unwrap().guessed);
+        assert!(plan.moves.iter().all(|m| m.selected));
+        assert_eq!(plan.counts().get("Nature/Trees"), Some(&1));
+    }
+
+    /// Pins that a blank thumbnail goes to Check unless the name is
+    /// confident, and that Check never gets Style sub-folders.
+    #[test]
+    fn plan_arrange_sends_blank_thumbnails_to_check_unless_the_name_is_sure() {
+        let mut index = AssetIndex { version: INDEX_VERSION, ..Default::default() };
+        let mut blank = record("a/mystery.buzz", AssetKind::Other, vec![1.0, 0.0]);
+        blank.blank = Some(true);
+        let mut named = record("a/palm1Anim.buzz", AssetKind::Other, vec![1.0, 0.0]);
+        named.blank = Some(true);
+        index.records = vec![blank, named];
+        let plan = plan_arrange(&index, &[asset("a/mystery.buzz"), asset("a/palm1Anim.buzz")], 0.8);
+        let to = |n: &str| plan.moves.iter().find(|m| m.name == n).unwrap().to.clone();
+        assert_eq!(to("mystery"), CHECK_FOLDER);
+        assert_eq!(to("palm1Anim"), "Nature/Trees");
+    }
+
+    /// Pins style sub-folders: a Type that splits into two big style clusters
+    /// gets "Type/Style N" folders (or the VLM's name from `style_names`);
+    /// small Types stay flat.
+    #[test]
+    fn plan_arrange_splits_a_type_into_styles_when_two_big_clusters_exist() {
+        let mut index = AssetIndex { version: INDEX_VERSION, ..Default::default() };
+        let mut assets = Vec::new();
+        for i in 0..MIN_STYLE_SIZE {
+            let p = format!("in/a{i}.buzz");
+            index.records.push(record(&p, AssetKind::Tree, vec![1.0, 0.01 * i as f32]));
+            assets.push(asset(&p));
+            let p = format!("in/b{i}.buzz");
+            index.records.push(record(&p, AssetKind::Tree, vec![0.01 * i as f32, 1.0]));
+            assets.push(asset(&p));
+        }
+        let plan = plan_arrange(&index, &assets, 0.8);
+        assert_eq!(plan.clusters.len(), 2);
+        let tos: std::collections::BTreeSet<&str> = plan.moves.iter().map(|m| m.to.as_str()).collect();
+        assert_eq!(tos.len(), 2, "{tos:?}");
+        assert!(tos.iter().all(|t| t.starts_with("Nature/Trees/Style ")), "{tos:?}");
+        assert_eq!(plan.moves.iter().filter(|m| m.to.ends_with("Style 1")).count(), MIN_STYLE_SIZE);
+
+        // A name from the VLM replaces "Style N", and a clash gets a suffix.
+        let first = plan.clusters[0].key.clone();
+        let second = plan.clusters[1].key.clone();
+        index.style_names.insert(first, "Flat".into());
+        index.style_names.insert(second, "Flat".into());
+        let named = plan_arrange(&index, &assets, 0.8);
+        let tos: std::collections::BTreeSet<&str> = named.moves.iter().map(|m| m.to.as_str()).collect();
+        assert_eq!(tos, ["Nature/Trees/Flat", "Nature/Trees/Flat 2"].into_iter().collect());
+
+        // Three assets are too few for style folders.
+        let few = plan_arrange(&index, &assets[..3], 0.8);
+        assert!(few.clusters.is_empty());
+        assert!(few.moves.iter().all(|m| m.to == "Nature/Trees"));
+    }
+}

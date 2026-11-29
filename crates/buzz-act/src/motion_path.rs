@@ -230,3 +230,122 @@ fn scale_of(a: Affine) -> (f64, f64) {
     };
     (scale_x, scale_y)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::{Point, Rect, Shape as _};
+    use buzz_scene::{LayerKind, Object, ShapeData};
+    use peniko::Color;
+
+    fn line_path() -> BezPath {
+        let mut p = BezPath::new();
+        p.move_to(Point::new(0.0, 0.0));
+        p.line_to(Point::new(100.0, 0.0));
+        p
+    }
+
+    fn scene_with_object() -> (Scene, buzz_scene::LayerId, ObjectId) {
+        let mut scene = Scene::default();
+        let layer = scene.add_layer("L", LayerKind::Normal);
+        let obj = Object::shape(
+            ObjectId(1),
+            ShapeData::filled(Rect::new(-1.0, -1.0, 1.0, 1.0).to_path(1e-9), Color::WHITE),
+        );
+        let id = scene.add_object(layer, obj).unwrap();
+        (scene, layer, id)
+    }
+
+    /// Defaults are the "just follow the curve" case: linear, oriented, on twos.
+    #[test]
+    fn options_defaults() {
+        let o = MotionPathOptions::new(3..9);
+        assert_eq!(o.frames, 3..9);
+        assert!(matches!(o.easing, Easing::Linear));
+        assert!(o.orient_to_path);
+        assert_eq!(o.step, 2);
+    }
+
+    /// Each error has a user-facing message that tells what to do.
+    #[test]
+    fn error_messages() {
+        assert!(MotionError::NoObject.to_string().contains("select an object"));
+        assert!(MotionError::NoFrames.to_string().contains("no frames"));
+        assert!(MotionError::EmptyPath.to_string().contains("no length"));
+    }
+
+    /// A path of length zero is refused as `EmptyPath` and a missing object as
+    /// `NoObject`; an empty range wins over both (checked first).
+    #[test]
+    fn error_precedence() {
+        let (mut scene, _, id) = scene_with_object();
+        let opts = MotionPathOptions::new(0..5);
+        assert_eq!(follow(&mut scene, id, &BezPath::new(), &opts), Err(MotionError::EmptyPath));
+        assert_eq!(follow(&mut scene, ObjectId(999), &line_path(), &opts), Err(MotionError::NoObject));
+        let none = MotionPathOptions::new(4..4);
+        assert_eq!(follow(&mut scene, ObjectId(999), &BezPath::new(), &none), Err(MotionError::NoFrames));
+    }
+
+    /// Keys land on the step and the final frame of the range is always
+    /// pinned: 0..10 on fours keys 0, 4, 8 and 9.
+    #[test]
+    fn keys_on_step_with_last_frame_pinned() {
+        let (mut scene, layer, id) = scene_with_object();
+        let mut opts = MotionPathOptions::new(0..10);
+        opts.step = 4;
+        let r = follow(&mut scene, id, &line_path(), &opts).unwrap();
+        assert_eq!((r.keyframes, r.frames), (4, 10));
+        assert!((r.length - 100.0).abs() < 0.5);
+        assert!(r.message.contains("4 keyframe(s) over 10 frame(s)"));
+        let l = scene.layers().get(layer).unwrap();
+        for f in [0, 4, 8, 9] {
+            assert!(l.frames.is_keyframe(f), "frame {f}");
+        }
+        assert!(!l.frames.is_keyframe(5));
+    }
+
+    /// A step of 0 is treated as 1 (every frame keyed) rather than looping
+    /// forever; a one-frame range keys that single frame at the path start.
+    #[test]
+    fn step_zero_and_single_frame_range() {
+        let (mut scene, _, id) = scene_with_object();
+        let mut opts = MotionPathOptions::new(0..4);
+        opts.step = 0;
+        assert_eq!(follow(&mut scene, id, &line_path(), &opts).unwrap().keyframes, 4);
+
+        let (mut scene, layer, id) = scene_with_object();
+        let r = follow(&mut scene, id, &line_path(), &MotionPathOptions::new(7..8)).unwrap();
+        assert_eq!(r.keyframes, 1);
+        let t = scene.layers().get(layer).unwrap().objects_at(7)[0].transform.translation();
+        assert!(t.x.abs() < 1e-6 && t.y.abs() < 1e-6, "span clamps to 1, so t = 0 → path start");
+    }
+
+    /// `scale_of` is the signed x/y scale: a mirrored object keeps its
+    /// negative y so orienting along a path does not un-mirror it.
+    #[test]
+    fn scale_of_signs() {
+        assert_eq!(scale_of(Affine::scale_non_uniform(2.0, 3.0)), (2.0, 3.0));
+        let (sx, sy) = scale_of(Affine::scale_non_uniform(2.0, -3.0));
+        assert!((sx - 2.0).abs() < 1e-12 && (sy + 3.0).abs() < 1e-12);
+        let (sx, sy) = scale_of(Affine::rotate(1.0) * Affine::scale(4.0));
+        assert!((sx - 4.0).abs() < 1e-12 && (sy - 4.0).abs() < 1e-12);
+    }
+
+    /// `place` without orienting keeps the whole linear part and replaces
+    /// only the translation; with orienting it drops the old rotation and
+    /// faces the tangent but keeps the scale.
+    #[test]
+    fn place_orient_vs_keep() {
+        let base = Affine::translate((50.0, 50.0)) * Affine::rotate(0.5) * Affine::scale(2.0);
+        let pos = Point::new(10.0, 20.0);
+        let keep = place(base, pos, buzz_geom::Vec2::new(0.0, 1.0), false).as_coeffs();
+        let b = base.as_coeffs();
+        assert_eq!(&keep[..4], &b[..4]);
+        assert_eq!((keep[4], keep[5]), (10.0, 20.0));
+
+        let turned = place(base, pos, buzz_geom::Vec2::new(0.0, 1.0), true).as_coeffs();
+        assert!((turned[1].atan2(turned[0]) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!(((turned[0] * turned[0] + turned[1] * turned[1]).sqrt() - 2.0).abs() < 1e-12);
+        assert_eq!((turned[4], turned[5]), (10.0, 20.0));
+    }
+}

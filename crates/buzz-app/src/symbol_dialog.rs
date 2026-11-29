@@ -174,3 +174,61 @@ impl SymbolDialog {
         outcome
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new symbol is offered the first free "Symbol N", as in Animate, so
+    /// typing Enter straight away never makes a name clash.
+    #[test]
+    fn default_name_is_the_first_free_symbol_number() {
+        let mut scene = Scene::default();
+        let d = SymbolDialog::new(Purpose::Convert, &scene, SymbolKind::Graphic, None);
+        assert_eq!(d.name, "Symbol 1");
+        scene.add_symbol("Symbol 1", SymbolKind::Graphic, None);
+        scene.add_symbol("Symbol 3", SymbolKind::Graphic, None);
+        let d = SymbolDialog::new(Purpose::New, &scene, SymbolKind::MovieClip, None);
+        assert_eq!(d.name, "Symbol 2", "the gap is filled, not skipped past");
+        assert_eq!(d.kind, SymbolKind::MovieClip);
+    }
+
+    /// The dialog remembers the library folder it will land in, so the person
+    /// is not surprised where the symbol went.
+    #[test]
+    fn the_folder_is_kept() {
+        let scene = Scene::default();
+        let d = SymbolDialog::new(Purpose::Convert, &scene, SymbolKind::Button, Some("Props".into()));
+        assert_eq!(d.folder.as_deref(), Some("Props"));
+        assert_eq!(d.kind, SymbolKind::Button);
+    }
+
+    /// Duplicate starts from the original's type and folder with the suggested
+    /// name, and remembers which instance and symbol it is copying.
+    #[test]
+    fn duplicate_inherits_type_and_folder_of_the_original() {
+        let mut scene = Scene::default();
+        let id = scene.add_symbol("Hero", SymbolKind::MovieClip, Some("Cast"));
+        let d = SymbolDialog::duplicate(&scene, None, id, "Hero copy".into()).expect("the symbol exists");
+        assert_eq!(d.name, "Hero copy");
+        assert_eq!(d.kind, SymbolKind::MovieClip);
+        assert_eq!(d.folder.as_deref(), Some("Cast"));
+        assert_eq!(d.purpose, Purpose::Duplicate { instance: None, source: id });
+    }
+
+    /// Duplicating a symbol that has been deleted opens nothing.
+    #[test]
+    fn duplicate_of_a_missing_symbol_is_none() {
+        let scene = Scene::default();
+        assert!(SymbolDialog::duplicate(&scene, None, buzz_scene::SymbolId(42), "x".into()).is_none());
+    }
+
+    /// Each purpose has its own title, matching Animate's wording.
+    #[test]
+    fn titles_match_the_command() {
+        assert_eq!(Purpose::Convert.title(), "Convert to Symbol");
+        assert_eq!(Purpose::New.title(), "Create New Symbol");
+        let dup = Purpose::Duplicate { instance: None, source: buzz_scene::SymbolId(1) };
+        assert_eq!(dup.title(), "Duplicate Symbol");
+    }
+}

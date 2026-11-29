@@ -267,3 +267,143 @@ pub fn compute_ink_coverage(ink: &[bool], traced: &[u8], w: usize, h: usize) -> 
     }
     (covered, total, covered as f64 / total as f64 * 100.0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(w: usize, h: usize, rgb: [u8; 3]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(w * h * 4);
+        for _ in 0..w * h {
+            v.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        v
+    }
+
+    fn put(buf: &mut [u8], w: usize, x: usize, y: usize, rgb: [u8; 3]) {
+        let i = (y * w + x) * 4;
+        buf[i..i + 3].copy_from_slice(&rgb);
+    }
+
+    /// Identical flat pictures measure a mean delta E of exactly 0: the
+    /// baseline every quality number is read against.
+    #[test]
+    fn mean_delta_e_identical_is_zero() {
+        let a = solid(8, 8, [200, 30, 30]);
+        assert_eq!(compute_mean_delta_e(&a, &a, 8, 8), 0.0);
+    }
+
+    /// A render in a different flat colour has a clearly positive mean error.
+    #[test]
+    fn mean_delta_e_detects_colour_shift() {
+        let a = solid(8, 8, [200, 30, 30]);
+        let b = solid(8, 8, [30, 30, 200]);
+        assert!(compute_mean_delta_e(&a, &b, 8, 8) > 20.0);
+    }
+
+    /// Images too small to have an interior (or empty), or fully transparent
+    /// sources, have no measured pixels and return 0 rather than NaN/panic.
+    #[test]
+    fn mean_delta_e_degenerate_sizes_and_transparent() {
+        assert_eq!(compute_mean_delta_e(&[], &[], 0, 0), 0.0);
+        let a = solid(2, 2, [1, 2, 3]);
+        assert_eq!(compute_mean_delta_e(&a, &a, 2, 2), 0.0);
+        let mut t = solid(6, 6, [255, 0, 0]);
+        for i in 0..36 {
+            t[i * 4 + 3] = 0;
+        }
+        assert_eq!(compute_mean_delta_e(&t, &solid(6, 6, [0, 0, 255]), 6, 6), 0.0);
+    }
+
+    /// Edge distance of two featureless pictures is (0, 0): no edges, no
+    /// distance, not infinity.
+    #[test]
+    fn edge_distance_flat_is_zero() {
+        let a = solid(20, 20, [255, 255, 255]);
+        assert_eq!(compute_edge_distance(&a, &a, 20, 20), (0.0, 0.0));
+    }
+
+    /// The same edges in both pictures are at distance 0; moving the render's
+    /// line a few pixels shows up as a larger mean distance.
+    #[test]
+    fn edge_distance_identical_zero_shifted_positive() {
+        let (w, h) = (40, 40);
+        let mut a = solid(w, h, [255, 255, 255]);
+        for y in 0..h {
+            for x in 20..w {
+                put(&mut a, w, x, y, [0, 0, 0]);
+            }
+        }
+        let (m, p) = compute_edge_distance(&a, &a, w, h);
+        assert_eq!((m, p), (0.0, 0.0));
+        let mut b = solid(w, h, [255, 255, 255]);
+        for y in 0..h {
+            for x in 26..w {
+                put(&mut b, w, x, y, [0, 0, 0]);
+            }
+        }
+        let (m2, p2) = compute_edge_distance(&a, &b, w, h);
+        assert!(m2 > 3.0 && m2 < 9.0, "mean {m2}");
+        assert!(p2 >= m2 - 1e-9);
+    }
+
+    /// No small features in the source reports (0, 0, 100%): nothing to miss.
+    #[test]
+    fn small_features_none_is_100_percent() {
+        let a = solid(30, 30, [255, 255, 255]);
+        assert_eq!(compute_small_features(&a, &a, 30, 30), (0, 0, 100.0));
+    }
+
+    /// A 5x5 dark dot on white is one small feature: reproduced when the
+    /// render has it, missed when the render painted it over with white.
+    #[test]
+    fn small_features_matched_and_missed() {
+        let (w, h) = (30, 30);
+        let mut src = solid(w, h, [255, 255, 255]);
+        for y in 10..15 {
+            for x in 10..15 {
+                put(&mut src, w, x, y, [0, 0, 0]);
+            }
+        }
+        assert_eq!(compute_small_features(&src, &src, w, h), (1, 1, 100.0));
+        let blank = solid(w, h, [255, 255, 255]);
+        assert_eq!(compute_small_features(&src, &blank, w, h), (0, 1, 0.0));
+    }
+
+    /// A blob below the 12 pixel floor is not a "small feature".
+    #[test]
+    fn small_features_ignores_tiny_specks() {
+        let (w, h) = (30, 30);
+        let mut src = solid(w, h, [255, 255, 255]);
+        for y in 10..12 {
+            for x in 10..12 {
+                put(&mut src, w, x, y, [0, 0, 0]);
+            }
+        }
+        assert_eq!(compute_small_features(&src, &src, w, h).1, 0);
+    }
+
+    /// Ink coverage: a dark pixel within 2 px covers the ink; nothing dark
+    /// leaves it uncovered; no ink at all is 100%.
+    #[test]
+    fn ink_coverage_cases() {
+        let (w, h) = (10, 10);
+        let mut ink = vec![false; w * h];
+        for x in 2..8 {
+            ink[5 * w + x] = true;
+        }
+        let white = solid(w, h, [255, 255, 255]);
+        assert_eq!(compute_ink_coverage(&ink, &white, w, h), (0, 6, 0.0));
+        let mut dark = white.clone();
+        for x in 0..w {
+            put(&mut dark, w, x, 6, [0, 0, 0]); // one row off
+        }
+        assert_eq!(compute_ink_coverage(&ink, &dark, w, h), (6, 6, 100.0));
+        let mut far = white.clone();
+        for x in 0..w {
+            put(&mut far, w, x, 9, [0, 0, 0]); // 4 rows off: beyond reach
+        }
+        assert_eq!(compute_ink_coverage(&ink, &far, w, h).0, 0);
+        assert_eq!(compute_ink_coverage(&vec![false; w * h], &white, w, h), (0, 0, 100.0));
+    }
+}

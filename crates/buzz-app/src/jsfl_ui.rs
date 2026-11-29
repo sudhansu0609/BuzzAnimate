@@ -359,3 +359,153 @@ impl JsflState {
 pub fn chord_of(shortcut: egui::KeyboardShortcut) -> KeyChord {
     KeyChord::from_shortcut(shortcut)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A state built without scanning the user's real Commands folders: the
+    /// tests list their own scripts, in a temp folder.
+    fn state(entries: Vec<ScriptEntry>) -> JsflState {
+        JsflState {
+            store: JsflStore::default(),
+            store_path: std::env::temp_dir().join("buzz-jsfl-ui-never-written.json"),
+            entries,
+            scanned: None,
+            window_open: false,
+            selected: None,
+            note: None,
+            last_import: None,
+            last_shortcuts: None,
+            precedence_applied: false,
+            typing: Default::default(),
+            shown: None,
+        }
+    }
+
+    fn entry(name: &str, internal: bool, dir: &std::path::Path) -> ScriptEntry {
+        ScriptEntry {
+            name: name.into(),
+            label: format!("{name} label"),
+            path: dir.join("Commands").join(format!("{name}.jsfl")),
+            config_dir: dir.to_path_buf(),
+            internal,
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("buzz-jsfl-ui-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Commands")).unwrap();
+        dir
+    }
+
+    fn bind(script: &str, key: &str, ctrl: bool) -> core::KeyBinding {
+        core::KeyBinding { script: script.into(), chord: KeyChord { command: false, ctrl, alt: false, shift: false, key: key.into() } }
+    }
+
+    /// The script lookup is case-insensitive, like Animate's own command names.
+    #[test]
+    fn entry_lookup_ignores_case() {
+        let s = state(vec![entry("eyeLeft", false, &PathBuf::from("/x"))]);
+        assert!(s.entry("EYELEFT").is_some());
+        assert!(s.entry("eyeRight").is_none());
+    }
+
+    /// The Commands menu lists every script with its keys joined, greys out
+    /// Animate's internal stubs, and shows the file path as the hint otherwise.
+    #[test]
+    fn menu_shows_keys_and_greys_out_internal_commands() {
+        let mut s = state(vec![entry("eyeLeft", false, &PathBuf::from("/x")), entry("stub", true, &PathBuf::from("/x"))]);
+        s.store.keys.push(bind("eyeleft", "A", true));
+        s.store.keys.push(bind("eyeLeft", "B", true));
+        let menu = s.menu();
+        assert_eq!(menu.entries.len(), 2);
+        let eye = &menu.entries[0];
+        assert!(eye.enabled);
+        assert!(eye.shortcut.contains(", "), "both chords listed: {}", eye.shortcut);
+        assert!(eye.hint.ends_with("eyeLeft.jsfl"));
+        let stub = &menu.entries[1];
+        assert!(!stub.enabled);
+        assert!(stub.shortcut.is_empty());
+        assert!(stub.hint.contains("Animate"));
+    }
+
+    /// Opening the settings window with a script named selects it and drops the
+    /// previous script's typed text; opening it bare keeps the selection.
+    #[test]
+    fn open_settings_selects_the_named_script_only_when_given() {
+        let mut s = state(vec![]);
+        s.typing.insert("a/b".into(), "5".into());
+        s.open_settings(Some("eyeLeft".into()));
+        assert!(s.window_open);
+        assert_eq!(s.selected.as_deref(), Some("eyeLeft"));
+        assert!(s.typing.is_empty());
+        s.open_settings(None);
+        assert_eq!(s.selected.as_deref(), Some("eyeLeft"));
+    }
+
+    /// Counting settings: scripts with at least one literal setting, plus the
+    /// shared file's settings once. A script without any is not counted.
+    #[test]
+    fn count_settings_counts_scripts_with_settings_and_the_shared_file() {
+        let dir = scratch("count");
+        std::fs::write(dir.join("Commands/a.jsfl"), "var moveAmount = 5; // pixels\nvar speed = 2;\n").unwrap();
+        std::fs::write(dir.join("Commands/b.jsfl"), "fl.getDocumentDOM();\n").unwrap();
+        std::fs::write(dir.join("Commands/commonVariables.jsfl"), "var shared = 1;\n").unwrap();
+        let s = state(vec![entry("a", false, &dir), entry("b", false, &dir)]);
+        assert_eq!(s.count_settings(), (1, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no scripts there is nothing to count.
+    #[test]
+    fn count_settings_of_no_scripts_is_zero() {
+        assert_eq!(state(vec![]).count_settings(), (0, 0));
+    }
+
+    /// A failed save is reported on the note instead of being silent: the
+    /// animator must know their key binding was not stored.
+    #[test]
+    fn a_failed_save_leaves_a_note() {
+        let dir = scratch("save-fail");
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut s = state(vec![]);
+        s.store_path = blocker.join("jsfl.json"); // its parent is a file
+        s.save();
+        assert!(s.note.as_deref().is_some_and(|n| n.starts_with("Could not save")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A good save round-trips through the store file.
+    #[test]
+    fn save_round_trips_the_store() {
+        let dir = scratch("save-ok");
+        let mut s = state(vec![]);
+        s.store_path = dir.join("jsfl.json");
+        s.store.keys.push(bind("eyeLeft", "A", true));
+        s.save();
+        assert!(s.note.is_none());
+        assert_eq!(JsflStore::load(&s.store_path), s.store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no keys bound nothing is reported pressed.
+    #[test]
+    fn nothing_is_pressed_without_bindings() {
+        let s = state(vec![]);
+        assert!(s.pressed(&egui::Context::default()).is_empty());
+    }
+
+    /// A shortcut's chord keeps its modifiers and key name, and turns back into
+    /// the same shortcut.
+    #[test]
+    fn chord_of_keeps_modifiers_and_round_trips() {
+        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::Num8);
+        let chord = chord_of(shortcut);
+        assert!(chord.ctrl && chord.alt && !chord.shift);
+        assert_eq!(chord.key, egui::Key::Num8.name());
+        assert_eq!(chord.to_shortcut(), Some(shortcut));
+    }
+}

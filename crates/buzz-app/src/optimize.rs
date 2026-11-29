@@ -309,3 +309,176 @@ impl Editor {
         Ok(OptimizeReport { shapes_before, shapes_after, segments_before, segments_after })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::{Rect, Shape as _};
+    use peniko::Color;
+
+    fn red() -> Color {
+        Color::from_rgba8(255, 0, 0, 255)
+    }
+
+    fn square(x: f64, size: f64, color: Color) -> ShapeData {
+        ShapeData::filled(Rect::new(x, 0.0, x + size, size).to_path(1e-9), color)
+    }
+
+    fn merge_only() -> OptimizeSettings {
+        OptimizeSettings { smoothing: 0.0, merge_same_colour: true, remove_tiny: 0.0 }
+    }
+
+    fn layer_of(e: &Editor) -> LayerId {
+        e.doc.scene().layers().iter().next().expect("a layer").id
+    }
+
+    fn shape_count_at(e: &Editor, frame: u32) -> usize {
+        e.doc.scene().layers().iter().map(|l| l.frames.resolved_at(frame).len()).sum()
+    }
+
+    /// An editor with two touching red squares on frame 0 of the first layer.
+    fn two_squares() -> (Editor, ObjectId, ObjectId) {
+        let mut e = Editor::default();
+        let layer = layer_of(&e);
+        let (mut a, mut b) = (None, None);
+        e.doc.edit("Add", |scene| {
+            a = scene.add_shape(layer, square(0.0, 10.0, red()));
+            b = scene.add_shape(layer, square(10.0, 10.0, red()));
+        });
+        (e, a.unwrap(), b.unwrap())
+    }
+
+    /// With nothing selected, Optimize works on the active layer's frame and
+    /// reports before/after, merging the two same-colour squares into one.
+    #[test]
+    fn optimize_without_a_selection_works_on_the_active_layer() {
+        let (mut e, _, _) = two_squares();
+        let report = e.optimize_shapes_now(None, merge_only()).expect("shapes to optimize");
+        assert_eq!((report.shapes_before, report.shapes_after), (2, 1));
+        assert_eq!(shape_count_at(&e, 0), 1);
+        assert!(e.status.as_deref().unwrap().contains("2 \u{2192} 1 shapes"));
+    }
+
+    /// The whole Optimize is one undo step: an animator who dislikes the result
+    /// presses undo once and gets both shapes back.
+    #[test]
+    fn optimize_is_one_undo_step() {
+        let (mut e, _, _) = two_squares();
+        e.optimize_shapes_now(None, merge_only()).unwrap();
+        assert!(e.doc.undo());
+        assert_eq!(shape_count_at(&e, 0), 2);
+    }
+
+    /// An empty layer is an error with a message on the status line, and the
+    /// document is untouched.
+    #[test]
+    fn optimize_with_no_shapes_is_an_error() {
+        let mut e = Editor::default();
+        let err = e.optimize_shapes_now(None, merge_only()).unwrap_err();
+        assert!(err.contains("no shapes here"));
+        assert_eq!(e.status.as_deref(), Some(err.as_str()));
+    }
+
+    /// Naming one element optimizes only that element: a lone square has nothing
+    /// to merge with, so the neighbour is left alone.
+    #[test]
+    fn optimize_of_one_element_leaves_the_others_alone() {
+        let (mut e, a, _) = two_squares();
+        let report = e.optimize_shapes_now(Some(a), merge_only()).unwrap();
+        assert_eq!((report.shapes_before, report.shapes_after), (1, 1));
+        assert_eq!(shape_count_at(&e, 0), 2);
+    }
+
+    /// Locked shapes and shapes with filters are not eligible: Optimize must not
+    /// rewrite what the animator locked or decorated.
+    #[test]
+    fn locked_and_filtered_shapes_are_not_eligible() {
+        let mut e = Editor::default();
+        let layer = layer_of(&e);
+        let mut id = None;
+        e.doc.edit("Add", |scene| id = scene.add_shape(layer, square(0.0, 10.0, red())));
+        let id = id.unwrap();
+        e.doc.edit("Lock", |scene| {
+            scene.update_object(id, |o| o.locked = true);
+        });
+        assert!(e.optimize_shapes_now(None, merge_only()).is_err());
+        e.doc.edit("Unlock+filter", |scene| {
+            scene.update_object(id, |o| {
+                o.locked = false;
+                o.filters.push(buzz_scene::Filter::new(buzz_scene::FilterKind::Blur {
+                    x: 1.0,
+                    y: 1.0,
+                    quality: buzz_scene::Quality::Low,
+                }));
+            });
+        });
+        assert!(e.optimize_shapes_now(None, merge_only()).is_err());
+    }
+
+    /// Optimize works on the keyframe at the current frame, not frame 0: shapes
+    /// drawn on a later key are merged there and the first key is untouched.
+    #[test]
+    fn optimize_acts_on_the_current_frame_only() {
+        let (mut e, _, _) = two_squares();
+        let layer = layer_of(&e);
+        e.doc.edit("Key", |scene| {
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(20);
+                l.frames.insert_keyframe(10);
+            });
+        });
+        // Frame 10's key is a copy of frame 0's: two squares.
+        assert_eq!(shape_count_at(&e, 10), 2);
+        e.current_frame = 10;
+        let report = e.optimize_shapes_now(None, merge_only()).unwrap();
+        assert_eq!(report.shapes_after, 1);
+        assert_eq!(shape_count_at(&e, 10), 1);
+        assert_eq!(shape_count_at(&e, 0), 2, "the first key is not touched");
+    }
+
+    /// The dialog path: open, preview runs, Apply collapses to one undo step and
+    /// reports in the status line; Cancel restores the document.
+    #[test]
+    fn dialog_apply_keeps_the_result_and_cancel_restores() {
+        let (mut e, _, _) = two_squares();
+        e.optimize.dialog.merge_same_colour = true;
+        e.optimize.dialog.smoothing = 0.0;
+        e.optimize.dialog.remove_tiny = 0.0;
+        e.open_optimize_shapes();
+        assert!(e.optimize.dialog.open);
+        e.finish_optimize_now();
+        assert_eq!(shape_count_at(&e, 0), 1, "the preview is live");
+        e.optimize_action(buzz_ui::OptimizeAction::Cancel);
+        assert_eq!(shape_count_at(&e, 0), 2, "cancel puts the shapes back");
+
+        e.open_optimize_shapes();
+        e.finish_optimize_now();
+        e.optimize_action(buzz_ui::OptimizeAction::Apply);
+        assert_eq!(shape_count_at(&e, 0), 1);
+        assert!(!e.optimize.dialog.open);
+        assert!(e.status.as_deref().unwrap().starts_with("Optimize Shapes: 2"));
+        assert!(e.doc.undo());
+        assert_eq!(shape_count_at(&e, 0), 2, "one undo takes the whole thing back");
+    }
+
+    /// An answer for a stale request (the user changed a slider meanwhile) is
+    /// dropped instead of overwriting the newer preview.
+    #[test]
+    fn a_stale_answer_is_ignored() {
+        let (mut e, _, _) = two_squares();
+        e.open_optimize_shapes();
+        let (generation, work) = e.optimize.work.take().expect("work queued");
+        let done = run_optimize_work(&work, &|| false);
+        e.finish_optimize(generation + 7, done);
+        assert_eq!(shape_count_at(&e, 0), 2, "nothing written for a wrong generation");
+    }
+
+    /// Opening the dialog with nothing to optimize says so instead of opening.
+    #[test]
+    fn opening_the_dialog_with_nothing_to_do_stays_closed() {
+        let mut e = Editor::default();
+        e.open_optimize_shapes();
+        assert!(!e.optimize.dialog.open);
+        assert!(e.status.as_deref().unwrap().contains("no shapes here"));
+    }
+}

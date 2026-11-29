@@ -1080,3 +1080,261 @@ pub fn name_styles(
     }
     Ok(named)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::{Affine, Shape as _};
+    use buzz_scene::{ShapeData, SymbolKind};
+    use peniko::Color;
+    use std::sync::Arc;
+
+    fn rect_shape(x: f64, y: f64, w: f64, h: f64) -> ShapeData {
+        ShapeData::filled(Rect::new(x, y, x + w, y + h).to_path(1e-9), Color::BLACK)
+    }
+
+    /// A library symbol drawn as one `w`x`h` box at its own origin.
+    fn symbol_box(scene: &mut Scene, name: &str, w: f64, h: f64) -> SymbolId {
+        let sym = scene.add_symbol(name, SymbolKind::Graphic, None);
+        let id = scene.next_object_id();
+        let object = Arc::new(Object::shape(id, rect_shape(0.0, 0.0, w, h)));
+        scene.library_mut().update(sym, |s| {
+            let layer = s.layers.iter().next().expect("a symbol layer").id;
+            s.layers.update(layer, |l| {
+                l.push_object_at(0, object.clone());
+            });
+        });
+        sym
+    }
+
+    /// Place `symbol` on its own stage layer at `(x, y)`.
+    fn place(scene: &mut Scene, symbol: SymbolId, x: f64, y: f64) {
+        let layer = scene.add_stage_layer("L", LayerKind::Normal);
+        scene.add_instance_at(layer, 0, symbol, Affine::translate((x, y))).expect("placed");
+    }
+
+    /// An empty scene with the default layer removed, so tests control the stage.
+    fn blank() -> Scene {
+        let mut scene = Scene::default();
+        for id in scene.stage_layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+            scene.remove_layer(id);
+        }
+        scene
+    }
+
+    /// Thumbnail file names stay inside the index folder whatever characters a
+    /// record id has (`path#symbol`, slashes, colons).
+    #[test]
+    fn thumb_names_are_safe_file_names() {
+        let rel = thumb_rel("Props/chair.fla#12:a*b?c\"d<e>f|g\\h");
+        assert!(rel.starts_with(INDEX_DIR));
+        assert!(rel.ends_with(".png"));
+        let file = rel.rsplit('/').next().unwrap();
+        assert!(!file.contains(['\\', ':', '*', '?', '"', '<', '>', '|']), "{file}");
+        assert_eq!(thumb_rel("a/b"), thumb_rel("a_b"), "separators fold to underscores");
+    }
+
+    /// A missing file has modification time 0, so it always looks changed.
+    #[test]
+    fn mtime_of_a_missing_file_is_zero() {
+        assert_eq!(mtime_of(Path::new("/nonexistent/buzz-asset.fla")), 0);
+    }
+
+    /// An empty thumbnail name loads nothing; an unreadable one is None.
+    #[test]
+    fn load_thumb_without_a_file_is_none() {
+        assert!(load_thumb(Path::new("/nonexistent"), "").is_none());
+        assert!(load_thumb(Path::new("/nonexistent"), "x.png").is_none());
+    }
+
+    /// Two symbols side by side on the stage are two distinct things, largest
+    /// first, each with the box it sits in.
+    #[test]
+    fn two_placed_symbols_are_listed_largest_first() {
+        let mut scene = blank();
+        let small = symbol_box(&mut scene, "Small", 60.0, 60.0);
+        let big = symbol_box(&mut scene, "Big", 100.0, 100.0);
+        place(&mut scene, small, 0.0, 0.0);
+        place(&mut scene, big, 200.0, 0.0);
+        let found = distinct_symbols(&scene);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, big);
+        assert_eq!(found[0].1, "Big");
+        assert_eq!(found[1].0, small);
+        assert!((found[0].2.width() - 100.0).abs() < 1e-6);
+    }
+
+    /// An asset that is one symbol filling it is the asset itself, not a thing
+    /// inside it: nothing is listed.
+    #[test]
+    fn a_single_symbol_covering_the_asset_is_not_distinct() {
+        let mut scene = blank();
+        let only = symbol_box(&mut scene, "Only", 100.0, 100.0);
+        place(&mut scene, only, 0.0, 0.0);
+        assert!(distinct_symbols(&scene).is_empty());
+    }
+
+    /// Specks too small to be a thing of their own (under 24 units) are not
+    /// listed, and junk names from Illustrator are skipped.
+    #[test]
+    fn tiny_and_junk_symbols_are_not_distinct() {
+        let mut scene = blank();
+        let a = symbol_box(&mut scene, "Big", 200.0, 200.0);
+        let tiny = symbol_box(&mut scene, "Dot", 10.0, 10.0);
+        let junk = symbol_box(&mut scene, "<Path>", 100.0, 100.0);
+        place(&mut scene, a, 0.0, 0.0);
+        place(&mut scene, tiny, 300.0, 0.0);
+        place(&mut scene, junk, 400.0, 0.0);
+        let names: Vec<String> = distinct_symbols(&scene).into_iter().map(|(_, n, _)| n).collect();
+        assert_eq!(names, vec!["Big".to_string()]);
+    }
+
+    /// An empty stage has no symbols and no parts.
+    #[test]
+    fn an_empty_scene_has_no_symbols_or_parts() {
+        let scene = blank();
+        assert!(distinct_symbols(&scene).is_empty());
+        assert!(distinct_parts(&scene).is_empty());
+    }
+
+    /// Loose shapes side by side come apart as parts, numbered in order; shapes
+    /// that touch stay one drawing.
+    #[test]
+    fn separate_drawings_become_parts_and_touching_ones_do_not() {
+        let mut scene = blank();
+        let layer = scene.add_stage_layer("Art", LayerKind::Normal);
+        for x in [0.0, 300.0, 600.0] {
+            scene.add_shape(layer, rect_shape(x, 0.0, 100.0, 100.0));
+        }
+        let parts = distinct_parts(&scene);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+        let mut xs: Vec<f64> = parts.iter().map(|p| p.1.x0).collect();
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs, vec![0.0, 300.0, 600.0]);
+
+        let mut joined = blank();
+        let layer = joined.add_stage_layer("Art", LayerKind::Normal);
+        joined.add_shape(layer, rect_shape(0.0, 0.0, 100.0, 100.0));
+        joined.add_shape(layer, rect_shape(100.0, 0.0, 100.0, 100.0));
+        assert!(distinct_parts(&joined).is_empty());
+    }
+
+    /// One part cut out of an asset holds only the artwork inside its box, and a
+    /// box with nothing in it gives no scene.
+    #[test]
+    fn part_scene_keeps_only_what_is_inside_the_box() {
+        let mut scene = blank();
+        let layer = scene.add_stage_layer("Art", LayerKind::Normal);
+        scene.add_shape(layer, rect_shape(0.0, 0.0, 100.0, 100.0));
+        scene.add_shape(layer, rect_shape(300.0, 0.0, 100.0, 100.0));
+        let part = part_scene(&scene, Rect::new(0.0, 0.0, 100.0, 100.0), "Left").expect("one part");
+        let objects: usize = part.stage_layers().iter().map(|l| l.objects_at(0).len()).sum();
+        assert_eq!(objects, 1);
+        assert_eq!(part.stage_layers().iter().next().unwrap().name, "Left");
+        assert!(part_scene(&scene, Rect::new(1000.0, 1000.0, 1100.0, 1100.0), "Nothing").is_none());
+    }
+
+    /// A library symbol used only inside another symbol is still needed; one
+    /// nothing reaches is not, and pruning drops exactly that one.
+    #[test]
+    fn used_symbols_follow_nesting_and_prune_drops_the_rest() {
+        let mut scene = blank();
+        let inner = symbol_box(&mut scene, "Inner", 50.0, 50.0);
+        let outer = scene.add_symbol("Outer", SymbolKind::Graphic, None);
+        let unused = symbol_box(&mut scene, "Unused", 50.0, 50.0);
+        let probe = scene.next_object_id();
+        let nested = Arc::new(Object::instance_of(probe, inner));
+        scene.library_mut().update(outer, |s| {
+            let layer = s.layers.iter().next().unwrap().id;
+            s.layers.update(layer, |l| {
+                // On a LATER keyframe, not frame 0.
+                l.frames.insert_frame(10);
+                l.frames.insert_blank_keyframe(5);
+                l.push_object_at(5, nested.clone());
+            });
+        });
+        place(&mut scene, outer, 0.0, 0.0);
+        let used = used_symbols(&scene);
+        assert!(used.contains(&outer) && used.contains(&inner));
+        assert!(!used.contains(&unused));
+        prune_library(&mut scene);
+        assert!(scene.library().get(unused).is_none());
+        assert!(scene.library().get(inner).is_some());
+    }
+
+    /// `layers_scene` keeps only the chosen layers and the symbols they need.
+    #[test]
+    fn layers_scene_keeps_chosen_layers_and_their_symbols() {
+        let mut scene = blank();
+        let a = symbol_box(&mut scene, "A", 50.0, 50.0);
+        let b = symbol_box(&mut scene, "B", 50.0, 50.0);
+        let la = scene.add_stage_layer("LA", LayerKind::Normal);
+        let lb = scene.add_stage_layer("LB", LayerKind::Normal);
+        scene.add_instance_at(la, 0, a, Affine::IDENTITY).unwrap();
+        scene.add_instance_at(lb, 0, b, Affine::IDENTITY).unwrap();
+        let mini = layers_scene(&scene, &[la]);
+        assert_eq!(mini.stage_layers().len(), 1);
+        assert!(mini.library().get(a).is_some());
+        assert!(mini.library().get(b).is_none());
+        assert_eq!(scene.stage_layers().len(), 2, "the original is untouched");
+    }
+
+    /// One symbol alone is a scene with one instance of it; a symbol that does
+    /// not exist gives nothing.
+    #[test]
+    fn symbol_scene_holds_one_instance() {
+        let mut scene = blank();
+        let a = symbol_box(&mut scene, "A", 50.0, 50.0);
+        let _b = symbol_box(&mut scene, "B", 50.0, 50.0);
+        let one = symbol_scene(&scene, a, "Just A").expect("exists");
+        assert_eq!(one.library().iter().count(), 1);
+        assert_eq!(one.stage_layers().iter().map(|l| l.objects_at(0).len()).sum::<usize>(), 1);
+        assert!(symbol_scene(&scene, SymbolId(9_999), "x").is_none());
+    }
+
+    /// A contact sheet is a grid of at most nine, three to a row, on grey, and
+    /// is a valid PNG.
+    #[test]
+    fn contact_sheet_is_a_png_grid_of_at_most_nine() {
+        let thumb = image::RgbaImage::from_pixel(THUMB, THUMB, image::Rgba([10, 200, 10, 255]));
+        let decode = |n: usize| {
+            let thumbs = vec![thumb.clone(); n];
+            image::load_from_memory(&contact_sheet_png(&thumbs)).unwrap().to_rgba8().dimensions()
+        };
+        let gap = 4;
+        assert_eq!(decode(1), (THUMB + 2 * gap, THUMB + 2 * gap));
+        assert_eq!(decode(4), (3 * THUMB + 4 * gap, 2 * THUMB + 3 * gap));
+        assert_eq!(decode(20), decode(9), "tenth and later are left off");
+        assert_eq!(decode(9), (3 * THUMB + 4 * gap, 3 * THUMB + 4 * gap));
+    }
+
+    /// The VLM picture is the thumbnail laid on white, so a transparent
+    /// background reads as paper, not black.
+    #[test]
+    fn flat_png_lays_transparency_on_white() {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
+        let back = image::load_from_memory(&flat_png(&img)).unwrap().to_rgba8();
+        assert_eq!(back.get_pixel(1, 1).0, [255, 255, 255, 255]);
+    }
+
+    /// An absent or empty library lists nothing and plans nothing.
+    #[test]
+    fn a_library_without_a_root_lists_nothing() {
+        let library = AssetLibrary::default();
+        assert!(library_listing(&library).is_empty());
+        assert!(plan_for(&library).clusters.is_empty());
+    }
+
+    /// A server that is away (connection, timeout, 404, 5xx) stops the run; one
+    /// bad answer does not.
+    #[test]
+    fn vlm_unreachable_separates_a_dead_server_from_a_bad_answer() {
+        assert!(vlm_unreachable(&LlmError::Connection("refused".into())));
+        assert!(vlm_unreachable(&LlmError::Timeout("slow".into())));
+        assert!(vlm_unreachable(&LlmError::Http { status: 404, message: String::new() }));
+        assert!(vlm_unreachable(&LlmError::Http { status: 503, message: String::new() }));
+        assert!(!vlm_unreachable(&LlmError::Http { status: 400, message: String::new() }));
+        assert!(!vlm_unreachable(&LlmError::InvalidJson { raw: String::new(), error: String::new() }));
+    }
+}

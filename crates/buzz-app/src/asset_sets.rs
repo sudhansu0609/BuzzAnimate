@@ -636,3 +636,193 @@ pub fn rig_marks(scene: &Scene, frame: u32) -> Vec<f64> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_ai::asset_index::AssetKind;
+    use buzz_ai::asset_sets::{SetPiece, SetRole};
+    use buzz_scene::LayerKind;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("buzz-asset-sets-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn piece(id: &str, name: &str, role: SetRole) -> SetPiece {
+        SetPiece {
+            id: id.into(),
+            path: format!("{id}.fla"),
+            symbol: None,
+            part: None,
+            name: name.into(),
+            role,
+            x: 0.5,
+            base: 0.7,
+            height: 0.3,
+            depth: 1.0,
+            why: "fits".into(),
+        }
+    }
+
+    /// Plural and "-es" forms fold to one stem so "glasses", "glass" and
+    /// "Glasses" are the same prop word, while "glass" itself (ends in ss)
+    /// is not cut.
+    #[test]
+    fn prop_stem_folds_plurals() {
+        assert_eq!(prop_stem("Glasses"), "glass");
+        assert_eq!(prop_stem("glass"), "glass");
+        assert_eq!(prop_stem("benches"), "bench");
+        assert_eq!(prop_stem("boxes"), "box");
+        assert_eq!(prop_stem("kettles"), "kettle");
+        assert_eq!(prop_stem("bus"), "bus", "short words are left");
+        assert_eq!(prop_stem("CHAIR"), "chair");
+    }
+
+    /// Prop words drop articles and punctuation and stem the rest, so
+    /// "a cup of tea" and "The Cups, tea" share words.
+    #[test]
+    fn prop_words_skip_filler_and_punctuation() {
+        assert_eq!(prop_words("a cup of tea"), vec!["cup", "tea"]);
+        assert_eq!(prop_words("The Cups, tea"), vec!["cup", "tea"]);
+        assert!(prop_words("  ,, ").is_empty());
+        assert_eq!(prop_words("table-and-chairs"), vec!["table", "chair"]);
+    }
+
+    /// Prop heights are by head word, then fall back by kind; a chair is taller
+    /// than a cup, and an unknown vehicle is taller than an unknown thing.
+    #[test]
+    fn prop_height_uses_head_word_then_kind() {
+        assert!(prop_height("cup", AssetKind::Other) < prop_height("chair", AssetKind::Other));
+        assert_eq!(prop_height("zzz", AssetKind::Vehicle), 0.8);
+        assert_eq!(prop_height("zzz", AssetKind::Furniture), 0.4);
+        assert_eq!(prop_height("zzz", AssetKind::Animal), 0.5);
+        assert_eq!(prop_height("zzz", AssetKind::Tree), 0.25);
+        assert_eq!(prop_height("bike", AssetKind::Vehicle), 0.8);
+    }
+
+    /// The seeded fraction is deterministic per key, within 0..1, and differs
+    /// between keys: one location always gets the same layout.
+    #[test]
+    fn prop_unit_is_deterministic_and_in_range() {
+        assert_eq!(prop_unit("village-chair"), prop_unit("village-chair"));
+        assert_ne!(prop_unit("village-chair"), prop_unit("village-table"));
+        for key in ["a", "b", "tea stall", ""] {
+            let u = prop_unit(key);
+            assert!((0.0..1.0).contains(&u), "{key}: {u}");
+        }
+    }
+
+    /// Night and storm choose a night sky, sunset an evening one, everything
+    /// else a day one.
+    #[test]
+    fn time_of_maps_settings_to_a_sky() {
+        use buzz_act::Setting as S;
+        use buzz_ai::asset_sets::TimeOfDay as T;
+        assert_eq!(time_of(S::Night), T::Night);
+        assert_eq!(time_of(S::Storm), T::Night);
+        assert_eq!(time_of(S::Sunset), T::Evening);
+        assert_eq!(time_of(S::Daylight), T::Day);
+        assert_eq!(time_of(S::Interior), T::Day);
+    }
+
+    /// The staged layers are found by their names, "Sky" and "Ground"; with
+    /// neither, nothing is claimed.
+    #[test]
+    fn set_frame_finds_layers_by_name() {
+        let mut scene = Scene::default();
+        let none = SetFrame::by_name(&scene);
+        assert!(none.backdrop.is_none() && none.ground.is_none());
+        let sky = scene.add_stage_layer("Sky", LayerKind::Normal);
+        let ground = scene.add_stage_layer("Ground", LayerKind::Normal);
+        let frame = SetFrame::by_name(&scene);
+        assert_eq!(frame.backdrop, Some(sky));
+        assert_eq!(frame.ground, Some(ground));
+    }
+
+    /// A sky alone, or a plan marked procedural, still needs the procedural
+    /// scenery; a real placed piece does not.
+    #[test]
+    fn needs_procedural_depends_on_what_was_placed() {
+        let mut d = Dressed::default();
+        assert!(d.needs_procedural(), "nothing placed");
+        d.placed.push("sky - Dusk".into());
+        assert!(d.needs_procedural(), "a sky is not a set");
+        d.placed.push("far - Trees".into());
+        assert!(!d.needs_procedural());
+        d.plan.procedural = true;
+        assert!(d.needs_procedural(), "the planner asked for brushes");
+    }
+
+    /// The summary groups piece names by role, leaves out the ones that failed
+    /// and appends the planner's notes.
+    #[test]
+    fn summary_groups_by_role_skips_failed_and_adds_notes() {
+        let mut d = Dressed::default();
+        d.plan.pieces = vec![
+            piece("a", "Neem", SetRole::Far),
+            piece("b", "Banyan", SetRole::Far),
+            piece("c", "Hut", SetRole::Mid),
+            piece("d", "Broken", SetRole::Near),
+        ];
+        d.failed.push("d: could not load".into());
+        d.plan.notes.push("no sky".into());
+        assert_eq!(d.summary(), "far: Neem, Banyan; mid: Hut (no sky)");
+    }
+
+    fn write_index(path: &Path, version: u32, records: usize) {
+        let mut index = AssetIndex { version, ..AssetIndex::default() };
+        for i in 0..records {
+            index.records.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("a{i}.fla"), "path": format!("a{i}.fla"), "name": "A",
+                    "folder": "", "thumb": "", "category": "prop", "kind": "tree", "view": "na",
+                    "bounds": [0.0, 0.0, 10.0, 10.0], "aspect": 1.0, "mtime": 0, "guessed": true
+                }))
+                .unwrap(),
+            );
+        }
+        std::fs::write(path, serde_json::to_string(&index).unwrap()).unwrap();
+    }
+
+    /// An index file is used only when it parses, matches this version and
+    /// holds records; anything else is "no index" (never a half-read one).
+    #[test]
+    fn load_index_file_rejects_missing_garbage_old_and_empty() {
+        let dir = scratch("index");
+        let path = dir.join("index.json");
+        assert!(load_index_file(&path).is_none(), "missing");
+        std::fs::write(&path, "nope").unwrap();
+        assert!(load_index_file(&path).is_none(), "garbage");
+        write_index(&path, ai_index::INDEX_VERSION + 1, 1);
+        assert!(load_index_file(&path).is_none(), "wrong version");
+        write_index(&path, ai_index::INDEX_VERSION, 0);
+        assert!(load_index_file(&path).is_none(), "no records");
+        write_index(&path, ai_index::INDEX_VERSION, 2);
+        assert_eq!(load_index_file(&path).expect("good").records.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A library has an index only when the index file exists in its root.
+    #[test]
+    fn has_index_and_index_for_follow_the_index_file() {
+        let dir = scratch("library");
+        let library = AssetLibrary::at(&dir);
+        assert!(!has_index(&library));
+        assert!(index_for(&library).is_none());
+        write_index(&AssetIndex::path_in(&dir), ai_index::INDEX_VERSION, 1);
+        assert!(has_index(&library));
+        assert_eq!(index_for(&library).unwrap().records.len(), 1);
+        assert!(!has_index(&AssetLibrary::default()), "no root, no index");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no rigs on the stage there are no marks for the planner to avoid.
+    #[test]
+    fn rig_marks_of_an_empty_stage_is_empty() {
+        assert!(rig_marks(&Scene::default(), 0).is_empty());
+        assert!(rig_marks(&Scene::default(), 40).is_empty());
+    }
+}

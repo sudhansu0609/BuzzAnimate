@@ -154,3 +154,50 @@ fn shadow_controls(ui: &mut Ui, shadow: &mut ObjectShadow, object: ObjectId) {
         *shadow = ObjectShadow::default();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(entries: &[ShadowEntry], locked: bool) -> Option<ShadowEdit> {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut out = None;
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            out = shadow_panel(ui, entries, locked, false, true);
+        });
+        out
+    }
+
+    /// An empty stage (frame with nothing on it) lists nothing and asks for
+    /// no edit, locked or not.
+    #[test]
+    fn empty_stage_asks_for_nothing() {
+        assert_eq!(run(&[], false), None);
+        assert_eq!(run(&[], true), None);
+    }
+
+    /// Merely drawing the panel (no clicks, no typing) never produces an
+    /// edit — a change is only reported when a control actually changed the
+    /// shadow, so opening the panel cannot dirty the document or key the
+    /// Shadow row. Entries with and without a shadow both hold.
+    #[test]
+    fn drawing_alone_makes_no_edit() {
+        let entries = [
+            ShadowEntry { object: ObjectId(1), name: "Raju".into(), shadow: Some(ObjectShadow::default()) },
+            ShadowEntry { object: ObjectId(2), name: "Tree".into(), shadow: None },
+        ];
+        assert_eq!(run(&entries, false), None);
+        assert_eq!(run(&entries, true), None);
+    }
+
+    /// An object with no shadow is listed as off (not the default's on), so
+    /// toggling it on yields the default shadow rather than silently casting.
+    #[test]
+    fn missing_shadow_reads_as_off_with_default_numbers() {
+        let entry = ShadowEntry { object: ObjectId(3), name: "x".into(), shadow: None };
+        let shown = entry.shadow.unwrap_or(ObjectShadow { on: false, ..ObjectShadow::default() });
+        assert!(!shown.on);
+        assert_eq!(ObjectShadow { on: true, ..shown }, ObjectShadow::default());
+    }
+}

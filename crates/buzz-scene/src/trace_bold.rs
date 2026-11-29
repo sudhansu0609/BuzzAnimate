@@ -294,3 +294,129 @@ pub fn edge_strokes(fills: &[ShapeData], ink: &[ShapeData], bounds: Rect, width:
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::BezPath;
+
+    fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
+        let mut p = BezPath::new();
+        p.move_to((x0, y0));
+        p.line_to((x1, y0));
+        p.line_to((x1, y1));
+        p.line_to((x0, y1));
+        p.close_path();
+        p
+    }
+
+    /// The weight scales linearly with the picture's long edge and is exactly
+    /// the FLA's 3 px at 1920; a zero/negative edge is clamped, never 0.
+    #[test]
+    fn bold_width_scales_and_clamps() {
+        assert!((bold_width(1920.0) - BOLD_WEIGHT_PX).abs() < 1e-12);
+        assert!((bold_width(960.0) - 1.5).abs() < 1e-12);
+        assert!(bold_width(0.0) > 0.0);
+        assert_eq!(bold_width(-5.0), bold_width(1.0));
+        assert_eq!(detail_width(4.0), 2.0);
+        assert_eq!(is_thin_limit(2.0), 8.0);
+    }
+
+    /// The three bands of `edge_width`: drop, detail weight, full weight,
+    /// with different limits for closed loops and open lines.
+    #[test]
+    fn edge_width_bands() {
+        let w = 2.0;
+        assert_eq!(edge_width(11.9 * w, true, w), None);
+        assert_eq!(edge_width(12.0 * w, true, w), Some(1.0));
+        assert_eq!(edge_width(24.9 * w, true, w), Some(1.0));
+        assert_eq!(edge_width(25.0 * w, true, w), Some(2.0));
+        assert_eq!(edge_width(2.9 * w, false, w), None);
+        assert_eq!(edge_width(3.0 * w, false, w), Some(1.0));
+        assert_eq!(edge_width(10.0 * w, false, w), Some(2.0));
+        assert_eq!(edge_width(0.0, false, w), None);
+    }
+
+    /// Path length of a straight run and a closed square; empty path is 0.
+    #[test]
+    fn path_length_basic() {
+        assert_eq!(path_length(&BezPath::new()), 0.0);
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((3.0, 4.0));
+        assert!((path_length(&line) - 5.0).abs() < 1e-9);
+    }
+
+    /// A closed square's length is its perimeter, closing edge included.
+    #[test]
+    #[ignore = "BUG: path_length ignores ClosePath, so a closed 10x10 square measures 30 not 40 (closed loops under-measured in edge_width)"]
+    fn path_length_counts_closing_edge() {
+        assert!((path_length(&rect_path(0.0, 0.0, 10.0, 10.0)) - 40.0).abs() < 1e-9);
+    }
+
+    /// Nothing to outline (no fills, or a picture under 8 units) yields no
+    /// strokes.
+    #[test]
+    fn edge_strokes_empty_and_tiny() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert!(edge_strokes(&[], &[], b, 2.0, bold_colour(), 20.0).is_empty());
+        let f = ShapeData::filled(rect_path(0.0, 0.0, 4.0, 4.0), Color::from_rgb8(255, 0, 0));
+        let tiny = Rect::new(0.0, 0.0, 4.0, 4.0);
+        assert!(edge_strokes(&[f], &[], tiny, 1.0, bold_colour(), 20.0).is_empty());
+    }
+
+    /// Whatever is returned for a single region stays inside the picture and
+    /// uses the requested colour; never panics.
+    #[test]
+    fn edge_strokes_single_region_stays_in_bounds() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let f = ShapeData::filled(rect_path(0.0, 0.0, 100.0, 100.0), Color::from_rgb8(200, 50, 50));
+        for s in edge_strokes(&[f], &[], b, 2.0, bold_colour(), 20.0) {
+            let bb = kurbo::Shape::bounding_box(&s.path);
+            assert!(bb.x0 >= -3.0 && bb.y0 >= -3.0 && bb.x1 <= 103.0 && bb.y1 <= 103.0, "{bb:?}");
+            assert!(matches!(s.stroke.as_ref().unwrap().paint, Paint::Solid(c) if c == bold_colour()));
+        }
+    }
+
+    /// Two contrasting halves get a stroke of the requested colour and width
+    /// along the shared border (x = 50), and identical-colour halves get none.
+    #[test]
+    fn edge_strokes_between_contrasting_regions() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = ShapeData::filled(rect_path(0.0, 0.0, 50.0, 100.0), Color::from_rgb8(220, 30, 30));
+        let blue = ShapeData::filled(rect_path(50.0, 0.0, 100.0, 100.0), Color::from_rgb8(30, 30, 220));
+        let out = edge_strokes(&[red.clone(), blue], &[], b, 2.0, bold_colour(), 20.0);
+        assert!(!out.is_empty(), "contrasting regions need a border line");
+        for s in &out {
+            let st = s.stroke.as_ref().expect("stroke");
+            assert!(st.width > 0.0 && st.width <= 2.0 + 1e-6);
+        }
+        // One stroke runs along the shared border (x = 50, full height).
+        assert!(
+            out.iter().any(|s| {
+                let bb = kurbo::Shape::bounding_box(&s.path);
+                bb.x0 > 40.0 && bb.x1 < 60.0 && bb.height() > 60.0
+            }),
+            "no border line found"
+        );
+        // Same colours on both sides: no border line (silhouette only).
+        let red2 = ShapeData::filled(rect_path(50.0, 0.0, 100.0, 100.0), Color::from_rgb8(220, 30, 30));
+        let same = edge_strokes(&[red, red2], &[], b, 2.0, bold_colour(), 20.0);
+        assert!(same.iter().all(|s| {
+            let bb = kurbo::Shape::bounding_box(&s.path);
+            !(bb.x0 > 40.0 && bb.x1 < 60.0 && bb.height() > 60.0)
+        }));
+    }
+
+    /// A zero-area fill (degenerate path) must not panic or invent lines.
+    #[test]
+    fn edge_strokes_degenerate_fill_is_safe() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut p = BezPath::new();
+        p.move_to((10.0, 10.0));
+        p.line_to((90.0, 10.0));
+        p.close_path();
+        let f = ShapeData::filled(p, Color::from_rgb8(1, 1, 1));
+        assert!(edge_strokes(&[f], &[], b, 2.0, bold_colour(), 20.0).is_empty());
+    }
+}

@@ -421,7 +421,7 @@ use std::sync::Arc;
 use buzz_geom::{Affine, Point};
 use buzz_physics::{Spring, Wiggle, wiggle_at};
 
-use crate::{LayerId, Object, ObjectId, ObjectKind, Scene};
+use crate::{LayerId, LayerStack, Object, ObjectId, ObjectKind, Scene};
 
 /// **How high a bob has lifted the object** at `t_seconds`, in stage units:
 /// a sine, starting at rest and rising, `amplitude` either side of rest and
@@ -859,49 +859,172 @@ impl Breath {
 pub struct Deform {
     pub breath: Option<Breath>,
     pub bend: Option<crate::secondary::ChainBend>,
+    /// **Where the deformation was worked out**, carried to the space the
+    /// renderer applies it in. Identity for an object on the timeline being
+    /// drawn, whose layer space *is* that space; for an object inside a
+    /// symbol instance it is the instance's placement, so a hair bend measured
+    /// in the character's own units lands on the hair where the character
+    /// stands. See [`Deform::placed`].
+    pub space: Affine,
+    /// What deforms the artwork **around** this one — the breath of the
+    /// character a bending lock of hair is part of — applied after it, so the
+    /// hair bends and then breathes with the body. One level: see
+    /// [`Deform::inside`].
+    pub outer: Option<OuterDeform>,
+}
+
+/// An enclosing [`Deform`], without its own enclosure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OuterDeform {
+    pub breath: Option<Breath>,
+    pub bend: Option<crate::secondary::ChainBend>,
+    pub space: Affine,
+}
+
+/// `p` through a breath then a bend, worked out in `space`.
+fn deform_point(
+    breath: &Option<Breath>,
+    bend: &Option<crate::secondary::ChainBend>,
+    space: Affine,
+    p: Point,
+) -> Point {
+    let own = |p: Point| {
+        let p = breath.map_or(p, |b| b.at(p));
+        bend.map_or(p, |b| b.at(p))
+    };
+    if space == Affine::IDENTITY {
+        return own(p);
+    }
+    match invert(space) {
+        Some(back) => space * own(back * p),
+        None => p,
+    }
+}
+
+/// A path through a breath then a bend, worked out in `space`.
+fn deform_path(
+    breath: &Option<Breath>,
+    bend: &Option<crate::secondary::ChainBend>,
+    space: Affine,
+    path: &buzz_geom::BezPath,
+) -> buzz_geom::BezPath {
+    let own = |path: &buzz_geom::BezPath| {
+        let breathed = match breath {
+            Some(b) => b.path(path),
+            None => path.clone(),
+        };
+        match bend {
+            Some(b) => b.path(&breathed),
+            None => breathed,
+        }
+    };
+    if space == Affine::IDENTITY {
+        return own(path);
+    }
+    match invert(space) {
+        Some(back) => space * own(&(back * path.clone())),
+        // A placement squashed flat has no artwork to deform.
+        None => path.clone(),
+    }
+}
+
+/// The inverse of a placement that has one.
+fn invert(a: Affine) -> Option<Affine> {
+    let det = a.determinant();
+    (det.is_finite() && det.abs() > 1e-12).then(|| a.inverse())
+}
+
+/// How much `a` scales a length, for a reach measured in its source space.
+fn length_scale(a: Affine) -> f64 {
+    let s = a.determinant().abs().sqrt();
+    if s.is_finite() { s } else { 1.0 }
 }
 
 impl Deform {
     /// `None` when there is nothing to deform by.
     pub fn new(breath: Option<Breath>, bend: Option<crate::secondary::ChainBend>) -> Option<Self> {
-        (breath.is_some() || bend.is_some()).then_some(Self { breath, bend })
+        (breath.is_some() || bend.is_some()).then_some(Self {
+            breath,
+            bend,
+            space: Affine::IDENTITY,
+            outer: None,
+        })
     }
 
-    /// Where a point of the artwork goes: breathed, then bent.
+    /// This deformation, worked out in a space that `placement` carries to the
+    /// one it will be applied in — an object inside a symbol, deformed in the
+    /// symbol's units and drawn where the instance stands. Composes with any
+    /// placement it already had (and its enclosure's, which was set in the
+    /// space it is applied in and so stays).
+    pub fn placed(self, placement: Affine) -> Self {
+        Self {
+            space: placement * self.space,
+            ..self
+        }
+    }
+
+    /// This deformation inside `outer` — what deforms the artwork round it —
+    /// applied after it. `outer`'s own enclosure is dropped: two levels of
+    /// deforming artwork, a breathing character with bending hair, is what
+    /// characters are made of, and a third is rare enough not to carry.
+    pub fn inside(self, outer: &Deform) -> Self {
+        Self {
+            outer: Some(OuterDeform {
+                breath: outer.breath,
+                bend: outer.bend,
+                space: outer.space,
+            }),
+            ..self
+        }
+    }
+
+    /// Where a point of the artwork goes: breathed, then bent, then whatever
+    /// encloses it.
     pub fn at(&self, p: Point) -> Point {
-        let p = self.breath.map_or(p, |b| b.at(p));
-        self.bend.map_or(p, |b| b.at(p))
+        let p = deform_point(&self.breath, &self.bend, self.space, p);
+        match &self.outer {
+            Some(o) => deform_point(&o.breath, &o.bend, o.space, p),
+            None => p,
+        }
     }
 
     /// The path, deformed.
     pub fn path(&self, path: &buzz_geom::BezPath) -> buzz_geom::BezPath {
-        let breathed = match &self.breath {
-            Some(b) => b.path(path),
-            None => path.clone(),
-        };
-        match &self.bend {
-            Some(b) => b.path(&breathed),
-            None => breathed,
+        let own = deform_path(&self.breath, &self.bend, self.space, path);
+        match &self.outer {
+            Some(o) => deform_path(&o.breath, &o.bend, o.space, &own),
+            None => own,
         }
     }
 
     /// How far beyond its own bounds the artwork can now reach, for the
     /// renderer's culling box.
     pub fn reach(&self) -> f64 {
-        self.bend.map_or(0.0, |b| b.reach())
+        self.bend.map_or(0.0, |b| b.reach()) * length_scale(self.space)
+            + self
+                .outer
+                .as_ref()
+                .map_or(0.0, |o| o.bend.map_or(0.0, |b| b.reach()) * length_scale(o.space))
     }
 
     /// Every number that shapes the deformation, as bits, for the renderer's
     /// cache keys: two evaluations that differ at all must hash differently.
     pub fn fingerprint(&self) -> Vec<u64> {
         let mut words = Vec::new();
-        match &self.breath {
-            Some(b) => words.extend([b.hips, b.shoulders, b.centre, b.rise, b.widen].map(f64::to_bits)),
-            None => words.push(0),
-        }
-        match &self.bend {
-            Some(b) => words.extend(b.words()),
-            None => words.push(0),
+        let mut one = |breath: &Option<Breath>, bend: &Option<crate::secondary::ChainBend>, space: Affine| {
+            match breath {
+                Some(b) => words.extend([b.hips, b.shoulders, b.centre, b.rise, b.widen].map(f64::to_bits)),
+                None => words.push(0),
+            }
+            match bend {
+                Some(b) => words.extend(b.words()),
+                None => words.push(0),
+            }
+            words.extend(space.as_coeffs().map(f64::to_bits));
+        };
+        one(&self.breath, &self.bend, self.space);
+        if let Some(o) = &self.outer {
+            one(&o.breath, &o.bend, o.space);
         }
         words
     }
@@ -1367,6 +1490,25 @@ impl Scene {
         object: &Object,
         at: impl crate::time::AtTime,
     ) -> Option<ModifierEval> {
+        self.modified_object_in(self.layers(), layer, object, at)
+    }
+
+    /// [`Self::modified_object_at`] for an object on a layer of `layers` —
+    /// the stack it actually lives in. The renderer passes a symbol's own
+    /// stack for the objects inside an instance, so hair, springs, pendulums
+    /// and squash read their layer's motion there, exactly as they do with the
+    /// symbol open (where [`Scene::layers`] *is* that stack). Read through
+    /// `self.layers()` instead, a layer inside a symbol was not found from the
+    /// main timeline and the motion that needs it never ran (user 2026-12-01:
+    /// "the live motion like hair works in the symbol … but it is not seen on
+    /// the main timeline").
+    pub fn modified_object_in(
+        &self,
+        layers: &LayerStack,
+        layer: LayerId,
+        object: &Object,
+        at: impl crate::time::AtTime,
+    ) -> Option<ModifierEval> {
         if object.modifiers.is_empty() {
             return None;
         }
@@ -1409,7 +1551,7 @@ impl Scene {
                     // them to ask for: the pose is held across the shutter.
                     let spring = Spring { stiffness, damping };
                     if let Some(seq) =
-                        self.spring_sequence(layer, object, root, spring, coupling, fps)
+                        self.spring_sequence(layers, layer, object, root, spring, coupling, fps)
                     {
                         let index = (frame as usize).min(seq.len().saturating_sub(1));
                         if let Some(pose) = seq.get(index) {
@@ -1441,7 +1583,7 @@ impl Scene {
                     let before = if frame == 0 {
                         here
                     } else {
-                        self.layers()
+                        layers
                             .get(layer)
                             .and_then(|l| {
                                 l.frames
@@ -1571,7 +1713,7 @@ impl Scene {
                 } => {
                     let seconds = time / fps;
                     let lag_map = if lag > 1e-6 {
-                        self.hair_lag(layer, object, time, fps, lag)
+                        self.hair_lag(layers, layer, object, time, fps, lag)
                     } else {
                         None
                     };
@@ -1649,7 +1791,7 @@ impl Scene {
                     // angle per frame and a motion-blurred sample reads between
                     // two of them.
                     if let Some(angle) =
-                        self.pendulum_angle_at(layer, object, settings, offset, time, fps)
+                        self.pendulum_angle_at(layers, layer, object, settings, offset, time, fps)
                     {
                         // The pivot on the drawing as it is placed *now*
                         // (including whatever earlier modifiers did), so the
@@ -1687,7 +1829,7 @@ impl Scene {
                             segments, stiffness, damping, wind, wind_rate, lag,
                         );
                         if let Some(angles) =
-                            self.chain_angles_at(layer, object, side, settings, time, fps)
+                            self.chain_angles_at(layers, layer, object, side, settings, time, fps)
                         {
                             bend = crate::secondary::ChainBend::new(
                                 side.pin_point(bounds),
@@ -1749,6 +1891,7 @@ impl Scene {
     /// it trailed. The caller scales it by the distance from the root.
     fn hair_lag(
         &self,
+        layers: &LayerStack,
         layer: LayerId,
         object: &Object,
         time: f64,
@@ -1756,7 +1899,6 @@ impl Scene {
         lag: f64,
     ) -> Option<Affine> {
         const SAMPLES: usize = 7;
-        let layers = self.layers();
         let l = layers.get(layer)?;
         let world = |t: f64| -> Affine {
             let t = t.max(0.0);
@@ -1803,6 +1945,7 @@ impl Scene {
     /// or the chain root is out of range.
     fn spring_sequence(
         &self,
+        layers: &LayerStack,
         layer: LayerId,
         object: &Object,
         root: usize,
@@ -1830,7 +1973,6 @@ impl Scene {
         if root >= topology.bones.len() {
             return None;
         }
-        let layers = self.layers();
         let timeline = &layers.get(layer)?.frames;
         let span = timeline.length().max(1);
 

@@ -1762,6 +1762,11 @@ fn record_leaves(
                 }
                 let follows = symbol.layers.inherited_transform(layer.id, frame);
                 for child in symbol.layers.resolved_at_rigged(layer.id, frame).iter() {
+                    // Live modifiers move it with time (the live walk runs
+                    // them): nothing to remember.
+                    if !child.modifiers.is_empty() {
+                        return false;
+                    }
                     chain.push(follows);
                     chain.push(child.transform);
                     let ok = record_leaves(scene, child, chain, depth + 1, out);
@@ -1898,6 +1903,10 @@ impl AnimatedMemo {
         if depth >= MAX_SYMBOL_DEPTH {
             return true;
         }
+        // Live modifiers move the drawing with time, like a playing symbol.
+        if !object.modifiers.is_empty() {
+            return true;
+        }
         match &object.kind {
             ObjectKind::Shape(_) | ObjectKind::Warp(_) => false,
             ObjectKind::Group(children) => children
@@ -1991,6 +2000,7 @@ impl SymbolInfo {
     /// or inverse masks, transitively).
     fn cacheable_content(&self) -> bool {
         !(self.flags.filters
+            || self.flags.live
             || self.flags.group_blend
             || self.flags.non_flat
             || self.flags.inverse_mask)
@@ -2007,6 +2017,10 @@ struct SymFlags {
     /// Any object uses a blend that needs an isolation group, which the group's
     /// bounds — position-dependent — are pushed for.
     group_blend: bool,
+    /// Any object carries live modifiers (hair, a breath, a wiggle): its
+    /// drawing changes with time while the symbol's frame stands still, so an
+    /// encoding of it would freeze the motion.
+    live: bool,
     /// Any object faces out of its plane, so it is drawn through the stage
     /// camera's projection and moves with its placement.
     non_flat: bool,
@@ -2034,6 +2048,7 @@ impl SymFlags {
     /// symbol caught in a cycle, which keeps it out of the cache and isolated.
     const ALL: SymFlags = SymFlags {
         filters: true,
+        live: true,
         group_blend: true,
         non_flat: true,
         inverse_mask: true,
@@ -2044,6 +2059,7 @@ impl SymFlags {
     fn or(self, other: SymFlags) -> SymFlags {
         SymFlags {
             filters: self.filters || other.filters,
+            live: self.live || other.live,
             group_blend: self.group_blend || other.group_blend,
             non_flat: self.non_flat || other.non_flat,
             inverse_mask: self.inverse_mask || other.inverse_mask,
@@ -2151,6 +2167,10 @@ fn build_symbol(
         if layer.kind == LayerKind::InverseMask {
             flags.inverse_mask = true;
         }
+        // A layer's own filters and blend are drawn round it live, from a
+        // silhouette and a group placed in the document, as an object's are.
+        flags.filters |= !layer.filters.is_empty();
+        flags.group_blend |= layer.blend.needs_group();
         for object in layer.all_objects() {
             let (f, b) = scan_object(object, scene, infos, visiting, &mut hasher);
             flags = flags.or(f);
@@ -2193,6 +2213,7 @@ fn scan_object(
     // Filters, blend and facing live on every object, not just shapes.
     let mut flags = SymFlags {
         filters: !object.filters.is_empty(),
+        live: !object.modifiers.is_empty(),
         group_blend: object.blend.needs_group(),
         non_flat: !object.spatial.is_flat(),
         ..SymFlags::default()
@@ -6456,7 +6477,14 @@ fn draw_object(
         // objects (a layer's own, not tweened) are cached and culled; tweened
         // artwork changes every frame and is cheap to draw anyway.
         let bounds = match &object.kind {
-            ObjectKind::Shape(_) => Some(object.bounds()),
+            // Remembered by identity like an instance's when it has one: a
+            // stored shape's outline does not change, and measuring it exactly
+            // every frame was a third of the cost of a character drawn live
+            // (its hair, bending, 2026-12-01).
+            ObjectKind::Shape(_) => Some(match owner {
+                Some(o) => cache.bounds.resolved(o, ctx.scene),
+                None => object.bounds(),
+            }),
             ObjectKind::Instance(_) | ObjectKind::Group(_) => {
                 owner.map(|o| cache.bounds.resolved(o, ctx.scene))
             }
@@ -6471,6 +6499,9 @@ fn draw_object(
             // on-screen artwork. When the bounds cannot be projected (edge-on or
             // behind the camera) nothing is culled.
             let world = buzz_scene::object::transform_rect(doc, bounds);
+            // A bending drawing reaches past its own outline.
+            let reach = ctx.breath.as_ref().map_or(0.0, |d| d.reach());
+            let world = world.inflate(reach, reach);
             if let Some(world) = ctx.projection.map_rect_bounds(world)
                 && !rects_overlap(world, cull)
             {
@@ -6518,12 +6549,25 @@ fn draw_filtered(
         ctx.synced,
         Some(&mut cache.silhouette),
     );
-    let painted = buzz_fx::build(&object.filters, &silhouette);
+    // The filter's numbers are in the space of the timeline the object sits
+    // on, the silhouette is in document space: carry them through `doc`, so a
+    // glow on a pupil inside a head keeps its size against the pupil from the
+    // root as it does inside the head (where `doc` is identity). Not through
+    // the object's own transform: that shrank the user's glow, set up inside
+    // the head on pupils placed at 0.08x, to a thin line (2026-12-01).
+    let scaled: Vec<buzz_fx::Filter>;
+    let filters: &[buzz_fx::Filter] = match filter_placement_scale(doc) {
+        Some((sx, sy)) => {
+            scaled = object.filters.iter().map(|f| f.scaled(sx, sy)).collect();
+            &scaled
+        }
+        None => &object.filters,
+    };
+    let painted = buzz_fx::build(filters, &silhouette);
 
     // A blend mode needs a group to blend against; so does anything the filter
     // paints outside the artwork, or the group would clip it away.
-    let reach = object
-        .filters
+    let reach = filters
         .iter()
         .filter(|f| f.enabled)
         .map(|f| f.kind.reach())
@@ -6750,6 +6794,94 @@ fn draw_object_inner(
 /// are identical to `inner_ctx`'s — `inner_ctx` is a clone of `ctx` that only
 /// changed frame, depth and effect — so reading them off `inner_ctx` is exactly
 /// what the arm did.
+/// The live modifiers of an object inside a symbol, at the symbol's own frame
+/// `inner` — `None` for the (usual) object that has none. Read against the
+/// symbol's own layer stack, where the object's layer is.
+fn nested_modifiers(
+    scene: &Scene,
+    layers: &buzz_scene::LayerStack,
+    layer: buzz_scene::LayerId,
+    object: &Object,
+    inner: u32,
+) -> Option<buzz_scene::modifier::ModifierEval> {
+    if object.modifiers.is_empty() {
+        return None;
+    }
+    scene.modified_object_in(layers, layer, object, inner)
+}
+
+/// A nested object's own deformation, worked out in its symbol's units, as the
+/// renderer applies it: carried by where the symbol stands (`placed`), and
+/// inside whatever already deforms the artwork round it (the character's
+/// breath).
+fn nested_deform(
+    deform: buzz_scene::Deform,
+    placed: Affine,
+    around: Option<&buzz_scene::Deform>,
+) -> buzz_scene::Deform {
+    let deform = deform.placed(placed);
+    match around {
+        Some(outer) => deform.inside(outer),
+        None => deform,
+    }
+}
+
+/// One object on a layer inside a symbol, into a silhouette: placed by
+/// `placed` (the symbol's placement and the layer's parenting), with the live
+/// motion [`draw_symbol_contents`] draws, so a glow, shadow or rim follows the
+/// flowing hair.
+#[allow(clippy::too_many_arguments)]
+fn append_layer_child_silhouette(
+    scene: &Scene,
+    layers: &buzz_scene::LayerStack,
+    layer: &buzz_scene::Layer,
+    child: &Object,
+    frame: u32,
+    placed: Affine,
+    out: &mut buzz_geom::BezPath,
+    depth: usize,
+    breath: Option<&buzz_scene::Deform>,
+    stage_frame: u32,
+    synced: bool,
+    memo: Option<&mut SilhouetteMemo>,
+) {
+    let elapsed = layer
+        .frames
+        .keyframe_at(frame)
+        .map(|k| frame.saturating_sub(k.start) as f64)
+        .unwrap_or(frame as f64);
+    match nested_modifiers(scene, layers, layer.id, child, frame) {
+        None => append_silhouette(
+            child,
+            placed,
+            Some(scene),
+            elapsed,
+            out,
+            depth,
+            breath,
+            stage_frame,
+            synced,
+            memo,
+        ),
+        Some(eval) => {
+            let deform = eval.deform.map(|d| nested_deform(d, placed, breath));
+            append_silhouette(
+                eval.object.as_ref().unwrap_or(child),
+                placed * eval.prepend,
+                Some(scene),
+                elapsed,
+                out,
+                depth,
+                deform.as_ref().or(breath),
+                stage_frame,
+                synced,
+                // Moving artwork has no outline to remember.
+                None,
+            );
+        }
+    }
+}
+
 fn draw_symbol_contents(
     builder: &mut SceneBuilder<'_>,
     symbol: &buzz_scene::Symbol,
@@ -6840,18 +6972,108 @@ fn draw_symbol_contents(
                     .map(|k| k.start)
                     .unwrap_or(0)
                     .min(inner),
-            effect: keyframe_effect(layer, inner, inner_ctx.effect),
+            // The layer's own brightness and tint over its keyframe's
+            // colour, as `draw_layer` composes them on the stage.
+            effect: layer
+                .color_effect()
+                .compose(&keyframe_effect(layer, inner, inner_ctx.effect)),
             ..inner_ctx.clone()
         };
         // A symbol's layers can follow each other too, which is
         // how a character symbol is rigged inside itself.
         let follows = symbol.layers.inherited_transform(layer.id, inner);
-        for (child, owner) in symbol.layers.resolved_at_rigged(layer.id, inner).iter_owned() {
+        let resolved = symbol.layers.resolved_at_rigged(layer.id, inner);
+
+        // **The layer's own filters and blend**, as `draw_layer` lays them on
+        // the stage — so a glow or a blend set on a layer inside a character
+        // shows on the main timeline as it does with the character open. The
+        // filter's numbers are in the symbol's units and are carried by where
+        // the symbol stands, like an object's (see `draw_filtered`).
+        let layer_fx = (!layer.filters.is_empty()).then(|| {
+            let placed = doc * follows;
+            let mut silhouette = buzz_geom::BezPath::new();
+            for child in resolved.iter() {
+                append_layer_child_silhouette(
+                    inner_ctx.scene,
+                    &symbol.layers,
+                    layer,
+                    child,
+                    inner,
+                    placed,
+                    &mut silhouette,
+                    inner_ctx.depth,
+                    inner_ctx.breath.as_ref(),
+                    inner_ctx.stage_frame,
+                    inner_ctx.synced,
+                    None,
+                );
+            }
+            let filters: Vec<buzz_fx::Filter> = match filter_placement_scale(placed) {
+                Some((sx, sy)) => layer.filters.iter().map(|f| f.scaled(sx, sy)).collect(),
+                None => layer.filters.clone(),
+            };
+            buzz_fx::build(&filters, &silhouette)
+        });
+        if let Some(fx) = &layer_fx {
+            crate::filters::draw_ops(builder, &fx.behind, &inner_ctx.projection, inner_ctx.ghost.unwrap_or(1.0));
+        }
+        let layer_ctx = match &layer_fx {
+            Some(fx) => DrawCtx {
+                adjust: fx.adjust.or(layer_ctx.adjust),
+                gradient_map: fx.gradient_map.or(layer_ctx.gradient_map),
+                blur: fx.blur.or(layer_ctx.blur),
+                ..layer_ctx
+            },
+            None => layer_ctx,
+        };
+        let blended = layer.blend != buzz_scene::Blend::Normal;
+        if blended {
+            builder.push_blend(builder.clip_bounds(), layer.blend);
+        }
+        let hidden = layer_fx.as_ref().is_some_and(|fx| fx.hide_subject);
+
+        for (child, owner) in resolved.iter_owned() {
+            if hidden {
+                break;
+            }
             // S7 (stop latency): see `draw_layer`'s object loop.
             if cache.is_aborted() {
                 break;
             }
-            draw_object(builder, child, owner, doc * follows, &layer_ctx, cache);
+            // **Live motion inside a symbol**, as `draw_layer` evaluates it on
+            // the timeline being drawn — against the symbol's own stack and
+            // its own playhead, which is exactly what the symbol shows when it
+            // is open. Without it a character's hair flowed with the character
+            // open and stood still on the stage (user 2026-12-01).
+            match nested_modifiers(inner_ctx.scene, &symbol.layers, layer.id, child, inner) {
+                None => draw_object(builder, child, owner, doc * follows, &layer_ctx, cache),
+                Some(eval) => {
+                    let placed = doc * follows;
+                    let owner = if eval.object.is_some() { None } else { owner };
+                    let child_ctx = match eval.deform {
+                        None => layer_ctx.clone(),
+                        Some(deform) => DrawCtx {
+                            breath: Some(nested_deform(deform, placed, layer_ctx.breath.as_ref())),
+                            ..layer_ctx.clone()
+                        },
+                    };
+                    draw_object(
+                        builder,
+                        eval.object.as_ref().unwrap_or(child),
+                        owner,
+                        placed * eval.prepend,
+                        &child_ctx,
+                        cache,
+                    );
+                }
+            }
+        }
+
+        if let Some(fx) = &layer_fx {
+            crate::filters::draw_ops(builder, &fx.over, &inner_ctx.projection, inner_ctx.ghost.unwrap_or(1.0));
+        }
+        if blended {
+            builder.pop_isolation();
         }
     }
 
@@ -7931,9 +8153,17 @@ fn append_silhouette(
             }
             if let Some(stroke) = &shape.stroke {
                 if stroke.width > 0.0 {
+                    // **At the width it is drawn**: the path is already placed,
+                    // so the pen has to be too — the paint pass scales a stroke
+                    // with its placement (`stroke_placement_scale`). Outlined at
+                    // its own width instead, a 10-wide pupil ring inside a head
+                    // shrunk to a tenth swelled the silhouette by 5 units a side,
+                    // and the glow round the user's eyes became a cloud over the
+                    // face on the stage while it sat tight inside the character
+                    // (2026-12-01).
                     let outline = buzz_geom::outline_stroke(
                         &path,
-                        buzz_geom::StrokeStyle::new(stroke.width),
+                        buzz_geom::StrokeStyle::new(stroke.width * stroke_placement_scale(world)),
                         0.1,
                     );
                     for element in buzz_geom::wound_forward(&outline).elements() {
@@ -8001,9 +8231,10 @@ fn append_silhouette(
                                 }
                             }
                             Some(width) => {
+                                // Placed width, as the live walk above.
                                 let outline = buzz_geom::outline_stroke(
                                     &path,
-                                    buzz_geom::StrokeStyle::new(width),
+                                    buzz_geom::StrokeStyle::new(width * stroke_placement_scale(at)),
                                     0.1,
                                 );
                                 for element in buzz_geom::wound_forward(&outline).elements() {
@@ -8054,15 +8285,13 @@ fn append_silhouette(
                 // child's silhouette would drift from the artwork it is the
                 // silhouette of.
                 for child in symbol.layers.resolved_at_rigged(layer.id, frame).iter() {
-                    append_silhouette(
+                    append_layer_child_silhouette(
+                        scene,
+                        &symbol.layers,
+                        layer,
                         child,
+                        frame,
                         world * follows,
-                        Some(scene),
-                        layer
-                            .frames
-                            .keyframe_at(frame)
-                            .map(|k| frame.saturating_sub(k.start) as f64)
-                            .unwrap_or(frame as f64),
                         out,
                         depth + 1,
                         breath,
@@ -8105,6 +8334,18 @@ fn stroke_placement_scale(doc: Affine) -> f64 {
     let [a, b, c, d, _, _] = doc.as_coeffs();
     let det = (a * d - b * c).abs().sqrt();
     if det.is_finite() { det } else { 1.0 }
+}
+
+/// How much `placement` stretches lengths across and down — the lengths of
+/// its transformed unit axes — for scaling an object's filters with the
+/// object and the symbols it sits in. `None` when that is (near enough) no
+/// stretch, or not a number.
+fn filter_placement_scale(placement: Affine) -> Option<(f64, f64)> {
+    let [a, b, c, d, _, _] = placement.as_coeffs();
+    let sx = a.hypot(b);
+    let sy = c.hypot(d);
+    let same = |s: f64| (s - 1.0).abs() < 1e-9;
+    (sx.is_finite() && sy.is_finite() && !(same(sx) && same(sy))).then_some((sx, sy))
 }
 
 /// How much `projection` magnifies a length near `at`: exact for an affine
@@ -8171,7 +8412,7 @@ fn draw_shape(
     // Where a gradient's unit space lands. The gradient is stored in the
     // shape's own coordinates, so `doc` puts it in the document, and the
     // projection puts it on the frame — the same two steps the path took above.
-    let brush_to_doc = ctx.brush_projection(placed.bounding_box()) * doc;
+    let brush_to_doc = ctx.brush_projection(region) * doc;
 
     // **The figure this shape is part of**, if one is being gathered.
     //

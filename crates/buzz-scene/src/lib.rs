@@ -104,7 +104,7 @@ pub use index::{IndexEntry, SpatialIndex};
 pub use layer::{Layer, LayerHeight, LayerId, LayerKind, LayerStack, MaskGroup};
 pub use looping::{LoopRegion, MAX_REPEATS};
 pub use merge::{ImportTarget, MergeReport};
-pub use modifier::{Breath, Deform, Modifier};
+pub use modifier::{Breath, Deform, Modifier, OuterDeform};
 pub use secondary::{ChainBend, PinSide};
 pub use object::{
     FillSpec, Object, ObjectId, ObjectKind, Paint, PaintBlend, ShapeData, Spatial, StrokeSpec,

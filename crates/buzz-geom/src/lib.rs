@@ -42,7 +42,7 @@ pub use path_edit::{
 pub use projection::Projection;
 pub use recognise::{Recognised, Tolerance, recognise};
 pub use stroke_fill::FillSpine;
-pub use warp::{BilinearWarp, bilinear_warp, drag_corner, map_points, subdivide};
+pub use warp::{BilinearWarp, bilinear_warp, drag_corner, map_points, subdivide, subdivide_longer_than};
 
 /// Re-exported so downstream crates share one `kurbo` and one notion of `Point`.
 pub use kurbo::{Affine, BezPath, Circle, Line, PathEl, Point, Rect, Shape, Size, Vec2};

@@ -79,6 +79,78 @@ pub fn subdivide(path: &BezPath, pieces: usize) -> BezPath {
     out
 }
 
+/// Cut each segment of `path` whose control polygon is longer than `max_len`
+/// into just enough cubic pieces that each is no longer, up to `max_pieces`;
+/// leave shorter segments as they are (a line becomes the cubic it equals, so a
+/// bend can still curve it).
+///
+/// [`subdivide`] cuts every segment the same number of times, which suits one
+/// big shape and explodes detailed artwork: a lock of hair drawn in a thousand
+/// short strokes came out as twelve thousand, every frame it bent. Measured on
+/// the control polygon, which is never shorter than the curve, so a piece is
+/// never longer than asked.
+pub fn subdivide_longer_than(path: &BezPath, max_len: f64, max_pieces: usize) -> BezPath {
+    if !(max_len.is_finite() && max_len > 0.0) {
+        return subdivide(path, max_pieces);
+    }
+    let cap = max_pieces.max(1);
+    let mut out = BezPath::new();
+    let mut start = Point::ORIGIN;
+    let mut current = Point::ORIGIN;
+    let pieces_for = |len: f64| -> usize {
+        if len.is_finite() { ((len / max_len).ceil() as usize).clamp(1, cap) } else { 1 }
+    };
+    let cut = |out: &mut BezPath, cubic: CubicBez| {
+        let len = (cubic.p1 - cubic.p0).hypot() + (cubic.p2 - cubic.p1).hypot() + (cubic.p3 - cubic.p2).hypot();
+        let pieces = pieces_for(len);
+        if pieces == 1 {
+            out.curve_to(cubic.p1, cubic.p2, cubic.p3);
+            return;
+        }
+        for i in 0..pieces {
+            let (a, b) = (i as f64 / pieces as f64, (i + 1) as f64 / pieces as f64);
+            let part = cubic.subsegment(a..b);
+            out.curve_to(part.p1, part.p2, part.p3);
+        }
+    };
+    let line = |from: Point, to: Point| {
+        CubicBez::new(from, from + (to - from) / 3.0, from + (to - from) * (2.0 / 3.0), to)
+    };
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                out.move_to(p);
+                start = p;
+                current = p;
+            }
+            PathEl::LineTo(p) => {
+                cut(&mut out, line(current, p));
+                current = p;
+            }
+            PathEl::QuadTo(c, p) => {
+                if (c - current).hypot() + (p - c).hypot() <= max_len {
+                    out.quad_to(c, p);
+                } else {
+                    cut(&mut out, QuadBez::new(current, c, p).raise());
+                }
+                current = p;
+            }
+            PathEl::CurveTo(c1, c2, p) => {
+                cut(&mut out, CubicBez::new(current, c1, c2, p));
+                current = p;
+            }
+            PathEl::ClosePath => {
+                if (current - start).hypot() > 1e-9 {
+                    cut(&mut out, line(current, start));
+                }
+                out.close_path();
+                current = start;
+            }
+        }
+    }
+    out
+}
+
 /// Every point of `path` — anchors and controls alike — through `map`.
 pub fn map_points(path: &BezPath, map: impl Fn(Point) -> Point) -> BezPath {
     BezPath::from_vec(
@@ -207,6 +279,45 @@ pub fn drag_corner(quad: [Point; 4], corner: usize, delta: Vec2, taper: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Short segments are left alone; long ones are cut no longer than
+    /// asked, along the same curve.** Cutting every segment the same number of
+    /// times multiplied a lock of hair drawn in a thousand short strokes
+    /// twelve-fold on every frame it bent (2026-12-01).
+    #[test]
+    fn subdividing_by_length_cuts_only_long_segments_and_keeps_the_curve() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        for i in 1..=100 {
+            path.line_to((i as f64, (i % 2) as f64));
+        }
+        let cut = subdivide_longer_than(&path, 10.0, 16);
+        assert_eq!(cut.elements().len(), path.elements().len(), "short strokes stay whole");
+
+        let mut long = BezPath::new();
+        long.move_to((0.0, 0.0));
+        long.curve_to((30.0, 60.0), (70.0, -60.0), (100.0, 0.0));
+        let cut = subdivide_longer_than(&long, 10.0, 64);
+        let pieces: Vec<CubicBez> = cut
+            .segments()
+            .map(|s| match s {
+                kurbo::PathSeg::Cubic(c) => c,
+                other => panic!("expected cubics, got {other:?}"),
+            })
+            .collect();
+        assert!(pieces.len() > 1);
+        for c in &pieces {
+            let polygon = (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot();
+            assert!(polygon <= 10.0 + 1e-6, "a piece's polygon is {polygon}");
+        }
+        // The pieces trace the original: every piece's ends lie on it.
+        let original = CubicBez::new((0.0, 0.0), (30.0, 60.0), (70.0, -60.0), (100.0, 0.0));
+        let n = pieces.len() as f64;
+        for (i, c) in pieces.iter().enumerate() {
+            let on = original.eval((i + 1) as f64 / n);
+            assert!((c.p3 - on).hypot() < 1e-9);
+        }
+    }
     use kurbo::Shape;
 
     #[test]

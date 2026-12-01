@@ -121,6 +121,15 @@ impl Filter {
         self.kind.label()
     }
 
+    /// This filter as seen through a placement that stretches lengths by `sx`
+    /// across and `sy` down. See [`FilterKind::scaled`].
+    pub fn scaled(&self, sx: f64, sy: f64) -> Self {
+        Self {
+            kind: self.kind.scaled(sx, sy),
+            enabled: self.enabled,
+        }
+    }
+
     /// Interpolate two filters for a motion tween, as Animate does.
     ///
     /// Only filters of the **same kind** interpolate; anything else holds the
@@ -451,6 +460,34 @@ impl FilterKind {
             Self::adjust(),
             Self::gradient_map(),
         ]
+    }
+
+    /// **The filter's lengths carried through a placement**: blur `x` by `sx`,
+    /// blur `y` by `sy`, a shadow's or bevel's distance by their geometric
+    /// mean. Strength, angle, colours and the like are not lengths and stay.
+    ///
+    /// A filter's numbers are in the space of the timeline the object sits on
+    /// — the space it was set up in. Drawn from the document root, where a
+    /// glow on a pupil inside a head inside a character is built round a
+    /// document-space silhouette, those numbers must shrink with the head and
+    /// the character, or the glow keeps its size while the eye it rings
+    /// shrinks (and grows while the eye grows).
+    pub fn scaled(&self, sx: f64, sy: f64) -> Self {
+        let mean = (sx * sy).abs().sqrt();
+        let mut kind = self.clone();
+        match &mut kind {
+            Self::Blur { x, y, .. } | Self::Glow { x, y, .. } => {
+                *x *= sx;
+                *y *= sy;
+            }
+            Self::DropShadow { x, y, distance, .. } | Self::Bevel { x, y, distance, .. } => {
+                *x *= sx;
+                *y *= sy;
+                *distance *= mean;
+            }
+            Self::Adjust(_) | Self::GradientMap(_) => {}
+        }
+        kind
     }
 
     /// How far outside the artwork this filter paints, in document units.

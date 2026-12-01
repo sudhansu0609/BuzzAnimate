@@ -26,7 +26,7 @@ use buzz_geom::{Point, Rect, Vec2};
 use buzz_physics::{Spring, SpringState, Wiggle, wiggle_at};
 
 use crate::modifier::SpringTable;
-use crate::{LayerId, Object, Scene};
+use crate::{LayerId, LayerStack, Object, Scene};
 
 /// Gravity in stage units per second squared: about two hundred units to the
 /// metre, a character a few hundred units tall on a 1080p stage. A period of two
@@ -206,11 +206,11 @@ impl Scene {
     /// Returns `(first_frame, track)`.
     pub(crate) fn anchor_track(
         &self,
+        layers: &LayerStack,
         layer: LayerId,
         object: &Object,
         pick: impl Fn(Rect) -> Point,
     ) -> Option<(usize, Vec<Point>)> {
-        let layers = self.layers();
         let timeline = &layers.get(layer)?.frames;
         let span = (timeline.length().max(1) as usize).min(MAX_FRAMES);
         let table = self.cached_bounds_table();
@@ -283,6 +283,7 @@ impl Scene {
     /// a motion-blurred sample, linearly interpolated between whole frames).
     pub(crate) fn pendulum_angle_at(
         &self,
+        layers: &LayerStack,
         layer: LayerId,
         object: &Object,
         settings: PendulumSettings,
@@ -293,7 +294,7 @@ impl Scene {
         let whole = if time.is_finite() && time > 0.0 { time.floor() as usize } else { 0 };
         let table = self.cached_table(object, PENDULUM_KEY, whole + 2, |frames| {
             let (first, pivot) =
-                self.anchor_track(layer, object, |b| Point::new(b.center().x, b.y0) + offset)?;
+                self.anchor_track(layers, layer, object, |b| Point::new(b.center().x, b.y0) + offset)?;
             let angles = pendulum_angles(settings, &pivot, first, fps, object.id.0, frames);
             Some(angles.into_iter().map(|a| vec![a]).collect())
         })?;
@@ -505,6 +506,26 @@ pub struct ChainBend {
     links: usize,
     /// The tangent angle at each joint: `0` at the pin, then each link's angle.
     nodes: [f64; MAX_LINKS + 1],
+    /// Where each joint lies on the centre-line, `(along, across)` from the
+    /// pin — the integral [`Self::at`] would otherwise redo, link by link, for
+    /// every point of the artwork (a character's hair is a hundred thousand
+    /// points a frame).
+    joints: [(f64, f64); MAX_LINKS + 1],
+    /// `(sin, cos)` of each joint's angle, for the same reason.
+    turns: [(f64, f64); MAX_LINKS + 1],
+}
+
+/// How far along and across a link of length `h` carries the centre-line in
+/// its first `u`: the tangent angle runs linearly from `p0` to `p1` along the
+/// link, integrated exactly.
+fn link_run(p0: f64, p1: f64, h: f64, u: f64) -> (f64, f64) {
+    let m = (p1 - p0) / h;
+    let end = p0 + m * u;
+    if (m * u).abs() < 1e-9 {
+        (u * p0.cos(), u * p0.sin())
+    } else {
+        ((end.sin() - p0.sin()) / m, (p0.cos() - end.cos()) / m)
+    }
 }
 
 impl ChainBend {
@@ -526,7 +547,17 @@ impl ChainBend {
         for (j, a) in angles.iter().take(links).enumerate() {
             nodes[j + 1] = *a;
         }
-        Some(Self { pin, axis, length, links, nodes })
+        let h = length / links as f64;
+        let mut joints = [(0.0, 0.0); MAX_LINKS + 1];
+        for j in 0..links {
+            let (dx, dy) = link_run(nodes[j], nodes[j + 1], h, h);
+            joints[j + 1] = (joints[j].0 + dx, joints[j].1 + dy);
+        }
+        let mut turns = [(0.0, 1.0); MAX_LINKS + 1];
+        for (turn, node) in turns.iter_mut().zip(nodes.iter()) {
+            *turn = node.sin_cos();
+        }
+        Some(Self { pin, axis, length, links, nodes, joints, turns })
     }
 
     /// Every number of the bend, as bits, for cache keys.
@@ -571,35 +602,29 @@ impl ChainBend {
 
         let h = self.length / self.links as f64;
         let reach = a.min(self.length);
-        // Integrate cos/sin of the tangent angle along the chain up to `reach`.
-        let (mut x, mut y) = (0.0, 0.0);
-        let mut phi = 0.0;
-        let mut left = reach;
-        for j in 0..self.links {
-            if left <= 0.0 {
-                break;
-            }
-            let u = left.min(h);
-            let (p0, p1) = (self.nodes[j], self.nodes[j + 1]);
-            let m = (p1 - p0) / h;
-            let end = p0 + m * u;
-            if (m * u).abs() < 1e-9 {
-                x += u * p0.cos();
-                y += u * p0.sin();
-            } else {
-                x += (end.sin() - p0.sin()) / m;
-                y += (p0.cos() - end.cos()) / m;
-            }
-            phi = end;
-            left -= u;
-        }
+        // The integral of cos/sin of the tangent angle up to `reach`: the
+        // joints before it are summed already, so only its own link is run.
+        let j = ((reach / h).floor() as usize).min(self.links - 1);
+        let u = (reach - j as f64 * h).clamp(0.0, h);
+        let (p0, p1) = (self.nodes[j], self.nodes[j + 1]);
+        let m = (p1 - p0) / h;
+        // One sine and cosine per point: the angle where it sits, which is
+        // also the normal its offset is carried along.
+        let (sin, cos) = (p0 + m * u).sin_cos();
+        let (sin0, cos0) = self.turns[j];
+        let (dx, dy) = if (m * u).abs() < 1e-9 {
+            (u * cos0, u * sin0)
+        } else {
+            ((sin - sin0) / m, (cos0 - cos) / m)
+        };
+        let (mut x, mut y) = (self.joints[j].0 + dx, self.joints[j].1 + dy);
         // Past the end, the drawing continues along the tip's tangent.
         let extra = (a - reach).max(0.0);
-        x += extra * phi.cos();
-        y += extra * phi.sin();
+        x += extra * cos;
+        y += extra * sin;
         // Lateral offset along the rotated normal.
-        x += -w * phi.sin();
-        y += w * phi.cos();
+        x += -w * sin;
+        y += w * cos;
         let moved = self.pin + self.axis * x + normal * y;
         if moved.x.is_finite() && moved.y.is_finite() { moved } else { p }
     }
@@ -615,11 +640,12 @@ impl ChainBend {
     /// angle is smooth, and are skipped entirely for the part of the drawing
     /// behind the pin or off the chain.
     pub fn path(&self, path: &buzz_geom::BezPath) -> buzz_geom::BezPath {
-        use buzz_geom::Shape as _;
         if path.elements().is_empty() {
             return path.clone();
         }
-        let bb = path.bounding_box();
+        // The control points' box: never smaller than the curve's, and no
+        // extrema to solve for every segment of every path.
+        let bb = path.control_box();
         let along = |p: Point| (p - self.pin).dot(self.axis);
         let corners = [
             along(Point::new(bb.x0, bb.y0)),
@@ -633,9 +659,13 @@ impl ChainBend {
             // Entirely behind the pin (or not a number): nothing to move.
             return path.clone();
         }
+        // Pieces about half a link long, cut only from segments longer than
+        // that: a short stroke is already as fine as the chain's angle is
+        // smooth, and cutting it too multiplied detailed artwork (a lock of
+        // hair in a thousand strokes) twelve-fold on every frame it bent —
+        // four times the stage's encode time, so a scrub froze (2026-12-01).
         let half_link = self.length / self.links as f64 * 0.5;
-        let pieces = (((hi - lo.max(0.0)) / half_link).ceil() as usize).clamp(1, 16);
-        buzz_geom::map_points(&buzz_geom::subdivide(path, pieces), |p| self.at(p))
+        buzz_geom::map_points(&buzz_geom::subdivide_longer_than(path, half_link, 16), |p| self.at(p))
     }
 }
 
@@ -644,6 +674,7 @@ impl Scene {
     /// per link.
     pub(crate) fn chain_angles_at(
         &self,
+        layers: &LayerStack,
         layer: LayerId,
         object: &Object,
         side: PinSide,
@@ -653,7 +684,7 @@ impl Scene {
     ) -> Option<Vec<f64>> {
         let whole = if time.is_finite() && time > 0.0 { time.floor() as usize } else { 0 };
         let table = self.cached_table(object, CHAIN_KEY, whole + 2, |frames| {
-            let (first, pin) = self.anchor_track(layer, object, |b| side.pin_point(b))?;
+            let (first, pin) = self.anchor_track(layers, layer, object, |b| side.pin_point(b))?;
             Some(chain_angles(settings, side.axis(), &pin, first, fps, object.id.0, frames))
         })?;
         (0..settings.links).map(|j| sample_table(&table, time, j)).collect()
@@ -949,6 +980,54 @@ mod tests {
         assert!(forward.iter().all(Option::is_some), "wind keeps it moving");
     }
 
+    /// **Hair inside a character bends on the main timeline as it does with the
+    /// character open** (user 2026-12-01). From the stage the hair's layer is
+    /// in the symbol's stack, not the stage's: read through `Scene::layers`
+    /// its pin's track was not found and the hair never moved.
+    #[test]
+    fn hair_inside_a_symbol_bends_from_the_main_timeline_as_it_does_open() {
+        let mut scene = Scene::empty();
+        let sym = scene.add_symbol("character", crate::SymbolKind::Graphic, None);
+        assert!(scene.enter_symbol(sym));
+        let layer = scene.add_layer("Hair", LayerKind::Normal);
+        let object = Object::shape(
+            ObjectId(7),
+            ShapeData::filled(Rect::new(0.0, 0.0, 100.0, 100.0).to_path(1e-9), Color::WHITE),
+        );
+        let id = scene.add_object(layer, object).unwrap();
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(120);
+        });
+        scene.update_object_across(0, u32::MAX, id, |o| o.modifiers.push(hair(PinSide::Top, 0.0)));
+        slide_right(&mut scene, layer, id);
+        scene.exit_symbol();
+
+        // From the main timeline first, so nothing is cached from the open view.
+        let stack = scene.library().get(sym).unwrap().layers.clone();
+        let staged: Vec<Option<ChainBend>> = (0..30u32)
+            .map(|t| {
+                let object = stack
+                    .get(layer)
+                    .unwrap()
+                    .frames
+                    .resolved_at(t)
+                    .iter()
+                    .find(|o| o.id == id)
+                    .cloned()
+                    .unwrap();
+                scene
+                    .modified_object_in(&stack, layer, &object, t)
+                    .and_then(|e| e.deform)
+                    .and_then(|d| d.bend)
+            })
+            .collect();
+        assert!(staged.iter().any(Option::is_some), "the pin moves, so the hair bends on the stage");
+
+        assert!(scene.enter_symbol(sym));
+        let open: Vec<Option<ChainBend>> = (0..30u32).map(|t| hair_at(&scene, layer, id, t)).collect();
+        assert_eq!(staged, open, "the stage shows the hair the open character shows");
+    }
+
     fn hair(side: PinSide, wind: f64) -> Modifier {
         Modifier::Hair {
             side,
@@ -1001,6 +1080,87 @@ mod tests {
         assert!(ChainBend::new(Point::ORIGIN, Vec2::new(0.0, 1.0), f64::NAN, &[0.3]).is_none());
         let bend = ChainBend::new(Point::ORIGIN, Vec2::new(0.0, 1.0), 10.0, &[0.3, 0.3]).unwrap();
         assert!(bend.path(&buzz_geom::BezPath::new()).elements().is_empty());
+    }
+
+    /// The bend as it was first written: the centre-line integrated link by
+    /// link for every point. The joints are now summed once per bend; this is
+    /// what they must agree with.
+    fn chain_at_by_hand(pin: Point, axis: Vec2, length: f64, angles: &[f64], p: Point) -> Point {
+        let rel = p - pin;
+        let a = rel.x * axis.x + rel.y * axis.y;
+        if !(a > 0.0) {
+            return p;
+        }
+        let normal = Vec2::new(-axis.y, axis.x);
+        let w = rel.x * normal.x + rel.y * normal.y;
+        let links = angles.len();
+        let h = length / links as f64;
+        let mut nodes = vec![0.0];
+        nodes.extend_from_slice(angles);
+        let reach = a.min(length);
+        let (mut x, mut y, mut phi, mut left) = (0.0, 0.0, 0.0, reach);
+        for j in 0..links {
+            if left <= 0.0 {
+                break;
+            }
+            let u = left.min(h);
+            let (p0, p1) = (nodes[j], nodes[j + 1]);
+            let m = (p1 - p0) / h;
+            let end = p0 + m * u;
+            if (m * u).abs() < 1e-9 {
+                x += u * p0.cos();
+                y += u * p0.sin();
+            } else {
+                x += (end.sin() - p0.sin()) / m;
+                y += (p0.cos() - end.cos()) / m;
+            }
+            phi = end;
+            left -= u;
+        }
+        let extra = (a - reach).max(0.0);
+        x += extra * phi.cos() - w * phi.sin();
+        y += extra * phi.sin() + w * phi.cos();
+        pin + axis * x + normal * y
+    }
+
+    #[test]
+    fn the_bend_with_its_joints_summed_once_is_the_bend_worked_out_by_hand() {
+        let pin = Point::new(40.0, 10.0);
+        let axis = Vec2::new(0.6, 0.8);
+        let angles = [0.2, 0.45, -0.1, 0.3, 0.0, -0.35];
+        let bend = ChainBend::new(pin, axis, 180.0, &angles).unwrap();
+        for i in 0..60 {
+            for k in -3..=3 {
+                // Along the chain from behind the pin to past its tip, and to
+                // either side of it.
+                let along = -20.0 + i as f64 * 4.0;
+                let p = pin + axis * along + Vec2::new(-axis.y, axis.x) * (k as f64 * 7.0);
+                let fast = bend.at(p);
+                let slow = chain_at_by_hand(pin, axis, 180.0, &angles, p);
+                assert!((fast - slow).hypot() < 1e-9, "{p:?}: {fast:?} vs {slow:?}");
+            }
+        }
+    }
+
+    /// **Hair drawn in many short strokes bends without multiplying.** A
+    /// character's hair is a hundred thousand points; cutting each stroke a
+    /// dozen times made every frame it bent four times dearer, and a scrub
+    /// through the character's tween froze (2026-12-01).
+    #[test]
+    fn bending_artwork_of_short_strokes_does_not_multiply_it() {
+        let bend = ChainBend::new(Point::new(0.0, 0.0), Vec2::new(0.0, 1.0), 120.0, &[0.2, 0.3, 0.4, 0.3, 0.2, 0.1]).unwrap();
+        let mut hair = buzz_geom::BezPath::new();
+        for strand in 0..40 {
+            let x = strand as f64 * 2.0;
+            hair.move_to((x, 0.0));
+            for i in 1..=60 {
+                hair.line_to((x + (i % 2) as f64, i as f64 * 2.0));
+            }
+        }
+        let bent = bend.path(&hair);
+        assert_eq!(bent.elements().len(), hair.elements().len(), "a 2-unit stroke needs no cutting");
+        // And it really bent: the tips have moved.
+        assert!(bent.elements().iter().zip(hair.elements()).any(|(a, b)| a != b));
     }
 
     #[test]

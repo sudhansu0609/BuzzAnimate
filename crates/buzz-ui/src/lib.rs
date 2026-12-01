@@ -136,7 +136,7 @@ pub use timeline_panel::{
     timeline_panel_with_tools_slot,
 };
 pub use tools::{ToolId, ToolStatus, all_tools, tool_for_key};
-pub use trace_dialog::{TraceDialogAction, trace_dialog};
+pub use trace_dialog::{SplitChoice, SplitMasks, SplitScene, TraceDialogAction, trace_dialog};
 pub use view::{
     Guide, Orientation, PerspectiveGuides, SnapSettings, SnapTarget, Snapped, ViewSettings,
 };

@@ -123,7 +123,11 @@ fn plain(region: &(BezPath, FillMode)) -> BezPath {
         FillMode::EvenOdd => {
             let mut o = BooleanOptions::for_shape_size(region.0.bounding_box().size().to_vec2().hypot()).fast();
             o.fill = FillMode::EvenOdd;
-            buzz_geom::boolean(&region.0, &BezPath::new(), BoolOp::Union, o)
+            // Through the solver against a box round it: a union with an empty path is returned
+            // as it was (its hole winding 2, filled under non-zero), so it is intersected with a
+            // rectangle covering it, which resolves the even-odd fill into plain contours.
+            let cover = region.0.bounding_box().inflate(1.0, 1.0).to_path(1e-9);
+            buzz_geom::boolean(&region.0, &cover, BoolOp::Intersect, o)
         }
     }
 }
@@ -1350,7 +1354,6 @@ mod tests {
     /// An even-odd region made plain must keep its hole under a non-zero fill,
     /// since `plain` exists so even-odd regions can go into unions.
     #[test]
-    #[ignore = "BUG: head_cut::plain returns an even-odd ring unchanged (union with an empty path is a no-op), so its hole has winding 2 and is filled under NonZero"]
     fn plain_keeps_the_hole_of_an_even_odd_region() {
         use buzz_geom::Shape as _;
         let mut ring = Rect::new(0.0, 0.0, 100.0, 100.0).to_path(1e-9);

@@ -60,16 +60,27 @@ pub fn is_thin_limit(width: f64) -> f64 {
 }
 
 /// The length of a path, in its own units.
+/// A closed subpath counts its closing edge (back to where it started) too.
 pub fn path_length(path: &buzz_geom::BezPath) -> f64 {
     let mut length = 0.0;
     let mut last: Option<Point> = None;
+    let mut start: Option<Point> = None;
     kurbo::flatten(path.iter(), 0.5, |el| match el {
-        kurbo::PathEl::MoveTo(p) => last = Some(p),
+        kurbo::PathEl::MoveTo(p) => {
+            last = Some(p);
+            start = Some(p);
+        }
         kurbo::PathEl::LineTo(p) => {
             if let Some(l) = last {
                 length += (p - l).hypot();
             }
             last = Some(p);
+        }
+        kurbo::PathEl::ClosePath => {
+            if let (Some(l), Some(s)) = (last, start) {
+                length += (s - l).hypot();
+            }
+            last = start;
         }
         _ => {}
     });
@@ -349,7 +360,6 @@ mod tests {
 
     /// A closed square's length is its perimeter, closing edge included.
     #[test]
-    #[ignore = "BUG: path_length ignores ClosePath, so a closed 10x10 square measures 30 not 40 (closed loops under-measured in edge_width)"]
     fn path_length_counts_closing_edge() {
         assert!((path_length(&rect_path(0.0, 0.0, 10.0, 10.0)) - 40.0).abs() < 1e-9);
     }

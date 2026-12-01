@@ -91,7 +91,7 @@ pub use buzz_light::{
     SHADOW_LENGTH_RANGE, ShadeModel, ShadowAdjustment, ShadowFall,
 };
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupReport, CleanupScope};
-pub use shadow_layer::{ObjectShadow, ShadowKey, ShadowLayer};
+pub use shadow_layer::{KeySpan, ObjectShadow, ShadowKey, ShadowLayer};
 pub use camera_track::{
     CameraKey, CameraMove, CameraTrack, DEFAULT_FOCAL_DISTANCE, FocusKey, MAX_TILT, NamedAngle,
 };
@@ -1093,6 +1093,35 @@ impl Scene {
     pub fn shadow_layer_mut(&mut self) -> &mut ShadowLayer {
         self.revision += 1;
         &mut self.shadows
+    }
+
+    /// **The run of frames an object's own keyframe covers at `frame`**, on
+    /// the main timeline: from the keyframe it stands on to the next one, a
+    /// tween carrying on through. `None` when it is not on the stage there.
+    /// See [`ShadowLayer::state_at_in`].
+    pub fn object_key_span(&self, frame: u32, id: ObjectId) -> Option<shadow_layer::KeySpan> {
+        let layer = self
+            .stage_layers()
+            .iter()
+            .find(|l| l.frames.objects_at(frame).iter().any(|o| o.id == id))?;
+        let keys = layer.frames.keyframes();
+        let here = keys.iter().rposition(|k| k.start <= frame)?;
+        let mut first = here;
+        while first > 0 && keys[first - 1].tween.is_active() {
+            first -= 1;
+        }
+        let mut last = here;
+        while keys[last].tween.is_active() && last + 1 < keys.len() {
+            last += 1;
+        }
+        let end = keys.get(last + 1).map(|k| k.start);
+        Some(shadow_layer::KeySpan { start: keys[first].start, end })
+    }
+
+    /// **Every object's shadow at `frame`, as drawn**: the Shadow row's keys,
+    /// each object's kept to its own keyframe ([`ShadowLayer::state_at_in`]).
+    pub fn shadow_state_at(&self, frame: u32) -> std::collections::BTreeMap<ObjectId, ObjectShadow> {
+        self.shadows.state_at_in(frame, |id| self.object_key_span(frame, id))
     }
 
     /// **Move the camera nearer or further, carrying the layers with it.**
@@ -3889,6 +3918,31 @@ impl Scene {
             self.bump();
         }
         changed
+    }
+
+    /// **Take an object off the keyframe that owns `frame`** — not off the earliest keyframe that
+    /// holds its id, as [`Self::remove_object`] does. F6 copies an object onto the new keyframe
+    /// under the same id, so Group, Break Apart or Convert to Symbol on a later keyframe took the
+    /// frame-0 copy and left the one being looked at (user 2026-11-30). Falls back to
+    /// [`Self::remove_object`] when the object is on no keyframe owning `frame`.
+    pub fn take_object_at(&mut self, frame: u32, id: ObjectId) -> Option<(LayerId, Arc<Object>)> {
+        let here = self.layers().iter().find(|l| l.frames.objects_at(frame).iter().any(|o| o.id == id)).map(|l| l.id);
+        let Some(layer_id) = here else {
+            let layer_id = self.find_object(id).map(|(l, _)| l)?;
+            return self.remove_object(id).map(|o| (layer_id, o));
+        };
+        let mut taken = None;
+        self.active_layers_mut().update(layer_id, |l| {
+            if let Some(objects) = l.frames.objects_at_mut(frame)
+                && let Some(i) = objects.iter().position(|o| o.id == id)
+            {
+                taken = Some(objects.remove(i));
+            }
+        });
+        if taken.is_some() {
+            self.bump();
+        }
+        taken.map(|o| (layer_id, o))
     }
 
     pub fn remove_object(&mut self, id: ObjectId) -> Option<Arc<Object>> {

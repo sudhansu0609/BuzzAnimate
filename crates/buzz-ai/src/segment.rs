@@ -937,6 +937,14 @@ pub fn lama_inpaint_512(image: &RgbaImage, mask: &GrayImage) -> Result<Option<Rg
     };
 
     let n = 512usize * 512;
+    // **Dark or flat pictures are stretched for LaMa and put back after**
+    // (user 2026-11-30: after a split "it still shows a silhouette"). LaMa
+    // was trained on photographs; on a night-time brick wall whose colours
+    // all sit between 0 and 25 it saw no texture to carry on and painted
+    // every hole a flat pale grey, so each object left its outline behind.
+    // Stretched to the full range the bricks are plain to it and it carries
+    // them through the hole.
+    let range = lama_stretch(image, mask);
     let mut img_data = vec![0.0f32; 3 * n];
     let mut mask_data = vec![0.0f32; n];
     for y in 0..512u32 {
@@ -946,9 +954,10 @@ pub fn lama_inpaint_512(image: &RgbaImage, mask: &GrayImage) -> Result<Option<Rg
             mask_data[idx] = m;
             let p = image.get_pixel(x, y);
             let keep = 1.0 - m;
-            img_data[idx] = (p[0] as f32 / 255.0) * keep;
-            img_data[n + idx] = (p[1] as f32 / 255.0) * keep;
-            img_data[2 * n + idx] = (p[2] as f32 / 255.0) * keep;
+            for c in 0..3 {
+                let (lo, hi) = range[c];
+                img_data[c * n + idx] = ((p[c] as f32 - lo) / (hi - lo)).clamp(0.0, 1.0) * keep;
+            }
         }
     }
 
@@ -985,15 +994,58 @@ pub fn lama_inpaint_512(image: &RgbaImage, mask: &GrayImage) -> Result<Option<Rg
     for y in 0..512u32 {
         for x in 0..512u32 {
             let idx = (y * 512 + x) as usize;
-            let r = (slice[idx] * scale).clamp(0.0, 255.0) as u8;
-            let g = (slice[n + idx] * scale).clamp(0.0, 255.0) as u8;
-            let b = (slice[2 * n + idx] * scale).clamp(0.0, 255.0) as u8;
-            out.put_pixel(x, y, Rgba([r, g, b, 255]));
+            let back = |c: usize| {
+                let (lo, hi) = range[c];
+                ((slice[c * n + idx] * scale / 255.0) * (hi - lo) + lo).round().clamp(0.0, 255.0) as u8
+            };
+            out.put_pixel(x, y, Rgba([back(0), back(1), back(2), 255]));
         }
     }
 
     Ok(Some(out))
 }
+
+/// The range each colour channel of the known (unmasked) pixels spans, as
+/// `(low, high)` from the 1st to the 99th percentile, at least
+/// [`LAMA_MIN_RANGE`] wide; `(0, 255)` when nothing is known. LaMa sees each
+/// channel stretched from that range to 0..1 (see [`lama_inpaint_512`]).
+fn lama_stretch(image: &RgbaImage, mask: &GrayImage) -> [(f32, f32); 3] {
+    let mut range = [(0.0f32, 255.0f32); 3];
+    for (c, r) in range.iter_mut().enumerate() {
+        let mut counts = [0usize; 256];
+        let mut total = 0usize;
+        for (p, m) in image.pixels().zip(mask.pixels()) {
+            if m[0] <= 128 {
+                counts[p[c] as usize] += 1;
+                total += 1;
+            }
+        }
+        if total == 0 {
+            continue;
+        }
+        let at = |share: f64| {
+            let want = ((total as f64) * share) as usize;
+            let mut seen = 0usize;
+            for (v, k) in counts.iter().enumerate() {
+                seen += k;
+                if seen > want {
+                    return v as f32;
+                }
+            }
+            255.0
+        };
+        let (lo, hi) = (at(0.01), at(0.99));
+        // Never narrower than LAMA_MIN_RANGE, kept inside 0..255, so a nearly
+        // flat channel is not blown up into noise.
+        let hi = hi.max(lo + LAMA_MIN_RANGE).min(255.0);
+        let lo = lo.min(hi - LAMA_MIN_RANGE).max(0.0);
+        *r = (lo, hi);
+    }
+    range
+}
+
+/// The narrowest colour range LaMa's input is stretched from (see [`lama_stretch`]).
+const LAMA_MIN_RANGE: f32 = 16.0;
 
 /// Runs a single LaMa inference given pre-built NCHW image/mask buffers,
 /// returning the flat `output` tensor (3*512*512, CHW).
@@ -1091,5 +1143,34 @@ mod paper_halo_tests {
         let mut matte = GrayImage::from_pixel(100, 100, Luma([255]));
         trim_paper_halo(&img, &mut matte);
         assert!(matte.pixels().all(|p| p[0] == 255));
+    }
+}
+
+
+#[cfg(test)]
+mod lama_stretch_tests {
+    use super::*;
+
+    /// **A dark picture is stretched for LaMa from its own range** (user 2026-11-30: holes on a
+    /// night-time wall came back as flat pale silhouettes): each channel's range is read off the
+    /// known pixels only (the hole's own pixels are ignored), never narrower than
+    /// `LAMA_MIN_RANGE`, and a full-range picture is left as it is.
+    #[test]
+    fn the_stretch_reads_the_known_pixels_range() {
+        let dark = RgbaImage::from_fn(512, 512, |x, _| { let v = (x % 26) as u8; Rgba([v, v / 2, v / 3, 255]) });
+        // The hole holds bright pixels: they must not widen the range.
+        let mask = GrayImage::from_fn(512, 512, |x, y| Luma([if (200..300).contains(&x) && (200..300).contains(&y) { 255 } else { 0 }]));
+        let mut with_bright_hole = dark.clone();
+        for y in 200..300 {
+            for x in 200..300 {
+                with_bright_hole.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        let r = lama_stretch(&with_bright_hole, &mask);
+        assert!(r[0].0 <= 1.0 && (24.0..=26.0).contains(&r[0].1), "red spans 0..25: {:?}", r[0]);
+        assert!(r[1].1 - r[1].0 >= LAMA_MIN_RANGE && r[2].1 - r[2].0 >= LAMA_MIN_RANGE, "never narrower than the minimum: {r:?}");
+        let full = RgbaImage::from_fn(512, 512, |x, _| { let v = (x / 2) as u8; Rgba([v, v, v, 255]) });
+        let r = lama_stretch(&full, &GrayImage::new(512, 512));
+        assert!(r.iter().all(|(lo, hi)| *lo <= 3.0 && *hi >= 252.0), "a full-range picture is not stretched: {r:?}");
     }
 }

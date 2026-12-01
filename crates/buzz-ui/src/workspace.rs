@@ -2873,6 +2873,12 @@ pub fn claim_user_workspace() {
     IS_THE_APPLICATION.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Has the application claimed the user's files ([`claim_user_workspace`])? `false` in tests, so
+/// whatever else keeps per-user records (the split's run records) can keep a test's apart.
+pub fn is_the_application() -> bool {
+    IS_THE_APPLICATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where the layout is kept.
 ///
 /// Beside the user's other application data, never beside the document: a

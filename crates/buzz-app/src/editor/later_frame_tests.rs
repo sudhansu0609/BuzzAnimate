@@ -333,7 +333,6 @@ fn the_transformation_point_is_kept_per_keyframe() {
 /// **Group on a later keyframe** wraps frame 30's artwork in a group on frame
 /// 30, keeping the frame-30 pose; frame 0 still shows the loose squares.
 #[test]
-#[ignore = "BUG: Group takes the children from frame 0 (remove_object/find_object) and puts the group on frame 0 via add_object"]
 fn group_on_a_later_keyframe_groups_there() {
     let (mut e, ids, layer) = moved_on_30(2);
     e.selection.set(ids.clone());
@@ -361,7 +360,6 @@ fn group_moved_on_30() -> (Editor, ObjectId, LayerId) {
 /// **Ungroup on a later keyframe** frees the children on frame 30, carrying the
 /// group's frame-30 pose; frame 0 keeps its group.
 #[test]
-#[ignore = "BUG: Ungroup reads the frame-0 group, removes it from frame 0 and frees the children onto frame 0"]
 fn ungroup_on_a_later_keyframe_frees_the_children_there() {
     let (mut e, group, layer) = group_moved_on_30();
     e.selection.set(vec![group]);
@@ -376,7 +374,6 @@ fn ungroup_on_a_later_keyframe_frees_the_children_there() {
 
 /// **Break Apart on a group, on a later keyframe**, is Ungroup: same result.
 #[test]
-#[ignore = "BUG: Break Apart on a group frees the frame-0 copy onto frame 0 (find_object/remove_object/add_object)"]
 fn break_apart_a_group_on_a_later_keyframe() {
     let (mut e, group, layer) = group_moved_on_30();
     e.selection.set(vec![group]);
@@ -392,7 +389,6 @@ fn break_apart_a_group_on_a_later_keyframe() {
 /// **Convert to Symbol on a later keyframe** replaces frame 30's artwork with
 /// an instance on frame 30; frame 0 keeps the plain square.
 #[test]
-#[ignore = "BUG: Convert to Symbol lifts the frame-0 artwork (remove_object) instead of the frame-30 copy"]
 fn convert_to_symbol_on_a_later_keyframe_converts_there() {
     let (mut e, ids, layer) = moved_on_30(1);
     e.selection.set(ids.clone());
@@ -409,7 +405,6 @@ fn convert_to_symbol_on_a_later_keyframe_converts_there() {
 /// **Break Apart an instance on a later keyframe** drops it to its contents
 /// on frame 30, at the instance's frame-30 pose.
 #[test]
-#[ignore = "BUG: Break Apart on an instance reads and removes the frame-0 instance and adds its contents on frame 0"]
 fn break_apart_an_instance_on_a_later_keyframe() {
     let (mut e, ids, layer) = frame_zero(1);
     e.selection.set(ids);

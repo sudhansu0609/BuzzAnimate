@@ -4916,7 +4916,7 @@ fn draw_layer(
             && ctx.ghost.is_none()
             && scene.stage_layers().get(layer.id).is_some()
         {
-            let state = scene.shadow_layer().state_at(frame);
+            let state = scene.shadow_state_at(frame);
             if !state.is_empty() {
                 for (object, owner) in resolved.iter_owned() {
                     let Some(settings) = state.get(&object.id).filter(|s| s.on && s.darkness > 0.0) else {

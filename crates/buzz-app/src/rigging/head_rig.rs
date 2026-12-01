@@ -481,9 +481,20 @@ fn fit_circle(points: &[Point]) -> Option<(Point, f64)> {
 pub(super) fn boundary_points(path: &BezPath, step: f64) -> Vec<Point> {
     let mut pts = Vec::new();
     let mut last: Option<Point> = None;
+    let mut start: Option<Point> = None;
     kurbo::flatten(path.iter(), (step * 0.05).max(0.01), |el| {
+        // A closed subpath's closing edge, back to its start, is sampled too.
         let p = match el {
-            kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => p,
+            kurbo::PathEl::MoveTo(p) => {
+                start = Some(p);
+                last = None;
+                p
+            }
+            kurbo::PathEl::LineTo(p) => p,
+            kurbo::PathEl::ClosePath => match start {
+                Some(s) if last.is_some_and(|l| l.distance(s) > 1e-9) => s,
+                _ => return,
+            },
             _ => return,
         };
         if let Some(l) = last {
@@ -1589,7 +1600,6 @@ mod tests {
     /// The closing edge of a closed outline (the `ClosePath` back to the start)
     /// is part of the boundary too, so a closed square is sampled all round.
     #[test]
-    #[ignore = "BUG: boundary_points skips the implicit closing edge of a closed path (flatten's ClosePath is ignored), so the fourth side of a square gets no samples"]
     fn boundary_points_include_the_closing_edge() {
         let square = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9);
         let pts = boundary_points(&square, 2.0);

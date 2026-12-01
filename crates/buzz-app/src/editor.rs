@@ -10292,7 +10292,7 @@ impl Editor {
         // does not jump when it is replaced.
         let origin = self
             .selection
-            .local_bounds(self.doc.scene())
+            .local_bounds_at(self.doc.scene(), frame)
             .map(|b| b.origin())
             .unwrap_or(Point::ZERO);
 
@@ -10314,8 +10314,9 @@ impl Editor {
             // point sits at its top-left corner.
             let shift = Affine::translate((-origin.x, -origin.y));
             let mut lifted = Vec::new();
+            // Off the keyframe being looked at, as it stands there (user 2026-11-30).
             for id in &ids {
-                if let Some(object) = scene.remove_object(*id) {
+                if let Some((_, object)) = scene.take_object_at(frame, *id) {
                     let mut object = (*object).clone();
                     object.transform = shift * object.transform;
                     lifted.push(Arc::new(object));
@@ -13367,7 +13368,9 @@ impl Editor {
         self.doc.edit(op.label(), |scene| match op {
             FrameOp::InsertKeyframe => {
                 let had = scene.shadow_layer().has_key_at(frame);
-                scene.shadow_layer_mut().key_for_edit(frame, true);
+                // Keyed as drawn: each object's shadow as its own pose shows it.
+                let shown = scene.shadow_state_at(frame);
+                scene.shadow_layer_mut().key_as_shown(frame, shown);
                 changed = !had;
             }
             FrameOp::InsertBlankKeyframe => {
@@ -13429,7 +13432,13 @@ impl Editor {
 
     /// **Change one object's shadow** from the Properties panel: keyed at the
     /// playhead with auto-keyframe on (or on a row with no keys yet), else
-    /// on the key governing it.
+    /// on the key governing it — **kept to the object's own keyframe** (user
+    /// 2026-12-01: a sitting pose's shadow moved on the standing pose's new
+    /// keyframe too; "every keyframe has its own behaviour"). A pose with no
+    /// Shadow key of its own is keyed at its first frame, and the object's
+    /// next keyframe is pinned to what it showed, so neither the pose before
+    /// nor the pose after changes — a first shadow, where the next pose has
+    /// none yet, carries on to it. See [`buzz_scene::ShadowLayer::edit_frame`].
     pub fn set_object_shadow(&mut self, object: ObjectId, shadow: buzz_scene::ObjectShadow) {
         if self.doc.scene().shadow_layer().locked {
             self.status = Some(SHADOWS_LOCKED.into());
@@ -13438,7 +13447,24 @@ impl Editor {
         let frame = self.current_frame;
         let make_key = self.auto_keyframe;
         self.doc.edit("Shadow", |scene| {
-            scene.shadow_layer_mut().set_shadow(frame, object, shadow, make_key);
+            let span = scene.object_key_span(frame, object);
+            let layer = scene.shadow_layer();
+            let target = layer.edit_frame(frame, make_key, span);
+            // Only a shadow the next pose already has is pinned: a first
+            // shadow given to a character carries on to its later poses, as a
+            // keyframe's change does, rather than leaving every pose after to
+            // be given one by hand.
+            let pin = span
+                .and_then(|span| layer.pin_frame(target, span))
+                .map(|end| (end, scene.shadow_state_at(end)))
+                .filter(|(_, shown)| shown.contains_key(&object));
+            let shown = scene.shadow_state_at(target);
+            let layer = scene.shadow_layer_mut();
+            if let Some((end, kept)) = pin {
+                layer.key_as_shown(end, kept);
+            }
+            layer.key_as_shown(target, shown);
+            layer.put_shadow(target, object, shadow);
         });
     }
 
@@ -16832,14 +16858,17 @@ impl Editor {
             return;
         }
         let ids = self.selection.ids();
+        let frame = self.current_frame;
         let mut group_id = None;
+        // On the keyframe being looked at: its objects as they stand there, the group put back on
+        // it (user 2026-11-30, found by `later_frame_tests`).
         self.doc.edit("Group", |scene| {
-            let Some((layer, _)) = scene.find_object(ids[0]) else {
+            let Some((layer, _)) = scene.find_object_at(frame, ids[0]) else {
                 return;
             };
             let mut children = Vec::new();
             for id in &ids {
-                if let Some(object) = scene.remove_object(*id) {
+                if let Some((_, object)) = scene.take_object_at(frame, *id) {
                     children.push(object);
                 }
             }
@@ -16848,7 +16877,7 @@ impl Editor {
             }
             let id = scene.next_object_id();
             let group = Object::group(id, children);
-            if scene.add_object(layer, group).is_some() {
+            if scene.add_object_at(layer, frame, group).is_some() {
                 group_id = Some(id);
             }
         });
@@ -16859,15 +16888,16 @@ impl Editor {
 
     fn ungroup_selection(&mut self) {
         let ids = self.selection.ids();
+        let frame = self.current_frame;
         let scene = self.doc.scene();
-        if !ids.iter().any(|id| scene.find_object(*id).is_some_and(|(_, o)| matches!(o.kind, ObjectKind::Group(_)))) {
+        if !ids.iter().any(|id| scene.find_object_at(frame, *id).is_some_and(|(_, o)| matches!(o.kind, ObjectKind::Group(_)))) {
             self.status = Some("Nothing to ungroup \u{2014} select a group".into());
             return;
         }
         let mut freed = Vec::new();
         self.doc.edit("Ungroup", |scene| {
             for id in ids {
-                let Some((layer, object)) = scene.find_object(id).map(|(l, o)| (l, o.clone()))
+                let Some((layer, object)) = scene.find_object_at(frame, id).map(|(l, o)| (l, o.clone()))
                 else {
                     continue;
                 };
@@ -16876,7 +16906,7 @@ impl Editor {
                     continue;
                 };
                 let children = children.clone();
-                scene.remove_object(id);
+                scene.take_object_at(frame, id);
                 for child in children {
                     let mut promoted = (*child).clone();
                     // Fold the group's transform into each child so nothing
@@ -16884,7 +16914,7 @@ impl Editor {
                     promoted.transform = object.transform * promoted.transform;
                     promoted.id = scene.next_object_id();
                     let child_id = promoted.id;
-                    if scene.add_object(layer, promoted).is_some() {
+                    if scene.add_object_at(layer, frame, promoted).is_some() {
                         freed.push(child_id);
                     }
                 }
@@ -16926,7 +16956,8 @@ impl Editor {
 
         self.doc.edit("Break Apart", |scene| {
             for id in ids {
-                let Some((layer, object)) = scene.find_object(id).map(|(l, o)| (l, o.clone()))
+                // As it stands on the keyframe being looked at, and put back there.
+                let Some((layer, object)) = scene.find_object_at(at.frame, id).map(|(l, o)| (l, o.clone()))
                 else {
                     continue;
                 };
@@ -16960,7 +16991,7 @@ impl Editor {
                     updated.transform = Affine::IDENTITY;
                     // Broken apart, a drawing object becomes merge paint.
                     updated.drawing_object = false;
-                    scene.remove_object(id);
+                    scene.take_object_at(at.frame, id);
                     if let Some(new_id) = scene.add_object_at(layer, at.frame, updated) {
                         produced.push(new_id);
                     }
@@ -16970,7 +17001,7 @@ impl Editor {
                 if object.text.is_some() {
                     let mut updated = (*object).clone();
                     updated.text = None;
-                    scene.remove_object(id);
+                    scene.take_object_at(at.frame, id);
                     if let Some(new_id) = scene.add_object_at(layer, at.frame, updated) {
                         produced.push(new_id);
                     }
@@ -16980,7 +17011,7 @@ impl Editor {
                 match &object.kind {
                     ObjectKind::Group(children) => {
                         let children = children.clone();
-                        scene.remove_object(id);
+                        scene.take_object_at(at.frame, id);
                         for child in children {
                             let mut promoted = (*child).clone();
                             // Fold the group's transform into each child so
@@ -16989,7 +17020,7 @@ impl Editor {
                             promoted.transform = object.transform * promoted.transform;
                             promoted.id = scene.next_object_id();
                             let child_id = promoted.id;
-                            if scene.add_object(layer, promoted).is_some() {
+                            if scene.add_object_at(layer, at.frame, promoted).is_some() {
                                 produced.push(child_id);
                             }
                         }
@@ -17031,11 +17062,11 @@ impl Editor {
                                 promoted_children.push(promoted);
                             }
                         }
-                        scene.remove_object(id);
+                        scene.take_object_at(at.frame, id);
                         for mut child in promoted_children {
                             child.id = scene.next_object_id();
                             let child_id = child.id;
-                            if scene.add_object(layer, child).is_some() {
+                            if scene.add_object_at(layer, at.frame, child).is_some() {
                                 produced.push(child_id);
                             }
                         }
@@ -17043,7 +17074,7 @@ impl Editor {
                     ObjectKind::Warp(warp) => {
                         let mut updated = (*object).clone();
                         updated.kind = ObjectKind::Shape(warp.warped());
-                        scene.remove_object(id);
+                        scene.take_object_at(at.frame, id);
                         if let Some(new_id) = scene.add_object_at(layer, at.frame, updated) {
                             produced.push(new_id);
                         }
@@ -17233,7 +17264,7 @@ impl Editor {
     /// picture to trace. Shared by [`Self::trace_with`] and
     /// `Command::TraceBitmapOptions`, so the dialog and the direct commands
     /// explain themselves exactly the same way.
-    fn picture_selection_status(&self) -> Option<String> {
+    pub(crate) fn picture_selection_status(&self) -> Option<String> {
         let ids = self.selection.ids();
         if ids.is_empty() {
             return Some("Select a picture to trace first".into());
@@ -30814,6 +30845,61 @@ mod tests {
         e.run(Command::ToggleShadowLayer);
         assert!(!e.scene().shadow_layer().enabled && !e.shadow_selected);
         assert_eq!(e.scene().shadow_layer().keys().len(), before.keys().len(), "its keys are kept");
+    }
+
+    /// **Each of an object's keyframes keeps its own shadow** (user
+    /// 2026-12-01: "for a sitting character if I change the shadow position
+    /// on keyframe 0, on the standing character the shadow position shall not
+    /// change if it is new keyframe"). Sitting on 0, standing on a new
+    /// keyframe at 50: moving the sitting shadow leaves the standing one, the
+    /// sitting one holds across its frames instead of drifting, a change
+    /// while standing (auto-keyframe off) is the standing pose's alone, and
+    /// a tween between the poses still carries the shadow along.
+    #[test]
+    fn each_keyframe_of_an_object_keeps_its_own_shadow() {
+        let mut e = editor();
+        let id = draw_square(&mut e, 100.0, 100.0, 50.0, Color::WHITE).expect("a square");
+        let layer = e.scene().find_object(id).unwrap().0;
+        e.set_frame_count(100);
+        e.auto_keyframe = true;
+        e.set_frame(0);
+        e.run(Command::ToggleShadowLayer);
+        let first = buzz_scene::ObjectShadow { offset: buzz_geom::Vec2::new(10.0, 0.0), ..Default::default() };
+        e.set_object_shadow(id, first);
+
+        // The standing pose: a new keyframe of the square's own at 50.
+        e.shadow_selected = false;
+        e.set_frame(50);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 50, 50, layer, 50));
+        e.run(Command::InsertKeyframe);
+        assert!(e.scene().layers().get(layer).unwrap().frames.keyframe_at(50).is_some(), "the square keyed at 50");
+        let offset = |e: &Editor, f: u32| e.scene().shadow_state_at(f).get(&id).map(|s| s.offset.x);
+        assert_eq!(offset(&e, 50), Some(10.0), "a new pose starts with the shadow it had");
+
+        // Sitting shadow moved on keyframe 0: the standing pose keeps 10.
+        e.set_frame(0);
+        e.set_object_shadow(id, buzz_scene::ObjectShadow { offset: buzz_geom::Vec2::new(-40.0, 0.0), ..first });
+        assert_eq!(offset(&e, 0), Some(-40.0));
+        assert_eq!(offset(&e, 25), Some(-40.0), "the sitting pose holds its shadow, no drift");
+        assert_eq!(offset(&e, 50), Some(10.0), "the standing pose did not move");
+        assert_eq!(offset(&e, 80), Some(10.0));
+
+        // Standing changed with auto-keyframe off, part way in: the whole
+        // standing pose changes, the sitting pose does not.
+        e.auto_keyframe = false;
+        e.set_frame(70);
+        e.set_object_shadow(id, buzz_scene::ObjectShadow { offset: buzz_geom::Vec2::new(99.0, 0.0), ..first });
+        assert_eq!(offset(&e, 50), Some(99.0), "the standing pose's own key changed");
+        assert_eq!(offset(&e, 0), Some(-40.0), "the sitting pose kept its shadow");
+        assert_eq!(offset(&e, 49), Some(-40.0));
+
+        // A classic tween between the poses: the shadow moves with the square.
+        e.set_frame(10);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 10, 10, layer, 10));
+        e.run(Command::CreateClassicTween);
+        assert!(e.scene().layers().get(layer).unwrap().frames.tween_span_at(10).is_some(), "tweened");
+        let mid = offset(&e, 25).unwrap();
+        assert!(mid > -40.0 && mid < 99.0, "blends across a tween: {mid}");
     }
 
     /// **C on layers picked by name toggles every classic tween on them**

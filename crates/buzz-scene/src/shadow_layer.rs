@@ -116,6 +116,22 @@ impl ObjectShadow {
     }
 }
 
+/// **The frames one of an object's own keyframes covers**: from `start` up to
+/// (not including) `end`, the next keyframe of its layer — `None` when it runs
+/// on to the end. Keyframes joined by a tween count as one run: the object is
+/// moving between them, and its shadow may move with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySpan {
+    pub start: u32,
+    pub end: Option<u32>,
+}
+
+impl KeySpan {
+    pub fn holds(&self, frame: u32) -> bool {
+        frame >= self.start && self.end.is_none_or(|end| frame < end)
+    }
+}
+
 /// A key on the Shadow row: every object's shadow at `frame`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShadowKey {
@@ -216,6 +232,21 @@ impl ShadowLayer {
     /// only the earlier key held; after the last key, the last key's; before
     /// the first, none.
     pub fn state_at(&self, frame: u32) -> BTreeMap<ObjectId, ObjectShadow> {
+        self.state_at_in(frame, |_| None)
+    }
+
+    /// **Every object's shadow at `frame`, each kept to its own keyframe**
+    /// (user 2026-12-01: "when I change the shadow position on a keyframe it
+    /// also changes on other keyframes ... every keyframe has its own
+    /// behaviour" — a sitting pose's shadow moved the standing pose's too).
+    ///
+    /// `span` gives the run of frames the object's own keyframe covers
+    /// ([`crate::Scene::object_key_span`]). Two Shadow keys blend for an
+    /// object only when both fall in that run; across a keyframe of the
+    /// object's own — a new pose — its shadow holds instead, so the sitting
+    /// pose does not drift towards the standing pose's shadow. An object with
+    /// no span (off the stage) blends as [`Self::state_at`] does.
+    pub fn state_at_in(&self, frame: u32, span: impl Fn(ObjectId) -> Option<KeySpan>) -> BTreeMap<ObjectId, ObjectShadow> {
         let at = self.keys.partition_point(|k| k.frame <= frame);
         let Some(before) = at.checked_sub(1).map(|i| &self.keys[i]) else {
             return BTreeMap::new();
@@ -223,12 +254,18 @@ impl ShadowLayer {
         let Some(after) = self.keys.get(at) else {
             return before.shadows.clone();
         };
-        let span = (after.frame - before.frame) as f64;
-        let t = before.ease.apply(((frame - before.frame) as f64 / span).clamp(0.0, 1.0));
+        let t = before.ease.apply(((frame - before.frame) as f64 / (after.frame - before.frame) as f64).clamp(0.0, 1.0));
         before
             .shadows
             .iter()
-            .map(|(id, from)| (*id, after.shadows.get(id).map_or(*from, |to| from.lerp(to, t))))
+            .map(|(id, from)| {
+                let blends = span(*id).is_none_or(|s| s.holds(before.frame) && s.holds(after.frame));
+                let shadow = match after.shadows.get(id) {
+                    Some(to) if blends => from.lerp(to, t),
+                    _ => *from,
+                };
+                (*id, shadow)
+            })
             .collect()
     }
 
@@ -266,6 +303,54 @@ impl ShadowLayer {
                 true
             }
             None => false,
+        }
+    }
+
+    /// **The key a change to one object's shadow at `frame` lands on**, kept
+    /// to the object's own keyframe `span`: the key at `frame` with
+    /// `make_key` (auto-keyframe), else the key governing `frame` — but never
+    /// a key from before the span. A pose with no Shadow key of its own yet
+    /// gets one at its first frame, so the change is the whole pose's and the
+    /// pose before keeps what it had. Without a span, as [`Self::key_for_edit`].
+    pub fn edit_frame(&self, frame: u32, make_key: bool, span: Option<KeySpan>) -> u32 {
+        let governing = self.keys.iter().rev().find(|k| k.frame <= frame).map(|k| k.frame);
+        let Some(span) = span else {
+            return if make_key { frame } else { governing.unwrap_or(frame) };
+        };
+        match governing.filter(|g| *g >= span.start) {
+            None => span.start,
+            Some(g) if !make_key => g,
+            Some(_) => frame,
+        }
+    }
+
+    /// **Where the next pose must be pinned before a change at `target`**:
+    /// the end of `span` (the object's next keyframe) when no Shadow key lies
+    /// after `target` up to it — that pose would otherwise go on showing the
+    /// key being changed. `None` when nothing needs pinning.
+    pub fn pin_frame(&self, target: u32, span: KeySpan) -> Option<u32> {
+        let end = span.end?;
+        (!self.keys.iter().any(|k| k.frame > target && k.frame <= end)).then_some(end)
+    }
+
+    /// **A key at `frame` holding `shown`** (what the shadows look like
+    /// there), unless one is there already; its ease is the key before's.
+    pub fn key_as_shown(&mut self, frame: u32, shown: BTreeMap<ObjectId, ObjectShadow>) {
+        if self.has_key_at(frame) {
+            return;
+        }
+        let ease = self.keys.iter().rev().find(|k| k.frame <= frame).map_or(Easing::Linear, |k| k.ease);
+        self.set_key(ShadowKey { frame, shadows: shown, ease });
+    }
+
+    /// One object's shadow set on the key at `frame`, which must exist.
+    pub fn put_shadow(&mut self, frame: u32, object: ObjectId, shadow: ObjectShadow) -> bool {
+        match self.keys.iter_mut().find(|k| k.frame == frame) {
+            Some(key) if !self.locked => {
+                key.shadows.insert(object, shadow);
+                true
+            }
+            _ => false,
         }
     }
 

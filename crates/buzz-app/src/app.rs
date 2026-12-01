@@ -1890,6 +1890,14 @@ pub struct App {
     /// object list (Shift held on the menu command, the agent's `redetect`); the split
     /// that starts takes it.
     pub(crate) split_redetect: bool,
+    /// The next split finds fog and smoke (the Trace + Split dialog's choice; on by default).
+    split_atmosphere: bool,
+    /// The split dialog's choices for the next split (objects, masks, scene); taken by it.
+    split_pending_choice: Option<buzz_ui::SplitChoice>,
+    /// The Trace Picture dialog's Split section, as it was last left.
+    split_choice: buzz_ui::SplitChoice,
+    /// The trace settings last used for Trace Bold + Split and Trace + Split this session.
+    split_trace_remembered: [Option<buzz_scene::TraceOptions>; 2],
     /// The Even Out Lines work running on a task thread (T12): its task, the
     /// generation it answers, and where the result comes.
     /// The Optimize Shapes work running on a task thread (T13), as above.
@@ -2238,6 +2246,10 @@ impl App {
             trace_running: None,
             split_after_trace: None,
             split_redetect: false,
+            split_atmosphere: true,
+            split_pending_choice: None,
+            split_choice: buzz_ui::SplitChoice::default(),
+            split_trace_remembered: [None, None],
             even_lines_running: None,
             optimize_running: None,
             ai_panel: buzz_ui::ai_panel::AiPanelState::default(),
@@ -3464,27 +3476,43 @@ fn update_bone(
 ///
 /// Consumed before any panel is drawn, so the code editor never sees the
 /// keystroke and cannot insert a newline as well as running the script.
-fn script_shortcuts(ctx: &egui::Context) -> Vec<Command> {
+///
+/// **The keys are the person's**: a keymap that moves Actions, Run Script or
+/// Test Movie to another key is honoured here, as everywhere else — this used
+/// to read only the built-in keys.
+fn script_shortcuts(ctx: &egui::Context, workspace: &buzz_ui::Workspace) -> Vec<Command> {
     let mut out = Vec::new();
-    if let Some(shortcut) = Command::ToggleActionsPanel.shortcut()
-        && ctx.input_mut(|i| i.consume_shortcut(&shortcut))
-    {
-        out.push(Command::ToggleActionsPanel);
+    for shortcut in workspace.shortcuts_for(Command::ToggleActionsPanel) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            out.push(Command::ToggleActionsPanel);
+            break;
+        }
     }
 
     // `RunScript` and `TestMovie` share Ctrl+Enter — which one fires depends
     // on whether the Actions code editor has focus, decided here because the
     // shortcut map has no way to say "unless this text field has focus".
-    // Consumed once regardless of which command that turns out to be.
-    if let Some(shortcut) = Command::RunScript.shortcut()
-        && ctx.input_mut(|i| i.consume_shortcut(&shortcut))
-    {
-        let editor_focused = ctx.memory(|m| m.has_focus(egui::Id::new(buzz_ui::actions_panel::CODE_EDITOR_ID)));
-        out.push(if editor_focused {
-            Command::RunScript
-        } else {
-            Command::TestMovie
-        });
+    // Consumed once regardless of which command that turns out to be. A key
+    // only one of the two has runs that one.
+    let run_keys = workspace.shortcuts_for(Command::RunScript);
+    let test_keys = workspace.shortcuts_for(Command::TestMovie);
+    let mut keys = run_keys.clone();
+    keys.extend(test_keys.iter().copied().filter(|k| !run_keys.contains(k)));
+    // Most modifiers first: egui ignores an extra Shift, so ⌘Enter would
+    // otherwise take ⌘⇧Enter as well.
+    keys.sort_by_key(|k| std::cmp::Reverse(modifier_count(k.modifiers)));
+    for shortcut in keys {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            let editor_focused = ctx.memory(|m| m.has_focus(egui::Id::new(buzz_ui::actions_panel::CODE_EDITOR_ID)));
+            let run = run_keys.contains(&shortcut);
+            let test = test_keys.contains(&shortcut);
+            out.push(if run && (editor_focused || !test) {
+                Command::RunScript
+            } else {
+                Command::TestMovie
+            });
+            break;
+        }
     }
     out
 }
@@ -3715,7 +3743,35 @@ pub const KEYBOARD_COMMANDS: &[Command] = &[
     // so many lines can be marked without reaching for the mouse.
     Command::MarkTalkRange,
     Command::ClearTalkRanges,
+    // Ctrl+Alt+I opens the AI panel. Printed in the menu, never bound.
+    Command::TogglePanel(buzz_ui::workspace::PanelId::Ai),
 ];
+
+/// Read by `script_shortcuts` before the panels are drawn, even while a text
+/// field has focus — never by `keyboard_commands`, or a press would run twice.
+const SCRIPT_SHORTCUT_COMMANDS: &[Command] = &[Command::ToggleActionsPanel, Command::RunScript, Command::TestMovie];
+
+/// **Every other command a person can give a key**, by keymap id.
+///
+/// `KEYBOARD_COMMANDS` lists the commands with a built-in key. The Keyboard
+/// Shortcuts editor, and a keymap brought over from Animate, can put a key on
+/// *any* menu command — Flip Horizontal on Z, Duplicate Symbol on D, Onion
+/// Skin on Option+Shift+O — and those keys did nothing (user 2026-12-01:
+/// "flip horizontal shortcut is not working"), because only the built-in list
+/// was ever read. Looked up from the keymap's own entries, so a command no one
+/// bound costs nothing per frame.
+fn bindable_command(id: &str) -> Option<Command> {
+    static TABLE: std::sync::LazyLock<std::collections::HashMap<String, Command>> = std::sync::LazyLock::new(|| {
+        buzz_ui::command::palette_commands()
+            .into_iter()
+            .chain(buzz_ui::workspace::PanelId::ALL.iter().map(|p| Command::TogglePanel(*p)))
+            .filter(|c| !matches!(c, Command::SelectTool(_)))
+            .filter(|c| !KEYBOARD_COMMANDS.contains(c) && !SCRIPT_SHORTCUT_COMMANDS.contains(c))
+            .map(|c| (buzz_ui::workspace::command_id(c), c))
+            .collect()
+    });
+    TABLE.get(id).copied()
+}
 
 /// What a key can be bound to.
 enum Bound {
@@ -3795,6 +3851,20 @@ fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> (Vec<Command>,
     for &command in KEYBOARD_COMMANDS {
         // The user's keymap override wins over the built-in shortcut; an
         // unbound command has no main key and matches nothing but its extras.
+        for shortcut in editor.workspace.shortcuts_for(command) {
+            bound.push((shortcut, Bound::Command(command)));
+        }
+    }
+    // And every command the person gave a key of their own.
+    let mut own: Vec<Command> = Vec::new();
+    for id in editor.workspace.keymap.keys().chain(editor.workspace.extra_keys.keys()) {
+        if let Some(command) = bindable_command(id)
+            && !own.contains(&command)
+        {
+            own.push(command);
+        }
+    }
+    for command in own {
         for shortcut in editor.workspace.shortcuts_for(command) {
             bound.push((shortcut, Bound::Command(command)));
         }
@@ -4580,7 +4650,7 @@ impl App {
         self.thumbnails.invalidate_stale(&scene);
         // Taken before the panels are built, so the code editor never sees the
         // keystroke that ran it.
-        commands.extend(script_shortcuts(&ctx));
+        commands.extend(script_shortcuts(&ctx, &self.editor.workspace));
 
         let stage_area = {
             // egui 0.35 unified the panel types into `Panel::top/bottom/left/right`.
@@ -8576,7 +8646,7 @@ impl App {
     fn shadow_panel(&mut self, ui: &mut egui::Ui) {
         let frame = self.editor.current_frame;
         let scene = self.editor.doc.scene();
-        let state = scene.shadow_layer().state_at(frame);
+        let state = scene.shadow_state_at(frame);
         let master = self.editor.doc.master_audio().map(|(_, layer)| layer);
         let mut entries = Vec::new();
         for layer in scene.stage_layers().iter() {
@@ -13163,8 +13233,13 @@ impl App {
             Command::AiRemoveObject => self.ai_remove_object_begin(),
             Command::DeleteAndFill => self.delete_and_fill(),
             Command::AiSplitPictureIntoLayers => self.ai_split_picture_async(),
-            Command::TraceBoldSplit => self.trace_split_async(crate::bg_objects::SplitLook::Bold),
-            Command::TraceSplit => self.trace_split_async(crate::bg_objects::SplitLook::Normal),
+            Command::TraceBoldSplit => self.open_trace_split(crate::bg_objects::SplitLook::Bold),
+            Command::TraceSplit => self.open_trace_split(crate::bg_objects::SplitLook::Normal),
+            Command::TraceBitmapOptions => {
+                // The plain Trace Picture… dialog: the split is offered but off.
+                self.split_choice.enabled = false;
+                self.editor.run(Command::TraceBitmapOptions);
+            }
             Command::AiGenerateBackground => self.gen_bg.open = true,
             Command::AiDirectStory => self.ai_direct_story_async(),
             // Auto-rigging renders the symbol on the GPU and runs pose
@@ -16267,6 +16342,38 @@ impl App {
     /// textures on; Normal: Trace Bitmap's own), on a task thread; when it
     /// lands, `poll_trace` goes on to split the artwork it made into layers (the
     /// new shapes are the selection then).
+    /// **Trace + Split / Trace Bold + Split open the Trace Picture dialog** (user 2026-11-30: "I
+    /// don't see the old panel that could be adjusted and configured"), set to the split's trace
+    /// (the one last used for it this session) with Split into layers on; its Trace + Split button
+    /// runs [`Self::trace_split_with`]. With no picture selected there is nothing to tune and the
+    /// split runs as before.
+    fn open_trace_split(&mut self, look: crate::bg_objects::SplitLook) {
+        if self.editor.picture_selection_status().is_some() {
+            self.trace_split_async(look);
+            return;
+        }
+        let slot = matches!(look, crate::bg_objects::SplitLook::Normal) as usize;
+        let options = self.split_trace_remembered[slot].unwrap_or_else(|| split_trace_options(look));
+        self.split_choice.enabled = true;
+        self.editor.trace_dialog = Some(options);
+    }
+
+    /// Trace with `options` and split what it made, as the dialog's split choice says.
+    fn trace_split_with(&mut self, options: buzz_scene::TraceOptions, choice: buzz_ui::SplitChoice) {
+        let look = if options.bold_outlines { crate::bg_objects::SplitLook::Bold } else { crate::bg_objects::SplitLook::Normal };
+        self.split_trace_remembered[matches!(look, crate::bg_objects::SplitLook::Normal) as usize] = Some(options);
+        self.editor.trace_dialog = None;
+        crate::comfy::free_for_heavy_task();
+        self.editor.trace_in_background(options);
+        if self.editor.pending_trace.is_some() {
+            self.split_after_trace = Some(look);
+            self.split_redetect = choice.find_again;
+            self.split_atmosphere = choice.fog_and_smoke;
+            self.split_pending_choice = Some(choice);
+            self.editor.status = Some("Tracing, then splitting into layers\u{2026} (Tasks panel)".into());
+        }
+    }
+
     pub(crate) fn trace_split_async(&mut self, look: crate::bg_objects::SplitLook) {
         self.editor.trace_in_background(split_trace_options(look));
         if self.editor.pending_trace.is_some() {
@@ -16383,6 +16490,8 @@ impl App {
     /// Off the UI thread; `commit_split_artwork` applies it as one undo step.
     fn ai_split_artwork_async(&mut self, look: crate::bg_objects::SplitLook) {
         let redetect = std::mem::take(&mut self.split_redetect);
+        let atmosphere = std::mem::replace(&mut self.split_atmosphere, true);
+        let choice = self.split_pending_choice.take();
         let scene = self.editor.doc.scene().clone();
         let frame = self.editor.frame();
         let selected: Vec<_> = self.editor.selection.ids();
@@ -16414,7 +16523,21 @@ impl App {
                     progress.set(step, 4);
                     progress.detail(what);
                 };
-                let opts = crate::bg_objects::ObjectOptions { trace: crate::backdrop::BackdropOptions::default(), max_objects: 16, small_objects: true, redetect, look, ..Default::default() };
+                let mut opts = crate::bg_objects::ObjectOptions { trace: crate::backdrop::BackdropOptions::default(), max_objects: 16, small_objects: true, redetect, look, atmosphere, ..Default::default() };
+                if let Some(c) = choice {
+                    opts.max_objects = c.max_objects.max(1);
+                    opts.small_objects = c.small_objects;
+                    opts.masks = match c.masks {
+                        buzz_ui::SplitMasks::Auto => crate::bg_objects::MaskEngine::Auto,
+                        buzz_ui::SplitMasks::Sam3 => crate::bg_objects::MaskEngine::Sam3,
+                        buzz_ui::SplitMasks::Sam2 => crate::bg_objects::MaskEngine::Sam2,
+                    };
+                    opts.force_indoor = match c.scene {
+                        buzz_ui::SplitScene::Auto => None,
+                        buzz_ui::SplitScene::Indoor => Some(true),
+                        buzz_ui::SplitScene::Outdoor => Some(false),
+                    };
+                }
                 match crate::split_artwork::plan_split(&scene, layer, frame, ids.as_deref(), &opts, &mut note) {
                     Ok(plan) => {
                         let _ = send.send(AiResult::SplitArtwork(Box::new(plan)));
@@ -16655,6 +16778,9 @@ impl App {
             to_world: plan.to_world,
             record: plan.record.clone(),
             removed: plan.removed.iter().copied().filter(|id| present.contains(id)).collect(),
+            atmosphere: plan.atmosphere.iter().map(|a| crate::split_artwork::AtmosphereLayer { label: a.label.clone(), rgba: a.rgba.clone(), at: a.at }).collect(),
+            clear_patch: plan.clear_patch.clone(),
+            clear_at: plan.clear_at,
         };
         // Where each object lands in `plan_now` (a dropped one nowhere), so what stands on it follows.
         let mut at: Vec<Option<usize>> = Vec::new();
@@ -16676,6 +16802,8 @@ impl App {
                     cuts: o.cuts.iter().filter(|c| present.contains(&c.id)).cloned().collect(),
                     filler: o.filler.clone(),
                     filler_at: o.filler_at,
+                    far_filler: o.far_filler.clone(),
+                    far_filler_at: o.far_filler_at,
                     outline: o.outline.clone(),
                     on: o.on.and_then(|j| at[j]),
                 });
@@ -17658,6 +17786,8 @@ impl App {
                             }
                             Err(message) => {
                                 self.split_redetect = false;
+                                self.split_atmosphere = true;
+                                self.split_pending_choice = None;
                                 self.editor.status = Some(message);
                             }
                         }
@@ -17667,6 +17797,8 @@ impl App {
                     self.trace_running = None;
                     self.split_after_trace = None;
                     self.split_redetect = false;
+                    self.split_atmosphere = true;
+                    self.split_pending_choice = None;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
@@ -21145,8 +21277,12 @@ impl App {
         let Some(options) = self.editor.trace_dialog.as_mut() else {
             return;
         };
-        match buzz_ui::trace_dialog(ctx, options) {
+        match buzz_ui::trace_dialog(ctx, options, &mut self.split_choice) {
             buzz_ui::TraceDialogAction::None => {}
+            buzz_ui::TraceDialogAction::TraceAndSplit => {
+                let (o, choice) = (*options, self.split_choice);
+                self.trace_split_with(o, choice);
+            }
             buzz_ui::TraceDialogAction::Trace => {
                 let o = *options;
                 self.editor.confirm_trace_options(o);
@@ -24943,6 +25079,61 @@ mod idle_tests {
         app
     }
 
+    /// A picture on the stage, selected: a small two-colour PNG imported full size.
+    fn with_picture() -> App {
+        let mut app = opened();
+        let dir = std::env::temp_dir().join(format!("buzz-trace-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("two_colours.png");
+        image::RgbaImage::from_fn(64, 48, |x, _| if x < 32 { image::Rgba([200, 40, 40, 255]) } else { image::Rgba([40, 40, 200, 255]) }).save(&path).unwrap();
+        app.editor.import_image_full_size(&path).unwrap();
+        assert!(app.editor.picture_selection_status().is_none(), "the picture is selected");
+        app
+    }
+
+    /// **Trace + Split opens the Trace Picture dialog with Split on** (user 2026-11-30: "I don't
+    /// see the old panel that could be adjusted and configured"), set to the split's trace; the
+    /// bold one for Trace Bold + Split. Nothing is traced until the dialog says so.
+    #[test]
+    fn trace_split_opens_the_dialog_with_split_on() {
+        for (command, bold) in [(Command::TraceSplit, false), (Command::TraceBoldSplit, true)] {
+            let mut app = with_picture();
+            app.dispatch(command);
+            let options = app.editor.trace_dialog.expect("the dialog is open");
+            assert!(app.split_choice.enabled, "{command:?}: Split into layers is on");
+            assert_eq!(options.bold_outlines, bold, "{command:?}: the split's own trace");
+            assert!(app.editor.pending_trace.is_none() && app.trace_running.is_none(), "{command:?}: nothing traced yet");
+        }
+        // The plain Trace Picture… dialog offers the split, off.
+        let mut app = with_picture();
+        app.split_choice.enabled = true;
+        app.dispatch(Command::TraceBitmapOptions);
+        assert!(app.editor.trace_dialog.is_some());
+        assert!(!app.split_choice.enabled);
+    }
+
+    /// **The dialog's Trace + Split traces, then splits with what it was set to**: the trace is
+    /// queued, the split waits for it in the traced look, and the split's choices (fog and smoke,
+    /// find again, how many objects, scene) are what the next split runs with.
+    #[test]
+    fn the_dialogs_trace_and_split_carries_its_choices() {
+        let mut app = with_picture();
+        app.dispatch(Command::TraceBoldSplit);
+        let options = app.editor.trace_dialog.unwrap();
+        let choice = buzz_ui::SplitChoice { enabled: true, fog_and_smoke: false, find_again: true, max_objects: 5, small_objects: false, masks: buzz_ui::SplitMasks::Sam2, scene: buzz_ui::SplitScene::Indoor };
+        app.trace_split_with(options, choice);
+        assert!(app.editor.trace_dialog.is_none(), "the dialog closes");
+        assert!(app.editor.pending_trace.is_some() || app.trace_running.is_some(), "the trace is queued");
+        assert_eq!(app.split_after_trace, Some(crate::bg_objects::SplitLook::Bold));
+        assert!(app.split_redetect && !app.split_atmosphere);
+        assert_eq!(app.split_pending_choice, Some(choice));
+        // Asked again, the dialog opens with what was used.
+        app.editor.pending_trace = None;
+        app.trace_running = None;
+        app.dispatch(Command::TraceBoldSplit);
+        assert_eq!(app.editor.trace_dialog, Some(options));
+    }
+
     #[test]
     fn a_quiet_document_wants_no_frame() {
         let app = opened();
@@ -25585,6 +25776,105 @@ mod idle_tests {
         assert_eq!(press(egui::Key::Num8, none).1, vec!["eyeUp".to_string()]);
         assert_eq!(press(egui::Key::M, none).0, vec![Command::SelectTool(buzz_ui::ToolId::Camera)]);
         assert_eq!(press(egui::Key::S, none).0, vec![Command::InsertKeyframe], "S inserts a keyframe, not the Ink Bottle");
+    }
+
+    /// One key press through `keyboard_commands`, with no text field focused.
+    fn press_key(app: &mut App, key: egui::Key, modifiers: egui::Modifiers) -> (Vec<Command>, Vec<String>) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+            modifiers,
+            ..Default::default()
+        };
+        let mut got = (Vec::new(), Vec::new());
+        let _ = ctx.run_ui(input, |ui| got = keyboard_commands(ui.ctx(), &mut app.editor));
+        got
+    }
+
+    /// **A key the person gives any menu command runs it** (user 2026-12-01:
+    /// "flip horizontal shortcut is not working" — Flip Horizontal on Z did
+    /// nothing, nor Duplicate Symbol on D or Onion Skin on Option+Shift+O:
+    /// only commands with a built-in key were ever read). Every command the
+    /// Keyboard Shortcuts editor offers, bound in turn — as a main key and as
+    /// an extra key.
+    #[test]
+    fn a_key_given_to_any_menu_command_runs_it() {
+        use buzz_ui::workspace::KeyChord;
+        let chord = KeyChord { command: true, ctrl: false, alt: true, shift: true, key: "F11".into() };
+        let mods = egui::Modifiers::COMMAND | egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        let mut app = App::new(GpuPreference::Automatic);
+        let base = app.editor.workspace.clone();
+        let commands: Vec<Command> = buzz_ui::command::palette_commands()
+            .into_iter()
+            .chain(buzz_ui::workspace::PanelId::ALL.iter().map(|p| Command::TogglePanel(*p)))
+            .filter(|c| !SCRIPT_SHORTCUT_COMMANDS.contains(c))
+            .collect();
+        for command in commands {
+            for extra in [false, true] {
+                app.editor.workspace = base.clone();
+                let id = buzz_ui::workspace::command_id(command);
+                if extra {
+                    app.editor.workspace.extra_keys.insert(id, vec![chord.clone()]);
+                } else {
+                    app.editor.workspace.keymap.insert(id, Some(chord.clone()));
+                }
+                let (got, _) = press_key(&mut app, egui::Key::F11, mods);
+                assert_eq!(got, vec![command], "{command:?} on ⌘⌥⇧F11 (extra key: {extra})");
+            }
+        }
+    }
+
+    /// **The user's own keymap**: Z flips, not the Zoom tool; D is Duplicate
+    /// Symbol; the timeline toggles answer to their Option keys; Actions and
+    /// Test Movie follow the keymap too.
+    #[test]
+    fn the_users_keys_for_menu_commands_run_them() {
+        use buzz_ui::workspace::KeyChord;
+        let mut app = App::new(GpuPreference::Automatic);
+        let chord = |alt: bool, shift: bool, key: &str| KeyChord { command: false, ctrl: false, alt, shift, key: key.into() };
+        let ws = &mut app.editor.workspace;
+        ws.keymap.insert("FlipHorizontal".into(), Some(chord(false, false, "Z")));
+        ws.keymap.insert("SelectTool(Zoom)".into(), None);
+        ws.keymap.insert("DuplicateSymbol".into(), Some(chord(false, false, "D")));
+        ws.keymap.insert("ToggleAutoKeyframe".into(), Some(chord(true, false, "K")));
+        ws.keymap.insert("ToggleEditMultipleFrames".into(), Some(chord(true, true, "E")));
+        ws.keymap.insert("ToggleOnionSkin".into(), Some(chord(true, true, "O")));
+        ws.script_keys.insert("extendFrames".into(), vec![chord(true, false, "E")]);
+        let none = egui::Modifiers::NONE;
+        let alt = egui::Modifiers::ALT;
+        let alt_shift = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        assert_eq!(press_key(&mut app, egui::Key::Z, none).0, vec![Command::FlipHorizontal]);
+        assert_eq!(press_key(&mut app, egui::Key::D, none).0, vec![Command::DuplicateSymbol]);
+        assert_eq!(press_key(&mut app, egui::Key::K, alt).0, vec![Command::ToggleAutoKeyframe]);
+        assert_eq!(press_key(&mut app, egui::Key::E, alt_shift), (vec![Command::ToggleEditMultipleFrames], vec![]));
+        assert_eq!(press_key(&mut app, egui::Key::E, alt), (vec![], vec!["extendFrames".to_string()]));
+        assert_eq!(press_key(&mut app, egui::Key::O, alt_shift).0, vec![Command::ToggleOnionSkin]);
+        // Ctrl+Alt+I, the AI panel's built-in key, was printed but never bound.
+        let cmd_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        assert_eq!(
+            press_key(&mut app, egui::Key::I, cmd_alt).0,
+            vec![Command::TogglePanel(buzz_ui::workspace::PanelId::Ai)]
+        );
+
+        // The Actions panel and Test Movie, read before the panels, follow the keymap.
+        let ws = &mut app.editor.workspace;
+        ws.keymap.insert("ToggleActionsPanel".into(), Some(chord(true, false, "F2")));
+        ws.keymap.insert("TestMovie".into(), Some(KeyChord { command: true, ctrl: false, alt: false, shift: true, key: "Enter".into() }));
+        let ctx = egui::Context::default();
+        let mut script_press = |key: egui::Key, modifiers: egui::Modifiers| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+                modifiers,
+                ..Default::default()
+            };
+            let mut got = Vec::new();
+            let _ = ctx.run_ui(input, |ui| got = script_shortcuts(ui.ctx(), &app.editor.workspace));
+            got
+        };
+        assert_eq!(script_press(egui::Key::F2, alt), vec![Command::ToggleActionsPanel]);
+        assert!(script_press(egui::Key::F9, none).is_empty(), "F9 was moved away");
+        assert_eq!(script_press(egui::Key::Enter, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT), vec![Command::TestMovie]);
+        assert_eq!(script_press(egui::Key::Enter, egui::Modifiers::COMMAND), vec![Command::RunScript], "Cmd+Enter is still Run Script's");
     }
 
     /// **Lip Sync from the mouth**: with a mouth selected on the stage, Lip
@@ -36107,6 +36397,3 @@ mod one_file_tests {
         assert!(app.editor.stage_clip.is_none(), "on its own frame in its own file it lets go");
     }
 }
-
-
-

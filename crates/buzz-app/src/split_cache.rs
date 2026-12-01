@@ -43,14 +43,25 @@ pub fn data_dir() -> PathBuf {
     base.join("BuzzAnimate")
 }
 
+/// Where the saved object lists and run records live: the user's data folder in the application,
+/// a folder of the process's own in tests (they split blank test pictures; their records pushed
+/// the user's own runs out of the `KEEP_RUNS` kept, and a blank picture's saved list was reused).
+fn records_dir() -> PathBuf {
+    if buzz_ui::workspace::is_the_application() {
+        data_dir()
+    } else {
+        std::env::temp_dir().join(format!("buzzanimate-split-records-{}", std::process::id()))
+    }
+}
+
 /// Where the saved object lists live.
 pub fn cache_dir() -> PathBuf {
-    data_dir().join("split_cache")
+    records_dir().join("split_cache")
 }
 
 /// Where the run records live.
 pub fn runs_dir() -> PathBuf {
-    data_dir().join("split_runs")
+    records_dir().join("split_runs")
 }
 
 // ------------------------------------------------------------------ detection cache

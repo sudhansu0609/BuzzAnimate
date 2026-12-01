@@ -22,20 +22,75 @@ pub enum TraceDialogAction {
     Trace,
     /// Close without tracing.
     Cancel,
+    /// Trace with the options as they now stand, then split the traced artwork into layers with
+    /// the [`SplitChoice`] as it now stands.
+    TraceAndSplit,
 }
 
-/// Draw the dialog, editing `options` in place.
-pub fn trace_dialog(ctx: &egui::Context, options: &mut TraceOptions) -> TraceDialogAction {
+/// **What a split after the trace does** (user 2026-11-30: "I don't see the old panel that could
+/// be adjusted and configured"): Trace + Split and Trace Bold + Split open the Trace Picture dialog
+/// with this on, so the trace can be tuned before the split runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitChoice {
+    /// Split the traced artwork into layers after the trace.
+    pub enabled: bool,
+    /// Find fog and smoke and put them on layers of their own.
+    pub fog_and_smoke: bool,
+    /// Ask the AI for the objects again rather than reuse the list saved for this picture.
+    pub find_again: bool,
+    /// At most this many objects become layers.
+    pub max_objects: usize,
+    /// Keep small, far objects too (a back row of houses, a cup on a shelf).
+    pub small_objects: bool,
+    /// What cuts each object out.
+    pub masks: SplitMasks,
+    /// Indoors (one Room layer behind the objects) or outdoors (Sky / Far / Land).
+    pub scene: SplitScene,
+}
+
+impl Default for SplitChoice {
+    fn default() -> Self {
+        Self { enabled: false, fog_and_smoke: true, find_again: false, max_objects: 16, small_objects: true, masks: SplitMasks::Auto, scene: SplitScene::Auto }
+    }
+}
+
+/// What cuts each object out of the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SplitMasks {
+    /// SAM 3 when it is installed, else SAM 2.
+    #[default]
+    Auto,
+    /// SAM 3: whole objects by name.
+    Sam3,
+    /// SAM 2: from the boxes the AI drew.
+    Sam2,
+}
+
+/// Whether the picture is a room or an outdoor scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SplitScene {
+    /// The AI decides.
+    #[default]
+    Auto,
+    /// A room: one Room layer behind the objects, no sky.
+    Indoor,
+    /// Outdoors: Sky, Far and Land layers behind the objects.
+    Outdoor,
+}
+
+/// Draw the dialog, editing `options` and `split` in place.
+pub fn trace_dialog(ctx: &egui::Context, options: &mut TraceOptions, split: &mut SplitChoice) -> TraceDialogAction {
     let mut action = TraceDialogAction::None;
-    egui::Window::new("Trace Picture")
+    egui::Window::new(if split.enabled { "Trace + Split into Layers" } else { "Trace Picture" })
+        .id(egui::Id::new("trace-picture-dialog"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| body(ui, options, &mut action));
+        .show(ctx, |ui| body(ui, options, split, &mut action));
     action
 }
 
-fn body(ui: &mut Ui, options: &mut TraceOptions, action: &mut TraceDialogAction) {
+fn body(ui: &mut Ui, options: &mut TraceOptions, split: &mut SplitChoice, action: &mut TraceDialogAction) {
     ui.set_min_width(320.0);
 
     recommended_row(ui, || *options = TraceOptions::ink_colour());
@@ -252,13 +307,52 @@ fn body(ui: &mut Ui, options: &mut TraceOptions, action: &mut TraceDialogAction)
     tuning_section(ui, &mut options.tuning, options.mode == TraceMode::InkAndColour);
 
     ui.separator();
+    split_section(ui, split);
+
+    ui.separator();
     ui.horizontal(|ui| {
         if ui.button("Cancel").clicked() {
             *action = TraceDialogAction::Cancel;
         }
-        if ui.button("Trace").clicked() {
+        if split.enabled {
+            if ui.button("Trace + Split").on_hover_text("Trace with these settings, then split the traced artwork into a layer per object").clicked() {
+                *action = TraceDialogAction::TraceAndSplit;
+            }
+        } else if ui.button("Trace").clicked() {
             *action = TraceDialogAction::Trace;
         }
+    });
+}
+
+/// **Split into layers**: whether the traced artwork is split after the trace, and how.
+fn split_section(ui: &mut Ui, split: &mut SplitChoice) {
+    ui.checkbox(&mut split.enabled, "Split into layers after tracing")
+        .on_hover_text("Each object (a door, a pot, a house) onto a layer of its own, with the wall behind it painted in, so it can be moved or hidden as if it was never there");
+    ui.add_enabled_ui(split.enabled, |ui| {
+        ui.indent("split-options", |ui| {
+            ui.checkbox(&mut split.fog_and_smoke, "Fog and smoke on layers of their own")
+                .on_hover_text("Fog, mist, smoke and steam are found and lifted off onto a Fog and a Smoke layer; the room under them is cleared");
+            ui.checkbox(&mut split.find_again, "Find the objects again")
+                .on_hover_text("Ask the AI for the objects afresh instead of reusing the list it gave for this picture last time (the same as holding Shift)");
+            ui.checkbox(&mut split.small_objects, "Keep small and far objects")
+                .on_hover_text("A back row of houses, a cup on a shelf: small things become layers too");
+            ui.horizontal(|ui| {
+                ui.label("Most objects");
+                ui.add(egui::Slider::new(&mut split.max_objects, 1..=32));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Scene");
+                ui.selectable_value(&mut split.scene, SplitScene::Auto, "Auto");
+                ui.selectable_value(&mut split.scene, SplitScene::Indoor, "Indoors").on_hover_text("One Room layer behind the objects");
+                ui.selectable_value(&mut split.scene, SplitScene::Outdoor, "Outdoors").on_hover_text("Sky, Far and Land layers behind the objects");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Cut out by");
+                ui.selectable_value(&mut split.masks, SplitMasks::Auto, "Auto");
+                ui.selectable_value(&mut split.masks, SplitMasks::Sam3, "SAM 3").on_hover_text("Whole objects found by name");
+                ui.selectable_value(&mut split.masks, SplitMasks::Sam2, "SAM 2").on_hover_text("Objects cut from the boxes the AI drew");
+            });
+        });
     });
 }
 

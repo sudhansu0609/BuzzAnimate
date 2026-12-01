@@ -158,6 +158,11 @@ pub struct ArtworkObject {
     pub filler: Vec<ShapeData>,
     /// Filler pixels -> the source layer's space.
     pub filler_at: Affine,
+    /// Outdoors, the part of the hole filler above the ground line (S20): the buildings and sky
+    /// that were behind the object go into Far, not with the ground into Land (`filler` then holds
+    /// only the part at and below the line). Empty when the filler was not cut.
+    pub far_filler: Vec<ShapeData>,
+    pub far_filler_at: Affine,
     /// An object's outline round everything it took, in rendered-bitmap pixels (placed with the
     /// plan's `to_world`), drawn in the artwork's line style on top of its shapes so the cut
     /// edges read as drawn ones; `None` for a depth layer.
@@ -181,6 +186,22 @@ pub struct ArtworkPlan {
     pub record: Option<std::path::PathBuf>,
     /// Shapes the fitted sky draws instead (S18): `apply` deletes them from the source layer.
     pub removed: Vec<ObjectId>,
+    /// Fog and smoke, each a layer of its own between the depth layers and the objects.
+    pub atmosphere: Vec<AtmosphereLayer>,
+    /// Per depth layer (Sky, Far, Land), its part of the room under the fog with the fog taken off (pixels local to `clear_at`'s origin): laid
+    /// over the front depth layer's shapes. Empty without fog.
+    pub clear_patch: [Vec<ShapeData>; 3],
+    pub clear_at: [Affine; 3],
+}
+
+/// One fog or smoke layer of a split: a picture of its colour with its thickness as alpha.
+pub struct AtmosphereLayer {
+    /// "Fog" or "Smoke": the layer's name.
+    pub label: String,
+    /// Straight alpha, cropped to where it has any.
+    pub rgba: RgbaImage,
+    /// Picture pixels -> the source layer's space.
+    pub at: Affine,
 }
 
 /// The shapes a split of `ids` on `layer` would use (pictures and instances are left alone).
@@ -598,6 +619,111 @@ fn sam_depth(emb: &buzz_ai::segment::Sam2Embeddings, picture: &RgbaImage, notes:
             }
         }
     };
+    Some(SamDepth { sky: sky.and_then(|m| GrayImage::from_raw(w, h, m)), land: land.and_then(|m| GrayImage::from_raw(w, h, m)) })
+}
+
+/// SAM 3 phrases for the sky and the ground (S20), each kept at `SAM3_DEPTH_SCORE` or more.
+const SAM3_SKY: &[&str] = &["sky"];
+const SAM3_GROUND: &[&str] = &["ground", "road", "grass field"];
+/// Indoors (S21) the same three depth layers are the ceiling, the walls and the floor.
+const SAM3_CEILING: &[&str] = &["ceiling", "sky"];
+const SAM3_FLOOR: &[&str] = &["floor", "ground"];
+const SAM3_DEPTH_SCORE: f32 = 0.4;
+/// A hole filler is cut at the ground line only when each part holds this share of the hole.
+const GROUND_CUT_MIN: f64 = 0.05;
+/// A part of a SAM 3 sky / ground mask smaller than this share of the picture is dropped.
+const SAM3_DEPTH_PART_MIN: f64 = 0.002;
+
+/// The union of SAM 3's instances of `phrases`, its parts under `SAM3_DEPTH_PART_MIN` dropped and
+/// its holes under 2 % of the picture filled (a moon, stars, a stone on the road). `Ok(None)`: nothing.
+fn sam3_depth_mask(image: &buzz_ai::sam3::Sam3Image, size: (u32, u32), phrases: &[&str]) -> Result<Option<Vec<u8>>, String> {
+    let (w, h) = size;
+    let mut union = vec![0u8; (w * h) as usize];
+    for phrase in phrases {
+        let found = buzz_ai::sam3::sam3_find(image, phrase, SAM3_DEPTH_SCORE, 4).map_err(|e| format!("SAM 3: {e}"))?.ok_or("the SAM 3 text model is not installed")?;
+        for inst in found.iter().filter(|i| i.mask.dimensions() == size) {
+            for (u, m) in union.iter_mut().zip(inst.mask.iter()) {
+                if *m > 127 {
+                    *u = 255;
+                }
+            }
+        }
+    }
+    let least = (SAM3_DEPTH_PART_MIN * w as f64 * h as f64) as usize;
+    let mut kept = vec![0u8; union.len()];
+    for part in buzz_ai::segment::connected_components(&union, w, h).iter().filter(|p| p.len() >= least) {
+        for &i in part {
+            kept[i] = 255;
+        }
+    }
+    if !kept.iter().any(|&v| v > 0) {
+        return Ok(None);
+    }
+    let fg = kept.iter().filter(|&&v| v > 0).count().max(1) as f64;
+    Ok(Some(buzz_ai::segment::fill_small_holes(&kept, w, h, (0.02 * w as f64 * h as f64 / fg) as f32)))
+}
+
+/// **Sky and Land by SAM 3** (S20): the phrases "sky" and "ground" / "road" / "grass field". SAM 2's
+/// edge points (`sam_depth`) took a dark night sky for 4 % of a picture a third sky, and the shops
+/// at the sides for ground; SAM 3 asked by name found 24 % and the street alone. Each mask is
+/// rejected as SAM 2's are (`depth_verdict`). `None` when SAM 3 is not installed, fails, or finds
+/// neither, and then SAM 2 is asked.
+fn sam3_depth(picture: &RgbaImage, indoor: bool, notes: &mut Vec<String>) -> Option<SamDepth> {
+    let size = picture.dimensions();
+    let (top_phrases, bottom_phrases, top, bottom) = if indoor { (SAM3_CEILING, SAM3_FLOOR, "ceiling", "floor") } else { (SAM3_SKY, SAM3_GROUND, "sky", "ground") };
+    let (w, h) = size;
+    let image = match buzz_ai::sam3::sam3_encode(picture) {
+        Ok(Some(image)) => image,
+        Ok(None) => return None,
+        Err(e) => {
+            notes.push(format!("depth layers: SAM 3 failed ({e}); SAM 2 asked"));
+            return None;
+        }
+    };
+    let sky = match sam3_depth_mask(&image, size, top_phrases) {
+        Ok(Some(m)) => match depth_verdict(&m, size, false) {
+            Ok(_) => Some(m),
+            Err(why) => {
+                notes.push(format!("depth layers: no {top} by SAM 3 ({why})"));
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(e) => {
+            notes.push(format!("depth layers: {e}; SAM 2 asked"));
+            return None;
+        }
+    };
+    let land = match sam3_depth_mask(&image, size, bottom_phrases) {
+        Ok(Some(mut m)) => {
+            if let Some(sky) = &sky {
+                for (l, s) in m.iter_mut().zip(sky) {
+                    if *s > 0 {
+                        *l = 0;
+                    }
+                }
+            }
+            match depth_verdict(&m, size, true) {
+                Ok(_) => Some(m),
+                Err(why) => {
+                    notes.push(format!("depth layers: no {bottom} by SAM 3 ({why})"));
+                    None
+                }
+            }
+        }
+        Ok(None) => None,
+        Err(e) => {
+            notes.push(format!("depth layers: {e}; SAM 2 asked"));
+            return None;
+        }
+    };
+    if sky.is_none() && land.is_none() {
+        notes.push(if indoor { "depth layers: SAM 3 found no ceiling and no floor; one Room layer".into() } else { "depth layers: SAM 3 found no sky and no ground; SAM 2 asked".into() });
+        return None;
+    }
+    if land.is_none() {
+        notes.push(if indoor { "depth layers: SAM 3 found no floor".into() } else { "depth layers: SAM 3 found no ground; ground by the colour rule".into() });
+    }
     Some(SamDepth { sky: sky.and_then(|m| GrayImage::from_raw(w, h, m)), land: land.and_then(|m| GrayImage::from_raw(w, h, m)) })
 }
 
@@ -1230,7 +1356,13 @@ pub fn plan_split(
     let mut notes = Vec::new();
     // An indoor scene (a room, a shop inside) has no sky: its furniture is asked for, and
     // everything that is not an object stays on one Room layer.
-    let indoor = crate::bg_objects::scene_is_indoor(&picture, opts, &mut notes);
+    let indoor = match opts.force_indoor {
+        Some(indoor) => {
+            notes.push(format!("scene: {} (chosen in the split dialog)", if indoor { "indoors" } else { "outdoors" }));
+            indoor
+        }
+        None => crate::bg_objects::scene_is_indoor(&picture, opts, &mut notes),
+    };
     let opts = &ObjectOptions { indoor, ..opts.clone() };
     // The SAM 2 embedding of the picture is made once: the objects and the sky / ground use it.
     let (mut found, emb) = crate::bg_objects::detect_objects_with(&picture, opts, &mut notes, true);
@@ -1256,8 +1388,15 @@ pub fn plan_split(
     note("Splitting the depth layers");
     // Sky and Land by SAM 2 (S16); the colour rule of `split_plates` is the fallback for all of it
     // (no SAM 2) or for the ground (its mask rejected).
-    let sam = emb.as_ref().filter(|_| !indoor).and_then(|e| sam_depth(e, &picture, &mut notes));
+    // SAM 3 by name first (S20), SAM 2's edge points when SAM 3 is missing or finds neither.
+    // Indoors (S21, user 2026-11-30: "the sky ground nothing got separated") the ceiling, walls and
+    // floor are the three depth layers, by SAM 3 alone; found neither, one Room layer as before.
+    let sam3 = sam3_depth(&picture, indoor, &mut notes);
+    let depth_by = if sam3.is_some() { "SAM 3" } else { "SAM 2" };
+    let sam = sam3.or_else(|| emb.as_ref().filter(|_| !indoor).and_then(|e| sam_depth(e, &picture, &mut notes)));
     let by_sam = sam.is_some();
+    let rooms = indoor && by_sam;
+    let names: [&str; 3] = if indoor { ["Ceiling", "Walls", if rooms { "Floor" } else { "Room" }] } else { ["Sky", "Far", "Land"] };
     // An object whose mask lies mostly inside the sky is sky (a VLM box over the empty sky above a
     // roof, S16c): dropped, its shapes go to the plates as usual.
     if let Some(sky) = sam.as_ref().and_then(|s| s.sky.as_ref()) {
@@ -1265,7 +1404,7 @@ pub fn plan_split(
             let (inside, all) = d.mask.iter().zip(sky.iter()).filter(|(m, _)| **m > 127).fold((0u64, 0u64), |(i, a), (_, s)| (i + (*s > 127) as u64, a + 1));
             let is_sky = inside as f64 >= SKY_OBJECT_MIN * all.max(1) as f64;
             if is_sky {
-                notes.push(format!("objects: {} {:?} dropped (it is sky)", d.label, d.bbox));
+                notes.push(format!("objects: {} {:?} dropped (it is {})", d.label, d.bbox, names[0].to_lowercase()));
             }
             !is_sky
         });
@@ -1284,7 +1423,7 @@ pub fn plan_split(
     let mut ground: Vec<usize> = Vec::new();
     let plate_masks: [(Plate, GrayImage); 3] = match (sam, colour) {
         // Indoors: no sky and no far plate; the whole room is the one plate behind the objects.
-        _ if indoor => [(Plate::Sky, GrayImage::new(w, h)), (Plate::Far, GrayImage::new(w, h)), (Plate::Land, GrayImage::from_pixel(w, h, image::Luma([255])))],
+        _ if indoor && !rooms => [(Plate::Sky, GrayImage::new(w, h)), (Plate::Far, GrayImage::new(w, h)), (Plate::Land, GrayImage::from_pixel(w, h, image::Luma([255])))],
         (Some(s), colour) => {
             let sky = s.sky.unwrap_or_else(|| GrayImage::new(w, h));
             let mut land = match (s.land, colour) {
@@ -1318,15 +1457,16 @@ pub fn plan_split(
         (None, Some([sky, far, land])) => [(Plate::Sky, sky), (Plate::Far, far), (Plate::Land, land)],
         (None, None) => [(Plate::Sky, GrayImage::new(w, h)), (Plate::Far, GrayImage::new(w, h)), (Plate::Land, GrayImage::new(w, h))],
     };
-    if indoor {
+    if indoor && !rooms {
         notes.push("scene: indoors with no sky; one Room layer behind the objects instead of Sky / Far / Land".into());
     } else {
         let share = |m: &GrayImage| m.iter().filter(|&&v| v > 127).count() as f64 * 100.0 / (w as f64 * h as f64);
         let (sky, far, land) = (share(&plate_masks[0].1), share(&plate_masks[1].1), share(&plate_masks[2].1));
+        let [n0, n1, n2] = names;
         notes.push(format!(
-            "depth layers: Sky {sky:.0}% ({}), Far {far:.0}%, Land {land:.0}% ({})",
-            if !by_sam { "colour rule" } else if sky > 0.0 { "SAM 2" } else { "none" },
-            if by_sam && plates.is_none() { "SAM 2" } else { "colour rule" }
+            "depth layers: {n0} {sky:.0}% ({}), {n1} {far:.0}%, {n2} {land:.0}% ({})",
+            if !by_sam { "colour rule" } else if sky > 0.0 { depth_by } else { "none" },
+            if by_sam && plates.is_none() { depth_by } else { "colour rule" }
         ));
     }
 
@@ -1588,7 +1728,8 @@ pub fn plan_split(
     let mut plate_cuts: [Vec<Cut>; 3] = Default::default();
     // The Sky layer's base: the fitted ramp and glows over the whole frame (the sky's own pieces sit
     // on it); made here because the plates' pieces are read against it (S18).
-    let sky_fit: Option<Vec<ShapeData>> = (by_sam && plate_masks[0].1.iter().any(|&v| v > 127)).then(|| sky_base_of(&picture, &plate_masks[0].1));
+    // A ceiling keeps its own shapes: it is not a sky to be drawn by a fit.
+    let sky_fit: Option<Vec<ShapeData>> = (by_sam && !indoor && plate_masks[0].1.iter().any(|&v| v > 127)).then(|| sky_base_of(&picture, &plate_masks[0].1));
     let mut removed: Vec<ObjectId> = Vec::new();
     if by_sam {
         // By the plate masks, cutting the shapes that straddle them (S16).
@@ -1658,6 +1799,10 @@ pub fn plan_split(
         hole: GrayImage,
         filler: Vec<ShapeData>,
         filler_at: Affine,
+        far_filler: Vec<ShapeData>,
+        far_filler_at: Affine,
+        /// The hole lies (almost) wholly above the ground line: what was behind is Far.
+        above_ground: bool,
         outline: Option<ShapeData>,
     }
     let (line_colour, line_px) = line_style(&shapes, to_px);
@@ -1693,7 +1838,7 @@ pub fn plan_split(
             .then(|| mask_outline(&silhouette, opts))
             .filter(|path| !path.elements().is_empty())
             .map(|path| ShapeData::stroked(path, line_colour, line_px));
-        crops.push(Crop { label: d.label, bbox: [x0, y0, x1, y1], sam, shape_ids, cuts, hole, filler: Vec::new(), filler_at: to_world, outline });
+        crops.push(Crop { label: d.label, bbox: [x0, y0, x1, y1], sam, shape_ids, cuts, hole, filler: Vec::new(), filler_at: to_world, far_filler: Vec::new(), far_filler_at: to_world, above_ground: false, outline });
     }
     // The clean plate (S19): every hole patched at once by LaMa (the colour fill where it cannot),
     // and each object's patch traced in the artwork's own trace, under the depth layer behind it:
@@ -1704,9 +1849,22 @@ pub fn plan_split(
             *u = (*u).max(*v);
         }
     }
+    // **Fog and smoke** (user 2026-11-30: "the fog and smoke is not getting split"): found by SAM 3,
+    // taken off the picture onto layers of their own. Everything traced from here on (the hole
+    // fillers, the room's patch under the fog) is traced from the picture with the fog off, so the
+    // fog shows once, from its own layer, wherever an object is moved.
+    let atmosphere = if opts.atmosphere {
+        note("Finding fog and smoke (SAM 3)");
+        // The floor or ground SAM 3 found is a surface under the fog: pale as it may be, only what
+        // is brighter than the surface round it is fog (else a pale floor became solid fog).
+        let surface = if by_sam { plate_masks[2].1.clone() } else { GrayImage::new(w, h) };
+        crate::atmosphere::separate(&picture, &holes, &surface, &mut notes)
+    } else {
+        crate::atmosphere::Separated { layers: Vec::new(), clear: picture.clone(), region: GrayImage::new(w, h) }
+    };
+    let mut patched = atmosphere.clear.clone();
     if holes.iter().any(|&v| v > 127) {
         note("Filling the holes behind the objects (LaMa)");
-        let mut patched = picture.clone();
         let report = patch_hole(&mut patched, &holes, PATCH_GROW);
         notes.push(format!(
             "hole fillers: {} piece(s) painted by LaMa, {} by the colour round them{}",
@@ -1715,13 +1873,28 @@ pub fn plan_split(
             if report.not_installed > 0 { " (LaMa is not installed)" } else { "" }
         ));
         use rayon::prelude::*;
-        let fills: Vec<(Vec<ShapeData>, Affine)> = crops.par_iter().map(|c| patch_filler(&patched, &c.hole, opts, to_world)).collect();
-        for (c, (filler, at)) in crops.iter_mut().zip(fills) {
+        // Outdoors, a hole reaching both above and below the ground line is traced as two patches
+        // (S20): the lower one goes into Land with the ground, the upper one into Far.
+        let fills: Vec<((Vec<ShapeData>, Affine), Option<(Vec<ShapeData>, Affine)>)> = crops
+            .par_iter()
+            .map(|c| match cut_at_ground(&c.hole, &ground) {
+                GroundCut::Both(lower, upper) => (patch_filler(&patched, &lower, opts, to_world), Some(patch_filler(&patched, &upper, opts, to_world))),
+                GroundCut::Whole | GroundCut::Above => (patch_filler(&patched, &c.hole, opts, to_world), None),
+            })
+            .collect();
+        for c in crops.iter_mut() {
+            c.above_ground = matches!(cut_at_ground(&c.hole, &ground), GroundCut::Above);
+        }
+        for (c, ((filler, at), far)) in crops.iter_mut().zip(fills) {
+            if let Some((far, far_at)) = far {
+                c.far_filler = far;
+                c.far_filler_at = far_at;
+            }
             if filler.is_empty() && c.hole.iter().any(|&v| v > 127) {
                 // The trace made nothing of it: one flat shape in the colour round it.
                 let path = mask_outline(&c.hole, opts);
                 if !path.elements().is_empty() {
-                    c.filler = vec![ShapeData::filled(path, ring_colour(&picture, &c.hole, &exclude))];
+                    c.filler = vec![ShapeData::filled(path, ring_colour(&atmosphere.clear, &c.hole, &exclude))];
                 }
             } else {
                 c.filler = filler;
@@ -1729,6 +1902,40 @@ pub fn plan_split(
             }
         }
     }
+    // The room under the fog, fog off and holes painted, traced as one patch: `apply` lays it over
+    // the front depth layer, so hiding the fog layer shows the room clear.
+    // Cut by the depth layers, so each layer holds only its own part (the walls' part is not on the floor).
+    let mut clear_patch: [Vec<ShapeData>; 3] = Default::default();
+    let mut clear_at = [to_world; 3];
+    if !atmosphere.layers.is_empty() {
+        note("Tracing the room under the fog");
+        let mut left = atmosphere.region.clone();
+        for k in [0usize, 1, 2] {
+            let part = if k == 2 {
+                left.clone()
+            } else {
+                let mut part = GrayImage::new(w, h);
+                for ((p, l), m) in part.iter_mut().zip(left.iter_mut()).zip(plate_masks[k].1.iter()) {
+                    if *l > 127 && *m > 127 {
+                        *p = 255;
+                        *l = 0;
+                    }
+                }
+                part
+            };
+            if part.iter().any(|&v| v > 127) {
+                (clear_patch[k], clear_at[k]) = patch_filler(&patched, &part, opts, to_world);
+            }
+        }
+    }
+    let atmosphere: Vec<AtmosphereLayer> = atmosphere
+        .layers
+        .into_iter()
+        .map(|l| {
+            let [x0, y0, x1, y1] = l.bbox;
+            AtmosphereLayer { label: l.kind.label().to_string(), rgba: image::imageops::crop_imm(&l.rgba, x0, y0, x1 - x0, y1 - y0).to_image(), at: to_world * Affine::translate((x0 as f64, y0 as f64)) }
+        })
+        .collect();
     // Without SAM 2 (colour rule): the sky carried straight down (and up) its columns, so the sky
     // base reads as more sky.
     let sky_base: Option<RgbaImage> = plates.as_ref().filter(|p| !by_sam && p.sky.pixels().any(|p| p[3] > 128)).map(|plates| {
@@ -1773,6 +1980,7 @@ pub fn plan_split(
     };
     for c in crops {
         let behind = match &plates {
+            _ if c.above_ground => Plate::Far,
             Some(plates) if !by_sam => {
                 if crate::bg_objects::plate_at_bottom(plates, &c.sam) == crate::bg_objects::PlateId::Far {
                     Plate::Far
@@ -1793,6 +2001,8 @@ pub fn plan_split(
             cuts: c.cuts,
             filler: c.filler,
             filler_at: c.filler_at,
+            far_filler: c.far_filler,
+            far_filler_at: c.far_filler_at,
             outline: c.outline,
             on: None,
         });
@@ -1843,7 +2053,7 @@ pub fn plan_split(
     // too, so the sky ends up lowest. Sky gets a full-frame base (its colour carried into the
     // empty rest) so hiding anything above it never shows a hole.
     for (k, plate) in [(2usize, Plate::Land), (1, Plate::Far), (0, Plate::Sky)] {
-        let under = objects.iter().any(|o| o.plate.is_none() && o.behind == plate);
+        let under = objects.iter().any(|o| o.plate.is_none() && (o.behind == plate || (plate == Plate::Far && !o.far_filler.is_empty())));
         let empty = plate_ids[k].is_empty() && plate_cuts[k].is_empty();
         if empty && !under && plate != Plate::Sky {
             continue;
@@ -1854,12 +2064,7 @@ pub fn plan_split(
         } else if plate == Plate::Sky && empty {
             continue;
         }
-        let name = match plate {
-            Plate::Sky => "Sky",
-            Plate::Far => "Far",
-            Plate::Land if indoor => "Room",
-            Plate::Land => "Land",
-        };
+        let name = names[k];
         objects.push(ArtworkObject {
             plate: Some(plate),
             behind: plate,
@@ -1871,11 +2076,13 @@ pub fn plan_split(
             cuts: std::mem::take(&mut plate_cuts[k]),
             filler,
             filler_at: to_world,
+            far_filler: Vec::new(),
+            far_filler_at: to_world,
             outline: None,
             on: None,
         });
     }
-    Ok(ArtworkPlan { layer, frame, objects, notes, picture, to_world, record, removed })
+    Ok(ArtworkPlan { layer, frame, objects, notes, picture, to_world, record, removed, atmosphere, clear_patch, clear_at })
 }
 
 /// What each object stands on (S19), resolved to the one at the bottom of the pile: a book on a
@@ -1930,6 +2137,44 @@ fn sits_on_masks(items: &[Option<([u32; 4], &GrayImage)>]) -> Vec<Option<usize>>
 
 /// The traced patch over `hole` (and a little round it, so it sits under the neighbours with no
 /// seam) of the LaMa-`patched` picture, with where it goes (patch pixels -> the source layer).
+/// How a hole filler sits on the ground line.
+enum GroundCut {
+    /// No line, or (almost) all of it at or below the line: one filler, behind as `behind_of` says.
+    Whole,
+    /// (Almost) all of it above the line (a house in front of the sky): one filler, into Far.
+    Above,
+    /// The part at and below the line (into Land) and the part above (into Far).
+    Both(GrayImage, GrayImage),
+}
+
+/// A hole against the ground line `ground` (a row per column, `ground_line`); a part under
+/// `GROUND_CUT_MIN` of the hole does not count.
+fn cut_at_ground(hole: &GrayImage, ground: &[usize]) -> GroundCut {
+    let (w, h) = hole.dimensions();
+    if ground.len() != w as usize {
+        return GroundCut::Whole;
+    }
+    let (mut lower, mut upper) = (GrayImage::new(w, h), GrayImage::new(w, h));
+    let (mut below, mut above) = (0usize, 0usize);
+    for (x, y, p) in hole.enumerate_pixels() {
+        if p[0] > 127 {
+            if y as usize >= ground[x as usize] {
+                lower.put_pixel(x, y, image::Luma([255]));
+                below += 1;
+            } else {
+                upper.put_pixel(x, y, image::Luma([255]));
+                above += 1;
+            }
+        }
+    }
+    let least = (GROUND_CUT_MIN * (below + above) as f64).max(1.0) as usize;
+    match (below >= least, above >= least) {
+        (true, true) => GroundCut::Both(lower, upper),
+        (false, true) => GroundCut::Above,
+        _ => GroundCut::Whole,
+    }
+}
+
 fn patch_filler(patched: &RgbaImage, hole: &GrayImage, opts: &ObjectOptions, to_world: Affine) -> (Vec<ShapeData>, Affine) {
     let (w, h) = hole.dimensions();
     let grown = buzz_ai::segment::dilate(hole.as_raw(), w, h, PATCH_GROW + 2);
@@ -2025,6 +2270,11 @@ pub fn apply(scene: &mut Scene, plan: &ArtworkPlan) -> Vec<String> {
         for sd in &filler {
             under[o.behind as usize].push(Arc::new(Object::shape(scene.next_object_id(), sd.clone()).with_transform(o.filler_at)));
         }
+        let mut far = o.far_filler.clone();
+        buzz_scene::adopt_texture_images(&mut far, scene);
+        for sd in &far {
+            under[Plate::Far as usize].push(Arc::new(Object::shape(scene.next_object_id(), sd.clone()).with_transform(o.far_filler_at)));
+        }
     }
     // The source's paint order, and the shapes several objects may cut, as they were before any
     // object took anything (the first object to cut a shape may remove it).
@@ -2089,6 +2339,11 @@ pub fn apply(scene: &mut Scene, plan: &ArtworkPlan) -> Vec<String> {
             base.append(&mut under[o.behind as usize]);
             base.append(&mut taken);
             taken = base;
+            // Each depth layer gets its part of the room under the fog on top.
+            let k = o.behind as usize;
+            let mut patch = plan.clear_patch[k].clone();
+            buzz_scene::adopt_texture_images(&mut patch, scene);
+            taken.extend(patch.into_iter().map(|sd| Arc::new(Object::shape(scene.next_object_id(), sd).with_transform(plan.clear_at[k]))));
         }
         if let Some(line) = &o.outline {
             if !taken.is_empty() {
@@ -2098,7 +2353,13 @@ pub fn apply(scene: &mut Scene, plan: &ArtworkPlan) -> Vec<String> {
         lifted.push(taken);
     }
     let name_of = |o: &ArtworkObject| if o.plate.is_some() { o.label.clone() } else { format!("{} {}", o.label, o.n) };
+    let mut fog_made = false;
     for (i, o) in plan.objects.iter().enumerate() {
+        // Fog and smoke between the objects (made before, so above) and the depth layers (after).
+        if o.plate.is_some() && !fog_made {
+            fog_made = true;
+            made.extend(add_atmosphere(scene, plan, layer, folder, (start, end, span)));
+        }
         if o.on.is_some() {
             continue;
         }
@@ -2166,6 +2427,9 @@ pub fn apply(scene: &mut Scene, plan: &ArtworkPlan) -> Vec<String> {
         });
         made.push(name);
     }
+    if !fog_made {
+        made.extend(add_atmosphere(scene, plan, layer, folder, (start, end, span)));
+    }
     // What the fitted sky draws instead (S18).
     for id in &plan.removed {
         take_at(scene, layer, start, *id);
@@ -2173,6 +2437,59 @@ pub fn apply(scene: &mut Scene, plan: &ArtworkPlan) -> Vec<String> {
     // Nothing left on the source layer: remove it when empty.
     if scene.layers().get(layer).is_some_and(|l| l.frames.keyframes().iter().all(|k| k.objects.is_empty())) {
         scene.remove_layer(layer);
+    }
+    made
+}
+
+/// **The fog and smoke layers of a split**, each made right above the source layer (the last made
+/// lowest), smoke over fog: one symbol per layer holding a picture of the fog with its thickness as
+/// alpha, on the source's keyframe span. Returns the names made.
+fn add_atmosphere(scene: &mut Scene, plan: &ArtworkPlan, layer: LayerId, folder: Option<LayerId>, (start, end, span): (u32, u32, u32)) -> Vec<String> {
+    let mut made = Vec::new();
+    // Smoke first, so it ends above the fog.
+    let mut order: Vec<&AtmosphereLayer> = plan.atmosphere.iter().collect();
+    order.sort_by_key(|a| a.label != "Smoke");
+    for a in order {
+        let (w, h) = a.rgba.dimensions();
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let name = scene.images().unique_name(&a.label);
+        let asset = buzz_scene::ImageAsset::from_pixels(scene.next_image_id(), name, w, h, Arc::new(a.rgba.as_raw().clone()));
+        let asset = scene.images_mut().insert(asset);
+        let rect = Rect::new(0.0, 0.0, w as f64, h as f64);
+        let mut sd = ShapeData::filled(rect.to_path(0.1), peniko::Color::WHITE);
+        if let Some(fill) = sd.fill.as_mut() {
+            fill.paint = buzz_scene::Paint::Image(Box::new(buzz_scene::ImageFill::new(asset, rect)));
+        }
+        let object = Arc::new(Object::shape(scene.next_object_id(), sd).with_transform(a.at));
+        let symbol = scene.add_symbol(a.label.clone(), SymbolKind::Graphic, Some("Split objects"));
+        let Some(inner) = scene.library().get(symbol).and_then(|s| s.layers.iter().next()).map(|l| l.id) else { continue };
+        scene.library_mut().update(symbol, |sym| {
+            sym.layers.update(inner, |l| {
+                l.frames.set_objects(0, vec![object]);
+            });
+        });
+        let new = scene.add_layer(a.label.clone(), LayerKind::Normal);
+        if let Some(i) = scene.layer_index(layer) {
+            scene.reorder_layer(new, i.saturating_sub(1));
+        }
+        scene.update_layer(new, |l| {
+            l.parent = folder;
+            if start > 0 {
+                l.frames.insert_blank_keyframe(start);
+            }
+        });
+        scene.add_instance_at(new, start, symbol, Affine::IDENTITY);
+        scene.update_layer(new, |l| {
+            if l.frames.length() < span {
+                l.frames.insert_frame(span - 1);
+            }
+            if end < span {
+                l.frames.insert_blank_keyframe(end);
+            }
+        });
+        made.push(a.label.clone());
     }
     made
 }
@@ -2792,6 +3109,8 @@ mod tests {
                 cuts: Vec::new(),
                 filler: Vec::new(),
                 filler_at: Affine::IDENTITY,
+                far_filler: Vec::new(),
+                far_filler_at: Affine::IDENTITY,
                 outline: None,
                 on: None,
             }],
@@ -2800,6 +3119,9 @@ mod tests {
             to_world: Affine::IDENTITY,
             record: None,
             removed: Vec::new(),
+            atmosphere: Vec::new(),
+            clear_patch: Default::default(),
+            clear_at: [Affine::IDENTITY; 3],
         };
         assert_eq!(apply(&mut scene, &plan), vec!["House 1".to_string()]);
 
@@ -2831,6 +3153,8 @@ mod tests {
             cuts: Vec::new(),
             filler: Vec::new(),
             filler_at: Affine::IDENTITY,
+            far_filler: Vec::new(),
+            far_filler_at: Affine::IDENTITY,
             outline: None,
             on: None,
         }
@@ -2838,6 +3162,99 @@ mod tests {
 
     fn mask_of(b: [u32; 4]) -> GrayImage {
         GrayImage::from_fn(200, 200, |x, y| image::Luma([if (b[0]..b[2]).contains(&x) && (b[1]..b[3]).contains(&y) { 255 } else { 0 }]))
+    }
+
+    /// **Fog and smoke get layers of their own between the objects and the room** (user
+    /// 2026-11-30): top to bottom the object, Smoke, Fog, Room; each fog layer's symbol holds one
+    /// picture-filled shape (the fog with its thickness as alpha), and the room under the fog goes
+    /// on top of the Room layer's own shapes.
+    #[test]
+    fn fog_and_smoke_layers_sit_between_the_objects_and_the_room() {
+        let mut scene = Scene::default();
+        let layer = scene.layers().iter().next().unwrap().id;
+        let pot = scene.add_shape_at(layer, 0, ShapeData::filled(Rect::new(10.0, 10.0, 30.0, 30.0).to_path(1e-9), peniko::Color::BLACK)).unwrap();
+        let wall = scene.add_shape_at(layer, 0, ShapeData::filled(Rect::new(0.0, 0.0, 100.0, 100.0).to_path(1e-9), peniko::Color::WHITE)).unwrap();
+        let mut room = object("Room", [0, 0, 100, 100], GrayImage::new(1, 1), vec![wall]);
+        room.plate = Some(Plate::Land);
+        let fog = |label: &str| AtmosphereLayer { label: label.into(), rgba: RgbaImage::from_pixel(8, 4, image::Rgba([200, 200, 200, 128])), at: Affine::IDENTITY };
+        let patch = ShapeData::filled(Rect::new(0.0, 50.0, 100.0, 100.0).to_path(1e-9), peniko::Color::from_rgb8(90, 30, 30));
+        let plan = ArtworkPlan {
+            layer,
+            frame: 0,
+            objects: vec![object("Pot", [10, 10, 30, 30], GrayImage::new(1, 1), vec![pot]), room],
+            notes: Vec::new(),
+            picture: RgbaImage::new(1, 1),
+            to_world: Affine::IDENTITY,
+            record: None,
+            removed: Vec::new(),
+            atmosphere: vec![fog("Fog"), fog("Smoke")],
+            clear_patch: [Vec::new(), Vec::new(), vec![patch.clone()]],
+            clear_at: [Affine::IDENTITY; 3],
+        };
+        let made = apply(&mut scene, &plan);
+        assert_eq!(made, vec!["Pot 1", "Smoke", "Fog", "Room"]);
+        let rows: Vec<&str> = scene.layers().iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(rows, vec!["Pot 1", "Smoke", "Fog", "Room"], "top to bottom");
+        let fog_symbol = scene.library().iter().find(|s| s.name == "Fog").expect("a Fog symbol");
+        let inside = fog_symbol.layers.iter().next().unwrap().frames.objects_at(0).to_vec();
+        assert_eq!(inside.len(), 1);
+        let ObjectKind::Shape(sd) = &inside[0].kind else { panic!("a shape") };
+        let image = sd.fill.as_ref().and_then(|f| f.paint.image()).expect("filled with the fog's picture");
+        assert_eq!((image.asset.width, image.asset.height), (8, 4));
+        assert!(scene.images().get(image.asset.id).is_some(), "the picture is in the document");
+        // The room's symbol: its wall, then the patch of the room under the fog on top.
+        let room_symbol = scene.library().iter().find(|s| s.name == "Room").unwrap();
+        let shapes = room_symbol.layers.iter().next().unwrap().frames.objects_at(0).to_vec();
+        let last = shapes.last().unwrap();
+        assert!(matches!(&last.kind, ObjectKind::Shape(s) if s.fill.as_ref().map(|f| f.color()) == patch.fill.as_ref().map(|f| f.color())), "the clear patch is on top");
+    }
+
+    /// **A hole is cut at the ground line** (user 2026-11-30, "is the sky and ground split
+    /// properly?": a shop's whole patch, buildings and sky behind it included, went into Land): a
+    /// hole across the line gives two parts, one wholly above it goes to Far, one at its foot stays.
+    #[test]
+    fn a_hole_is_cut_at_the_ground_line() {
+        let ground = vec![60usize; 100];
+        let hole = |y0: u32, y1: u32| GrayImage::from_fn(100, 100, |x, y| image::Luma([if (20..80).contains(&x) && (y0..y1).contains(&y) { 255 } else { 0 }]));
+        let count = |m: &GrayImage| m.iter().filter(|&&v| v > 127).count();
+        match cut_at_ground(&hole(20, 90), &ground) {
+            GroundCut::Both(lower, upper) => {
+                assert_eq!(count(&lower), 60 * 30, "rows 60..90 go with the ground");
+                assert_eq!(count(&upper), 60 * 40, "rows 20..60 go to Far");
+            }
+            _ => panic!("a hole across the line is cut"),
+        }
+        assert!(matches!(cut_at_ground(&hole(10, 61), &ground), GroundCut::Above), "a house in front of the sky, its foot on the line: Far");
+        assert!(matches!(cut_at_ground(&hole(65, 95), &ground), GroundCut::Whole), "a cart on the road: one filler");
+        assert!(matches!(cut_at_ground(&hole(20, 90), &[]), GroundCut::Whole), "no ground line: one filler");
+    }
+
+    /// The part of a filler above the ground line goes into the Far layer, the rest into Land.
+    #[test]
+    fn the_filler_above_the_ground_line_goes_to_far() {
+        let mut scene = Scene::default();
+        let layer = scene.layers().iter().next().unwrap().id;
+        let shop = scene.add_shape_at(layer, 0, rect(0.0)).unwrap();
+        let hill = scene.add_shape_at(layer, 0, ShapeData::filled(Rect::new(0.0, 0.0, 200.0, 50.0).to_path(1e-9), peniko::Color::WHITE)).unwrap();
+        let road = scene.add_shape_at(layer, 0, ShapeData::filled(Rect::new(0.0, 50.0, 200.0, 100.0).to_path(1e-9), peniko::Color::BLACK)).unwrap();
+        let colour = |r: u8| peniko::Color::from_rgb8(r, 1, 2);
+        let mut o = object("Shop", [0, 0, 100, 100], GrayImage::new(1, 1), vec![shop]);
+        o.filler = vec![ShapeData::filled(Rect::new(0.0, 50.0, 100.0, 100.0).to_path(1e-9), colour(10))];
+        o.far_filler = vec![ShapeData::filled(Rect::new(0.0, 0.0, 100.0, 50.0).to_path(1e-9), colour(20))];
+        let plate = |name: &str, p: Plate, id| {
+            let mut x = object(name, [0, 0, 200, 100], GrayImage::new(1, 1), vec![id]);
+            x.plate = Some(p);
+            x.behind = p;
+            x
+        };
+        let plan = ArtworkPlan { layer, frame: 0, objects: vec![o, plate("Land", Plate::Land, road), plate("Far", Plate::Far, hill)], notes: Vec::new(), picture: RgbaImage::new(1, 1), to_world: Affine::IDENTITY, record: None, removed: Vec::new(), atmosphere: Vec::new(), clear_patch: Default::default(), clear_at: [Affine::IDENTITY; 3] };
+        assert_eq!(apply(&mut scene, &plan), vec!["Shop 1", "Land", "Far"]);
+        let colours = |name: &str| -> Vec<u8> {
+            let symbol = scene.library().iter().find(|s| s.name == name).unwrap();
+            symbol.layers.iter().flat_map(|l| l.frames.objects_at(0).to_vec()).filter_map(|o| match &o.kind { ObjectKind::Shape(s) => s.fill.as_ref().map(|f| f.color().to_rgba8().r), _ => None }).collect()
+        };
+        assert!(colours("Land").contains(&10) && !colours("Land").contains(&20), "Land holds the lower part only: {:?}", colours("Land"));
+        assert!(colours("Far").contains(&20) && !colours("Far").contains(&10), "Far holds the upper part: {:?}", colours("Far"));
     }
 
     /// A book on a table goes with the table; a chair in front of it (reaching as low) does not.
@@ -2860,7 +3277,7 @@ mod tests {
         let book = scene.add_shape_at(layer, 0, ShapeData::filled(Rect::new(20.0, -10.0, 40.0, 5.0).to_path(1e-9), peniko::Color::WHITE)).unwrap();
         let mut objects = vec![object("Table", [0, 0, 100, 100], GrayImage::new(1, 1), vec![table]), object("Book", [20, 0, 40, 5], GrayImage::new(1, 1), vec![book])];
         objects[1].on = Some(0);
-        let plan = ArtworkPlan { layer, frame: 0, objects, notes: Vec::new(), picture: RgbaImage::new(1, 1), to_world: Affine::IDENTITY, record: None, removed: Vec::new() };
+        let plan = ArtworkPlan { layer, frame: 0, objects, notes: Vec::new(), picture: RgbaImage::new(1, 1), to_world: Affine::IDENTITY, record: None, removed: Vec::new(), atmosphere: Vec::new(), clear_patch: Default::default(), clear_at: [Affine::IDENTITY; 3] };
         assert_eq!(apply(&mut scene, &plan), vec!["Table 1".to_string()], "no layer of its own for the book");
         let symbol = scene.library().iter().find(|s| s.name == "Table 1").unwrap();
         let rows: Vec<&str> = symbol.layers.iter().map(|l| l.name.as_str()).collect();

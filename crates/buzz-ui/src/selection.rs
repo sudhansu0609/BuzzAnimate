@@ -407,6 +407,15 @@ impl Selection {
             .reduce(|a, b| a.union(b))
     }
 
+    /// [`Self::local_bounds`] of each object **as it stands on the keyframe owning `frame`**
+    /// (F6 copies share ids; the earliest copy is not the one being looked at).
+    pub fn local_bounds_at(&self, scene: &Scene, frame: u32) -> Option<Rect> {
+        self.objects
+            .iter()
+            .filter_map(|id| scene.find_object_at(frame, *id).map(|(_, o)| scene.resolved_bounds(o)))
+            .reduce(|a, b| a.union(b))
+    }
+
     pub fn bounds_at(&self, scene: &Scene, frame: u32) -> Option<Rect> {
         // A big selection (a traced picture is thousands of shapes) is found in
         // one walk of the scene; `find_object` per id is quadratic. The same

@@ -62,11 +62,16 @@ pub struct ObjectOptions {
     /// The look the artwork was traced in: it says whether objects get an outline of their own and
     /// how their hole fillers are traced.
     pub look: SplitLook,
+    /// Find fog and smoke (SAM 3) and put them on layers of their own (artwork splits).
+    pub atmosphere: bool,
+    /// `Some(true)` / `Some(false)`: the picture is taken as indoors / outdoors without asking the
+    /// AI (the split dialog's Scene choice); `None` asks.
+    pub force_indoor: Option<bool>,
 }
 
 impl Default for ObjectOptions {
     fn default() -> Self {
-        Self { max_objects: 8, small_objects: false, trace: BackdropOptions::default(), redetect: false, indoor: false, masks: MaskEngine::Auto, look: SplitLook::Bold }
+        Self { max_objects: 8, small_objects: false, trace: BackdropOptions::default(), redetect: false, indoor: false, masks: MaskEngine::Auto, look: SplitLook::Bold, atmosphere: true, force_indoor: None }
     }
 }
 

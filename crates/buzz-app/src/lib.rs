@@ -15,6 +15,7 @@ pub mod animate_assets;
 pub mod asset_index;
 pub mod asset_sets;
 pub mod backdrop;
+pub mod atmosphere;
 pub mod bg_objects;
 pub mod app;
 pub mod cast_build;

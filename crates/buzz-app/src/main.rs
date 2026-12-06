@@ -257,17 +257,20 @@ fn init_tracing() {
         .init();
 }
 
-/// **Release build: tracing to a log file**, because `windows_subsystem =
-/// "windows"` (see the module doc) means this build has no console for
-/// `tracing_subscriber`'s default stderr writer to reach — today, a hang or a
-/// crash in the field leaves no evidence at all. S0 in
-/// `docs/BIMARI5_LAG_PLAN.md`: `%LOCALAPPDATA%/BuzzAnimate/logs/last.log`
-/// (`~/Library/Logs/BuzzAnimate/last.log` on a Mac),
-/// truncated fresh on every launch so it always holds the most recent run
-/// rather than growing without bound. Falls back to the ordinary stderr
-/// subscriber if the file cannot be created — a log that goes nowhere useful
-/// is still better than a process that fails to start over one that is only
-/// diagnostic.
+/// Where logs and crash reports go: `%LOCALAPPDATA%\BuzzAnimate\logs` on
+/// Windows; without LOCALAPPDATA, `~/Library/Logs/BuzzAnimate` on a Mac and
+/// `~/.config/BuzzAnimate/logs` elsewhere.
+fn log_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let fallback_dir = home.map(|h| h.join("Library").join("Logs").join("BuzzAnimate"));
+    #[cfg(not(target_os = "macos"))]
+    let fallback_dir = home.map(|h| h.join(".config").join("BuzzAnimate").join("logs"));
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| std::path::PathBuf::from(base).join("BuzzAnimate").join("logs"))
+        .or(fallback_dir)
+}
+
 /// **A crash leaves its reason behind** (user 2026-11-20: "the app crashed",
 /// with nothing to say why). A panic in an app opened from Finder printed to
 /// a terminal nobody had, and `last.log` starts afresh at the next launch.
@@ -275,7 +278,7 @@ fn init_tracing() {
 /// their own, `crash-<time>.log` beside it, which no launch overwrites; the
 /// panic then goes on as before.
 fn keep_crashes() {
-    let dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library").join("Logs").join("BuzzAnimate"));
+    let dir = log_dir();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
@@ -291,18 +294,20 @@ fn keep_crashes() {
     }));
 }
 
+/// **Release build: tracing to a log file**, because `windows_subsystem =
+/// "windows"` (see the module doc) means this build has no console for
+/// `tracing_subscriber`'s default stderr writer to reach — today, a hang or a
+/// crash in the field leaves no evidence at all. S0 in
+/// `docs/BIMARI5_LAG_PLAN.md`: `%LOCALAPPDATA%/BuzzAnimate/logs/last.log`
+/// (`~/Library/Logs/BuzzAnimate/last.log` on a Mac),
+/// truncated fresh on every launch so it always holds the most recent run
+/// rather than growing without bound. Falls back to the ordinary stderr
+/// subscriber if the file cannot be created — a log that goes nowhere useful
+/// is still better than a process that fails to start over one that is only
+/// diagnostic.
 #[cfg(not(debug_assertions))]
 fn init_tracing() {
-    // Without LOCALAPPDATA (macOS, Linux): `~/Library/Logs/BuzzAnimate` on a
-    // Mac, `~/.config/BuzzAnimate/logs` elsewhere.
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let fallback_dir = home.map(|h| h.join("Library").join("Logs").join("BuzzAnimate"));
-    #[cfg(not(target_os = "macos"))]
-    let fallback_dir = home.map(|h| h.join(".config").join("BuzzAnimate").join("logs"));
-    let file = std::env::var_os("LOCALAPPDATA")
-        .map(|base| std::path::PathBuf::from(base).join("BuzzAnimate").join("logs"))
-        .or(fallback_dir)
+    let file = log_dir()
         .and_then(|dir| {
             std::fs::create_dir_all(&dir).ok()?;
             // Truncated (not appended): `File::create` — each launch starts

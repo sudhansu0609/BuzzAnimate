@@ -18263,14 +18263,19 @@ impl App {
             .and_then(|p| p.file_stem())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "untitled".to_string());
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        // Windows names the film folder "Videos", a Mac "Movies".
+        let films = if cfg!(windows) { "Videos" } else { "Movies" };
         let folder = self
             .last_export_folder
             .clone()
             .filter(|f| f.is_dir())
             .or_else(|| self.editor.doc.path().and_then(|p| p.parent()).map(|p| p.to_path_buf()))
             .unwrap_or_else(|| {
-                let movies = home.join(if kind == buzz_ui::ExportKind::Image { "Pictures" } else { "Movies" });
+                let movies = home.join(if kind == buzz_ui::ExportKind::Image { "Pictures" } else { films });
                 if movies.is_dir() { movies } else { home.clone() }
             });
         let (base, extension) = match kind {
@@ -35265,7 +35270,7 @@ mod tool_follow_tests {
     }
 
     fn colour_swatch_opens_its_picker_with(tool: buzz_ui::ToolId) {
-        let home = std::env::var("HOME").unwrap();
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
         let path = std::path::Path::new(&home).join(".config/BuzzAnimate/workspace.json");
         let workspace = if path.exists() { buzz_ui::Workspace::load_from(&path) } else { buzz_ui::Workspace::default() };
         let mut app = App::new(GpuPreference::Automatic).with_workspace(workspace);

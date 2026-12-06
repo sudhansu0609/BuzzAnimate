@@ -251,6 +251,9 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
         "setLayerName",
         |state, index: i32, name: String| {
             let id = layer_id(&state.borrow(), index)?;
+            if hands_off(state, id, "renamed") {
+                return Ok(());
+            }
             state
                 .borrow_mut()
                 .scene_mut()
@@ -344,6 +347,27 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
     host_fn!(ctx, host, state, "currentFrame", |state| {
         Ok(state.borrow().context.current_frame as i32)
     });
+    // -- `fl.buzzAnimate`: what only BuzzAnimate does ---------------------------
+    host_fn!(ctx, host, state, "dialogueLineEnd", |state, frame: i32| {
+        let s = state.borrow();
+        // Half a second of quiet ends a line; a breath inside one is shorter.
+        let pause = (s.scene().stage().frame_rate * 0.5).round().max(1.0) as usize;
+        Ok(s.context
+            .dialogue
+            .as_ref()
+            .and_then(|d| crate::line_end(d, frame.max(0) as u32, pause))
+            .map_or(-1, |f| f as i32))
+    });
+    host_fn!(ctx, host, state, "listenerDirection", |state| {
+        Ok(state.borrow().context.listener.map_or_else(Vec::new, |(x, y)| vec![x, y]))
+    });
+    host_fn!(ctx, host, state, "requestLipSync", |state, start: i32, end: i32| {
+        if start < 0 || end <= start {
+            return Err(throw("lipSync needs a start frame and a later end frame"));
+        }
+        state.borrow_mut().context.lip_sync = Some((start as u32, end as u32));
+        Ok(())
+    });
     host_fn!(ctx, host, state, "setCurrentFrame", |state, frame: i32| {
         if frame < 0 {
             return Err(throw("a frame number cannot be negative"));
@@ -363,13 +387,21 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
     });
     host_fn!(ctx, host, state, "insertKeyframe", |state| {
         let (id, frame) = target(&state.borrow())?;
-        state.borrow_mut().scene_mut().update_layer(id, |l| {
-            l.frames.insert_keyframe(frame);
+        if hands_off(state, id, "keyed") {
+            return Ok(());
+        }
+        let mut s = state.borrow_mut();
+        let graphics = s.scene().graphic_lengths();
+        s.scene_mut().update_layer(id, |l| {
+            l.frames.insert_keyframe_carrying_on(frame, &graphics);
         });
         Ok(())
     });
     host_fn!(ctx, host, state, "insertBlankKeyframe", |state| {
         let (id, frame) = target(&state.borrow())?;
+        if hands_off(state, id, "keyed") {
+            return Ok(());
+        }
         state.borrow_mut().scene_mut().update_layer(id, |l| {
             l.frames.insert_blank_keyframe(frame);
         });
@@ -832,6 +864,32 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
             .map(|p| p as i32)
             .unwrap_or(-1))
     });
+    // Animate's `layer.parentLayer`: the folder holding the layer, or for a
+    // masked or guided layer the mask or guide over it. -1 for none.
+    host_fn!(ctx, host, state, "layerContainerIndex", |state, index: i32| {
+        let s = state.borrow();
+        let l = layer_at(&s, index)?;
+        let layers = s.scene().layers();
+        let container = layers.mask_for(l.id).or_else(|| layers.guide_for(l.id)).or(l.parent);
+        Ok(container
+            .and_then(|c| layers.iter().position(|x| x.id == c))
+            .map(|p| p as i32)
+            .unwrap_or(-1))
+    });
+    // Setting `parentLayer`: into that folder (a folder only), or out of any
+    // with -1 — Animate's way of filing a layer from a script.
+    host_fn!(ctx, host, state, "setLayerParentFolder", |state, index: i32, folder: i32| {
+        let id = layer_id(&state.borrow(), index)?;
+        let folder = if folder < 0 {
+            None
+        } else {
+            let s = state.borrow();
+            let f = layer_at(&s, folder)?;
+            (f.kind == buzz_scene::LayerKind::Folder).then_some(f.id)
+        };
+        state.borrow_mut().scene_mut().update_layer(id, |l| l.parent = folder);
+        Ok(())
+    });
     host_fn!(ctx, host, state, "layerFrameCount", |state, index: i32| {
         let s = state.borrow();
         Ok(layer_at(&s, index)?.frames.length() as i32)
@@ -904,6 +962,36 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
             // do against real Animate.
             s.scene_mut().update_layer(id, |l| {
                 l.frames.set_tween(frame, tween);
+            });
+            Ok(())
+        }
+    );
+    // `frame.tweenEasing`: Animate's ease slider on the keyframe governing
+    // `frame`, -100 (ease in) ..= 100 (ease out), 0 for none.
+    host_fn!(ctx, host, state, "frameTweenEasing", |state, layer: i32, frame: u32| {
+        let s = state.borrow();
+        let l = layer_at(&s, layer)?;
+        let ease = l.frames.keyframe_start(frame).and_then(|start| l.frames.keyframe_at(start)).map(|k| match k.tween.easing {
+            buzz_scene::Easing::Strength(v) => v * 100.0,
+            _ => 0.0,
+        });
+        Ok(ease.unwrap_or(0.0))
+    });
+    host_fn!(
+        ctx,
+        host,
+        state,
+        "setFrameTweenEasing",
+        |state, layer: i32, frame: u32, value: f64| {
+            let mut s = state.borrow_mut();
+            let id = layer_id(&s, layer)?;
+            let v = if value.is_finite() { value.clamp(-100.0, 100.0) } else { 0.0 };
+            s.scene_mut().update_layer(id, |l| {
+                if let Some(start) = l.frames.keyframe_start(frame)
+                    && let Some(k) = l.frames.keyframe_at_mut(start)
+                {
+                    k.tween.easing = if v == 0.0 { buzz_scene::Easing::Linear } else { buzz_scene::Easing::Strength(v / 100.0) };
+                }
             });
             Ok(())
         }
@@ -1157,13 +1245,23 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
             };
             (id, f)
         };
-        state.borrow_mut().scene_mut().update_layer(id, |l| {
+        {
+            let mut s = state.borrow_mut();
+            let scene = s.current;
+            s.keyed.push((scene, id, f));
+        }
+        if hands_off(state, id, "keyed") {
+            return Ok(());
+        }
+        let mut s = state.borrow_mut();
+        let graphics = s.scene().graphic_lengths();
+        s.scene_mut().update_layer(id, |l| {
             // Past the layer's last frame, the layer is extended first, so the
             // new keyframe carries the last drawing on (F6 there does).
             if f >= l.frames.length() {
                 l.frames.insert_frame(f);
             }
-            l.frames.insert_keyframe(f);
+            l.frames.insert_keyframe_carrying_on(f, &graphics);
         });
         Ok(())
     });
@@ -1183,6 +1281,9 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
                 };
                 (id, f)
             };
+            if hands_off(state, id, "keyed") {
+                return Ok(());
+            }
             state.borrow_mut().scene_mut().update_layer(id, |l| {
                 l.frames.insert_blank_keyframe(f);
             });
@@ -1251,13 +1352,22 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
         }
         Ok(())
     });
+    // **Only the keyframes inside the selected frames** (user 2026-11-29:
+    // Alt+X, `clearAllKeyFrames.jsfl`, "is also clearing the previous frames,
+    // it shall only clear the frames after the pointer"). This called
+    // `clear_keyframe` on every selected frame, and that removes the keyframe
+    // *governing* a frame — so a frame of a span that began before the
+    // selection removed that earlier keyframe, the next frame the one before
+    // it, and so on back to frame 1. Animate's `clearKeyframes` turns the
+    // selection's own keyframes into frames and leaves everything before it.
     host_fn!(ctx, host, state, "clearKeyframes", |state| {
         let mut s = state.borrow_mut();
         let ranges = s.selected_ranges.clone();
         for (layer_idx, start, end) in ranges {
             let id = layer_id(&s, layer_idx)?;
             s.scene_mut().update_layer(id, |l| {
-                for frame in start..end {
+                let inside: Vec<u32> = l.frames.keyframes().iter().map(|k| k.start).filter(|f| (start..end).contains(f)).collect();
+                for frame in inside {
                     l.frames.clear_keyframe(frame);
                 }
             });
@@ -1313,6 +1423,9 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
         };
         if clip.is_empty() {
             return Err(throw("there is nothing on the frame clipboard"));
+        }
+        if hands_off(state, target_id, "pasted onto") {
+            return Ok(());
         }
         let mut s = state.borrow_mut();
         for (_src_layer, kfs) in clip.iter() {
@@ -1663,6 +1776,34 @@ pub(crate) fn layer_id(state: &State, index: i32) -> JsResult<LayerId> {
     layer_at(state, index).map(|l| l.id)
 }
 
+/// **A layer a script may not rename or key**: the sequence's master audio
+/// layer on the scene the run started on ([`ScriptContext::master_audio`]),
+/// or a Master Audio guide inside a symbol. The dialogue is what every shot
+/// is cut against, and a command that keys every layer at the playhead, or
+/// renames the lot, has to pass it by and carry on with the rest — so this
+/// says `true`, with a line in the trace saying what was not done, rather
+/// than failing the script.
+fn hands_off(state: &Rc<RefCell<State>>, id: LayerId, what: &str) -> bool {
+    let kept = {
+        let s = state.borrow();
+        let Some(layer) = s.scene().layers().get(id) else {
+            return false;
+        };
+        let master = s.scene().editing_symbol().is_none() && s.master_audio == Some((s.current, id));
+        (master || layer.audio_guide).then(|| layer.name.clone())
+    };
+    match kept {
+        Some(name) => {
+            state
+                .borrow_mut()
+                .trace
+                .push(format!("Master audio layer \u{201c}{name}\u{201d} left alone: not {what}"));
+            true
+        }
+        None => false,
+    }
+}
+
 /// Where a drawing or frame operation lands: the active layer, or the front
 /// one if the editor has not nominated a layer.
 pub(crate) fn target(state: &State) -> JsResult<(LayerId, u32)> {
@@ -1708,3 +1849,7 @@ pub(crate) fn parse_color(text: &str) -> JsResult<Color> {
         ))
     })
 }
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+mod tests;

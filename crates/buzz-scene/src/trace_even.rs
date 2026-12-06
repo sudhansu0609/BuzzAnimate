@@ -252,7 +252,7 @@ pub(crate) fn trace(width: u32, height: u32, pixels: &[u8], options: &TraceOptio
         let width = if want > 0.0 {
             want
         } else {
-            options.uniform_width.filter(|&u| u > 0.0).unwrap_or_else(|| crate::trace_bold::bold_width(w.max(h) as f64))
+            options.uniform_width.filter(|&u| u > 0.0).unwrap_or_else(|| crate::trace_bold::bold_width(w.max(h) as f64) * crate::trace_bold::TRACE_BOLD_SHARE)
         };
         (width, options.line_colour.unwrap_or_else(crate::trace_bold::bold_colour))
     });
@@ -380,4 +380,244 @@ pub(crate) fn trace(width: u32, height: u32, pixels: &[u8], options: &TraceOptio
     report.strokes += n;
     report.message = format!("{} (+ {n} even lines, {width_px:.1} px)", report.message);
     report
+}
+
+/// **The thin ink of a picture as strokes of one width** (user 2026-11-21:
+/// "when I am tracing an image to make my character, let's have smoother
+/// lines, more uniform lines"), for `TraceMode::InkAndColour` with
+/// [`TraceOptions::even_lines`]: `mask` (native pixels, `true` = ink, the
+/// masses already left out) goes through the line tracer's centreline
+/// pipeline, as [`trace`]'s even lines do, and every stroke is drawn at one
+/// width — `want` pixels, or (`0`) the ink's area over the strokes' length,
+/// the median line weight — in the ink's own colour (a stroke clearly another
+/// colour, a brown line on black ink, keeps its own). Smooth, round-capped,
+/// even, instead of filled outlines that follow every bump of the scan.
+pub(crate) fn even_strokes(w: usize, h: usize, pixels: &[u8], mask: &[bool], want: f64, line_smooth: f64, min_line_length: f64) -> Vec<ShapeData> {
+    if !mask.iter().any(|&v| v) {
+        return Vec::new();
+    }
+    let (mut rs, mut gs, mut bs) = (Vec::new(), Vec::new(), Vec::new());
+    for i in (0..w * h).filter(|&i| mask[i]) {
+        rs.push(pixels[i * 4]);
+        gs.push(pixels[i * 4 + 1]);
+        bs.push(pixels[i * 4 + 2]);
+    }
+    let global = [median(&mut rs), median(&mut gs), median(&mut bs)];
+    let global_lab = srgb_to_lab(global);
+    let mut png = vec![255u8; w * h * 4];
+    for i in (0..w * h).filter(|&i| mask[i]) {
+        png[i * 4..i * 4 + 3].fill(0);
+    }
+    let mut lo = TraceOptions::line_art();
+    lo.mode = TraceMode::LineArt;
+    lo.line_style = LineStyle::Stroke;
+    lo.uniform_width = None;
+    lo.ink_detect = crate::trace::InkDetect::Global(Some(140));
+    lo.speckle = 6;
+    lo.fill_enclosed = false;
+    lo.ink_masses = true;
+    lo.min_line_length = min_line_length;
+    lo.line_smooth = line_smooth;
+    let lines = trace_core_with(w, h, &png, &lo, Straighten::default());
+    let mut strokes: Vec<ShapeData> = Vec::new();
+    let mut masses: Vec<ShapeData> = Vec::new();
+    for shape in lines.shapes {
+        if shape.stroke.is_some() {
+            strokes.push(shape);
+        } else {
+            masses.push(shape);
+        }
+    }
+    let width_px = if want > 0.0 {
+        want
+    } else {
+        let length: f64 = strokes.iter().map(|s| crate::trace_bold::path_length(&s.path)).sum();
+        let area = mask.iter().filter(|&&v| v).count() as f64;
+        (area / length.max(1.0)).clamp(1.2, 6.0)
+    };
+    let ink = Color::from_rgb8(global[0], global[1], global[2]);
+    for shape in &mut strokes {
+        let mut pts: Vec<Point> = Vec::new();
+        kurbo::flatten(shape.path.iter(), 0.5, |el| match el {
+            kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => pts.push(p),
+            _ => {}
+        });
+        let (mut r, mut g, mut b) = (Vec::new(), Vec::new(), Vec::new());
+        for p in &pts {
+            let (x, y) = (p.x.floor() as i64, p.y.floor() as i64);
+            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                continue;
+            }
+            let i = y as usize * w + x as usize;
+            if mask[i] {
+                r.push(pixels[i * 4]);
+                g.push(pixels[i * 4 + 1]);
+                b.push(pixels[i * 4 + 2]);
+            }
+        }
+        let own = [median(&mut r), median(&mut g), median(&mut b)];
+        let colour = if r.is_empty() || delta_e(srgb_to_lab(own), global_lab) <= OWN_COLOUR_DE { ink } else { Color::from_rgb8(own[0], own[1], own[2]) };
+        if let Some(stroke) = shape.stroke.as_mut() {
+            stroke.width = width_px;
+            stroke.paint = Paint::Solid(colour);
+        }
+    }
+    // A blob too fat to be a line stays a filled shape, in the ink's colour.
+    for shape in &mut masses {
+        if let Some(fill) = shape.fill.as_mut() {
+            fill.paint = Paint::Solid(ink);
+        }
+    }
+    masses.extend(strokes);
+    masses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canvas(w: usize, h: usize, rgb: [u8; 3]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(w * h * 4);
+        for _ in 0..w * h {
+            v.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        v
+    }
+
+    fn paint(px: &mut [u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize, rgb: [u8; 3]) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&rgb);
+            }
+        }
+    }
+
+    /// A 3px dark horizontal line on mid-grey paper, 120x120. (Paper must stay
+    /// under luma 170, or the whole picture counts as bright detail and no
+    /// ink is allowed anywhere.)
+    fn line_picture() -> (usize, usize, Vec<u8>) {
+        let (w, h) = (120, 120);
+        let mut px = canvas(w, h, [140, 140, 140]);
+        paint(&mut px, w, 10, 58, 110, 61, [10, 10, 10]);
+        (w, h, px)
+    }
+
+    /// `morph` max over a radius spreads a lone peak to a (2r+1) square; min
+    /// of the result restores a flat field; r = 0 is the identity.
+    #[test]
+    fn morph_max_min_and_identity() {
+        let (w, h) = (9, 9);
+        let mut v = vec![0.0f32; w * h];
+        v[4 * w + 4] = 1.0;
+        let grown = morph(&v, w, h, 1, true);
+        assert_eq!(grown.iter().filter(|&&x| x == 1.0).count(), 9);
+        assert_eq!(morph(&v, w, h, 0, true), v);
+        let flat = vec![5.0f32; w * h];
+        assert_eq!(morph(&flat, w, h, 3, false), flat);
+        // 1x1 image does not panic.
+        assert_eq!(morph(&[2.0], 1, 1, 4, true), vec![2.0]);
+    }
+
+    /// Median of empty is 0 (no panic); of odd lists the middle value.
+    #[test]
+    fn median_cases() {
+        assert_eq!(median(&mut []), 0);
+        assert_eq!(median(&mut [9, 1, 5]), 5);
+        assert_eq!(median(&mut [7]), 7);
+    }
+
+    /// A thin dark line is ink; flat paper is not. The line's centre pixels
+    /// are marked, and nothing far from the line is.
+    #[test]
+    fn ink_ridges_finds_thin_line_only() {
+        let (w, h, px) = line_picture();
+        let (ink, _) = ink_ridges(w, h, &px);
+        assert!(ink[59 * w + 60], "line centre should be ink");
+        assert!(!ink[20 * w + 60], "paper must not be ink");
+        assert!(!ink[100 * w + 5]);
+        let flat = canvas(w, h, [140, 140, 140]);
+        let (i2, f2) = ink_ridges(w, h, &flat);
+        assert!(!i2.iter().any(|&v| v) && !f2.iter().any(|&v| v));
+    }
+
+    /// A wide dark mass (a doorway, a night sky) is NOT ink: only thin ridges
+    /// are. Its interior stays unmarked.
+    #[test]
+    fn ink_ridges_ignores_wide_dark_masses() {
+        let (w, h) = (120, 120);
+        let mut px = canvas(w, h, [140, 140, 140]);
+        paint(&mut px, w, 30, 30, 90, 90, [10, 10, 10]);
+        let (ink, _) = ink_ridges(w, h, &px);
+        assert!(!ink[60 * w + 60]);
+    }
+
+    /// Inpainting removes the ink: the line's pixels take the paper colour,
+    /// untouched paper is unchanged, and a mask with no ink is the identity.
+    #[test]
+    fn inpaint_paints_ink_over_from_neighbours() {
+        let (w, h, px) = line_picture();
+        let (ink, _) = ink_ridges(w, h, &px);
+        let out = inpaint(w, h, &px, &ink);
+        let c = &out[(59 * w + 60) * 4..(59 * w + 60) * 4 + 3];
+        assert!(c.iter().all(|&v| v >= 130), "line pixel painted over: {c:?}");
+        assert_eq!(&out[(5 * w + 5) * 4..(5 * w + 5) * 4 + 4], &px[(5 * w + 5) * 4..(5 * w + 5) * 4 + 4]);
+        assert_eq!(inpaint(w, h, &px, &vec![false; w * h]), px);
+    }
+
+    /// Pictures smaller than 8px (or a short buffer) fall back to the plain
+    /// colour trace instead of panicking.
+    #[test]
+    fn tiny_or_short_input_falls_back() {
+        let opts = TraceOptions { even_lines: Some(0.0), ..TraceOptions::default() };
+        let px = canvas(4, 4, [10, 10, 10]);
+        let r = trace(4, 4, &px, &opts);
+        assert_eq!(r.strokes, 0);
+        let _ = trace(0, 0, &[], &opts);
+        let _ = trace(64, 64, &px, &opts); // buffer shorter than the size claims
+    }
+
+    /// A line drawing yields strokes all of ONE width (the point of the
+    /// feature): the requested width when given, in the ink colour.
+    #[test]
+    fn trace_draws_even_strokes_at_requested_width() {
+        let (w, h, px) = line_picture();
+        let opts = TraceOptions { even_lines: Some(3.0), ..TraceOptions::default() };
+        let r = trace(w as u32, h as u32, &px, &opts);
+        let strokes: Vec<&ShapeData> = r.shapes.iter().filter(|s| s.stroke.is_some()).collect();
+        assert!(!strokes.is_empty(), "the ink line must become a stroke");
+        for s in &strokes {
+            assert_eq!(s.stroke.as_ref().unwrap().width, 3.0);
+        }
+    }
+
+    /// With `even_lines: Some(0.0)` the width is measured (clamped 1.2..=6)
+    /// and still identical across strokes.
+    #[test]
+    fn trace_measured_width_is_uniform_and_clamped() {
+        let (w, h, mut px) = line_picture();
+        paint(&mut px, w, 20, 20, 21, 100, [10, 10, 10]); // a second, thinner line
+        let opts = TraceOptions { even_lines: Some(0.0), ..TraceOptions::default() };
+        let r = trace(w as u32, h as u32, &px, &opts);
+        let widths: Vec<f64> = r.shapes.iter().filter_map(|s| s.stroke.as_ref().map(|k| k.width)).collect();
+        assert!(!widths.is_empty());
+        assert!(widths.iter().all(|&x| (1.2..=6.0).contains(&x)));
+        assert!(widths.windows(2).all(|p| p[0] == p[1]), "{widths:?}");
+    }
+
+    /// `even_strokes` with an empty mask draws nothing; with a thin ink mask
+    /// it draws strokes at the asked width.
+    #[test]
+    fn even_strokes_mask_cases() {
+        let (w, h, px) = line_picture();
+        assert!(even_strokes(w, h, &px, &vec![false; w * h], 2.0, 0.0, 0.0).is_empty());
+        let mut mask = vec![false; w * h];
+        for y in 58..61 {
+            for x in 10..110 {
+                mask[y * w + x] = true;
+            }
+        }
+        let s = even_strokes(w, h, &px, &mask, 2.5, 0.0, 0.0);
+        assert!(!s.is_empty());
+        assert!(s.iter().filter_map(|x| x.stroke.as_ref()).all(|k| k.width == 2.5));
+    }
 }

@@ -43,14 +43,25 @@ pub fn data_dir() -> PathBuf {
     base.join("BuzzAnimate")
 }
 
+/// Where the saved object lists and run records live: the user's data folder in the application,
+/// a folder of the process's own in tests (they split blank test pictures; their records pushed
+/// the user's own runs out of the `KEEP_RUNS` kept, and a blank picture's saved list was reused).
+fn records_dir() -> PathBuf {
+    if buzz_ui::workspace::is_the_application() {
+        data_dir()
+    } else {
+        std::env::temp_dir().join(format!("buzzanimate-split-records-{}", std::process::id()))
+    }
+}
+
 /// Where the saved object lists live.
 pub fn cache_dir() -> PathBuf {
-    data_dir().join("split_cache")
+    records_dir().join("split_cache")
 }
 
 /// Where the run records live.
 pub fn runs_dir() -> PathBuf {
-    data_dir().join("split_runs")
+    records_dir().join("split_runs")
 }
 
 // ------------------------------------------------------------------ detection cache
@@ -61,6 +72,10 @@ struct Entry {
     model: String,
     prompt_version: u32,
     small_objects: bool,
+    /// Whether the picture was found to be indoors (its list then made with the indoor
+    /// prompt). Entries saved before this was asked hold `None` and count as outdoor.
+    #[serde(default)]
+    indoor: Option<bool>,
     /// The picture the list was made for, in pixels.
     picture: [u32; 2],
     /// `THUMB_W` x `THUMB_H` RGB, hex.
@@ -77,6 +92,8 @@ pub struct Saved {
     pub path: PathBuf,
     pub objects: Vec<DetectedSceneObject>,
     pub ground_y: f64,
+    /// Whether the picture was found to be indoors; `None` when it was not asked.
+    pub indoor: Option<bool>,
 }
 
 /// The picture as a 64x36 RGB thumbnail.
@@ -105,8 +122,9 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The saved list for `picture` made by `model` with this prompt version, if any: the
-/// closest thumbnail within [`THUMB_MAX_DIFF`] (the lowest file name on a tie).
-pub fn find(picture: &RgbaImage, model: &str, small_objects: bool) -> Option<Saved> {
+/// closest thumbnail within [`THUMB_MAX_DIFF`] (the lowest file name on a tie). With
+/// `indoor`, only a list made for that kind of scene.
+pub fn find(picture: &RgbaImage, model: &str, small_objects: bool, indoor: Option<bool>) -> Option<Saved> {
     let thumb = thumbnail(picture);
     let mut files: Vec<PathBuf> = std::fs::read_dir(cache_dir())
         .ok()?
@@ -122,13 +140,14 @@ pub fn find(picture: &RgbaImage, model: &str, small_objects: bool) -> Option<Sav
             || entry.model != model
             || entry.prompt_version != buzz_ai::scene_builder::BACKGROUND_OBJECTS_PROMPT_VERSION
             || entry.small_objects != small_objects
+            || indoor.is_some_and(|want| entry.indoor.unwrap_or(false) != want)
         {
             continue;
         }
         let Some(saved_thumb) = from_hex(&entry.thumb) else { continue };
         let diff = thumb_diff(&thumb, &saved_thumb);
         if diff <= THUMB_MAX_DIFF && best.as_ref().is_none_or(|(d, _)| diff < *d) {
-            best = Some((diff, Saved { path, objects: entry.objects, ground_y: entry.ground_y }));
+            best = Some((diff, Saved { path, objects: entry.objects, ground_y: entry.ground_y, indoor: entry.indoor }));
         }
     }
     best.map(|(_, s)| s)
@@ -140,6 +159,7 @@ pub fn save(
     picture: &RgbaImage,
     model: &str,
     small_objects: bool,
+    indoor: bool,
     objects: &[DetectedSceneObject],
     ground_y: f64,
     replace: Option<&Path>,
@@ -163,6 +183,7 @@ pub fn save(
         model: model.to_string(),
         prompt_version: buzz_ai::scene_builder::BACKGROUND_OBJECTS_PROMPT_VERSION,
         small_objects,
+        indoor: Some(indoor),
         picture: [picture.width(), picture.height()],
         thumb: to_hex(&thumbnail(picture)),
         objects: objects.to_vec(),
@@ -253,5 +274,136 @@ fn prune_runs(root: &Path) {
 pub fn write_json(dir: &Path, name: &str, value: &serde_json::Value) {
     if let Ok(text) = serde_json::to_string_pretty(value) {
         let _ = std::fs::write(dir.join(name), text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("buzz-split-cache-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The thumbnail is always 64x36 RGB whatever the picture's size, so two
+    /// renders of different resolution of one picture can still be compared.
+    #[test]
+    fn thumbnail_is_fixed_size_rgb() {
+        for (w, h) in [(10, 10), (1920, 1080), (3, 500)] {
+            let t = thumbnail(&RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255])));
+            assert_eq!(t.len(), (THUMB_W * THUMB_H * 3) as usize);
+            assert_eq!(&t[..3], &[10, 20, 30]);
+        }
+    }
+
+    /// Identical thumbnails differ by zero; a uniform step of 2 is under the
+    /// tolerance (same picture) and a step of 10 is over it (a different one).
+    #[test]
+    fn thumb_diff_separates_same_picture_from_different() {
+        let a = vec![100u8; 30];
+        assert_eq!(thumb_diff(&a, &a), 0.0);
+        assert!(thumb_diff(&a, &vec![102u8; 30]) <= THUMB_MAX_DIFF);
+        assert!(thumb_diff(&a, &vec![110u8; 30]) > THUMB_MAX_DIFF);
+    }
+
+    /// Mismatched or empty thumbnails never match: a cached list for a different
+    /// shape of picture must not be reused.
+    #[test]
+    fn thumb_diff_of_different_lengths_or_empty_is_infinite() {
+        assert!(thumb_diff(&[1, 2, 3], &[1, 2]).is_infinite());
+        assert!(thumb_diff(&[], &[]).is_infinite());
+    }
+
+    /// The hex codec round-trips every byte and rejects odd length, non-hex and
+    /// non-ASCII text (a corrupt cache file is a miss, not a panic).
+    #[test]
+    fn hex_round_trips_and_rejects_garbage() {
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(from_hex(&to_hex(&all)), Some(all));
+        assert_eq!(from_hex(""), Some(vec![]));
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("zz"), None);
+        assert_eq!(from_hex("\u{e9}\u{e9}"), None);
+    }
+
+    /// Run folders are named `yyyymmdd-hhmmss` with an optional `-N` suffix for
+    /// two runs in one second; nothing else (a user's own folder) may match, or
+    /// pruning would delete it.
+    #[test]
+    fn run_names_are_recognised_strictly() {
+        assert!(is_run_name("20261104-101500"));
+        assert!(is_run_name("20261104-101500-2"));
+        assert!(!is_run_name("20261104-101500-"));
+        assert!(!is_run_name("20261104-101500-2-3"));
+        assert!(!is_run_name("20261104-1015"));
+        assert!(!is_run_name("2026110-101500"));
+        assert!(!is_run_name("notes"));
+        assert!(!is_run_name("20261104-101500-x"));
+        assert!(!is_run_name(""));
+    }
+
+    /// The stamp `run_stamp` makes is itself a valid run name.
+    #[test]
+    fn a_fresh_stamp_is_a_valid_run_name() {
+        let stamp = run_stamp();
+        assert!(is_run_name(&stamp), "{stamp}");
+    }
+
+    /// Pruning keeps the newest KEEP_RUNS run folders, deletes the oldest, and
+    /// leaves alone files and folders that are not run records.
+    #[test]
+    fn prune_runs_keeps_newest_and_spares_strangers() {
+        let root = scratch("prune");
+        for i in 0..(KEEP_RUNS + 5) {
+            std::fs::create_dir(root.join(format!("20260101-{:06}", i))).unwrap();
+        }
+        std::fs::create_dir(root.join("my-own-folder")).unwrap();
+        std::fs::write(root.join("20200101-000000"), b"a file, not a folder").unwrap();
+        prune_runs(&root);
+        let mut runs: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| is_run_name(n))
+            .collect();
+        runs.sort();
+        assert_eq!(runs.len(), KEEP_RUNS);
+        assert_eq!(runs[0], "20260101-000005", "the oldest five went");
+        assert!(root.join("my-own-folder").is_dir());
+        assert!(root.join("20200101-000000").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Pruning a folder that does not exist is silent: a split never fails over
+    /// its record.
+    #[test]
+    fn prune_runs_on_a_missing_folder_is_silent() {
+        prune_runs(Path::new("/nonexistent/buzz-split-runs"));
+    }
+
+    /// `write_json` writes pretty JSON that parses back, and ignores an
+    /// unwritable folder.
+    #[test]
+    fn write_json_round_trips_and_ignores_failure() {
+        let dir = scratch("json");
+        let value = serde_json::json!({"objects": [1, 2], "ground_y": 0.5});
+        write_json(&dir, "objects.json", &value);
+        let text = std::fs::read_to_string(dir.join("objects.json")).unwrap();
+        assert!(text.contains('\n'), "pretty printed");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), value);
+        write_json(&dir.join("missing"), "x.json", &value);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The last-run slot hands the folder over once, then is empty.
+    #[test]
+    fn last_run_is_taken_once() {
+        set_last_run(Some(PathBuf::from("/tmp/run")));
+        assert_eq!(take_last_run(), Some(PathBuf::from("/tmp/run")));
+        assert_eq!(take_last_run(), None);
     }
 }

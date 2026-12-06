@@ -13,10 +13,12 @@ pub mod ai_models_dialog;
 pub mod ai_panel;
 pub mod ai_rename_dialog;
 pub mod align;
+pub mod animate_keys;
 pub mod arrange_dialog;
 pub mod assets_panel;
 pub mod brush;
 pub mod camera_panel;
+pub mod shadow_panel;
 pub mod character_panel;
 pub mod clear_keys_dialog;
 pub mod cleanup_dialog;
@@ -37,6 +39,7 @@ pub mod light_panel;
 pub mod lipsync_panel;
 pub mod motion_editor;
 pub mod new_document;
+pub mod menu_ui;
 pub mod panels;
 pub mod produce_dialog;
 pub mod episode_window;
@@ -44,6 +47,7 @@ pub mod producer_panel;
 pub mod casting_dialog;
 pub mod recovery_panel;
 pub mod rig_panel;
+pub mod screen_color;
 pub mod selection;
 pub mod sequence_panel;
 pub mod shortcut_editor;
@@ -79,11 +83,11 @@ pub use optimize_dialog::{OptimizeAction, OptimizeDialogState, optimize_dialog};
 pub use arrange_dialog::{ArrangeAction, ArrangeDialogState, arrange_dialog};
 pub use clear_keys_dialog::{ClearKeysState, clear_keys_dialog};
 pub use cleanup_dialog::{CleanupState, cleanup_dialog};
-pub use assets_panel::{AssetAction, AssetPanelState, ThumbnailSize, assets_panel};
+pub use assets_panel::{AssetAction, AssetPanelState, assets_panel};
 pub use brush::{BrushKind, BrushSettings, BrushTips, PatternShape};
 pub use camera_panel::{CameraPanelState, CameraResponse, camera_hud, camera_panel};
 pub use character_panel::{
-    CAST_FOLDER, AddPoseAsk, CastAction, DeleteAsk, CastPanelState, PoseSource, FreshAsk, CastThumbnailSource, cast_panel,
+    CAST_FOLDER, AddPoseAsk, CastAction, POSE_SLOTS, TagFrom, DeleteAsk, CastPanelState, PoseSource, FreshAsk, CastThumbnailSource, cast_panel, cast_windows,
 };
 pub use command::Command;
 pub use command_palette::{CommandPaletteState, command_palette};
@@ -96,7 +100,7 @@ pub use filter_panel::{
     FilterPanelState, FilterResponse, FilterTarget, LayerEffects, filter_panel,
 };
 pub use font_preview::FontPreviews;
-pub use library_panel::{LibraryState, MotionFilter, library_panel};
+pub use library_panel::{LibraryState, MotionFilter, ThumbnailSize, library_panel};
 pub use light_panel::{LightPanelState, LightResponse, light_panel};
 pub use lipsync_panel::{Choice, LipSyncResponse, LipSyncState, lip_sync_dialog};
 pub use motion_editor::{MotionEditorResponse, MotionEditorState, motion_editor_panel};
@@ -119,20 +123,20 @@ pub use story_panel::{
     SceneryChoice, SceneryPartChoice, ShotSummary, StoryResponse, StoryState, story_panel,
 };
 pub use style::{
-    DrawStyle, DrawingMode, EraserMode, FillKind, StrokeKind, SymmetryMode, SymmetrySettings,
+    DrawStyle, DrawingMode, EraserMode, FillKind, PaintMode, StrokeKind, SymmetryMode, SymmetrySettings,
     ToolDrawingModes,
 };
 pub use swatch_panel::{SwatchState, swatch_panel};
 pub use tasks_panel::{FinishedRow, TaskAction, TaskRow, TasksView, tasks_panel};
 pub use theme::{Metrics, Palette};
 pub use timeline_panel::{
-    FrameAction, LayerFilter, LayerRowCache, MoveFrames, RowFilter, TimelineResponse,
-    TimelineState, TweenRequest, Waveform, frame_move_targets, frame_move_targets_filtered,
+    FrameAction, LayerFilter, LayerRowCache, MoveFrames, RowFilter, TalkRangeBand, TimelineResponse,
+    TimelineState, TweenRequest, WAVE_PEAKS_PER_FRAME, Waveform, frame_move_targets, frame_move_targets_filtered,
     row_filter_hidden, timeline_panel,
     timeline_panel_with_tools_slot,
 };
 pub use tools::{ToolId, ToolStatus, all_tools, tool_for_key};
-pub use trace_dialog::{TraceDialogAction, trace_dialog};
+pub use trace_dialog::{SplitChoice, SplitMasks, SplitScene, TraceDialogAction, trace_dialog};
 pub use view::{
     Guide, Orientation, PerspectiveGuides, SnapSettings, SnapTarget, Snapped, ViewSettings,
 };

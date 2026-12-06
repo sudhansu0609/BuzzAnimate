@@ -304,7 +304,14 @@ pub fn target_at(
     tolerance: f64,
     selected: Option<LightId>,
 ) -> Option<LightGesture> {
-    target_among(&gizmos(scene), point, tolerance, selected)
+    target_among(&unlocked(scene, gizmos(scene)), point, tolerance, selected)
+}
+
+/// The gizmos of lights not locked on their timeline row — a locked light's
+/// handles are drawn but cannot be grabbed, as a locked layer's artwork is.
+fn unlocked(scene: &Scene, mut all: Vec<Gizmo>) -> Vec<Gizmo> {
+    all.retain(|g| !scene.lights().get(g.id).is_some_and(|l| l.locked));
+    all
 }
 
 /// [`target_at`], hit-testing each light's keyed state at `frame` instead of
@@ -317,7 +324,7 @@ pub fn target_at_frame(
     tolerance: f64,
     selected: Option<LightId>,
 ) -> Option<LightGesture> {
-    target_among(&gizmos_at(scene, frame), point, tolerance, selected)
+    target_among(&unlocked(scene, gizmos_at(scene, frame)), point, tolerance, selected)
 }
 
 fn target_among(
@@ -572,7 +579,11 @@ pub fn drag_light_at(
         && let Some(light) = scene.lights_mut().get_mut(id)
         && let Some(track) = light.track.clone()
     {
-        *light = track.state_at(frame, light);
+        // Keyed as the key is, not as hidden: a drag must not switch the
+        // light's keys off because its row's eye is.
+        let mut shown = light.clone();
+        shown.enabled = true;
+        *light = track.state_at(frame, &shown);
     }
 
     // 2. The drag itself.
@@ -580,8 +591,13 @@ pub fn drag_light_at(
         return false;
     }
 
-    // 3. Key the result.
+    // 3. Key the result — and a light hidden from its row stays hidden.
     key_after_edit(scene, id, frame, auto_key, &pre_drag);
+    if !pre_drag.enabled
+        && let Some(light) = scene.lights_mut().get_mut(id)
+    {
+        light.enabled = false;
+    }
     true
 }
 
@@ -614,6 +630,9 @@ fn key_after_edit(scene: &mut Scene, id: LightId, frame: u32, auto_key: bool, pr
             if let Some(track) = light.track.as_mut() {
                 track.set_key(key);
             }
+            // On/off is keyed now: the base, which only says whether the light
+            // is lit anywhere, is on while any key is.
+            light.enabled = light.track.as_ref().is_some_and(|t| t.keys().iter().any(|k| k.enabled));
         }
     } else if auto_key {
         let key0 = (frame > 0).then(|| LightKey::from_light(0, pre));
@@ -625,6 +644,7 @@ fn key_after_edit(scene: &mut Scene, id: LightId, frame: u32, auto_key: bool, pr
             }
             track.set_key(key);
             track.enabled = true;
+            light.enabled = track.keys().iter().any(|k| k.enabled);
         }
     }
 }
@@ -948,6 +968,18 @@ mod tests {
         }
     }
 
+    /// A light locked on its timeline row cannot be picked up on the stage.
+    #[test]
+    fn a_locked_light_cannot_be_grabbed() {
+        let mut scene = Scene::default();
+        let id = scene.add_light(LightKind::lamp(Point::new(200.0, 200.0)));
+        let at = Point::new(200.0, 200.0);
+        assert!(target_at(&scene, at, GRAB_PX, None).is_some());
+        scene.lights_mut().get_mut(id).unwrap().locked = true;
+        assert_eq!(target_at(&scene, at, GRAB_PX, None), None);
+        assert_eq!(target_at_frame(&scene, 0, at, GRAB_PX, None), None);
+    }
+
     #[test]
     fn empty_stage_holds_nothing_to_grab() {
         let (scene, _) = scene_with_sun();
@@ -1154,7 +1186,8 @@ mod tests {
         scene.lights_mut().enabled = true;
         let light = scene.lights_mut().get_mut(id).expect("just added");
         light.intensity = 1.0;
-        let key0 = LightKey::from_light(0, light);
+        // A tween from frame 0 to 20: a blending key, not a holding one.
+        let key0 = LightKey { tween: true, ..LightKey::from_light(0, light) };
         let mut key1 = key0;
         key1.frame = 20;
         key1.intensity = 3.0;

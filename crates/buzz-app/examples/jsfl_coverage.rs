@@ -211,6 +211,7 @@ fn main() {
             current_frame: 0,
             selection: Vec::new(),
             active_layer: None,
+            selected_layers: Vec::new(),
             config_dir: dir.parent().map(|p| p.to_path_buf()),
             asset_root: None,
             prompt_answers: Vec::new(),
@@ -226,6 +227,10 @@ fn main() {
                 })
             })),
             overrides: Vec::new(),
+            dialogue: None,
+            listener: None,
+            lip_sync: None,
+            master_audio: None,
         };
         let limits = buzz_script::Limits {
             time: std::time::Duration::from_secs(60),

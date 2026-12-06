@@ -1506,3 +1506,380 @@ fn squared_edt(seed: &[bool], w: usize, h: usize) -> Vec<f64> {
     }
     d
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("buzz-cast-build-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"png").unwrap();
+    }
+
+    fn names(art: &[CharacterArt]) -> Vec<String> {
+        art.iter().map(|a| a.name.clone()).collect()
+    }
+
+    fn files(a: &CharacterArt) -> Vec<String> {
+        a.images.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect()
+    }
+
+    /// The view comes from a word in the file name; a plain name has none, and
+    /// "back" beats "side" when both appear.
+    #[test]
+    fn view_is_read_from_the_file_name_words() {
+        assert_eq!(View::of_file("Guddu back"), Some(View::Back));
+        assert_eq!(View::of_file("guddu_Side"), Some(View::Side));
+        assert_eq!(View::of_file("Guddu 3-4"), Some(View::ThreeQuarter));
+        assert_eq!(View::of_file("guddu_34"), Some(View::ThreeQuarter));
+        assert_eq!(View::of_file("guddu three"), Some(View::ThreeQuarter));
+        assert_eq!(View::of_file("Guddu"), None);
+        assert_eq!(View::of_file("back side"), Some(View::Back));
+        assert_eq!(View::of_file("feedback"), None, "a word that merely contains back is not a view");
+    }
+
+    /// Each view names its Cast rig the way the Cast folder expects.
+    #[test]
+    fn rig_names_follow_the_view() {
+        assert_eq!(View::Front.rig_name("Guddu"), "Guddu");
+        assert_eq!(View::ThreeQuarter.rig_name("Guddu"), "Guddu 3-4");
+        assert_eq!(View::Side.rig_name("Guddu"), "Guddu Side");
+        assert_eq!(View::Back.rig_name("Guddu"), "Guddu Back");
+        assert!(View::Front < View::ThreeQuarter && View::Side < View::Back);
+        assert_eq!(View::ThreeQuarter.label(), "3-4");
+    }
+
+    /// Script cue names become Cast names: each word capitalised.
+    #[test]
+    fn display_names_are_capitalised_per_word() {
+        assert_eq!(display_name("CONDUCTOR"), "Conductor");
+        assert_eq!(display_name("SHARMA JI"), "Sharma Ji");
+        assert_eq!(display_name("  guddu   bhai "), "Guddu Bhai");
+        assert_eq!(display_name(""), "");
+        assert_eq!(capitalise("\u{e9}cole"), "\u{c9}cole");
+    }
+
+    /// Name matching ignores case, spaces and punctuation: `SHARMA JI` is
+    /// `sharmaji`.
+    #[test]
+    fn norm_ignores_case_spaces_and_punctuation() {
+        assert_eq!(norm("SHARMA JI"), norm("sharma-ji"));
+        assert_eq!(norm("Guddu_2"), "guddu2");
+        assert_eq!(words("Guddu_back-view 2"), vec!["guddu", "back", "view", "2"]);
+    }
+
+    /// The folder scan: a sub-folder of PNGs is one character; loose PNGs are
+    /// grouped by the name left after the view words come off; non-PNGs and
+    /// empty folders are ignored.
+    #[test]
+    fn scan_groups_folders_and_loose_files_by_character() {
+        let dir = scratch("scan");
+        touch(&dir.join("guddu/front.png"));
+        touch(&dir.join("guddu/back.png"));
+        touch(&dir.join("guddu/notes.txt"));
+        touch(&dir.join("Raju.png"));
+        touch(&dir.join("Raju back.png"));
+        touch(&dir.join("Raju_side.PNG"));
+        touch(&dir.join("readme.txt"));
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let art = scan(&dir);
+        let mut got = names(&art);
+        got.sort();
+        assert_eq!(got, vec!["Guddu".to_string(), "Raju".to_string()]);
+        let guddu = art.iter().find(|a| a.name == "Guddu").unwrap();
+        let raju = art.iter().find(|a| a.name == "Raju").unwrap();
+        assert_eq!(files(guddu), vec!["back.png", "front.png"], "sorted by file name");
+        assert_eq!(raju.images.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture named for a pose beside a character's folder (`Guddu_sitting.png`
+    /// next to `Guddu/`) is a picture of Guddu, not a second character.
+    #[test]
+    fn scan_folds_pose_pictures_into_the_folder_character() {
+        let dir = scratch("scan-pose");
+        touch(&dir.join("Guddu/front.png"));
+        touch(&dir.join("Guddu_sitting.png"));
+        touch(&dir.join("Other_sitting.png"));
+        let art = scan(&dir);
+        let guddu = art.iter().find(|a| a.name == "Guddu").unwrap();
+        assert_eq!(guddu.images.len(), 2);
+        assert!(art.iter().any(|a| a.name == "Other sitting"), "{:?}", names(&art));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder that does not exist has no characters.
+    #[test]
+    fn scan_of_a_missing_folder_is_empty() {
+        assert!(scan(Path::new("/nonexistent/buzz-characters")).is_empty());
+    }
+
+    /// A pose is the leftover words once the character's name, filler words,
+    /// numbers and view words are gone.
+    #[test]
+    fn pose_of_file_is_what_is_left_after_the_name() {
+        assert_eq!(pose_of_file("sitting", "Guddu"), Some("sitting".into()));
+        assert_eq!(pose_of_file("Guddu_scared", "Guddu"), Some("scared".into()));
+        assert_eq!(pose_of_file("Guddu_very_scared_2", "Guddu"), Some("very_scared".into()));
+        assert_eq!(pose_of_file("Guddu", "Guddu"), None);
+        assert_eq!(pose_of_file("Guddu tpose", "Guddu"), None);
+        assert_eq!(pose_of_file("Guddu final", "Guddu"), None);
+        assert_eq!(pose_of_file("Guddu back", "Guddu"), None, "a view is not a pose");
+        assert_eq!(pose_of_file("Sharma_Ji_waving", "Sharma Ji"), Some("waving".into()));
+    }
+
+    /// A pose rig's name and its parse are inverses; an ordinary rig name is
+    /// not a pose.
+    #[test]
+    fn pose_rig_names_round_trip() {
+        let rig = pose_rig_name("Guddu", "scared");
+        assert_eq!(rig, "Guddu Pose scared");
+        assert_eq!(pose_of_rig(&rig), Some(("Guddu", "scared")));
+        assert_eq!(pose_of_rig("Guddu Back"), None);
+        assert_eq!(pose_of_rig(" Pose x"), None);
+        assert_eq!(pose_of_rig("Guddu Pose "), None);
+    }
+
+    /// Pose pictures are split from base pictures, one per pose (the first wins),
+    /// but only beside a base picture: a folder of nothing but named files is
+    /// left as it was.
+    #[test]
+    fn split_pose_images_needs_a_base_picture() {
+        let p = |s: &str| PathBuf::from(s);
+        let (base, poses) = split_pose_images(&[p("Guddu.png"), p("Guddu back.png"), p("sitting.png"), p("sitting 2.png"), p("Guddu_run.png")], "Guddu");
+        assert_eq!(base, vec![p("Guddu.png"), p("Guddu back.png")]);
+        assert_eq!(poses, vec![("sitting".to_string(), p("sitting.png")), ("run".to_string(), p("Guddu_run.png"))]);
+
+        let only_named = [p("sitting.png"), p("running.png")];
+        let (base, poses) = split_pose_images(&only_named, "Guddu");
+        assert_eq!(base, only_named.to_vec());
+        assert!(poses.is_empty());
+    }
+
+    /// The rigs a character's pose pictures will make are listed by pose.
+    #[test]
+    fn pose_rigs_of_lists_pose_and_rig_name() {
+        let art = CharacterArt { name: "Guddu".into(), images: vec!["Guddu.png".into(), "Guddu_sitting.png".into()] };
+        assert_eq!(pose_rigs_of(&art), vec![("sitting".to_string(), "Guddu Pose sitting".to_string())]);
+    }
+
+    /// The same name gives the same sheet seed every run, so a rerun draws the
+    /// same character; different names differ and stay under the workflow's cap.
+    #[test]
+    fn seeds_are_stable_per_name() {
+        assert_eq!(seed_for("Guddu"), seed_for("Guddu"));
+        assert_ne!(seed_for("Guddu"), seed_for("Raju"));
+        assert!(seed_for("anything at all") < 1_000_000_000_000);
+    }
+
+    /// The sheet prompt uses the described look when there is one, else the
+    /// display name; painterly styles ask for soft shading, others flat cels;
+    /// and it always asks for a plain background and a T-pose.
+    #[test]
+    fn sheet_prompt_uses_the_description_and_style() {
+        let mut brief = CharacterBrief { name: "SHARMA JI".into(), ..Default::default() };
+        let plain = sheet_prompt(&brief, &Style::inked());
+        assert!(plain.starts_with("Sharma Ji, full body"));
+        assert!(plain.contains("flat cel colours") && plain.contains("T-pose") && plain.contains("plain pure white background"));
+        brief.description = "A stout old man in a white kurta.".into();
+        let described = sheet_prompt(&brief, &Style::painterly());
+        assert!(described.starts_with("A stout old man in a white kurta, full body"), "{described}");
+        assert!(described.contains("soft painted shading"));
+    }
+
+    /// The build gate allows a few stray pixels but nothing far from the figure.
+    #[test]
+    fn the_spill_gate_has_two_limits() {
+        assert!(passes(0, 0.0));
+        assert!(passes(150, 3.0));
+        assert!(!passes(151, 1.0));
+        assert!(!passes(0, 3.5));
+    }
+
+    /// Angles wrap into (-180, 180].
+    #[test]
+    fn wrap_deg_wraps_into_half_open_range() {
+        assert_eq!(wrap_deg(190.0), -170.0);
+        assert_eq!(wrap_deg(-190.0), 170.0);
+        assert_eq!(wrap_deg(180.0), 180.0);
+        assert_eq!(wrap_deg(-180.0), 180.0);
+        assert_eq!(wrap_deg(720.0), 0.0);
+        assert_eq!(wrap_deg(45.0), 45.0);
+    }
+
+    fn bone(name: &str, parent: Option<usize>, angle: f64) -> BoneInfo {
+        BoneInfo { name: name.into(), parent, angle }
+    }
+
+    /// A bone's world angle adds its ancestors', through nested parents, and
+    /// wraps; a parent loop does not hang.
+    #[test]
+    fn world_angle_sums_ancestors_and_survives_a_cycle() {
+        let bones = vec![bone("hips", None, 90.0), bone("shoulder", Some(0), 80.0), bone("elbow", Some(1), 30.0)];
+        assert_eq!(world_angle(&bones, 0), 90.0);
+        assert_eq!(world_angle(&bones, 2), wrap_deg(200.0));
+        let looped = vec![bone("a", Some(1), 10.0), bone("b", Some(0), 10.0)];
+        let _ = world_angle(&looped, 0);
+    }
+
+    /// Upper-arm bones are found by their usual names.
+    #[test]
+    fn upper_arm_names_are_recognised() {
+        for n in ["Left Shoulder", "upper arm R", "UpperArm_L", "bicep"] {
+            assert!(is_upper_arm(n), "{n}");
+        }
+        for n in ["forearm", "hand", "head"] {
+            assert!(!is_upper_arm(n), "{n}");
+        }
+    }
+
+    /// An elbow bent more than 60 degrees off its upper arm is a crossed arm;
+    /// the worst one is reported, either way round.
+    #[test]
+    fn crossed_arm_reports_the_worst_bend_past_sixty() {
+        let ok = vec![bone("shoulder", None, 0.0), bone("elbow", Some(0), 40.0)];
+        assert_eq!(crossed_arm(&ok), None);
+        let crossed = vec![
+            bone("shoulder L", None, 0.0),
+            bone("forearm L", Some(0), -100.0),
+            bone("shoulder R", None, 0.0),
+            bone("elbow R", Some(2), 70.0),
+        ];
+        assert_eq!(crossed_arm(&crossed), Some(100.0));
+        let not_arm = vec![bone("hips", None, 0.0), bone("elbow", Some(0), 170.0)];
+        assert_eq!(crossed_arm(&not_arm), None, "an elbow off something that is not an upper arm");
+    }
+
+    /// Exact distance transform: squared distance to the nearest seed.
+    #[test]
+    fn squared_edt_is_exact_squared_distance() {
+        let (w, h) = (5, 5);
+        let mut seed = vec![false; w * h];
+        seed[2 * w + 2] = true;
+        let d = squared_edt(&seed, w, h);
+        assert_eq!(d[2 * w + 2], 0.0);
+        assert_eq!(d[2 * w + 4], 4.0);
+        assert_eq!(d[0], 8.0);
+        assert_eq!(d[w * 4 + 3], 5.0);
+    }
+
+    /// The figure is whatever differs from the corner colour, holes filled; a
+    /// render's paint more than a pixel off it counts as spill.
+    #[test]
+    fn figure_and_spill_measure_paint_outside_the_figure() {
+        let mut source = RgbaImage::from_pixel(40, 40, Rgba([255, 255, 255, 255]));
+        for y in 15..25 {
+            for x in 15..25 {
+                source.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        let figure = Figure::of(&source);
+        assert_eq!(figure.dist2[20 * 40 + 20], 0.0);
+        assert!(figure.dist2[5 * 40 + 5] > 100.0);
+
+        let mut render = RgbaImage::from_pixel(40, 40, Rgba([255, 0, 255, 255]));
+        assert_eq!(figure.spill(&render), (0, 0, 0.0), "magenta only: nothing spilled");
+        for y in 15..25 {
+            for x in 15..25 {
+                render.put_pixel(x, y, Rgba([0, 0, 0, 255])); // exactly on the figure
+            }
+        }
+        assert_eq!(figure.spill(&render).0, 0);
+        render.put_pixel(27, 20, Rgba([0, 0, 0, 255])); // three pixels past its edge
+        let (px, beyond, furthest) = figure.spill(&render);
+        assert_eq!((px, beyond), (1, 1));
+        assert!((furthest - 3.0).abs() < 1e-9);
+    }
+
+    /// The comparison strip scales each cell to the height and puts 16 px of
+    /// white between them.
+    #[test]
+    fn side_by_side_scales_to_height_with_gaps() {
+        let a = RgbaImage::from_pixel(10, 20, Rgba([255, 0, 0, 255]));
+        let b = RgbaImage::from_pixel(40, 20, Rgba([0, 255, 0, 255]));
+        let sheet = side_by_side(&[a, b], 40);
+        assert_eq!(sheet.height(), 40);
+        assert_eq!(sheet.width(), 20 + 16 + 80);
+        assert_eq!(sheet.get_pixel(30, 5).0, [255, 255, 255, 255], "the gap is white");
+        assert_eq!(side_by_side(&[], 40).width(), 1);
+    }
+
+    /// The largest connected piece's share and box are measured from the matte.
+    #[test]
+    fn silhouette_measures_the_largest_piece() {
+        let mut matte = image::GrayImage::new(20, 20);
+        assert_eq!(silhouette(&matte), (0.0, 0.0, 0.0));
+        for y in 2..12 {
+            for x in 2..12 {
+                matte.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        assert_eq!(silhouette(&matte), (1.0, 1.0, 0.5));
+        matte.put_pixel(18, 18, image::Luma([255]));
+        let (share, ..) = silhouette(&matte);
+        assert!((share - 100.0 / 101.0).abs() < 1e-6);
+    }
+
+    fn matte_square(size: u32, lo: u32, hi: u32) -> image::GrayImage {
+        let mut m = image::GrayImage::new(size, size);
+        for y in lo..hi {
+            for x in lo..hi {
+                m.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        m
+    }
+
+    /// The generated sheet's paper rim, a ring of near-white between the matte
+    /// edge and the ink line, is peeled; the ink and the inside stay.
+    #[test]
+    fn peel_sticker_rim_removes_the_paper_ring_up_to_the_ink() {
+        let mut rgba = RgbaImage::from_pixel(40, 40, Rgba([255, 255, 255, 255]));
+        for y in 5..35 {
+            for x in 5..35 {
+                let edge = x.min(y).min(39 - x).min(39 - y);
+                let colour = match edge {
+                    5 | 6 => [250, 250, 250], // paper
+                    7 | 8 => [20, 20, 20],    // ink
+                    _ => [120, 120, 120],
+                };
+                rgba.put_pixel(x, y, Rgba([colour[0], colour[1], colour[2], 255]));
+            }
+        }
+        let (matte, removed) = peel_sticker_rim(&rgba, matte_square(40, 5, 35));
+        assert_eq!(removed, 30 * 30 - 26 * 26);
+        assert_eq!(matte.get_pixel(5, 5)[0], 0);
+        assert_eq!(matte.get_pixel(6, 20)[0], 0);
+        assert_eq!(matte.get_pixel(7, 20)[0], 255, "the ink is kept");
+        assert_eq!(matte.get_pixel(20, 20)[0], 255);
+    }
+
+    /// A white shirt against the paper has no ink line, so nothing is peeled.
+    #[test]
+    fn peel_sticker_rim_leaves_an_open_light_edge_alone() {
+        let rgba = RgbaImage::from_pixel(40, 40, Rgba([250, 250, 250, 255]));
+        let (matte, removed) = peel_sticker_rim(&rgba, matte_square(40, 5, 35));
+        assert_eq!(removed, 0);
+        assert_eq!(matte.get_pixel(5, 5)[0], 255);
+    }
+
+    /// A picture and matte of different sizes, or a tiny one, are returned as
+    /// they came by both rim cleaners.
+    #[test]
+    fn rim_cleaners_ignore_mismatched_or_tiny_pictures() {
+        let rgba = RgbaImage::from_pixel(40, 40, Rgba([250, 250, 250, 255]));
+        let (_, n) = peel_sticker_rim(&rgba, matte_square(30, 5, 25));
+        assert_eq!(n, 0);
+        let (_, n) = drop_light_rim(&rgba, matte_square(30, 5, 25));
+        assert_eq!(n, 0);
+        let tiny = RgbaImage::from_pixel(6, 6, Rgba([250, 250, 250, 255]));
+        assert_eq!(peel_sticker_rim(&tiny, matte_square(6, 1, 5)).1, 0);
+    }
+}

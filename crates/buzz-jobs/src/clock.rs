@@ -186,3 +186,81 @@ mod platform {
     }
     pub fn close_handle(_handle: usize) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh registry reports one zero per worker: "not registered" reads
+    /// as 0, never as an error or a missing slot (the HUD indexes by worker).
+    #[test]
+    fn fresh_registry_reports_zero_per_worker() {
+        assert_eq!(WorkerClocks::new(4).cpu_nanos(), vec![0, 0, 0, 0]);
+        assert!(WorkerClocks::new(0).cpu_nanos().is_empty());
+        assert!(WorkerClocks::default().cpu_nanos().is_empty());
+    }
+
+    /// Unregistering a worker that never registered, or one past the end,
+    /// is harmless.
+    #[test]
+    fn unregister_unknown_is_harmless() {
+        let c = WorkerClocks::new(2);
+        c.unregister(0);
+        c.unregister(99);
+        assert_eq!(c.cpu_nanos().len(), 2);
+    }
+
+    /// Off Windows there is no CPU-time source: `supported()` is false,
+    /// registering is a no-op (does not grow the table) and every reading is
+    /// zero — "unavailable", which callers must not mistake for idle.
+    #[cfg(not(windows))]
+    #[test]
+    fn unsupported_platform_degrades_to_zeros() {
+        assert!(!WorkerClocks::supported());
+        let c = WorkerClocks::new(2);
+        c.register(1);
+        c.register(7);
+        assert_eq!(c.cpu_nanos(), vec![0, 0]);
+    }
+
+    /// On Windows a registered worker grows the table past its initial size
+    /// and reports CPU time that does not go backwards.
+    #[cfg(windows)]
+    #[test]
+    fn registered_worker_reports_monotonic_cpu_time() {
+        assert!(WorkerClocks::supported());
+        let c = WorkerClocks::new(1);
+        c.register(3);
+        let a = c.cpu_nanos();
+        assert_eq!(a.len(), 4);
+        let mut x = 0u64;
+        for i in 0..5_000_000u64 {
+            x = x.wrapping_add(i);
+        }
+        std::hint::black_box(x);
+        let b = c.cpu_nanos();
+        assert!(b[3] >= a[3]);
+        c.unregister(3);
+        assert_eq!(c.cpu_nanos()[3], 0);
+    }
+
+    /// The registry is `Send + Sync` so pool workers can register from
+    /// their own threads.
+    #[test]
+    fn registry_is_shareable_across_threads() {
+        let c = std::sync::Arc::new(WorkerClocks::new(3));
+        let hs: Vec<_> = (0..3)
+            .map(|i| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    c.register(i);
+                    c.unregister(i);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(c.cpu_nanos().len(), 3);
+    }
+}

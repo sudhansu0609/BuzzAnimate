@@ -858,3 +858,296 @@ fn map_pieces_once(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::KeypointFrame;
+    use buzz_scene::{ObjectId, ShapeData};
+
+    fn part(name: &str, bounds: Rect) -> VectorPartCandidate {
+        let shape = ShapeData::filled(
+            kurbo::Shape::to_path(&bounds, 1e-9),
+            peniko::Color::BLACK,
+        );
+        VectorPartCandidate {
+            name: name.to_string(),
+            bounds,
+            mask: None,
+            object: Arc::new(Object::shape(ObjectId(1), shape)),
+        }
+    }
+
+    fn capsule(index: usize, name: &str, head: (f64, f64), tail: (f64, f64), radius: f64) -> BoneCapsule {
+        BoneCapsule {
+            slot_index: index,
+            slot_name: name.to_string(),
+            head: Point::new(head.0, head.1),
+            tail: Point::new(tail.0, tail.1),
+            radius,
+        }
+    }
+
+    fn empty_skeleton() -> Skeleton {
+        Skeleton { joints: vec![], bones: vec![], face: Default::default(), character_height: 300.0 }
+    }
+
+    /// Pins the capsule maths: distance to the segment (clamped at the ends),
+    /// containment by radius, and a zero-length bone behaving as a disc.
+    #[test]
+    fn capsule_distance_is_to_the_clamped_segment() {
+        let c = capsule(0, "Hips", (0.0, 0.0), (10.0, 0.0), 2.0);
+        assert!((c.distance_to_point(Point::new(5.0, 3.0)) - 3.0).abs() < 1e-9);
+        assert!((c.distance_to_point(Point::new(-4.0, 3.0)) - 5.0).abs() < 1e-9, "past the head end");
+        assert!((c.distance_to_point(Point::new(13.0, 4.0)) - 5.0).abs() < 1e-9, "past the tail end");
+        assert!(c.contains_point(Point::new(5.0, 2.0)) && !c.contains_point(Point::new(5.0, 2.1)));
+        let dot = capsule(0, "x", (1.0, 1.0), (1.0, 1.0), 1.0);
+        assert!((dot.distance_to_point(Point::new(4.0, 5.0)) - 5.0).abs() < 1e-9);
+    }
+
+    /// Pins left/right swapping of part names, used to try the other reading
+    /// of an artist's sides: words, typo "righ", and standalone l/r tokens.
+    #[test]
+    fn swap_sides_exchanges_left_and_right_tokens() {
+        // The swapped word is lower-case; the rest keeps its case.
+        assert_eq!(swap_sides("leftArm"), "rightArm");
+        assert_eq!(swap_sides("Right Foot"), "left Foot");
+        assert_eq!(swap_sides("righFoot"), "leftFoot");
+        assert_eq!(swap_sides("arm_l"), "arm_r");
+        assert_eq!(swap_sides("arm r"), "arm l");
+        assert_eq!(swap_sides("blue"), "blue", "an l inside a word is not a side");
+    }
+
+    /// Pins that hands count as forearm parts (the biped has no hand bone).
+    #[test]
+    fn hands_ride_on_the_forearm() {
+        for n in ["forearm", "left palm", "fist", "fingers", "wrist", "thumb"] {
+            assert!(is_hand_or_forearm(n), "{n}");
+        }
+        assert!(!is_hand_or_forearm("upper arm"));
+    }
+
+    /// Pins the overlap score: a name on the wrong side scores exactly 0, a
+    /// matching keyword adds 1.5 to the geometry, and a hand is not an arm.
+    #[test]
+    fn overlap_score_adds_name_affinity_and_rejects_the_wrong_side() {
+        let b = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let shoulder_r = capsule(5, "Shoulder R", (0.0, 5.0), (10.0, 5.0), 20.0);
+        let shoulder_l = capsule(3, "Shoulder L", (0.0, 5.0), (10.0, 5.0), 20.0);
+        let elbow_r = capsule(6, "Elbow R", (0.0, 5.0), (10.0, 5.0), 20.0);
+        let arm = part("right arm", b);
+        assert_eq!(compute_overlap_score(&arm, &shoulder_l), 0.0);
+        assert!((compute_overlap_score(&arm, &shoulder_r) - 2.5).abs() < 1e-9, "1.0 geometry + 1.5 name");
+        assert!((compute_overlap_score(&arm, &elbow_r) - 1.0).abs() < 1e-9, "arm is not a forearm");
+        let hand = part("right hand", b);
+        assert!((compute_overlap_score(&hand, &elbow_r) - 2.5).abs() < 1e-9);
+        assert!((compute_overlap_score(&hand, &shoulder_r) - 1.0).abs() < 1e-9, "a hand is not an upper arm");
+    }
+
+    /// Pins geometric overlap by bounds samples and by mask pixels: all inside
+    /// is 1, none is 0, and an empty mask is 0 rather than NaN.
+    #[test]
+    fn geometric_overlap_samples_bounds_or_mask() {
+        let cap = capsule(0, "Hips", (0.0, 0.0), (0.0, 20.0), 5.0);
+        let inside = part("p", Rect::new(-1.0, 5.0, 1.0, 15.0));
+        assert_eq!(geometric_overlap(&inside, &cap), 1.0);
+        let outside = part("p", Rect::new(50.0, 50.0, 60.0, 60.0));
+        assert_eq!(geometric_overlap(&outside, &cap), 0.0);
+
+        let mut masked = part("p", Rect::new(0.0, 0.0, 40.0, 40.0));
+        let mut mask = GrayImage::new(40, 40);
+        for y in 0..40 {
+            for x in 0..40 {
+                // Left half drawn.
+                if x < 20 {
+                    mask.put_pixel(x, y, image::Luma([255]));
+                }
+            }
+        }
+        masked.mask = Some(mask);
+        let wide = capsule(0, "Hips", (0.0, 0.0), (0.0, 40.0), 10.0);
+        let f = geometric_overlap(&masked, &wide);
+        // Every 4th pixel is sampled: columns 0, 4, 8 of the five drawn are within 10 of x=0.
+        assert!((f - 0.6).abs() < 1e-9, "{f}");
+        masked.mask = Some(GrayImage::new(40, 40));
+        assert_eq!(geometric_overlap(&masked, &wide), 0.0);
+    }
+
+    /// Pins the default capsules: one per biped slot, with the documented
+    /// radii scaling with the character's height.
+    #[test]
+    fn default_capsules_cover_every_biped_slot() {
+        let caps = build_bone_capsules(&empty_skeleton());
+        assert_eq!(caps.len(), RigPattern::biped().slots.len());
+        assert_eq!(caps.len(), 11);
+        for (i, c) in caps.iter().enumerate() {
+            assert_eq!(c.slot_index, i);
+            assert!(c.radius > 0.0 && c.head != c.tail, "{c:?}");
+        }
+        let radius_of = |h: f32| {
+            let mut s = empty_skeleton();
+            s.character_height = h;
+            build_bone_capsules(&s)[0].radius
+        };
+        assert!((radius_of(600.0) / radius_of(300.0) - 2.0).abs() < 1e-9);
+        assert_eq!(radius_of(10.0), radius_of(100.0), "height is floored at 100");
+    }
+
+    /// Pins part to slot mapping: a part sitting on a bone with a matching
+    /// name lands on it, and its pivot is the bone's head.
+    #[test]
+    fn a_named_part_on_its_bone_maps_to_that_slot() {
+        let caps = build_bone_capsules(&empty_skeleton());
+        let head = caps.iter().find(|c| c.slot_name.starts_with("Head")).unwrap();
+        let p = part("hair", Rect::new(head.head.x - 5.0, head.head.y - 20.0, head.head.x + 5.0, head.head.y));
+        let m = map_parts_to_slots(&[p], &caps);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].slot_name, head.slot_name);
+        assert_eq!(m[0].pivot, (head.head.x, head.head.y));
+        assert!(m[0].overlap_score >= 1.5);
+    }
+
+    /// Pins the viewer-versus-character left/right fix: parts named from the
+    /// viewer's side (so "left" sits on the character's right bones) are
+    /// remapped by the swapped reading when it fits their geometry better.
+    #[test]
+    fn sides_named_from_the_other_viewpoint_are_swapped_by_geometry() {
+        let caps = vec![
+            capsule(0, "Thigh L", (-50.0, 0.0), (-50.0, 100.0), 10.0),
+            capsule(1, "Thigh R", (50.0, 0.0), (50.0, 100.0), 10.0),
+        ];
+        // Named "left" but standing on the R bone's column.
+        let p = part("left leg", Rect::new(45.0, 10.0, 55.0, 90.0));
+        let m = map_parts_to_slots(&[p], &caps);
+        assert_eq!(m[0].slot_name, "Thigh R");
+        assert_eq!(m[0].part_name, "left leg", "the part keeps its own name");
+    }
+
+    /// Pins the stand-in skeleton for the full rig: seventeen slots, all
+    /// present, the head above the hips, and L slots on the viewer's left.
+    #[test]
+    fn the_guessed_full_skeleton_is_a_standing_figure() {
+        let j = guessed_biped_full_joints(Rect::new(0.0, 0.0, 100.0, 200.0));
+        assert_eq!(j.len(), 17);
+        assert!(j.iter().all(Option::is_some));
+        let (hip_head, _) = j[0].unwrap();
+        let (head_head, head_tip) = j[2].unwrap();
+        assert!(head_tip.y < head_head.y && head_head.y < hip_head.y, "y points down");
+        assert!(j[3].unwrap().0.x < j[5].unwrap().0.x, "Shoulder L left of Shoulder R");
+        for (a, _) in j.iter().flatten() {
+            assert!(a.y >= 0.0 && a.y <= 200.0);
+        }
+    }
+
+    /// Pins the full-rig capsules: detected joints win, guessed ones fill the
+    /// gaps, and radius scales with the height.
+    #[test]
+    fn full_capsules_prefer_detected_joints_over_guesses() {
+        let guessed = guessed_biped_full_joints(Rect::new(0.0, 0.0, 100.0, 200.0));
+        let mut detected: Vec<Option<(Point, Point)>> = vec![None; 17];
+        detected[2] = Some((Point::new(7.0, 7.0), Point::new(7.0, 1.0)));
+        let caps = biped_full_capsules(&detected, &guessed, 200.0);
+        assert_eq!(caps.len(), 17);
+        assert_eq!(caps[2].head, Point::new(7.0, 7.0));
+        assert_eq!(caps[0].head, guessed[0].unwrap().0);
+        assert!((caps[0].radius - 20.0).abs() < 1e-9);
+        let none = biped_full_capsules(&[], &[], 0.0);
+        assert_eq!(none[0].head, Point::ORIGIN);
+        assert!((none[0].radius - 0.1).abs() < 1e-9, "height floors at 1");
+    }
+
+    /// Pins what a layer name says about the body, with whole-word matching
+    /// ("forearm" is not an arm), and None for names with no body word.
+    #[test]
+    fn body_word_reads_names_as_whole_words() {
+        assert_eq!(body_word("Eyebrow"), Some("Brow"));
+        assert_eq!(body_word("mouth open"), Some("Head"));
+        assert_eq!(body_word("palm"), Some("Wrist"));
+        assert_eq!(body_word("shoes"), Some("Ankle"));
+        assert_eq!(body_word("forearm"), Some("Elbow"));
+        assert_eq!(body_word("shin"), Some("Knee"));
+        assert_eq!(body_word("sleeve"), Some("Shoulder"));
+        assert_eq!(body_word("dhoti"), Some("Hips"));
+        assert_eq!(body_word("kurta"), Some("Chest"));
+        assert_eq!(body_word("cloud"), None);
+        assert_eq!(body_word(""), None);
+    }
+
+    /// Pins the side-normalised names the rig uses ("Right Eye" -> "Eye R"),
+    /// and that a name with no side or both sides is left as it is.
+    #[test]
+    fn side_normalised_names_follow_the_rig_convention() {
+        assert_eq!(side_normalised_name("Right Eye"), "Eye R");
+        assert_eq!(side_normalised_name("palmLeft"), "Palm L");
+        assert_eq!(side_normalised_name("  Mouth "), "Mouth");
+    }
+
+    /// Pins the full-rig score: matching stem earns the 1.5 name bonus, the
+    /// wrong side scores 0.
+    #[test]
+    fn full_overlap_score_rewards_the_right_stem_and_side() {
+        let b = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let wrist_r = capsule(12, "Wrist R", (0.0, 5.0), (10.0, 5.0), 20.0);
+        let wrist_l = capsule(11, "Wrist L", (0.0, 5.0), (10.0, 5.0), 20.0);
+        let ankle_r = capsule(14, "Ankle R", (0.0, 5.0), (10.0, 5.0), 20.0);
+        let hand = part("rightHand", b);
+        assert!((full_overlap_score(&hand, &wrist_r) - 2.5).abs() < 1e-9);
+        assert_eq!(full_overlap_score(&hand, &wrist_l), 0.0);
+        assert!((full_overlap_score(&hand, &ankle_r) - 1.0).abs() < 1e-9);
+    }
+
+    /// Pins the forced head and brow rules of the full-rig mapper: a face
+    /// part always goes to Head, a sided brow to its side's Brow, and a part
+    /// with no side words gets no side call.
+    #[test]
+    fn head_pieces_and_brows_are_forced_onto_their_slots() {
+        let caps = biped_full_capsules(&[], &guessed_biped_full_joints(Rect::new(0.0, 0.0, 100.0, 200.0)), 200.0);
+        let far = Rect::new(500.0, 500.0, 510.0, 510.0);
+        let parts = [part("mouth", far), part("Left Eyebrow", far), part("Right Eyebrow", far), part("eyebrows", far)];
+        let out = map_pieces_to_full_slots(&parts, &caps, false);
+        let slot = |i: usize| out[i].0.slot_name.as_str();
+        assert_eq!(slot(0), "Head");
+        assert_eq!(slot(1), "Brow L");
+        assert_eq!(slot(2), "Brow R");
+        assert_eq!(slot(3), "Head", "a brow with no side goes on Head");
+        assert!(out[0].1.is_none());
+        let call = out[1].1.unwrap();
+        assert_eq!((call.named, call.flipped), ('L', false));
+    }
+
+    /// Pins the side-contradiction rule: a bare side word on a piece sitting
+    /// wholly in the other side's bone flips only when swapping is allowed.
+    #[test]
+    fn a_contradicted_side_word_flips_only_with_try_swap() {
+        let guessed = guessed_biped_full_joints(Rect::new(0.0, 0.0, 100.0, 200.0));
+        let caps = biped_full_capsules(&[], &guessed, 200.0);
+        let ankle_r = &caps[14];
+        let c = ankle_r.head;
+        let bounds = Rect::new(c.x - 1.0, c.y - 1.0, c.x + 1.0, c.y + 1.0);
+        let parts = [part("left", bounds)];
+        let kept = map_pieces_to_full_slots(&parts, &caps, false);
+        assert!(kept[0].0.slot_name.ends_with(" L"), "{:?}", kept[0].0);
+        assert!(!kept[0].1.unwrap().flipped);
+        let flipped = map_pieces_to_full_slots(&parts, &caps, true);
+        let call = flipped[0].1.unwrap();
+        assert!(call.flipped, "{call:?}");
+        assert!(flipped[0].0.slot_name.ends_with(" R"), "{:?}", flipped[0].0);
+        assert!(call.named_score < SIDE_CONTRADICTION && call.other_score > call.named_score);
+    }
+
+    /// Pins the timeline classifier's labels: too few frames gives none, a
+    /// still run is "idle 0-N" covering every frame.
+    #[test]
+    fn timeline_motion_labels_cover_the_whole_range() {
+        let mut k = [(0.0f32, 0.0f32, 1.0f32); 133];
+        k[0] = (100.0, 0.0, 1.0);
+        k[15] = (100.0, 200.0, 1.0);
+        k[16] = (100.0, 200.0, 1.0);
+        let frames: Vec<KeypointFrame> = (0..10).map(|i| KeypointFrame::from_keypoints(i, k)).collect();
+        assert!(classify_timeline_motions(&frames[..3], 24.0).is_empty());
+        let r = classify_timeline_motions(&frames, 24.0);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].label, "idle 0\u{2013}9");
+        assert_eq!((r[0].start_frame, r[0].end_frame), (0, 9));
+    }
+}

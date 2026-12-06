@@ -52,7 +52,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use buzz_scene::{LayerId, ObjectId, Scene};
+use buzz_scene::{CameraKey, LayerId, LayerKind, ObjectId, Scene};
 
 /// The JavaScript the prelude runs to build `fl` and `document`.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -87,6 +87,10 @@ pub struct ScriptContext {
     pub current_frame: u32,
     pub selection: Vec<ObjectId>,
     pub active_layer: Option<LayerId>,
+    /// The layers selected on the timeline when the script started, for
+    /// `timeline.getSelectedLayers()` (user 2026-11-29: Alt+X "shall only
+    /// clear the selected layers").
+    pub selected_layers: Vec<LayerId>,
     /// The Configuration folder `fl.configURI` points at, and the only place
     /// `fl.runScript` will read from.
     ///
@@ -138,6 +142,35 @@ pub struct ScriptContext {
     /// unattended -- `prompt` answers its default, `confirm` says yes, a
     /// file picker is cancelled, and `traceBitmap` says it is unavailable.
     pub hooks: Hooks,
+
+    /// **The dialogue under the open timeline**, for a script that times itself
+    /// to speech (`fl.buzzAnimate.lineEnd`). `None`: there is none, or the
+    /// host did not measure it.
+    pub dialogue: Option<Dialogue>,
+
+    /// **Which way the selected character's eyes turn to meet the one it is
+    /// talking to** — the nearest other character on the stage — as a unit
+    /// vector in its head's own space, x right and y down
+    /// (`fl.buzzAnimate.listener()`). `None`: nobody else is there, or the
+    /// host did not look.
+    pub listener: Option<(f64, f64)>,
+
+    /// **A lip sync the script asked for** (`fl.buzzAnimate.lipSync(start,
+    /// end)`), in frames of the timeline it left open: the host runs it on
+    /// the selected mouth once the run is committed. Animate has no way for a
+    /// script to do this; its own commands stop and ask for the Lip Syncing
+    /// button instead.
+    pub lip_sync: Option<(u32, u32)>,
+
+    /// **The master audio layer on the scene the script starts on**, when the
+    /// sequence has one (Sequence ▸ Set Master Audio): a layer no script may
+    /// rename or key. The dialogue is the timeline every shot is cut against,
+    /// so a command that keys every layer at the playhead, or renames the
+    /// lot, passes it by — with a line in the trace — and carries on with the
+    /// rest. A Master Audio guide inside a symbol (`Layer::audio_guide`) is
+    /// kept the same way without being named here. `None`: no master audio,
+    /// or it lives on another scene.
+    pub master_audio: Option<LayerId>,
 }
 
 /// A question a script puts to a person (JSFL's `prompt`, `confirm`,
@@ -207,42 +240,50 @@ impl PartialEq for Hooks {
 
 /// Where a shelf of JSFL commands lives on this machine.
 ///
-/// BuzzAnimate's own folder first, then Animate's — because somebody with a
-/// shelf of commands built up over years has it in Animate's Configuration
-/// directory, and asking them to move it to use it here would be the whole
-/// cost of switching for no benefit. Newest Animate first, since a script
-/// shelf follows the version it was written against.
+/// BuzzAnimate's own Configuration folder first, then its saved-commands
+/// folder, then Animate's (Windows and Mac) — because somebody with a shelf of
+/// commands built up over years has it in Animate's Configuration directory,
+/// and asking them to move it to use it here would be the whole cost of
+/// switching for no benefit. Newest Animate first, since a script shelf
+/// follows the version it was written against. Whichever holds a `Commands`
+/// folder of `.jsfl` files wins ([`pick_config_dir`]).
 ///
 /// `None` when neither exists, which turns `fl.runScript` off rather than
 /// pointing it somewhere arbitrary.
 pub fn default_config_dir() -> Option<std::path::PathBuf> {
+    pick_config_dir(config_dir_candidates())
+}
+
+/// Every place a shelf may live, in order of preference.
+pub fn config_dir_candidates() -> Vec<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
 
-    // Ours first: the very folder saved commands already live in
-    // (`buzz_doc::commands::commands_root`). Animate's Configuration folder
-    // has a nested `Commands/` beneath it because that folder holds more than
-    // scripts; ours holds nothing else, so `fl.configURI` points straight at
-    // it and a ported command drops the `"Commands/"` segment it used to
-    // concatenate — the one deliberate difference from the original's path,
-    // recorded here rather than left to be rediscovered as a bug.
-    candidates.push(buzz_doc::commands::commands_root());
-
-    // `%APPDATA%/BuzzAnimate/Configuration`, kept as a second BuzzAnimate
-    // candidate for anyone who already has scripts filed the old way.
+    // `<config>/BuzzAnimate/Configuration`, laid out exactly as Animate's
+    // Configuration folder is — a `Commands/` folder beneath it — so a shelf
+    // copied over from Animate works unchanged, `fl.configURI + "Commands/…"`
+    // and all. On Windows that is `%APPDATA%`, on a Mac `~/.config`.
     if let Some(dir) = dirs_next_config() {
         candidates.push(dir);
     }
 
-    // Animate's, newest first. On a Mac Adobe keeps them in
-    // `~/Library/Application Support/Adobe`.
-    let adobe_base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let adobe_base = adobe_base.or_else(|| {
-        std::env::var_os("HOME")
-            .map(|h| std::path::PathBuf::from(h).join("Library").join("Application Support"))
-    });
-    if let Some(local) = adobe_base {
-        let adobe = local.join("Adobe");
+    // The folder saved commands already live in
+    // (`buzz_doc::commands::commands_root`). It holds nothing but scripts, so
+    // `fl.configURI` points straight at it and a command written for it drops
+    // the `"Commands/"` segment.
+    candidates.push(buzz_doc::commands::commands_root());
+
+    // Animate's, newest first: Windows keeps them under `%LOCALAPPDATA%`, a
+    // Mac under `~/Library/Application Support`.
+    let mut adobe_roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        adobe_roots.push(std::path::Path::new(&local).join("Adobe"));
+    }
+    if cfg!(target_os = "macos")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        adobe_roots.push(std::path::PathBuf::from(home).join("Library/Application Support/Adobe"));
+    }
+    for adobe in adobe_roots {
         let mut versions: Vec<std::path::PathBuf> = std::fs::read_dir(&adobe)
             .into_iter()
             .flatten()
@@ -259,13 +300,39 @@ pub fn default_config_dir() -> Option<std::path::PathBuf> {
             candidates.push(version.join("en_US").join("Configuration"));
         }
     }
-
-    candidates.into_iter().find(|path| path.is_dir())
+    candidates
 }
 
-/// `%APPDATA%/BuzzAnimate/Configuration`, if the platform has such a place
-/// (elsewhere `$XDG_CONFIG_HOME` or `~/.config`, as `buzz_doc::assets::default_root`).
-fn dirs_next_config() -> Option<std::path::PathBuf> {
+/// Does `dir` hold a shelf — a `Commands` folder with at least one `.jsfl`?
+pub fn has_jsfl_shelf(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir.join("Commands")).into_iter().flatten().flatten().any(|e| {
+        e.path()
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| x.eq_ignore_ascii_case("jsfl"))
+    })
+}
+
+/// The first candidate that holds a shelf of JSFL commands; failing that, the
+/// first that exists at all.
+///
+/// A folder of saved Actions scripts must not shadow a real shelf further down
+/// the list: that is how a Mac — where only BuzzAnimate's own folder used to be
+/// looked at — ended up with `fl.configURI` pointing somewhere without
+/// `Commands/commonVariables.jsfl`, and every command that opens by reading it
+/// running with its settings undefined.
+fn pick_config_dir(candidates: Vec<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    candidates
+        .iter()
+        .find(|path| has_jsfl_shelf(path))
+        .or_else(|| candidates.iter().find(|path| path.is_dir()))
+        .cloned()
+}
+
+/// `<config>/BuzzAnimate/Configuration`: `%APPDATA%` on Windows, otherwise
+/// `$XDG_CONFIG_HOME` or `~/.config` — the same base the workspace and saved
+/// commands use, so everything BuzzAnimate keeps for a person is in one place.
+pub fn dirs_next_config() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(std::path::PathBuf::from)
@@ -279,6 +346,41 @@ fn dirs_next_config() -> Option<std::path::PathBuf> {
 /// which the engine owns; `Send + Sync` because the script may be running on a
 /// thread while the Stop button is pressed on another.
 pub type StopSignal = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// **The loudness of the dialogue, frame by frame**, from the timeline frame
+/// it starts on (`buzz_audio::Clip::frame_levels`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Dialogue {
+    pub start: u32,
+    pub levels: std::sync::Arc<Vec<f32>>,
+}
+
+/// **Where the line spoken at `from` stops**, in timeline frames: speech is
+/// looked for from `from` on (a playhead parked just before a line finds that
+/// line), and the line runs until the first pause of `pause` frames. A short
+/// breath inside a sentence is not a pause. `None` when nothing is spoken
+/// from `from` on.
+pub fn line_end(dialogue: &Dialogue, from: u32, pause: usize) -> Option<u32> {
+    let levels = &dialogue.levels;
+    let mut audible: Vec<f32> = levels.iter().copied().filter(|l| *l > 1e-4).collect();
+    if audible.is_empty() {
+        return None;
+    }
+    audible.sort_by(|a, b| a.total_cmp(b));
+    let speaking = audible[(audible.len() - 1) * 9 / 10];
+    let quiet = speaking * 0.1;
+    let begin = from.saturating_sub(dialogue.start) as usize;
+    let first = (begin..levels.len()).find(|f| levels[*f] > quiet)?;
+    let mut last_loud = first;
+    for (f, level) in levels.iter().enumerate().skip(first) {
+        if *level > quiet {
+            last_loud = f;
+        } else if f - last_loud >= pause {
+            break;
+        }
+    }
+    Some(dialogue.start + last_loud as u32 + 1)
+}
 
 /// What a run produced.
 #[derive(Debug, Clone, Default)]
@@ -421,6 +523,14 @@ pub(crate) struct State {
     /// Nanoseconds the script spent waiting for a person, which the time limit
     /// does not count.
     pub waited: Arc<std::sync::atomic::AtomicU64>,
+    /// Which scene (by index here) and layer the master audio is
+    /// (`ScriptContext::master_audio`), so a script that switches scenes is
+    /// not stopped on another scene's layer of the same id.
+    pub master_audio: Option<(usize, LayerId)>,
+    /// Every `insertKeyframe` the script asked for — scene, layer, frame —
+    /// refused or not, so a key on every layer can reach the camera too
+    /// (see [`key_the_camera_with_the_layers`]).
+    pub keyed: Vec<(usize, LayerId, u32)>,
 }
 
 impl State {
@@ -522,12 +632,14 @@ pub fn run_film(
     }
     let before: Vec<u64> = film.scenes.iter().map(|s| s.revision()).collect();
 
+    let current = film.current.min(film.scenes.len() - 1);
+    let master_audio = context.master_audio.map(|layer| (current, layer));
     let state = Rc::new(RefCell::new(State {
         // Cheap: a scene is copy-on-write, so this shares its artwork until
         // the script actually changes something.
         scenes: film.scenes.clone(),
         names: film.names.clone(),
-        current: film.current.min(film.scenes.len() - 1),
+        current,
         context,
         trace: Vec::new(),
         alerts: Vec::new(),
@@ -543,15 +655,18 @@ pub fn run_film(
         frame_stack: Vec::new(),
         layer_fx_base: std::collections::HashMap::new(),
         waited: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        master_audio,
+        keyed: Vec::new(),
     }));
 
     let (error, stopped) = evaluate(&state, source, limits, stop);
 
     // Take the work back out, whether or not the script finished. A partial
     // result is still the user's work.
-    let finished = Rc::try_unwrap(state)
+    let mut finished = Rc::try_unwrap(state)
         .unwrap_or_else(|rc| RefCell::new(rc.borrow().clone_state()))
         .into_inner();
+    key_the_camera_with_the_layers(&mut finished);
 
     let after: Vec<u64> = finished.scenes.iter().map(|s| s.revision()).collect();
     let changed = after != before;
@@ -569,6 +684,50 @@ pub fn run_film(
         stopped,
         save_requested: finished.save_requested,
         elapsed: started.elapsed(),
+    }
+}
+
+/// **A keyframe on every layer keys the camera too.** In Animate the camera
+/// is a layer, so a command that F6s every layer at a frame (Shift+S's
+/// `addKeyframeOnAllLayersCurrentFrame`) keys it with the rest. Here it is a
+/// track of its own that `timeline.layers` never lists, so the run makes up
+/// for it: where the script keyed, on the main timeline, every layer that
+/// holds frames — folders and sound layers aside, as such a command skips
+/// them — the camera gets a key there too, holding the shot it has there.
+/// Only a camera that is on and unlocked, and not where it has a key already.
+fn key_the_camera_with_the_layers(state: &mut State) {
+    let mut frames: Vec<(usize, u32)> = state.keyed.iter().map(|&(scene, _, frame)| (scene, frame)).collect();
+    frames.sort_unstable();
+    frames.dedup();
+    for (index, frame) in frames {
+        let Some(scene) = state.scenes.get_mut(index) else {
+            continue;
+        };
+        let camera = scene.camera();
+        if scene.editing_symbol().is_some() || !camera.enabled || camera.locked || camera.has_key_at(frame) {
+            continue;
+        }
+        let master = state.master_audio.and_then(|(s, layer)| (s == index).then_some(layer));
+        let needed: Vec<LayerId> = scene
+            .layers()
+            .iter()
+            .filter(|l| {
+                l.kind != LayerKind::Folder
+                    && Some(l.id) != master
+                    && !l.audio_guide
+                    && !l.name.to_lowercase().contains("sound")
+                    && !l.frames.keyframes().iter().any(|k| k.sound.is_some())
+            })
+            .map(|l| l.id)
+            .collect();
+        if needed.is_empty() || !needed.iter().all(|&id| state.keyed.contains(&(index, id, frame))) {
+            continue;
+        }
+        let Some(shot) = camera.state_at(frame) else {
+            continue;
+        };
+        scene.camera_mut().set_key(CameraKey { frame, ..shot });
+        state.trace.push(format!("Camera keyed at frame {} with the layers", frame + 1));
     }
 }
 
@@ -594,6 +753,8 @@ impl State {
             frame_stack: self.frame_stack.clone(),
             layer_fx_base: self.layer_fx_base.clone(),
             waited: Arc::clone(&self.waited),
+            master_audio: self.master_audio,
+            keyed: self.keyed.clone(),
         }
     }
 }
@@ -771,6 +932,235 @@ mod tests {
 
     fn run_source(scene: &mut Scene, source: &str) -> ScriptOutcome {
         run(scene, ScriptContext::default(), source, &Limits::default())
+    }
+
+    /// **The master audio layer is never renamed or keyed by a script.** The
+    /// sequence names it in the context; a Master Audio guide inside a symbol
+    /// says what it is itself. Both are passed over with a line in the trace,
+    /// and the command carries on with every other layer.
+    #[test]
+    fn the_master_audio_layer_is_left_alone_by_scripts() {
+        let mut scene = document();
+        let audio = scene.add_layer("Dialogue", LayerKind::Normal);
+        scene.update_layer(audio, |l| {
+            l.frames.insert_frame(29);
+        });
+        let context = ScriptContext { master_audio: Some(audio), ..Default::default() };
+        let out = run(
+            &mut scene,
+            context,
+            r#"
+                var t = fl.getDocumentDOM().getTimeline();
+                for (var i = 0; i < t.layers.length; i++) {
+                    t.layers[i].name = "Part " + i;
+                    t.setSelectedLayers(i);
+                    t.insertKeyframe(5);
+                }
+            "#,
+            &Limits::default(),
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let layers: Vec<_> = scene.layers().iter().collect();
+        assert_eq!(layers[0].name, "Dialogue", "the master audio layer keeps its name");
+        assert_eq!(layers[0].frames.keyframes().len(), 1, "and its one keyframe");
+        assert_eq!(layers[1].name, "Part 1", "every other layer is renamed");
+        assert!(layers[1].frames.keyframe_at(5).is_some_and(|k| k.start == 5), "and keyed");
+        assert_eq!(layers[2].name, "Part 2");
+        assert_eq!(out.trace.len(), 2, "a line per thing not done: {:?}", out.trace);
+        assert!(out.trace[0].contains("Dialogue") && out.trace[0].contains("not renamed"), "{:?}", out.trace);
+        assert!(out.trace[1].contains("not keyed"), "{:?}", out.trace);
+
+        // A guide inside a symbol needs no context: the layer says what it is.
+        let mut scene = Scene::default();
+        let guide = scene.add_layer("Dialogue", LayerKind::Guide);
+        scene.update_layer(guide, |l| l.audio_guide = true);
+        let out = run_source(
+            &mut scene,
+            r#"
+                var t = fl.getDocumentDOM().getTimeline();
+                t.layers[0].name = "x";
+                t.setSelectedLayers(0);
+                t.insertBlankKeyframe(3);
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let layer = scene.layers().get(guide).expect("the guide");
+        assert_eq!(layer.name, "Dialogue");
+        assert_eq!(layer.frames.keyframes().len(), 1);
+    }
+
+    /// **A script's insertKeyframe carries a character on** (user 2026-11-20):
+    /// Shift+S partway into a span keeps the character on the frame number,
+    /// as F6 does, instead of starting it again where its keyframe started.
+    #[test]
+    fn a_script_keyframe_keeps_a_character_on_the_frame_number() {
+        let mut scene = Scene::default();
+        let body = scene.add_symbol("body", buzz_scene::SymbolKind::Graphic, None);
+        scene.library_mut().update(body, |s| {
+            let first = s.layers.iter().next().unwrap().id;
+            s.layers.update(first, |l| { l.frames.insert_frame(199); });
+        });
+        let layer = scene.layers().iter().next().unwrap().id;
+        let id = scene.next_object_id();
+        scene.update_layer(layer, |l| { l.frames.insert_frame(99); });
+        scene.add_object_at(layer, 0, buzz_scene::Object::instance_of(id, body));
+        let out = run_source(&mut scene, "var t = fl.getDocumentDOM().getTimeline(); t.setSelectedLayers(0); t.insertKeyframe(12);");
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let first = scene.layers().get(layer).unwrap().objects_at(12)[0].instance().unwrap().first_frame;
+        assert_eq!(first, 12, "frame 12 shows the body's 12");
+    }
+
+    /// **Alt+X (`clearAllKeyFrames.jsfl`) clears only from the playhead on**
+    /// (user 2026-11-29): `setSelectedFrames(current, end)` then
+    /// `clearKeyframes()` turns the keyframes in that range into frames and
+    /// leaves every keyframe before the playhead — even the one whose span the
+    /// playhead stands in. It used to remove the keyframe governing each
+    /// selected frame, one more step back each frame, down to frame 1.
+    #[test]
+    fn clear_keyframes_leaves_the_keyframes_before_the_selection() {
+        let mut scene = Scene::default();
+        let layer = scene.layers().iter().next().unwrap().id;
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(99);
+            for k in [10, 20, 30, 40, 50, 60] {
+                l.frames.insert_keyframe(k);
+            }
+        });
+        // The playhead on 35, inside the span that starts on 30.
+        let out = run_source(
+            &mut scene,
+            "var t = fl.getDocumentDOM().getTimeline(); t.setSelectedLayers(0); t.setSelectedFrames(35, t.frameCount - 1); t.clearKeyframes();",
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let keys: Vec<u32> = scene.layers().get(layer).unwrap().frames.keyframes().iter().map(|k| k.start).collect();
+        assert_eq!(keys, vec![0, 10, 20, 30], "only 40, 50 and 60 go");
+        assert_eq!(scene.layers().get(layer).unwrap().frames.length(), 100, "no frames removed");
+    }
+
+    /// **`getSelectedLayers()` answers with the timeline's selected layers**
+    /// (user 2026-11-29: Alt+X "shall only clear the selected layers"), as
+    /// indices; with none selected, the current layer.
+    #[test]
+    fn a_script_reads_the_selected_layers() {
+        let mut scene = Scene::default();
+        let first = scene.layers().iter().next().unwrap().id;
+        let second = scene.add_layer("two", buzz_scene::LayerKind::Normal);
+        let third = scene.add_layer("three", buzz_scene::LayerKind::Normal);
+        let index = |scene: &Scene, id: LayerId| scene.layers().iter().position(|l| l.id == id).unwrap();
+        let want = {
+            let mut v = vec![index(&scene, first), index(&scene, third)];
+            v.sort();
+            format!("{v:?}").replace(' ', "")
+        };
+        let context = ScriptContext { selected_layers: vec![third, first], active_layer: Some(second), ..Default::default() };
+        let out = run(&mut scene, context, "fl.trace(JSON.stringify(fl.getDocumentDOM().getTimeline().getSelectedLayers()));", &Limits::default());
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.trace.join(""), want);
+        let context = ScriptContext { active_layer: Some(second), ..Default::default() };
+        let out = run(&mut scene, context, "fl.trace(JSON.stringify(fl.getDocumentDOM().getTimeline().getSelectedLayers()));", &Limits::default());
+        assert_eq!(out.trace.join(""), format!("[{}]", index(&scene, second)));
+    }
+
+    /// **Shift+S's "keyframe on all layers" keys the camera too**, as Animate's
+    /// camera layer is one of the layers — holding the shot it has there. A
+    /// key on only some of the layers, or a locked camera, leaves it alone.
+    #[test]
+    fn a_keyframe_on_every_layer_keys_the_camera() {
+        let all = r#"
+            var t = fl.getDocumentDOM().getTimeline();
+            for (var i = 0; i < t.layers.length; i++) {
+                if (t.layers[i].name.toLowerCase().indexOf("sound") !== -1) continue;
+                t.setSelectedLayers(i);
+                t.insertKeyframe(12);
+            }
+        "#;
+        let filmed = || {
+            let mut scene = document();
+            scene.add_layer("sound fx", LayerKind::Normal);
+            let camera = scene.camera_mut();
+            camera.enabled = true;
+            let mut key = CameraKey::new(0, buzz_geom::Point::new(40.0, 30.0));
+            key.zoom = 2.0;
+            camera.set_key(key);
+            scene
+        };
+
+        let mut scene = filmed();
+        let out = run_source(&mut scene, all);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let key = scene.camera().keys().iter().find(|k| k.frame == 12).expect("the camera is keyed at 12");
+        assert_eq!((key.center, key.zoom), (buzz_geom::Point::new(40.0, 30.0), 2.0), "holding its shot");
+
+        let mut scene = filmed();
+        run_source(&mut scene, "var t = fl.getDocumentDOM().getTimeline(); t.setSelectedLayers(0); t.insertKeyframe(12);");
+        assert!(!scene.camera().has_key_at(12), "one layer keyed is not every layer");
+
+        let mut scene = filmed();
+        scene.camera_mut().locked = true;
+        run_source(&mut scene, all);
+        assert!(!scene.camera().has_key_at(12), "a locked camera is not keyed");
+    }
+
+    /// Speech from frame 10 to 40 with a 4-frame breath at 25, then quiet
+    /// until 70, then another line to 90: the dialogue starts on frame 100.
+    fn two_lines() -> Dialogue {
+        let mut levels = vec![0.0f32; 100];
+        for f in (10..40).chain(70..90) {
+            levels[f] = 0.5;
+        }
+        for level in &mut levels[25..29] {
+            *level = 0.01;
+        }
+        Dialogue { start: 100, levels: std::sync::Arc::new(levels) }
+    }
+
+    /// **A line ends at the first real pause**: a breath inside it does not
+    /// end it, a playhead parked just before it finds it, and after the last
+    /// line there is nothing to find.
+    #[test]
+    fn a_spoken_line_ends_at_the_first_real_pause() {
+        let d = two_lines();
+        assert_eq!(line_end(&d, 100, 12), Some(140), "from before the line");
+        assert_eq!(line_end(&d, 115, 12), Some(140), "from inside it, over the breath");
+        assert_eq!(line_end(&d, 145, 12), Some(190), "the next line");
+        assert_eq!(line_end(&d, 195, 12), None, "nothing more is said");
+    }
+
+    /// **`fl.buzzAnimate`** reads the line's end and files a lip sync for the
+    /// host; a command written for Animate tests for it first.
+    #[test]
+    fn a_command_can_time_itself_to_the_dialogue_and_ask_for_a_lip_sync() {
+        let mut scene = Scene::default();
+        let context = ScriptContext { current_frame: 112, dialogue: Some(two_lines()), ..Default::default() };
+        let out = run(
+            &mut scene,
+            context,
+            r#"
+                var t = fl.getDocumentDOM().getTimeline();
+                if (fl.buzzAnimate) {
+                    var end = fl.buzzAnimate.lineEnd(t.currentFrame);
+                    fl.trace("ends " + end);
+                    fl.buzzAnimate.lipSync(t.currentFrame, end);
+                }
+            "#,
+            &Limits::default(),
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.trace, vec!["ends 140".to_string()]);
+        assert_eq!(out.context.lip_sync, Some((112, 140)));
+    }
+
+    /// **`fl.buzzAnimate.listener()`** hands a talking command the way to
+    /// the character being talked to, or null when there is nobody.
+    #[test]
+    fn a_command_reads_which_way_its_listener_is() {
+        let mut scene = Scene::default();
+        let context = ScriptContext { listener: Some((-1.0, 0.25)), ..Default::default() };
+        let out = run(&mut scene, context, "var l = fl.buzzAnimate.listener(); fl.trace(l.dx + ' ' + l.dy);", &Limits::default());
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.trace, vec!["-1 0.25".to_string()]);
+        let out = run(&mut scene, ScriptContext::default(), "fl.trace(String(fl.buzzAnimate.listener()));", &Limits::default());
+        assert_eq!(out.trace, vec!["null".to_string()]);
     }
 
     // -- animation ----------------------------------------------------------
@@ -1041,6 +1431,25 @@ var CONFIG = { moveAmount: 5, browFrames: 10 };
             "reading outside the script folder must fail, not succeed quietly"
         );
         let _ = std::fs::remove_file(&secret);
+    }
+
+    /// **A folder with a shelf wins over one without**, wherever it is in
+    /// the list — the Mac case, where BuzzAnimate's saved-scripts folder came
+    /// first and has no `Commands/commonVariables.jsfl` beneath it.
+    #[test]
+    fn the_folder_holding_a_shelf_is_preferred() {
+        let tmp = std::env::temp_dir().join(format!("buzz-shelf-pick-{}", std::process::id()));
+        let saved = tmp.join("commands");
+        let config = tmp.join("Configuration");
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::create_dir_all(config.join("Commands")).unwrap();
+        std::fs::write(config.join("Commands").join("eyeLeft.jsfl"), "fl.trace(1)").unwrap();
+
+        assert_eq!(pick_config_dir(vec![saved.clone(), config.clone()]), Some(config.clone()));
+        // With no shelf anywhere, the first folder that exists.
+        std::fs::remove_file(config.join("Commands").join("eyeLeft.jsfl")).unwrap();
+        assert_eq!(pick_config_dir(vec![tmp.join("missing"), saved.clone(), config]), Some(saved));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// **What a real shelf of JSFL commands does in this engine.**

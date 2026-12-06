@@ -112,6 +112,10 @@ pub enum Command {
     Cut,
     Copy,
     Paste,
+    /// **Paste in Place**: paste where the copied objects were, rather than
+    /// nudged aside — Animate's Ctrl+Shift+V. What carries a part to the same
+    /// spot on another frame or another layer.
+    PasteInPlace,
     Delete,
     /// Delete the selected shapes of a traced layer and patch the hole (LaMa), one undo step.
     DeleteAndFill,
@@ -127,6 +131,13 @@ pub enum Command {
     ZoomShowFrame,
     ZoomShowAll,
     ToggleRulers,
+    /// File ▸ Auto-Save: write a saved document back to its file after each
+    /// change. A person's preference, kept in the workspace.
+    ToggleAutoSave,
+    /// D2: the next open document's tab (Ctrl+Tab).
+    NextDocument,
+    /// D2: the previous open document's tab (Ctrl+Shift+Tab).
+    PreviousDocument,
     ToggleGrid,
     ToggleGuides,
     ToggleSnapping,
@@ -146,6 +157,14 @@ pub enum Command {
     /// contents, and an image-filled shape bakes its transform so the Lasso,
     /// Eraser and Wand can cut it directly. See `Editor::break_apart_selection`.
     BreakApart,
+    /// **Distribute to Layers** — Animate's Modify ▸ Timeline: each selected
+    /// object on a layer of its own, stacked on one spot. See
+    /// `Editor::distribute_to_layers`.
+    DistributeToLayers,
+    /// **Distribute to Keyframes** — each selected object on a keyframe of
+    /// its own, one after another, stacked on one spot so scrubbing flips
+    /// through them. See `Editor::distribute_to_keyframes`.
+    DistributeToKeyframes,
     BringToFront,
     BringForward,
     SendBackward,
@@ -187,17 +206,26 @@ pub enum Command {
     TraceLineArt,
     /// Trace Bitmap with the options dialog open first, rather than the
     /// built-in defaults straight away. In the AI menu as **Trace Picture…**;
-    /// `TraceLineArt` and `TraceBoldSplit` are in no menu (the dialog has the
-    /// Line art preset, Split Picture into Layers the rest).
+    /// `TraceLineArt` is in no menu (the dialog has the Line art preset).
     TraceBitmapOptions,
     /// **Trace Bold + Split into Layers** (T16b): the selected picture is traced with
     /// the Bold preset (Keep textures on), then the artwork it became is cut into
-    /// Sky / Far / Land and objects (AI > Split Picture into Layers), in one go.
+    /// Sky / Far / Land (or a Room, indoors) and objects (AI > Split Picture into
+    /// Layers), in one go. In the AI menu under Picture.
     TraceBoldSplit,
+    /// **Trace + Split into Layers** (S19): as [`Command::TraceBoldSplit`] in Trace
+    /// Bitmap's own look (no bold outlines, no kept textures), and the objects get no
+    /// outline of their own. In the AI menu under Picture.
+    TraceSplit,
     ConvertLinesToFills,
     ExpandFill,
     SmoothSelection,
     StraightenSelection,
+    /// **Curvier** (Modify ▸ Shape, and the Selection tool's options): the
+    /// selected lines and brush strokes bowed further from the straight line
+    /// between their ends — the opposite of Straighten. Animate has no such
+    /// command; there a line is curved by dragging it.
+    CurveSelection,
     /// **Even Out Lines…** (Modify ▸ Shape): filled ink shapes turned into
     /// even-width strokes, face lines and body lines each at their own width
     /// (`docs/EVEN_LINES_PLAN.md` E2).
@@ -261,6 +289,11 @@ pub enum Command {
     /// **Clear All Keyframes…** in a symbol or character: every layer keeps
     /// one keyframe (the chosen pose) and the rest become normal frames.
     ClearAllKeyframes,
+    /// **Next Pose** / **Previous Pose**: turn the selected character to the
+    /// next (or previous) of its linked poses from the playhead on — the
+    /// right-click Pose ▸ list, stepped through from the keyboard.
+    NextPose,
+    PreviousPose,
     DeleteSymbol,
     NewLibraryFolder,
 
@@ -301,6 +334,9 @@ pub enum Command {
     ShortcutEditor,
     /// Open the local AI models and LLM backends dialog.
     AiModels,
+    /// A picture from the local ComfyUI: positive and negative prompt, LoRA
+    /// strengths, into the Library or onto the stage.
+    AiGenerateImage,
     /// Voice commands: press to talk (or stop) in "Push to talk" mode. The
     /// transcript goes into the Assistant's request box for review.
     VoicePushToTalk,
@@ -357,6 +393,11 @@ pub enum Command {
     /// **BM**: switch the Bone tool between Create bones and Move bones.
     /// Does nothing unless the Bone tool is the active tool.
     ToggleBoneMode,
+    /// **Rotate Mode**: Free Transform only turns the selection about its
+    /// transformation point. Scaling, skewing and moving are switched off, so
+    /// posing a limb about its joint cannot stretch or shift it by a mis-grab.
+    /// Turning it on picks up Free Transform.
+    ToggleRotateMode,
 
     // Staging and performance
     /// **Set a scene**: ground, backdrop, lights and a cast standing in it.
@@ -390,6 +431,16 @@ pub enum Command {
     /// **Add wiggle**: bake a deterministic jitter onto the selected object — an
     /// idle sway, a breeze, a handheld shake. See `buzz_act::physics`.
     AddWiggle,
+    /// **Add pendulum**: make the selected object swing from a pivot like a
+    /// hanging lamp, earring or sign, shaken by its own keyed motion. A live
+    /// modifier (`buzz_scene::Modifier::Pendulum`); Bake Modifiers writes it down.
+    AddPendulum,
+    /// **Add hair / cloth motion**: bend the selected drawing along a chain of
+    /// springs hanging from a pinned edge — a scarf, a ponytail, a flag, a cape
+    /// — lagging its keyed motion. A live modifier
+    /// (`buzz_scene::Modifier::Hair`); a deformation, so it stays live when
+    /// modifiers are baked.
+    AddHairMotion,
     /// **Clear modifiers**: remove all live modifiers from the selected object.
     ClearModifiers,
     /// **Bake modifiers**: evaluate the selected object's live modifiers across
@@ -509,6 +560,9 @@ pub enum Command {
     CopyFrames,
     /// Animate's Paste Frames.
     PasteFrames,
+    /// Animate's Select All Frames: every frame of every layer, and what is on
+    /// the current frame selected on the stage.
+    SelectAllFrames,
     /// **Copy Motion**: store the selected object's keyframed motion (pose,
     /// colour, timing, tweens) as a `MotionClip`
     /// (`docs/AI_LAYER_RIG_AND_MOTION_COPY_PLAN.md` C1).
@@ -539,12 +593,51 @@ pub enum Command {
     ClearFrames,
     /// Play this layer's keyframes back to front.
     ReverseFrames,
+    /// **Move Stage Frames…**: everything on the stage from one frame to
+    /// another — every layer at once — moved or copied to start at another
+    /// frame, in one go. Symbols matched to the frame number (F) follow.
+    MoveStageFrames,
+    /// **Copy / Paste Stage**, one button for both: the first press takes
+    /// everything on the stage at the playhead, every layer; the next, on
+    /// another frame, pastes it there as a keyframe on each layer with every
+    /// symbol set to show that frame's number. Pressed again on the frame it
+    /// copied, it lets go. One command, so one key. **The copy stays after
+    /// a paste**, so each further press on another frame pastes it again,
+    /// until [`Command::ClearStageCopy`] lets go of it.
+    CopyPasteStage,
+    /// **Clear Stage Copy**: let go of the stage Copy / Paste Stage is
+    /// holding, so its next press copies afresh.
+    ClearStageCopy,
+    /// **Bring Character Here…**: a character on this timeline's other
+    /// frames, another scene or another open file, put at the playhead with
+    /// its frame numbers set to the playhead's. See `buzz_app::bring`.
+    BringCharacterHere,
+    /// **Mark Talk Range…**: mark frames on the ruler for one or more
+    /// characters. A talking command run while ranges are marked (Shift+A)
+    /// runs over each of them, for each of its characters, with the lip sync.
+    /// Not saved with the document.
+    MarkTalkRange,
+    /// **Clear Talk Ranges**: let go of every talk range on this scene.
+    ClearTalkRanges,
+    /// **Puppet Mode**: a character's parts as one timeline row, posed on the
+    /// stage by turning them about their joints, every pose keyed and eased.
+    /// Run again on the puppet to have the parts back as layers.
+    PuppetMode,
     /// **Clean Up Layers…**: delete empty layers, trim trailing blank
     /// frames, remove empty folders (`docs/LAYER_MANAGEMENT_PLAN.md` L2).
     CleanUpLayers,
     /// **Arrange Layers**: file top-level layers into folders by content
     /// without changing the drawing order (`docs/LAYER_MANAGEMENT_PLAN.md` L3).
     ArrangeLayers,
+    /// **Group Empty Layers**: in every folder, the layers with artwork or
+    /// sound first and the empty ones after — reordered only, nothing deleted
+    /// or moved between folders, so the picture is unchanged.
+    GroupEmptyLayers,
+    /// **Remove Folder, Keep Layers**: the folder right-clicked (or the one
+    /// the active layer is in) goes, its layers staying where they are.
+    RemoveFolder,
+    /// **Remove All Folders, Keep Layers**, on the timeline being edited.
+    RemoveAllFolders,
     /// **Repair Layer Rigs…**: rewire layer-parenting rigs built with the
     /// old Bones → Layers wiring so a limb's front piece leads, rebaking keys
     /// so no frame changes.
@@ -562,6 +655,10 @@ pub enum Command {
     RigHead,
     ToggleOnionSkin,
     ToggleAutoKeyframe,
+    /// **Edit Frames on Locked Layers**: frame commands reach locked layers
+    /// (`Workspace::frames_on_locked_layers`).
+    ToggleFramesOnLockedLayers,
+    ToggleEqualLayerLengths,
     /// **Edit ▸ Protect Other Keyframes**: an edit inside a shared symbol
     /// opened in place changes only the clicked keyframe (a copy is made), and
     /// Auto Keyframe is held on (`docs/MASTER_AUDIO_AND_PROTECT_PLAN.md` K2).
@@ -574,6 +671,12 @@ pub enum Command {
 
     // Camera
     ToggleCamera,
+    /// **Add or remove the Shadow layer** (user 2026-11-28): its row under
+    /// the Camera's gives each object on the stage a shadow of its own.
+    ToggleShadowLayer,
+    /// **Show or hide the timeline's layer tools** (user 2026-11-28): the
+    /// play buttons and the frame counter stay either way.
+    ToggleTimelineOptions,
     AddCameraKeyframe,
     RemoveCameraKeyframe,
     ResetCamera,
@@ -728,6 +831,7 @@ command_table! {
             Cut => "cut",
             Copy => "copy",
             Paste => "paste",
+            PasteInPlace => "paste_in_place",
             Delete => "delete",
             DeleteAndFill => "delete_and_fill",
             SelectAll => "select_all",
@@ -740,6 +844,9 @@ command_table! {
             ZoomShowFrame => "zoom_show_frame",
             ZoomShowAll => "zoom_show_all",
             ToggleRulers => "toggle_rulers",
+            ToggleAutoSave => "toggle_auto_save",
+            NextDocument => "next_document",
+            PreviousDocument => "previous_document",
             ToggleGrid => "toggle_grid",
             ToggleGuides => "toggle_guides",
             ToggleSnapping => "toggle_snapping",
@@ -749,6 +856,8 @@ command_table! {
             GroupSelection => "group_selection",
             UngroupSelection => "ungroup_selection",
             BreakApart => "break_apart",
+            DistributeToLayers => "distribute_to_layers",
+            DistributeToKeyframes => "distribute_to_keyframes",
             BringToFront => "bring_to_front",
             BringForward => "bring_forward",
             SendBackward => "send_backward",
@@ -765,10 +874,12 @@ command_table! {
             TraceLineArt => "trace_line_art",
             TraceBitmapOptions => "trace_bitmap_options",
             TraceBoldSplit => "trace_bold_split",
+            TraceSplit => "trace_split",
             ConvertLinesToFills => "convert_lines_to_fills",
             ExpandFill => "expand_fill",
             SmoothSelection => "smooth_selection",
             StraightenSelection => "straighten_selection",
+            CurveSelection => "curve_selection",
             EvenLines => "even_lines",
             OptimizeShapes => "optimize_shapes",
             RemoveBackgroundSpecks => "remove_background_specks",
@@ -794,6 +905,8 @@ command_table! {
             DuplicateSymbol => "duplicate_symbol",
             SymbolToAsset => "symbol_to_asset",
             ClearAllKeyframes => "clear_symbol_keyframes",
+            NextPose => "next_pose",
+            PreviousPose => "previous_pose",
             DeleteSymbol => "delete_symbol",
             NewLibraryFolder => "new_library_folder",
             BrushFromSelection => "brush_from_selection",
@@ -807,6 +920,7 @@ command_table! {
             Snapshots => "snapshots",
             ShortcutEditor => "shortcut_editor",
             AiModels => "ai_models",
+            AiGenerateImage => "ai_generate_image",
             VoicePushToTalk => "voice_push_to_talk",
             VoiceMute => "voice_mute",
             AiCharacterFromImage => "ai_character_from_image",
@@ -828,6 +942,7 @@ command_table! {
             ToggleLightGizmos => "toggle_light_gizmos",
             ToggleBoneRig => "toggle_bone_rig",
             ToggleBoneMode => "toggle_bone_mode",
+            ToggleRotateMode => "toggle_rotate_mode",
             SetScene => "set_scene",
             DirectScene => "direct_scene",
             SceneryFor => "scenery_for",
@@ -838,6 +953,8 @@ command_table! {
             Perform => "perform",
             AddFollowThrough => "add_follow_through",
             AddWiggle => "add_wiggle",
+            AddPendulum => "add_pendulum",
+            AddHairMotion => "add_hair_motion",
             ClearModifiers => "clear_modifiers",
             BakeModifiers => "bake_modifiers",
             SetReverse => "set_reverse",
@@ -875,6 +992,7 @@ command_table! {
             CutFrames => "cut_frames",
             CopyFrames => "copy_frames",
             PasteFrames => "paste_frames",
+            SelectAllFrames => "select_all_frames",
             CopyMotion => "copy_motion",
             PasteMotion => "paste_motion",
             PasteMotionSpecial => "paste_motion_special",
@@ -885,19 +1003,33 @@ command_table! {
             PastePerformanceSpecial => "paste_performance_special",
             ClearFrames => "clear_frames",
             ReverseFrames => "reverse_frames",
+            MoveStageFrames => "move_stage_frames",
+            CopyPasteStage => "copy_paste_stage",
+            ClearStageCopy => "clear_stage_copy",
+            BringCharacterHere => "bring_character_here",
+            MarkTalkRange => "mark_talk_range",
+            ClearTalkRanges => "clear_talk_ranges",
+            PuppetMode => "puppet_mode",
             CleanUpLayers => "clean_up_layers",
             ArrangeLayers => "arrange_layers",
+            GroupEmptyLayers => "group_empty_layers",
+            RemoveFolder => "remove_folder",
+            RemoveAllFolders => "remove_all_folders",
             RepairLayerRigs => "repair_layer_rigs",
             RenameBodyLayers => "rename_body_layers",
             RenameFaceLayers => "rename_face_layers",
             RigHead => "rig_head",
             ToggleOnionSkin => "toggle_onion_skin",
             ToggleAutoKeyframe => "toggle_auto_keyframe",
+            ToggleFramesOnLockedLayers => "toggle_frames_on_locked_layers",
+            ToggleEqualLayerLengths => "toggle_equal_layer_lengths",
             ToggleProtectKeyframes => "toggle_protect_keyframes",
             ProtectThisKeyframe => "protect_scope_this_keyframe",
             ProtectFromHere => "protect_scope_from_here",
             ToggleEditMultipleFrames => "toggle_edit_multiple_frames",
             ToggleCamera => "toggle_camera",
+            ToggleShadowLayer => "toggle_shadow_layer",
+            ToggleTimelineOptions => "toggle_timeline_options",
             AddCameraKeyframe => "add_camera_keyframe",
             RemoveCameraKeyframe => "remove_camera_keyframe",
             ResetCamera => "reset_camera",
@@ -933,8 +1065,27 @@ command_table! {
 const ALL_PANELS: [super::workspace::PanelId; 22] = {
     use super::workspace::PanelId::*;
     [
-        Tools, ToolOptions, Layers, Properties, Color, Swatches, Depth, Rig, Filters, Lighting,
-        Sound, Library, Assets, Cast, Timeline, Sequence, Actions, Story, MotionEditor, Tasks, Ai,
+        Tools,
+        ToolOptions,
+        Layers,
+        Properties,
+        Color,
+        Swatches,
+        Depth,
+        Rig,
+        Filters,
+        Lighting,
+        Sound,
+        Library,
+        Assets,
+        Cast,
+        Timeline,
+        Sequence,
+        Actions,
+        Story,
+        MotionEditor,
+        Tasks,
+        Ai,
         Storyboard,
     ]
 };
@@ -986,11 +1137,19 @@ impl Command {
             return Ok(unit);
         }
         Ok(match id {
-            "toggle_panel" => TogglePanel(pick_named(&ALL_PANELS, arg_str(args, "panel")?, "panel")?),
-            "set_theme" => SetTheme(pick_named(&super::theme::Theme::ALL, arg_str(args, "theme")?, "theme")?),
+            "toggle_panel" => {
+                TogglePanel(pick_named(&ALL_PANELS, arg_str(args, "panel")?, "panel")?)
+            }
+            "set_theme" => SetTheme(pick_named(
+                &super::theme::Theme::ALL,
+                arg_str(args, "theme")?,
+                "theme",
+            )?),
             "set_ui_scale" => {
                 let n = arg_i64(args, "scale")?;
-                SetUiScale(u32::try_from(n).map_err(|_| "scale must be a positive percent".to_string())?)
+                SetUiScale(
+                    u32::try_from(n).map_err(|_| "scale must be a positive percent".to_string())?,
+                )
             }
             "set_workspace_preset" => SetWorkspacePreset(pick_named(
                 &super::workspace::WorkspacePreset::ALL,
@@ -1009,16 +1168,29 @@ impl Command {
             "add_missing_setup_layers" => AddMissingSetupLayers(arg_key(args, "shot")?),
             "edit_setup" => EditSetup(arg_key(args, "setup")?),
             "cut_on_dialogue" => CutOnDialogue(arg_key(args, "setup")?),
-            "continue_from_shot" => ContinueFromShot(arg_key(args, "shot")?, arg_key(args, "source")?),
+            "continue_from_shot" => {
+                ContinueFromShot(arg_key(args, "shot")?, arg_key(args, "source")?)
+            }
             "add_camera_move" => {
                 use buzz_scene::CameraMove as M;
                 AddCameraMove(pick_named(
-                    &[M::PushIn, M::PullOut, M::PanLeft, M::PanRight, M::Reveal, M::Drift],
+                    &[
+                        M::PushIn,
+                        M::PullOut,
+                        M::PanLeft,
+                        M::PanRight,
+                        M::Reveal,
+                        M::Drift,
+                    ],
                     arg_str(args, "move")?,
                     "camera move",
                 )?)
             }
-            "select_tool" => SelectTool(pick_named(&super::tools::all_tools(), arg_str(args, "tool")?, "tool")?),
+            "select_tool" => SelectTool(pick_named(
+                &super::tools::all_tools(),
+                arg_str(args, "tool")?,
+                "tool",
+            )?),
             "new_from_template" => {
                 let n = arg_i64(args, "index")?;
                 NewFromTemplate(usize::try_from(n).map_err(|_| "index must be >= 0".to_string())?)
@@ -1027,28 +1199,49 @@ impl Command {
                 use super::align::Align as A;
                 Align {
                     op: pick_named(
-                        &[A::LeftEdges, A::HorizontalCentres, A::RightEdges, A::TopEdges, A::VerticalCentres, A::BottomEdges],
+                        &[
+                            A::LeftEdges,
+                            A::HorizontalCentres,
+                            A::RightEdges,
+                            A::TopEdges,
+                            A::VerticalCentres,
+                            A::BottomEdges,
+                        ],
                         arg_str(args, "edge")?,
                         "alignment edge",
                     )?,
-                    to_stage: args.get("to_stage").and_then(|v| v.as_bool()).unwrap_or(false),
+                    to_stage: args
+                        .get("to_stage")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 }
             }
             "distribute" => {
                 use super::align::Distribute as D;
                 Distribute(pick_named(
-                    &[D::HorizontalCentres, D::VerticalCentres, D::HorizontalSpacing, D::VerticalSpacing],
+                    &[
+                        D::HorizontalCentres,
+                        D::VerticalCentres,
+                        D::HorizontalSpacing,
+                        D::VerticalSpacing,
+                    ],
                     arg_str(args, "mode")?,
                     "distribute mode",
                 )?)
             }
             "match_size" => {
                 use super::align::MatchSize as S;
-                MatchSize(pick_named(&[S::Width, S::Height, S::Both], arg_str(args, "mode")?, "match-size mode")?)
+                MatchSize(pick_named(
+                    &[S::Width, S::Height, S::Both],
+                    arg_str(args, "mode")?,
+                    "match-size mode",
+                )?)
             }
             "nudge" => {
-                let x = i32::try_from(arg_i64(args, "dx")?).map_err(|_| "dx out of range".to_string())?;
-                let y = i32::try_from(arg_i64(args, "dy")?).map_err(|_| "dy out of range".to_string())?;
+                let x = i32::try_from(arg_i64(args, "dx")?)
+                    .map_err(|_| "dx out of range".to_string())?;
+                let y = i32::try_from(arg_i64(args, "dy")?)
+                    .map_err(|_| "dy out of range".to_string())?;
                 Nudge { x, y }
             }
             "move_frames" => {
@@ -1092,7 +1285,7 @@ impl Command {
             ImportImage => "Import Image…",
             AttachSound => "Attach Sound to Frame",
             RemoveSound => "Remove Sound from Frame",
-            LipSync => "Lip Sync…",
+            LipSync => "Lip Sync and Visemes…",
             NewMouthSymbol => "New Mouth Symbol",
             DetectBeats => "Detect Beats",
             FitToNarration => "Fit to Narration",
@@ -1116,6 +1309,7 @@ impl Command {
             Cut => "Cut",
             Copy => "Copy",
             Paste => "Paste",
+            PasteInPlace => "Paste in Place",
             Delete => "Delete",
             DeleteAndFill => "Delete and Fill",
             SelectAll => "Select All",
@@ -1129,6 +1323,9 @@ impl Command {
             ZoomShowFrame => "Show Frame",
             ZoomShowAll => "Show All",
             ToggleRulers => "Rulers",
+            ToggleAutoSave => "Auto-Save",
+            NextDocument => "Next Document",
+            PreviousDocument => "Previous Document",
             ToggleGrid => "Grid",
             ToggleGuides => "Guides",
             ToggleSnapping => "Snap to Objects",
@@ -1139,6 +1336,8 @@ impl Command {
             GroupSelection => "Group",
             UngroupSelection => "Ungroup",
             BreakApart => "Break Apart",
+            DistributeToLayers => "Distribute to Layers",
+            DistributeToKeyframes => "Distribute to Keyframes",
             BringToFront => "Bring to Front",
             BringForward => "Bring Forward",
             SendBackward => "Send Backward",
@@ -1155,10 +1354,12 @@ impl Command {
             TraceLineArt => "Trace as Line Art",
             TraceBitmapOptions => "Trace Picture\u{2026}",
             TraceBoldSplit => "Trace Bold + Split into Layers",
+            TraceSplit => "Trace + Split into Layers",
             ConvertLinesToFills => "Convert Lines to Fills",
             ExpandFill => "Expand Fill…",
             SmoothSelection => "Smooth",
             StraightenSelection => "Straighten",
+            CurveSelection => "Curvier",
             EvenLines => "Even Out Lines\u{2026}",
             OptimizeShapes => "Optimize Shapes\u{2026}",
             RemoveBackgroundSpecks => "Remove Background Specks",
@@ -1186,6 +1387,8 @@ impl Command {
             DuplicateSymbol => "Duplicate Symbol",
             SymbolToAsset => "Keep Symbol as Asset",
             ClearAllKeyframes => "Clear All Keyframes\u{2026}",
+            NextPose => "Next Pose",
+            PreviousPose => "Previous Pose",
             DeleteSymbol => "Delete Symbol",
             NewLibraryFolder => "New Library Folder",
 
@@ -1205,6 +1408,7 @@ impl Command {
             Snapshots => "Snapshots\u{2026}",
             ShortcutEditor => "Keyboard Shortcuts\u{2026}",
             AiModels => "AI Models\u{2026}",
+            AiGenerateImage => "Generate Image\u{2026}",
             VoicePushToTalk => "Voice: Push to Talk",
             VoiceMute => "Voice: Mute Microphone",
             AiCharacterFromImage => "Character from Image\u{2026}",
@@ -1227,6 +1431,7 @@ impl Command {
             ToggleLightGizmos => "Light Handles",
             ToggleBoneRig => "Bones",
             ToggleBoneMode => "Bone Tool: Create / Move",
+            ToggleRotateMode => "Rotate Mode",
 
             SetScene => "Set the Scene\u{2026}",
             DirectScene => "Direct a Story\u{2026}",
@@ -1238,6 +1443,8 @@ impl Command {
             Perform => "Animate Selection\u{2026}",
             AddFollowThrough => "Add Follow-Through\u{2026}",
             AddWiggle => "Add Wiggle\u{2026}",
+            AddPendulum => "Add Pendulum\u{2026}",
+            AddHairMotion => "Add Hair/Cloth Motion\u{2026}",
             ClearModifiers => "Clear Modifiers",
             BakeModifiers => "Bake Modifiers",
             SetReverse => "Set Reverse Drawing",
@@ -1287,6 +1494,7 @@ impl Command {
             CutFrames => "Cut Frames",
             CopyFrames => "Copy Frames",
             PasteFrames => "Paste Frames",
+            SelectAllFrames => "Select All Frames",
             CopyMotion => "Copy Motion",
             PasteMotion => "Paste Motion",
             PasteMotionSpecial => "Paste Motion Special\u{2026}",
@@ -1297,20 +1505,34 @@ impl Command {
             PastePerformanceSpecial => "Paste Performance Special\u{2026}",
             ClearFrames => "Clear Frames",
             ReverseFrames => "Reverse Frames",
+            MoveStageFrames => "Move Stage Frames\u{2026}",
+            CopyPasteStage => "Copy / Paste Stage",
+            ClearStageCopy => "Clear Stage Copy",
+            BringCharacterHere => "Bring Character Here\u{2026}",
+            MarkTalkRange => "Mark Talk Range\u{2026}",
+            ClearTalkRanges => "Clear Talk Ranges",
+            PuppetMode => "Puppet Mode",
             CleanUpLayers => "Clean Up Layers\u{2026}",
             ArrangeLayers => "Arrange Layers",
+            GroupEmptyLayers => "Group Empty Layers",
+            RemoveFolder => "Remove Folder, Keep Layers",
+            RemoveAllFolders => "Remove All Folders, Keep Layers",
             RepairLayerRigs => "Repair Layer Rigs\u{2026}",
             RenameBodyLayers => "Rename Body Layers",
             RenameFaceLayers => "Rename Face Layers",
             RigHead => "Rig Head",
             ToggleOnionSkin => "Onion Skin",
             ToggleAutoKeyframe => "Auto Keyframe",
+            ToggleFramesOnLockedLayers => "Edit Frames on Locked Layers",
+            ToggleEqualLayerLengths => "Equal Layer Lengths",
             ToggleProtectKeyframes => "Protect Other Keyframes",
             ProtectThisKeyframe => "This Keyframe",
             ProtectFromHere => "This Keyframe and Later",
             ToggleEditMultipleFrames => "Edit Multiple Frames",
 
             ToggleCamera => "Enable Camera",
+            ToggleShadowLayer => "Shadow Layer",
+            ToggleTimelineOptions => "Timeline Options",
             AddCameraKeyframe => "Add Camera Keyframe",
             RemoveCameraKeyframe => "Remove Camera Keyframe",
             AddLightKeyframe => "Add Light Keyframe",
@@ -1329,6 +1551,21 @@ impl Command {
             Align { op, .. } => op.label(),
             Distribute(op) => op.label(),
             MatchSize(op) => op.label(),
+        }
+    }
+
+    /// **Extra built-in keys**, raising the command besides its main one.
+    ///
+    /// Play/Pause also on ⌘Space (Ctrl+Space elsewhere): Space alone is the
+    /// hand, held to pan the stage. Convert to Symbol also on ⌘⇧8: on a Mac
+    /// keyboard F8 is the media Play key unless fn is held, so Animate's F8
+    /// never reaches the app.
+    pub fn extra_shortcuts(self) -> Vec<KeyboardShortcut> {
+        use Command::*;
+        match self {
+            PlayPause => vec![KeyboardShortcut::new(Modifiers::COMMAND, Key::Space)],
+            ConvertToSymbol => vec![KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Num8)],
+            _ => Vec::new(),
         }
     }
 
@@ -1371,6 +1608,7 @@ impl Command {
             Cut => sc(ctrl, Key::X),
             Copy => sc(ctrl, Key::C),
             Paste => sc(ctrl, Key::V),
+            PasteInPlace => sc(ctrl_shift, Key::V),
             Delete => sc(Modifiers::NONE, Key::Delete),
             DeleteAndFill => sc(Modifiers::SHIFT, Key::Delete),
             SelectAll => sc(ctrl, Key::A),
@@ -1386,6 +1624,9 @@ impl Command {
             // Animate puts rulers on Ctrl+Alt+Shift+R, not Ctrl+Shift+R —
             // the latter is Import to Library.
             ToggleRulers => sc(ctrl_shift.plus(Modifiers::ALT), Key::R),
+            ToggleAutoSave => None,
+            NextDocument => sc(Modifiers::CTRL, Key::Tab),
+            PreviousDocument => sc(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab),
             ToggleGrid => sc(ctrl, Key::Quote),
             ToggleGuides => sc(ctrl_semicolon(), Key::Semicolon),
             ToggleSnapping => sc(ctrl_shift, Key::U),
@@ -1395,6 +1636,9 @@ impl Command {
             GroupSelection => sc(ctrl, Key::G),
             UngroupSelection => sc(ctrl_shift, Key::G),
             BreakApart => sc(ctrl, Key::B),
+            // Animate's own keys for the two.
+            DistributeToLayers => sc(ctrl_shift, Key::D),
+            DistributeToKeyframes => sc(ctrl_shift, Key::K),
             BringToFront => sc(ctrl_shift, Key::ArrowUp),
             BringForward => sc(ctrl, Key::ArrowUp),
             SendBackward => sc(ctrl, Key::ArrowDown),
@@ -1406,11 +1650,16 @@ impl Command {
             // the rest of the picture. Animate binds neither.
             ThickenStroke => sc(Modifiers::NONE, Key::CloseBracket),
             ThinStroke => sc(Modifiers::NONE, Key::OpenBracket),
-            TraceBitmap | TraceLineArt | TraceBitmapOptions | TraceBoldSplit => None,
+            TraceBitmap | TraceLineArt | TraceBitmapOptions | TraceBoldSplit | TraceSplit => None,
             ConvertLinesToFills => None,
-            SmoothSelection => None,
+            // Animate's chords for Advanced Smooth and Advanced Straighten,
+            // which these are: both go as far as the Selection tool's
+            // Strength says. Curvier is not Animate's, and no key is invented
+            // for it.
+            SmoothSelection => sc(ctrl_alt.plus(Modifiers::SHIFT), Key::M),
             RecogniseShape => None,
-            StraightenSelection => None,
+            StraightenSelection => sc(ctrl_alt.plus(Modifiers::SHIFT), Key::N),
+            CurveSelection => None,
             EvenLines => None,
             OptimizeShapes => None,
             RemoveBackgroundSpecks => None,
@@ -1435,6 +1684,10 @@ impl Command {
             EditDocument => sc(ctrl, Key::F4),
             PlaceInstance => None,
             DuplicateSymbol | SymbolToAsset | ClearAllKeyframes => None,
+            // Beside the bracket keys' own stroke weight: Option steps the
+            // character instead. Animate binds neither.
+            NextPose => sc(Modifiers::ALT, Key::CloseBracket),
+            PreviousPose => sc(Modifiers::ALT, Key::OpenBracket),
             DeleteSymbol => None,
             NewLibraryFolder => None,
 
@@ -1469,18 +1722,29 @@ impl Command {
             // No Animate binding to follow, and these open dialogs rather than
             // acting straight away, so a key would only save the menu.
             SetScene | DirectScene | SceneryFor | AddScene | DuplicateScene | AddPerson
-            | AddTitleCard | Perform | AddFollowThrough | AddWiggle | ClearModifiers | BakeModifiers
-            | SetReverse | ClearReverse | AddProfileRight | AddProfileLeft
+            | AddTitleCard | Perform | AddFollowThrough | AddWiggle | AddPendulum | AddHairMotion | ClearModifiers
+            | BakeModifiers | SetReverse | ClearReverse | AddProfileRight | AddProfileLeft
             | AddThreeQuarterRight | AddThreeQuarterLeft => None,
             // `SplitAtPlayhead`'s `S` is scoped to the Sequence strip having
             // the pointer's attention (`sequence_panel` itself reads the key),
             // not a document-wide binding — so it carries none here, and
             // never collides with a tool's own shortcut.
-            SetMasterAudio | SetMasterAudioFromLayer(_) | ToggleMasterAudioMode
-            | ReapplyMasterAudio | LipSyncAllCharacters | AddLifeToAllCharacters | MakeSetupFromScene
-            | NewShotFromSetup(_) | SplitAtPlayhead | TryAnotherSetup(..)
-            | DuplicateShot(_) | AddMissingSetupLayers(_) | EditSetup(_)
-            | FlattenToMasterScene | CutOnDialogue(_) | ContinueFromShot(..) => None,
+            SetMasterAudio
+            | SetMasterAudioFromLayer(_)
+            | ToggleMasterAudioMode
+            | ReapplyMasterAudio
+            | LipSyncAllCharacters
+            | AddLifeToAllCharacters
+            | MakeSetupFromScene
+            | NewShotFromSetup(_)
+            | SplitAtPlayhead
+            | TryAnotherSetup(..)
+            | DuplicateShot(_)
+            | AddMissingSetupLayers(_)
+            | EditSetup(_)
+            | FlattenToMasterScene
+            | CutOnDialogue(_)
+            | ContinueFromShot(..) => None,
             ToggleLightGizmos => sc(ctrl_shift, Key::L),
             // Ctrl+Shift+B, beside the light handles it sits next to in the
             // View menu. Animate has no equivalent; there was nothing to clash.
@@ -1488,6 +1752,9 @@ impl Command {
             // BM: Shift+M, beside the Bone tool's own `M`. Only does anything
             // while the Bone tool is held (see `Editor::run`).
             ToggleBoneMode => sc(Modifiers::SHIFT, Key::M),
+            // Shift+Q, beside Free Transform's own `Q`, as Shift+M sits beside
+            // the Bone tool's `M`. Free in Animate's defaults.
+            ToggleRotateMode => sc(Modifiers::SHIFT, Key::Q),
 
             // Voice commands. F5-F9 are taken (frames, symbols, Actions);
             // F12 and Shift+F12 were free.
@@ -1526,12 +1793,29 @@ impl Command {
             CutFrames => sc(ctrl_alt, Key::X),
             CopyFrames => sc(ctrl_alt, Key::C),
             PasteFrames => sc(ctrl_alt, Key::V),
-            CopyMotion | PasteMotion | PasteMotionSpecial | CopyPose | PastePose | CopyPerformance
-            | PastePerformance | PastePerformanceSpecial => None,
+            SelectAllFrames => sc(ctrl_alt, Key::A),
+            CopyMotion
+            | PasteMotion
+            | PasteMotionSpecial
+            | CopyPose
+            | PastePose
+            | CopyPerformance
+            | PastePerformance
+            | PastePerformanceSpecial => None,
             ClearFrames => sc(Modifiers::ALT, Key::Backspace),
             ReverseFrames => None,
+            MoveStageFrames => None,
+            CopyPasteStage => None,
+            ClearStageCopy => None,
+            BringCharacterHere => None,
+            MarkTalkRange => sc(Modifiers::SHIFT, Key::T),
+            ClearTalkRanges => None,
+            PuppetMode => None,
             CleanUpLayers => None,
             ArrangeLayers => None,
+            GroupEmptyLayers => None,
+            RemoveFolder => None,
+            RemoveAllFolders => None,
             RepairLayerRigs => None,
             // Ctrl+R, the user's key for it in Animate, is Import to Stage
             // here; it stays unbound rather than steal it.
@@ -1540,10 +1824,14 @@ impl Command {
             RigHead => None,
             ToggleOnionSkin => None,
             ToggleAutoKeyframe => None,
+            ToggleFramesOnLockedLayers => None,
+            ToggleEqualLayerLengths => None,
             ToggleProtectKeyframes | ProtectThisKeyframe | ProtectFromHere => None,
             ToggleEditMultipleFrames => None,
 
             ToggleCamera => None,
+            ToggleShadowLayer => None,
+            ToggleTimelineOptions => None,
             AddCameraKeyframe => None,
             RemoveCameraKeyframe => None,
             AddLightKeyframe => None,
@@ -1573,7 +1861,10 @@ impl Command {
             ProducerPanel => None,
             // The Storyboard panel's buttons.
             StoryboardMake | StoryboardEdit | StoryboardExport => None,
-            AiModels | AiCharacterFromImage | AiIdentifyAssets | AiRigVectorCharacter | AiRigLayers | AiSceneFromImage | AiSplitPictureIntoLayers | AiGenerateBackground | AiRemoveObject | AiDirectStory | AiMouthChart => None,
+            AiModels | AiGenerateImage | AiCharacterFromImage | AiIdentifyAssets
+            | AiRigVectorCharacter | AiRigLayers | AiSceneFromImage | AiSplitPictureIntoLayers
+            | AiGenerateBackground | AiRemoveObject | AiDirectStory
+            | AiMouthChart => None,
         }
     }
 
@@ -1592,6 +1883,8 @@ impl Command {
                 | GroupSelection
                 | UngroupSelection
                 | BreakApart
+                | DistributeToLayers
+                | DistributeToKeyframes
                 | BringToFront
                 | BringForward
                 | SendBackward
@@ -1601,7 +1894,10 @@ impl Command {
                 | SmoothSelection
                 | RecogniseShape
                 | StraightenSelection
+                | CurveSelection
                 | ConvertToSymbol
+                | NextPose
+                | PreviousPose
                 | ExtendPart
                 | BrushFromSelection
                 | ClearModifiers
@@ -1649,6 +1945,7 @@ pub fn palette_commands() -> Vec<Command> {
         Cut,
         Copy,
         Paste,
+        PasteInPlace,
         Delete,
         DeleteAndFill,
         SelectAll,
@@ -1661,6 +1958,9 @@ pub fn palette_commands() -> Vec<Command> {
         ZoomShowFrame,
         ZoomShowAll,
         ToggleRulers,
+        ToggleAutoSave,
+        NextDocument,
+        PreviousDocument,
         ToggleGrid,
         ToggleGuides,
         ToggleSnapping,
@@ -1670,6 +1970,8 @@ pub fn palette_commands() -> Vec<Command> {
         GroupSelection,
         UngroupSelection,
         BreakApart,
+        DistributeToLayers,
+        DistributeToKeyframes,
         BringToFront,
         BringForward,
         SendBackward,
@@ -1679,10 +1981,12 @@ pub fn palette_commands() -> Vec<Command> {
         TraceLineArt,
         TraceBitmapOptions,
         TraceBoldSplit,
+        TraceSplit,
         ConvertLinesToFills,
         ExpandFill,
         SmoothSelection,
         StraightenSelection,
+        CurveSelection,
         EvenLines,
         OptimizeShapes,
         RemoveBackgroundSpecks,
@@ -1712,6 +2016,7 @@ pub fn palette_commands() -> Vec<Command> {
         CutFrames,
         CopyFrames,
         PasteFrames,
+        SelectAllFrames,
         CopyMotion,
         PasteMotion,
         PasteMotionSpecial,
@@ -1722,19 +2027,33 @@ pub fn palette_commands() -> Vec<Command> {
         PastePerformanceSpecial,
         ClearFrames,
         ReverseFrames,
+        MoveStageFrames,
+        CopyPasteStage,
+        ClearStageCopy,
+        BringCharacterHere,
+        MarkTalkRange,
+        ClearTalkRanges,
+        PuppetMode,
         CleanUpLayers,
         ArrangeLayers,
+        GroupEmptyLayers,
+        RemoveFolder,
+        RemoveAllFolders,
         RepairLayerRigs,
         RenameBodyLayers,
         RenameFaceLayers,
         RigHead,
         ToggleOnionSkin,
         ToggleAutoKeyframe,
+        ToggleFramesOnLockedLayers,
+        ToggleEqualLayerLengths,
         ToggleProtectKeyframes,
         ProtectThisKeyframe,
         ProtectFromHere,
         ToggleEditMultipleFrames,
         ToggleCamera,
+        ToggleShadowLayer,
+        ToggleTimelineOptions,
         AddCameraKeyframe,
         RemoveCameraKeyframe,
         AddLightKeyframe,
@@ -1750,6 +2069,8 @@ pub fn palette_commands() -> Vec<Command> {
         DuplicateSymbol,
         SymbolToAsset,
         ClearAllKeyframes,
+        NextPose,
+        PreviousPose,
         DeleteSymbol,
         NewLibraryFolder,
         CreateClassicTween,
@@ -1766,6 +2087,7 @@ pub fn palette_commands() -> Vec<Command> {
         ToggleLightGizmos,
         ToggleBoneRig,
         ToggleBoneMode,
+        ToggleRotateMode,
         SetScene,
         DirectScene,
         AddScene,
@@ -1775,6 +2097,8 @@ pub fn palette_commands() -> Vec<Command> {
         Perform,
         AddFollowThrough,
         AddWiggle,
+        AddPendulum,
+        AddHairMotion,
         ClearModifiers,
         BakeModifiers,
         SetReverse,
@@ -1826,6 +2150,7 @@ pub fn palette_commands() -> Vec<Command> {
         LipSyncFromCaptions,
         TranscribeWithBuzzEdit,
         AiModels,
+        AiGenerateImage,
         VoicePushToTalk,
         VoiceMute,
         AiCharacterFromImage,
@@ -1897,6 +2222,7 @@ mod tests {
             Cut,
             Copy,
             Paste,
+            PasteInPlace,
             Delete,
             DeleteAndFill,
             SelectAll,
@@ -1909,6 +2235,9 @@ mod tests {
             ZoomShowFrame,
             ZoomShowAll,
             ToggleRulers,
+            ToggleAutoSave,
+            NextDocument,
+            PreviousDocument,
             ToggleGrid,
             ToggleGuides,
             ToggleSnapping,
@@ -1918,6 +2247,8 @@ mod tests {
             GroupSelection,
             UngroupSelection,
             BreakApart,
+            DistributeToLayers,
+            DistributeToKeyframes,
             BringToFront,
             BringForward,
             SendBackward,
@@ -1928,10 +2259,12 @@ mod tests {
             TraceLineArt,
             TraceBitmapOptions,
             TraceBoldSplit,
+            TraceSplit,
             ConvertLinesToFills,
             ExpandFill,
             SmoothSelection,
             StraightenSelection,
+            CurveSelection,
             EvenLines,
             OptimizeShapes,
             RemoveBackgroundSpecks,
@@ -1959,6 +2292,7 @@ mod tests {
             CutFrames,
             CopyFrames,
             PasteFrames,
+            SelectAllFrames,
             CopyMotion,
             PasteMotion,
             PasteMotionSpecial,
@@ -1969,15 +2303,29 @@ mod tests {
             PastePerformanceSpecial,
             ClearFrames,
             ReverseFrames,
+            MoveStageFrames,
+            CopyPasteStage,
+            ClearStageCopy,
+            BringCharacterHere,
+            MarkTalkRange,
+            ClearTalkRanges,
+            PuppetMode,
             CleanUpLayers,
             ArrangeLayers,
+            GroupEmptyLayers,
+            RemoveFolder,
+            RemoveAllFolders,
             RepairLayerRigs,
             RenameBodyLayers,
             RenameFaceLayers,
             ToggleOnionSkin,
             ToggleAutoKeyframe,
+            ToggleFramesOnLockedLayers,
+            ToggleEqualLayerLengths,
             ToggleEditMultipleFrames,
             ToggleCamera,
+            ToggleShadowLayer,
+            ToggleTimelineOptions,
             AddCameraKeyframe,
             RemoveCameraKeyframe,
             AddLightKeyframe,
@@ -1993,6 +2341,8 @@ mod tests {
             DuplicateSymbol,
             SymbolToAsset,
             ClearAllKeyframes,
+            NextPose,
+            PreviousPose,
             DeleteSymbol,
             NewLibraryFolder,
             CreateClassicTween,
@@ -2009,6 +2359,7 @@ mod tests {
             ToggleLightGizmos,
             ToggleBoneRig,
             ToggleBoneMode,
+            ToggleRotateMode,
             SetScene,
             DirectScene,
             AddScene,
@@ -2018,6 +2369,8 @@ mod tests {
             Perform,
             AddFollowThrough,
             AddWiggle,
+            AddPendulum,
+            AddHairMotion,
             ClearModifiers,
             BakeModifiers,
             SetReverse,
@@ -2061,8 +2414,7 @@ mod tests {
     #[test]
     fn shortcuts_do_not_collide() {
         let mut seen: HashMap<String, Command> = HashMap::new();
-        for c in all_commands() {
-            let Some(sc) = c.shortcut() else { continue };
+        for (c, sc) in all_commands().into_iter().flat_map(|c| c.shortcut().into_iter().chain(c.extra_shortcuts()).map(move |sc| (c, sc))) {
             let key = format!("{:?}+{:?}", sc.modifiers, sc.logical_key);
             if let Some(previous) = seen.insert(key.clone(), c) {
                 // TogglePasteboard and ZoomShowAll deliberately share a binding
@@ -2116,6 +2468,10 @@ mod tests {
         expect(Command::ConvertToSymbol, Modifiers::NONE, Key::F8);
         expect(Command::NewSymbol, Modifiers::COMMAND, Key::F8);
         expect(Command::EditSymbol, Modifiers::COMMAND, Key::E);
+        // F8 is the media Play key on a Mac keyboard: ⌘⇧8 reaches the app.
+        assert!(Command::ConvertToSymbol.extra_shortcuts().contains(&KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Num8)));
+        // Space alone is the hand; ⌘Space plays, beside Enter.
+        assert!(Command::PlayPause.extra_shortcuts().contains(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Space)));
     }
 
     #[test]
@@ -2151,24 +2507,59 @@ mod tests {
             assert!(seen.insert(c.id()), "duplicate id {}", c.id());
             assert_eq!(Command::from_id(c.id(), &serde_json::Value::Null), Ok(c));
         }
-        assert_eq!(Command::unit_commands().len() + Command::data_command_hints().len(), 237);
+        assert_eq!(
+            Command::unit_commands().len() + Command::data_command_hints().len(),
+            266
+        );
     }
 
     #[test]
     fn data_commands_round_trip_and_bad_args_are_errors() {
         use serde_json::json;
         let cases = [
-            ("select_tool", json!({"tool": "paint_bucket"}), Command::SelectTool(crate::tools::ToolId::PaintBucket)),
-            ("set_ui_scale", json!({"scale": 150}), Command::SetUiScale(150)),
-            ("nudge", json!({"dx": 2, "dy": -3}), Command::Nudge { x: 2, y: -3 }),
+            (
+                "select_tool",
+                json!({"tool": "paint_bucket"}),
+                Command::SelectTool(crate::tools::ToolId::PaintBucket),
+            ),
+            (
+                "set_ui_scale",
+                json!({"scale": 150}),
+                Command::SetUiScale(150),
+            ),
+            (
+                "nudge",
+                json!({"dx": 2, "dy": -3}),
+                Command::Nudge { x: 2, y: -3 },
+            ),
             (
                 "move_frames",
                 json!({"to": 5, "rows": -1, "copy": true}),
-                Command::MoveFrames { to: 5, rows: -1, copy: true },
+                Command::MoveFrames {
+                    to: 5,
+                    rows: -1,
+                    copy: true,
+                },
             ),
-            ("move_frames", json!({"to": 5}), Command::MoveFrames { to: 5, rows: 0, copy: false }),
-            ("new_from_template", json!({"index": 1}), Command::NewFromTemplate(1)),
-            ("new_shot_from_setup", json!({"setup": 4}), Command::NewShotFromSetup(SceneKey(4))),
+            (
+                "move_frames",
+                json!({"to": 5}),
+                Command::MoveFrames {
+                    to: 5,
+                    rows: 0,
+                    copy: false,
+                },
+            ),
+            (
+                "new_from_template",
+                json!({"index": 1}),
+                Command::NewFromTemplate(1),
+            ),
+            (
+                "new_shot_from_setup",
+                json!({"setup": 4}),
+                Command::NewShotFromSetup(SceneKey(4)),
+            ),
         ];
         for (id, args, want) in cases {
             let got = Command::from_id(id, &args).unwrap();

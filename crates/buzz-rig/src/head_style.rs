@@ -295,3 +295,97 @@ impl HeadStyle {
         self.front.iter().find(|l| l.part == part)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Default` is the measured convention, so a fresh head is built the way
+    /// the user's own heads are.
+    #[test]
+    fn default_is_the_convention() {
+        assert_eq!(HeadStyle::default(), HeadStyle::animate_convention());
+        assert_eq!(HeadStyle::default().name, "My Animate head style");
+        assert_eq!(HeadLayer::default().frames, 1);
+        assert_eq!(HeadLayer::default().pivot, (0.5, 0.5));
+    }
+
+    /// Every layer's rest frame is a frame it actually has, and its pivot is a
+    /// fraction of the head's bounds (inside 0..=1) — an out-of-range rest
+    /// frame would show nothing.
+    #[test]
+    fn rest_frames_and_pivots_are_in_range() {
+        let s = HeadStyle::animate_convention();
+        for l in s.front.iter().chain(&s.side) {
+            assert!(l.frames >= 1, "{}", l.name);
+            assert!(l.rest_frame < l.frames, "{}: rest {} of {}", l.name, l.rest_frame, l.frames);
+            assert!((0.0..=1.0).contains(&l.pivot.0) && (0.0..=1.0).contains(&l.pivot.1), "{}", l.name);
+        }
+    }
+
+    /// Layers go top to bottom: the base is last, each part appears once, the
+    /// mask is the only mask layer and the eyeballs it clips are directly
+    /// beneath it, in both views.
+    #[test]
+    fn layer_order_and_masking() {
+        let s = HeadStyle::animate_convention();
+        for (view, layers) in [("front", &s.front), ("side", &s.side)] {
+            assert_eq!(layers.last().unwrap().part, HeadPart::Base, "{view}");
+            let mut seen: Vec<HeadPart> = Vec::new();
+            for l in layers.iter() {
+                assert!(!seen.contains(&l.part), "{view}: duplicate part {:?}", l.part);
+                seen.push(l.part);
+            }
+            assert_eq!(layers.iter().filter(|l| l.kind == HeadLayerKind::Mask).count(), 1, "{view}");
+            let mask = layers.iter().position(|l| l.kind == HeadLayerKind::Mask).unwrap();
+            assert_eq!(layers[mask].part, HeadPart::EyeMask);
+            assert_eq!(layers[mask + 1].kind, HeadLayerKind::Masked, "{view}");
+            assert_eq!(layers[mask + 1].part, HeadPart::EyeBall);
+        }
+    }
+
+    /// The mouth symbol's frame count matches the style's per-view mouth
+    /// frame fields, and the blink's frame count matches the lid rig.
+    #[test]
+    fn frame_counts_agree_between_layers_and_rigs() {
+        let s = HeadStyle::animate_convention();
+        let front_mouth = s.front.iter().find(|l| l.part == HeadPart::Mouth).unwrap();
+        let side_mouth = s.side.iter().find(|l| l.part == HeadPart::Mouth).unwrap();
+        assert_eq!(front_mouth.frames, s.mouth_frames_front);
+        assert_eq!(side_mouth.frames, s.mouth_frames_side);
+        let lid = s.front_layer(HeadPart::EyeLid).unwrap();
+        assert_eq!(lid.frames, s.lid.frames);
+        assert_eq!(lid.play, PartPlay::PlayOnce);
+        assert_eq!(s.front_layer(HeadPart::EyeWhite).unwrap().frames, s.eyes.white_frames);
+        assert_eq!(s.front_layer(HeadPart::EyeMask).unwrap().frames, s.eyes.white_frames, "mask matches white");
+        assert_eq!(s.front_layer(HeadPart::EyeBall).unwrap().frames, s.eyes.eyeball_frames);
+    }
+
+    /// The blink: one cover value per frame, open at both ends, fully closed
+    /// on `closed_frame`, never leaving 0..=1.
+    #[test]
+    fn lid_cover_curve() {
+        let lid = LidRig::default();
+        assert_eq!(lid.cover_per_frame.len() as u32, lid.frames);
+        assert!(lid.closed_frame < lid.frames);
+        assert_eq!(lid.cover_per_frame[0], 0.0);
+        assert_eq!(*lid.cover_per_frame.last().unwrap(), 0.0);
+        assert_eq!(lid.cover_per_frame[lid.closed_frame as usize], 1.0);
+        assert!(lid.cover_per_frame.iter().all(|c| (0.0..=1.0).contains(c)));
+        let peak = lid.cover_per_frame.iter().cloned().fold(0.0, f64::max);
+        assert_eq!(peak, 1.0, "closed frame is the maximum");
+    }
+
+    /// `front_layer` finds a front part, and returns `None` for the
+    /// part types the front view lacks.
+    #[test]
+    fn front_layer_lookup() {
+        let mut s = HeadStyle::animate_convention();
+        assert_eq!(s.front_layer(HeadPart::Mouth).unwrap().name, "mouth");
+        assert!(!s.front_layer(HeadPart::Nose).unwrap().always, "nose is optional");
+        assert!(s.front_layer(HeadPart::Base).unwrap().always);
+        s.front.clear();
+        assert!(s.front_layer(HeadPart::Mouth).is_none());
+        assert!(HeadStyle { front: vec![], side: vec![], ..HeadStyle::default() }.front_layer(HeadPart::Base).is_none());
+    }
+}

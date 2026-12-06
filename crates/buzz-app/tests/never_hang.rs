@@ -125,7 +125,12 @@ fn the_timeline_panel_is_bounded_on_the_monster() {
         range_anchor: None,
         timeline_selection: None,
         camera_selected: false,
+        shadow_selected: false,
+        show_options: true,
+        master_audio_layer: None,
         selected_light: None,
+        light_row_selected: false,
+        light_cells: None,
         playing: false,
         onion_enabled: false,
         auto_keyframe: false,
@@ -137,6 +142,9 @@ fn the_timeline_panel_is_bounded_on_the_monster() {
         compact: false,
         focus_folders: false,
         protect_keyframes: None,
+        frames_on_locked_layers: true,
+        key_names: Default::default(),
+        reveal_layer: None,
         layer_filter: Default::default(),
         layer_search: String::new(),
         row_filter: Default::default(),
@@ -147,6 +155,9 @@ fn the_timeline_panel_is_bounded_on_the_monster() {
         waveforms: std::collections::BTreeMap::new(),
         beats: Vec::new(),
         shot_end: None,
+        stage_copied: None,
+        talk_ranges: Vec::new(),
+        talk_range_marking: None,
     };
 
     let ctx = egui::Context::default();
@@ -185,12 +196,12 @@ fn the_library_panel_is_bounded_on_the_monster() {
     buzz_ui::theme::apply(&ctx);
     for _ in 0..2 {
         let _ = ctx.run_ui(screen(), |ui| {
-            let _ = buzz_ui::library_panel(ui, &mut scene, &mut state, &usage, &mut |_| None);
+            let _ = buzz_ui::library_panel(ui, &mut scene, &mut state, &usage, &mut |_, _| None);
         });
     }
     let start = Instant::now();
     let _ = ctx.run_ui(screen(), |ui| {
-        let _ = buzz_ui::library_panel(ui, &mut scene, &mut state, &usage, &mut |_| None);
+        let _ = buzz_ui::library_panel(ui, &mut scene, &mut state, &usage, &mut |_, _| None);
     });
     let elapsed = start.elapsed();
     assert!(
@@ -230,7 +241,12 @@ fn committing_a_merged_monster_and_drawing_is_bounded() {
         range_anchor: None,
         timeline_selection: None,
         camera_selected: false,
+        shadow_selected: false,
+        show_options: true,
+        master_audio_layer: None,
         selected_light: None,
+        light_row_selected: false,
+        light_cells: None,
         playing: false,
         onion_enabled: false,
         auto_keyframe: false,
@@ -242,6 +258,9 @@ fn committing_a_merged_monster_and_drawing_is_bounded() {
         compact: false,
         focus_folders: false,
         protect_keyframes: None,
+        frames_on_locked_layers: true,
+        key_names: Default::default(),
+        reveal_layer: None,
         layer_filter: Default::default(),
         layer_search: String::new(),
         row_filter: Default::default(),
@@ -252,6 +271,9 @@ fn committing_a_merged_monster_and_drawing_is_bounded() {
         waveforms: std::collections::BTreeMap::new(),
         beats: Vec::new(),
         shot_end: None,
+        stage_copied: None,
+        talk_ranges: Vec::new(),
+        talk_range_marking: None,
     };
     let ctx = egui::Context::default();
     buzz_ui::theme::apply(&ctx);

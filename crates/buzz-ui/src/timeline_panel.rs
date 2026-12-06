@@ -30,6 +30,13 @@ pub struct TimelineResponse {
     pub toggle_camera: bool,
     /// The camera row's padlock switch was clicked. C1.
     pub toggle_camera_lock: bool,
+    /// The Shadow row was clicked: its shadows are what Properties shows and
+    /// what the frame commands key (user 2026-11-28).
+    pub select_shadow: bool,
+    /// The Shadow row's eye: shadows drawn or not.
+    pub toggle_shadow_eye: bool,
+    /// The Shadow row's padlock.
+    pub toggle_shadow_lock: bool,
     /// A layer row was clicked.
     pub select_layer: Option<LayerId>,
     /// Multiple layers were selected (e.g. from vertical drag across frames on a column).
@@ -42,6 +49,9 @@ pub struct TimelineResponse {
     /// I2: a folder's disclosure triangle was clicked — collapse it if it was
     /// expanded, expand it if it was collapsed.
     pub toggle_collapsed: Option<LayerId>,
+    /// **Rename a layer**: double-click its name (or Rename Layer in its menu),
+    /// type, Enter or click away.
+    pub rename_layer: Option<(LayerId, String)>,
     /// The exact rectangular region selected in the frame grid.
     pub select_cells: Option<crate::TimelineSelection>,
     /// The frame selection was dragged somewhere new: move it there (or copy
@@ -60,13 +70,21 @@ pub struct TimelineResponse {
     pub move_layer: Option<(LayerId, usize, Option<LayerId>)>,
     /// A light's channel was clicked: make it the selected light.
     pub select_light: Option<LightId>,
+    /// Frames picked on a light's row — a click, a drag along it, or a
+    /// Shift+click from the frame already picked: `(light, first, last)`.
+    pub select_light_cells: Option<(LightId, u32, u32)>,
     /// A light's row was dragged to a new place in the layer stack: directly
     /// above this layer, or (`None`) at the top. See `Scene::place_light`.
     pub place_light: Option<(LightId, Option<LayerId>)>,
-    /// Add a keyframe to this light at this frame (from the channel's menu).
-    pub light_key: Option<(LightId, u32)>,
-    /// Remove this light's keyframe at this frame.
-    pub light_unkey: Option<(LightId, u32)>,
+    /// A light row's eye (switch it on or off) or padlock was clicked, or the
+    /// same picked from its menu — a layer's switches, for a light.
+    pub toggle_light: Option<(LightId, crate::panels::LayerIcon)>,
+    /// A light was renamed on its row.
+    pub rename_light: Option<(LightId, String)>,
+    /// Duplicate Light, from its row's menu.
+    pub duplicate_light: Option<LightId>,
+    /// Delete Light, from its row's menu.
+    pub delete_light: Option<LightId>,
     /// The parenting view was switched on or off.
     pub toggle_parenting: bool,
     /// The depth view was switched on or off.
@@ -91,6 +109,10 @@ pub struct TimelineResponse {
     /// One entry for a single layer's own "Highlight" submenu; every
     /// selected layer for "Highlight Selected Layers". H2.
     pub set_highlight: Option<(Vec<LayerId>, Option<peniko::Color>)>,
+    /// Layers whose kind changes, and whether to lock them — Animate's
+    /// right-click **Mask**: the layer becomes a mask, the one under it is
+    /// masked by it, and both are locked so the mask shows at once.
+    pub set_kinds: Option<Vec<(LayerId, buzz_scene::LayerKind, bool)>>,
     /// A frame operation was requested.
     pub action: Option<FrameAction>,
     /// A tween was created or removed from the frame menu.
@@ -113,6 +135,13 @@ pub struct TimelineResponse {
     /// the layer names. Carried as a command so it runs through the same path
     /// as the menu item and the shortcut, undo included.
     pub command: Option<crate::Command>,
+    /// The talk range at this index of [`TimelineState::talk_ranges`] was
+    /// removed from the ruler's right-click menu.
+    pub remove_talk_range: Option<usize>,
+    /// The talk range being marked was started over at the playhead
+    /// (`Some(true)`, Start Here) or let go of (`Some(false)`, ✕ or a
+    /// right-click on End Range).
+    pub restart_talk_range: Option<bool>,
     /// The frame cells were made wider or narrower.
     ///
     /// Not undoable, and deliberately: how big the timeline is drawn is not a
@@ -131,6 +160,8 @@ pub struct TimelineResponse {
     pub toggle_focus_folders: bool,
     /// K2: the Protect Other Keyframes lock was clicked.
     pub toggle_protect_keyframes: bool,
+    /// The Edit Frames on Locked Layers toggle was clicked.
+    pub toggle_frames_on_locked_layers: bool,
     /// K2: a Protect scope was picked from the dropdown beside the lock.
     pub set_protect_scope: Option<buzz_scene::ProtectScope>,
 }
@@ -200,6 +231,10 @@ impl TweenRequest {
 #[derive(Clone, Copy, Debug, Default)]
 struct FrameVerticalDrag {
     start_y: f32,
+    /// Where the press was, in frames from frame 0's left edge (fractional): the drag keeps to
+    /// `start_frame`'s column until the pointer is a whole cell away from it, so a drag straight
+    /// down that wobbles a pixel or two sideways selects one column, not two.
+    start_at: f32,
     start_frame: u32,
     current_frame: u32,
     anchor_layer: Option<LayerId>,
@@ -223,6 +258,12 @@ pub struct MoveFrames {
 pub const ROW_GEOMETRY: &str = "timeline-row-geometry";
 /// The camera row's rect, stored for tests that drive it with pointer events.
 pub(crate) const CAMERA_ROW_RECT: &str = "timeline-camera-row-rect";
+/// The Shadow row's rect, stored for tests that drive it with pointer events.
+pub(crate) const SHADOW_ROW_RECT: &str = "timeline-shadow-row-rect";
+/// The layer rows painted in the current pass, stamped with it. A row's
+/// [`ROW_GEOMETRY`] outlives the row being on screen, so whatever asks "which
+/// rows are in view now" reads this rather than trusting a stale rectangle.
+pub const ROWS_DRAWN: &str = "timeline-rows-drawn";
 
 /// Temp-data key of the [`FrameMoveDrag`] in progress.
 const FRAME_MOVE_DRAG: &str = "timeline_frame_move_drag";
@@ -279,7 +320,11 @@ pub enum LayerFilter {
 }
 
 impl LayerFilter {
-    pub const EVERY: [LayerFilter; 3] = [LayerFilter::All, LayerFilter::HideEmpty, LayerFilter::HereOnly];
+    pub const EVERY: [LayerFilter; 3] = [
+        LayerFilter::All,
+        LayerFilter::HideEmpty,
+        LayerFilter::HereOnly,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -352,7 +397,12 @@ pub struct RowFilterCtx<'a> {
 /// A row shows when it is pinned, when it passes the filter and the search on
 /// its own, or when any row filed under it shows (so ancestors of a shown row
 /// show, and a folder whose children are all hidden hides).
-pub fn row_filter_hidden(scene: &Scene, id: LayerId, filter: LayerFilter, ctx: &RowFilterCtx) -> bool {
+pub fn row_filter_hidden(
+    scene: &Scene,
+    id: LayerId,
+    filter: LayerFilter,
+    ctx: &RowFilterCtx,
+) -> bool {
     if filter == LayerFilter::All && ctx.search.is_empty() {
         return false;
     }
@@ -396,9 +446,10 @@ fn row_shown(
     if depth > stack.len() {
         return false;
     }
-    ctx.children
-        .get(&id)
-        .is_some_and(|kids| kids.iter().any(|&k| row_shown(stack, k, filter, ctx, depth + 1)))
+    ctx.children.get(&id).is_some_and(|kids| {
+        kids.iter()
+            .any(|&k| row_shown(stack, k, filter, ctx, depth + 1))
+    })
 }
 
 /// The layer filter's answer for one frame of drawing: which rows it hides.
@@ -529,7 +580,8 @@ impl LayerRowCache {
         if self.objects_key.as_ref() != Some(&objects_key) {
             self.object_layers.clear();
             if !selected_objects.is_empty() {
-                let wanted: std::collections::HashSet<_> = selected_objects.iter().copied().collect();
+                let wanted: std::collections::HashSet<_> =
+                    selected_objects.iter().copied().collect();
                 for layer in scene.layers().iter() {
                     if layer.all_objects().any(|o| wanted.contains(&o.id)) {
                         self.object_layers.push(layer.id);
@@ -566,7 +618,10 @@ impl LayerRowCache {
             .map(|l| l.id)
             .filter(|&id| row_filter_hidden(scene, id, filter, &ctx))
             .collect();
-        let hidden_count = hidden.iter().filter(|&&id| !stack.is_row_hidden(id)).count();
+        let hidden_count = hidden
+            .iter()
+            .filter(|&&id| !stack.is_row_hidden(id))
+            .count();
         self.view = RowFilter {
             hidden: Some(std::sync::Arc::new(hidden)),
             hidden_count,
@@ -592,23 +647,26 @@ pub fn frame_move_targets(
     layers: impl IntoIterator<Item = LayerId>,
     rows: i32,
 ) -> Result<Vec<(LayerId, LayerId)>, String> {
-    frame_move_targets_filtered(scene, &RowFilter::default(), layers, rows)
+    frame_move_targets_filtered(scene, &RowFilter::default(), layers, rows, false)
 }
 
 /// [`frame_move_targets`], counting rows as the layer filter (L1) shows them,
 /// so a drag across a filtered timeline lands where its ghost was drawn.
+/// `allow_locked` is Edit Frames on Locked Layers: locked layers move and
+/// receive frames like any other.
 pub fn frame_move_targets_filtered(
     scene: &Scene,
     filter: &RowFilter,
     layers: impl IntoIterator<Item = LayerId>,
     rows: i32,
+    allow_locked: bool,
 ) -> Result<Vec<(LayerId, LayerId)>, String> {
     let stack = scene.layers();
     let sources: Vec<LayerId> = layers
         .into_iter()
         .filter(|&id| {
             stack.get(id).is_some_and(|l| l.kind.holds_artwork())
-                && !stack.is_effectively_locked(id)
+                && (allow_locked || !stack.is_effectively_locked(id))
         })
         .collect();
     if rows == 0 {
@@ -628,9 +686,12 @@ pub fn frame_move_targets_filtered(
             return Err("there is no layer row there".into());
         };
         if !layer.kind.holds_artwork() {
-            return Err(format!("\u{201C}{}\u{201D} is a folder, which holds no frames", layer.name));
+            return Err(format!(
+                "\u{201C}{}\u{201D} is a folder, which holds no frames",
+                layer.name
+            ));
         }
-        if stack.is_effectively_locked(target) {
+        if !allow_locked && stack.is_effectively_locked(target) {
             return Err(format!("\u{201C}{}\u{201D} is locked", layer.name));
         }
         pairs.push((source, target));
@@ -696,6 +757,7 @@ fn frame_move_drag(
             &state.row_filter,
             selection.layers.iter().copied(),
             drag.rows,
+            state.frames_on_locked_layers,
         )
         .is_err();
         let count = selection.last_frame - selection.first_frame + 1;
@@ -754,9 +816,27 @@ pub struct TimelineState {
     /// The camera row is the selected one, so the camera is what the Camera
     /// menu's keyframe commands act on.
     pub camera_selected: bool,
+    /// The Shadow row is the selected one.
+    pub shadow_selected: bool,
+    /// The layer tools are shown on the header (Options).
+    pub show_options: bool,
+    /// The layer carrying the film's master audio, on this timeline: its row
+    /// is **pinned right under the Camera's**, wherever the layer sits.
+    pub master_audio_layer: Option<LayerId>,
+    /// **Scroll this layer's row into view**, once: set for the frame after
+    /// an object is picked on the stage, so its layer can be found. A row in
+    /// a collapsed folder (or filtered out) shows its nearest visible folder
+    /// instead; nothing is expanded for it.
+    pub reveal_layer: Option<LayerId>,
     /// Which light's channel is highlighted — the one the light keyframe
     /// commands act on, and the one whose row is always shown so it can be keyed.
     pub selected_light: Option<LightId>,
+    /// That light's row is the current row: the frame commands key it, so its
+    /// name is lit as a selected layer's is.
+    pub light_row_selected: bool,
+    /// The frames selected on that light's row, `(first, last)`, drawn as a
+    /// layer's selected frames are.
+    pub light_cells: Option<(u32, u32)>,
     pub playing: bool,
     pub onion_enabled: bool,
     /// Auto Keyframe: changing artwork at a frame with no keyframe of its own
@@ -778,6 +858,12 @@ pub struct TimelineState {
     pub focus_folders: bool,
     /// K2: Protect Other Keyframes, with its scope; `None` when off.
     pub protect_keyframes: Option<buzz_scene::ProtectScope>,
+    /// Edit Frames on Locked Layers (`Workspace::frames_on_locked_layers`).
+    pub frames_on_locked_layers: bool,
+    /// The keys that raise each transport command, as the user's keymap has
+    /// them (`"Enter or W"`), for the buttons' tooltips; a command missing from
+    /// it has no key.
+    pub key_names: std::collections::HashMap<crate::Command, String>,
     /// L1: which rows the layer filter keeps (`Workspace::layer_filter`).
     pub layer_filter: LayerFilter,
     /// L1: the layer search text. Not saved.
@@ -817,6 +903,25 @@ pub struct TimelineState {
     /// so the timeline still shows them, greyed, past an end marker at this
     /// frame, and playback stops or loops here rather than running on.
     pub shot_end: Option<u32>,
+    /// **Copy / Paste Stage** is holding the stage copied at this frame, so
+    /// its button reads Paste Stage. `None`: the button reads Copy Stage.
+    pub stage_copied: Option<u32>,
+    /// **Talk ranges** marked on this scene (Mark Talk Range…), drawn as
+    /// bands along the ruler with the characters' names on them.
+    pub talk_ranges: Vec<TalkRangeBand>,
+    /// **A talk range being marked** — Mark Talk Range is open — from its
+    /// start to the end it has now. The button reads End Range meanwhile: move
+    /// the playhead forward and press it to end the range there.
+    pub talk_range_marking: Option<(u32, u32)>,
+}
+
+/// One talk range as the ruler draws it: frames `start..=end`, and who it is
+/// for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TalkRangeBand {
+    pub start: u32,
+    pub end: u32,
+    pub label: String,
 }
 
 /// A sound's envelope, positioned on the timeline.
@@ -839,17 +944,26 @@ pub struct Waveform {
     /// One past the last level to draw — the out-point in clip-frames, or the
     /// clip's end when `None`.
     pub level_end: Option<usize>,
+    /// The signal's minimum and maximum in [`WAVE_PEAKS_PER_FRAME`] slices of
+    /// every clip-frame, for drawing the wave itself rather than one block of
+    /// loudness per frame. Empty draws the loudness envelope instead.
+    pub peaks: std::sync::Arc<Vec<(f32, f32)>>,
 }
+
+/// How many min/max readings of the sound each frame cell draws.
+pub const WAVE_PEAKS_PER_FRAME: usize = 8;
 
 /// Width reserved for the layer-name column.
 ///
 /// Wider than it was by the width of the three switch columns, so that adding
 /// them took the room from the window rather than from the layer names.
 const LAYER_COLUMN: f32 = 210.0;
+/// The ruler's height: the frame numbers on top, the seconds under them.
+pub const RULER_HEIGHT: f32 = 28.0;
 
 /// H2: the width of a highlighted layer's left-edge bar, in both the
 /// timeline's name column and the Layers panel's rows.
-const HIGHLIGHT_BAR_WIDTH: f32 = 4.0;
+pub(crate) const HIGHLIGHT_BAR_WIDTH: f32 = 8.0;
 
 /// I2: width reserved for the folder disclosure triangle, left of every
 /// row's name. Reserved on every row, not only folders', so a folder's name
@@ -862,7 +976,13 @@ const DISCLOSURE_WIDTH: f32 = 12.0;
 /// frame; drawn on folder rows only, but `rect` is reserved on every row (see
 /// [`DISCLOSURE_WIDTH`]) so the call site can skip drawing without leaving a
 /// gap where the name shifts.
-fn disclosure_triangle(ui: &Ui, painter: &egui::Painter, rect: egui::Rect, id: egui::Id, collapsed: bool) -> bool {
+fn disclosure_triangle(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    id: egui::Id,
+    collapsed: bool,
+) -> bool {
     let response = ui.interact(rect, id, Sense::click());
     let color = if response.hovered() {
         Palette::text()
@@ -889,9 +1009,10 @@ fn disclosure_triangle(ui: &Ui, painter: &egui::Painter, rect: egui::Rect, id: e
     response.clicked()
 }
 
-/// H2: the alpha of a highlighted layer's colour wash — roughly 22% of
-/// `0xFF`, muted enough to mark a row without drowning what is drawn on it.
-const HIGHLIGHT_WASH_ALPHA: u8 = 56;
+/// H2: the alpha of a highlighted layer's colour wash — a little under half,
+/// so a highlighted row is plain at a glance down a long timeline, as in
+/// Animate. At 22% it was easy to miss entirely on the light frame cells.
+pub(crate) const HIGHLIGHT_WASH_ALPHA: u8 = 120;
 /// The alpha of the selected layer's wash across its frames — fainter than a
 /// highlight colour's, so a highlighted *and* selected row still shows both.
 const ACTIVE_ROW_WASH_ALPHA: u8 = 34;
@@ -1114,6 +1235,28 @@ mod parenting {
         });
     }
 
+    /// A node let go of this frame, and where: resolved once every row has
+    /// recorded its node. Read on the dragged row itself, the drop only knew
+    /// the rows drawn above it — so a head dragged down onto the body below
+    /// it landed on "nothing" and detached instead of linking.
+    pub fn set_dropped(ctx: &egui::Context, layer: LayerId, at: egui::Pos2) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("timeline-parent-dropped"), (layer, at)));
+    }
+
+    pub fn take_dropped(ctx: &egui::Context) -> Option<(LayerId, egui::Pos2)> {
+        let id = egui::Id::new("timeline-parent-dropped");
+        ctx.data_mut(|d| {
+            let dropped = d.get_temp::<(LayerId, egui::Pos2)>(id);
+            d.remove::<(LayerId, egui::Pos2)>(id);
+            dropped
+        })
+    }
+
+    /// The node within reach of `at`, if any.
+    pub fn node_at(nodes: &[(LayerId, egui::Pos2)], at: egui::Pos2) -> Option<LayerId> {
+        nodes.iter().find(|(_, p)| p.distance(at) <= 11.0).map(|(id, _)| *id)
+    }
+
     pub fn clear_nodes(ctx: &egui::Context) {
         ctx.data_mut(|d| {
             d.insert_temp::<Vec<(LayerId, egui::Pos2)>>(
@@ -1181,7 +1324,29 @@ pub fn timeline_panel(ui: &mut Ui, scene: &Scene, state: &TimelineState) -> Time
 /// never clips the Reset button off its end. L1's filter, search, Compact and
 /// "N hidden" label added about 330 points; K2's Protect lock about 70, and
 /// its scope dropdown (shown while protect is on) about 175 more.
-pub const LAYER_TOOLS_INLINE_WIDTH: f32 = 1450.0;
+pub const LAYER_TOOLS_INLINE_WIDTH: f32 = 360.0;
+
+/// The header line at least this wide carries the playback controls too, and
+/// the timeline has one toolbar line instead of two. Under it, the controls
+/// keep their own row.
+pub const HEADER_ONE_LINE_WIDTH: f32 = 1100.0;
+
+/// **Options**: the layer tools on the timeline's header shown or hidden
+/// (user 2026-11-28: "the timeline options shall be able to be shown or
+/// hidden"), the play buttons and the frame counter staying either way.
+fn options_toggle(ui: &mut Ui, state: &TimelineState, out: &mut TimelineResponse) {
+    if ui
+        .add(egui::Button::new("Options").selected(state.show_options))
+        .on_hover_text(if state.show_options {
+            "Hide the timeline's layer tools (Folder, Camera, Shadows, Parent, More)"
+        } else {
+            "Show the timeline's layer tools (Folder, Camera, Shadows, Parent, More)"
+        })
+        .clicked()
+    {
+        out.command = Some(crate::Command::ToggleTimelineOptions);
+    }
+}
 
 /// [`timeline_panel`], with the layer tools (New Layer, Folder, Camera,
 /// Parent, Depth, the two size sliders) drawn into `tools_slot` rather than
@@ -1201,13 +1366,24 @@ pub fn timeline_panel_with_tools_slot(
 ) -> TimelineResponse {
     let mut response = TimelineResponse::default();
 
-    transport(ui, scene, state, &mut response);
-    ui.separator();
+    // **One line, not two** (user 2026-11-28, "optimise the space"): with
+    // room on the header line the playback controls go on it, before the
+    // layer tools, and the row they had under it is given to the layers.
+    let one_line = tools_slot.filter(|slot| slot.width() >= HEADER_ONE_LINE_WIDTH);
+    if one_line.is_none() {
+        transport(ui, scene, state, &mut response);
+        ui.separator();
+    }
 
     let frame_count = scene.frame_count().max(1);
     // Always offer some empty frames past the end so the span can be extended
     // by clicking, as in Animate.
-    let columns = (frame_count + 40).min(9_999);
+    //
+    // **The end stands three quarters of the way across** (user 2026-11-29:
+    // the bar "goes till end", make it "go till 3/4th so it's easier to
+    // notice"): scrolled fully right, a quarter of the frames view is empty
+    // frames after the last one, so where the film stops is plain to see.
+    let columns = frame_columns(frame_count, ui.available_width() - LAYER_COLUMN, state.frame_width);
 
     // Animate keeps New Layer, New Folder and Delete under the layer names, at
     // the bottom left of the timeline, and that is where the hand goes looking
@@ -1241,14 +1417,82 @@ pub fn timeline_panel_with_tools_slot(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             tools.set_clip_rect(slot);
-            layer_tools(&mut tools, scene, state, &mut response);
+            if one_line.is_some() {
+                // **The play buttons in the middle** (user 2026-11-28): first,
+                // previous, play, next and last centred on the header line;
+                // the frame counter and the keyframe buttons after them; the
+                // layer tools before them, shown or hidden with Options.
+                let width_id = egui::Id::new("timeline-play-buttons-width");
+                let play_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(134.0);
+                let centre = slot.center().x;
+                let play = egui::Rect::from_min_max(egui::pos2(centre - play_w / 2.0, slot.top()), egui::pos2(centre + play_w / 2.0, slot.bottom()));
+                let mut buttons = ui.new_child(
+                    egui::UiBuilder::new().id_salt("timeline-play-buttons").max_rect(play.expand2(egui::vec2(4.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                transport_controls(&mut buttons, scene, state, &mut response, true, TransportPart::Play);
+                let drawn = buttons.min_rect().width();
+                if (drawn - play_w).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(width_id, drawn));
+                    ui.ctx().request_repaint();
+                }
+                let mut rest = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("timeline-play-rest")
+                        .max_rect(egui::Rect::from_min_max(egui::pos2(play.right() + 8.0, slot.top()), slot.max))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                rest.set_clip_rect(slot);
+                rest.separator();
+                transport_controls(&mut rest, scene, state, &mut response, true, TransportPart::Rest);
+                // **Talk Range, Copy Stage and Bring Character always on the
+                // row** (user 2026-11-28), just before the play buttons, the
+                // width they took last frame kept for them.
+                let extras_id = egui::Id::new("timeline-stage-extras-width");
+                let extras_w: f32 = ui.ctx().data(|d| d.get_temp(extras_id)).unwrap_or(280.0);
+                let extras_left = (play.left() - 8.0 - extras_w).max(slot.left());
+                let mut extras = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("timeline-stage-extras")
+                        .max_rect(egui::Rect::from_min_max(egui::pos2(extras_left, slot.top()), egui::pos2(play.left() - 4.0, slot.bottom())))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                extras.set_clip_rect(slot);
+                stage_extras(&mut extras, state, &mut response);
+                let drawn = extras.min_rect().width();
+                if (drawn - extras_w).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(extras_id, drawn));
+                    ui.ctx().request_repaint();
+                }
+                // The layer tools in what is left before them.
+                tools = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("timeline-layer-tools-left")
+                        .max_rect(egui::Rect::from_min_max(slot.min, egui::pos2(extras_left - 2.0, slot.bottom())))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                tools.set_clip_rect(slot);
+                options_toggle(&mut tools, state, &mut response);
+            }
+            // **On the header line, always**, as Animate keeps its layer
+            // buttons on the timeline's top line: what does not fit goes
+            // under More (see `layer_tools`) rather than sending them all
+            // back to a strip under the layers. It needed 1450 points to come
+            // up here at all, which a window with its side columns open never
+            // had.
+            if one_line.is_none() {
+                options_toggle(&mut tools, state, &mut response);
+            }
+            if state.show_options {
+                layer_tools(&mut tools, scene, state, &mut response, true);
+            }
         }
+        None if !state.show_options => {}
         None => {
             egui::Panel::bottom("timeline-layer-tools")
                 .resizable(false)
                 .default_size(LAYER_TOOLS_HEIGHT)
                 .min_size(LAYER_TOOLS_HEIGHT)
-                .show(ui, |ui| layer_tools(ui, scene, state, &mut response));
+                .show(ui, |ui| layer_tools(ui, scene, state, &mut response, false));
         }
     }
 
@@ -1261,9 +1505,14 @@ pub fn timeline_panel_with_tools_slot(
     let theme_scroll = ui.spacing().scroll;
     ui.spacing_mut().scroll.bar_width = 10.0;
     ui.spacing_mut().scroll.foreground_color = true;
+    // The horizontal bar runs under the frames only, from the first frame
+    // column, not under the layer names (which never scroll sideways).
+    let mut bars = ui.available_rect_before_wrap();
+    bars.min.x = (bars.min.x + LAYER_COLUMN).min(bars.max.x);
     egui::ScrollArea::both()
         .id_salt("timeline-grid")
         .auto_shrink([false, false])
+        .scroll_bar_rect(bars)
         // Rows scroll rather than being silently clipped when a short
         // timeline (Essentials' 220 px default among them) cannot show every
         // layer at once — the bar stays on screen rather than only on hover,
@@ -1280,13 +1529,34 @@ pub fn timeline_panel_with_tools_slot(
             // Where the rows start, left and top, for the playhead line drawn
             // down through all of them once they are laid out (below).
             let rows_left = ui.cursor().min.x;
-            ruler(ui, scene, columns, *scene.looping(), state, &mut response);
+            // **The ruler stays in sight** (user 2026-11-17): its place is
+            // kept here, above the rows, but it is drawn last, pinned to the
+            // top of the view, so the frame numbers stay as the layers scroll
+            // up under it — as the layer names stay when they scroll sideways.
+            let (ruler_slot, _) = ui.allocate_exact_size(
+                egui::vec2(LAYER_COLUMN + columns as f32 * state.frame_width, RULER_HEIGHT),
+                Sense::hover(),
+            );
             let rows_top = ui.cursor().min.y;
 
             // The camera sits above every layer, as it does in Animate — but
             // only on the document's own timeline. See [`shows_camera_row`].
             if shows_camera_row(scene) {
                 camera_row(ui, scene, columns, state, &mut response);
+            }
+            // The Shadow layer's row, fixed just under the Camera's (user
+            // 2026-11-28: "it sits below camera fixed").
+            if shows_shadow_row(scene) {
+                shadow_row(ui, scene, columns, state, &mut response);
+            }
+            // The master audio's row, fixed under the Camera's on the
+            // document's own timeline, and not drawn again in its place.
+            let master = state
+                .master_audio_layer
+                .filter(|_| scene.edit_path().is_empty())
+                .filter(|id| scene.layers().get(*id).is_some());
+            if let Some(layer) = master.and_then(|id| scene.layers().get(id)) {
+                layer_row(ui, scene, layer, columns, state, &mut response);
             }
 
             // A channel per light that is already keyed, plus the one currently
@@ -1324,6 +1594,12 @@ pub fn timeline_panel_with_tools_slot(
             }
 
             let layer_ids: Vec<LayerId> = scene.layers().iter().map(|l| l.id).collect();
+            let mut reveal = state.reveal_layer;
+            while let Some(id) = reveal
+                && state.row_filter.row_hidden(scene.layers(), id)
+            {
+                reveal = scene.layers().get(id).and_then(|l| l.parent);
+            }
             for id in layer_ids {
                 // I2: a row nested inside a collapsed folder is not drawn —
                 // neither its own row nor a light keyed to it — though the
@@ -1338,11 +1614,27 @@ pub fn timeline_panel_with_tools_slot(
                         light_row(ui, scene, light, columns, state, &mut response);
                     }
                 }
+                if master == Some(id) {
+                    continue;
+                }
                 let Some(layer) = scene.layers().get(id) else {
                     continue;
                 };
+                let top = ui.cursor().min.y;
                 layer_row(ui, scene, layer, columns, state, &mut response);
+                if reveal == Some(id) {
+                    // **Brought to the middle**, on screen already or not, so
+                    // the picked object's row is always in the same place to
+                    // look. Up or down only: the frame the grid shows stays.
+                    let clip = ui.clip_rect();
+                    let row = egui::Rect::from_x_y_ranges(clip.x_range(), top..=ui.cursor().min.y);
+                    ui.scroll_to_rect(row, Some(egui::Align::Center));
+                }
             }
+
+            // The rows a frame drag covers, now that every row has been laid out.
+            frame_drag_select(ui, scene, columns, state, &mut response);
+            frame_move_autoscroll(ui, scene, state);
 
             // **The playhead runs down through every row.** Animate's playhead
             // is one line from the ruler to the bottom of the timeline, so the
@@ -1351,13 +1643,24 @@ pub fn timeline_panel_with_tools_slot(
             // over the rows, clipped to the frame grid so it never crosses the
             // pinned layer names, and down to the bottom of the view even when
             // the layers end above it.
-            draw_playhead_line(ui, rows_left, rows_top, state.current_frame, state.frame_width);
+            draw_playhead_line(
+                ui,
+                rows_left,
+                rows_top,
+                state.current_frame,
+                state.frame_width,
+            );
 
             // **Connectors last**, over every row, because a link crosses the
             // rows between its two ends and would otherwise be painted over by
             // whichever row was drawn next.
             if state.parenting_view {
                 let nodes = parenting::nodes(ui.ctx());
+                if let Some((dragged, at)) = parenting::take_dropped(ui.ctx()) {
+                    let dropped_on = parenting::node_at(&nodes, at);
+                    response.set_follows = parenting::drop_decision(scene.layers(), dragged, dropped_on)
+                        .map(|parent| (dragged, parent));
+                }
                 let at = |id: LayerId| nodes.iter().find(|(l, _)| *l == id).map(|(_, p)| *p);
                 let painter = ui.painter_at(ui.clip_rect());
                 for (id, from) in &nodes {
@@ -1402,10 +1705,32 @@ pub fn timeline_panel_with_tools_slot(
                     egui::Stroke::new(2.0, Palette::warning()),
                 );
             }
+
+            // The ruler, last: over the rows scrolled up under it, and the
+            // one a click there reaches.
+            let pinned = ruler_slot.translate(egui::vec2(0.0, (ui.clip_rect().min.y - ruler_slot.min.y).max(0.0)));
+            ruler(ui, pinned, scene, columns, *scene.looping(), state, &mut response);
         });
 
     ui.spacing_mut().scroll = theme_scroll;
     if ui.input(|i| i.pointer.any_released()) {
+        // A frame drag ends here, with every row it crossed collected.
+        let drag = ui
+            .ctx()
+            .data(|d| d.get_temp::<FrameVerticalDrag>(egui::Id::new("timeline_frame_vertical_drag")));
+        if let Some(drag) = drag
+            && let Some(layers) = response.select_layers.clone()
+            && let Some(&first) = layers.first()
+        {
+            let anchor = drag.anchor_layer.filter(|a| layers.contains(a)).unwrap_or(first);
+            response.select_cells = Some(crate::TimelineSelection::new(
+                layers,
+                drag.start_frame,
+                drag.current_frame,
+                anchor,
+                drag.start_frame,
+            ));
+        }
         ui.ctx().data_mut(|d| {
             d.remove_temp::<FrameVerticalDrag>(egui::Id::new("timeline_frame_vertical_drag"));
             d.remove::<FrameMoveDrag>(egui::Id::new(FRAME_MOVE_DRAG));
@@ -1415,13 +1740,14 @@ pub fn timeline_panel_with_tools_slot(
     response
 }
 
-/// New Layer, New Folder and Delete, under the layer names.
+/// New Folder, Camera and the rest of the layer tools, under the layer names
+/// (New Layer and Delete Layer are on the headings' row, see `ruler`).
 ///
 /// The same three commands the Insert menu and the Layers panel raise — the
 /// buttons are a third door onto one room, not a third implementation. Delete
 /// is disabled at one layer, because a document with no layers is not a state
 /// Animate lets you reach and not one worth supporting here.
-fn layer_tools(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut TimelineResponse) {
+fn layer_tools(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut TimelineResponse, inline: bool) {
     // `horizontal_wrapped`, not `horizontal`: Stage 6, item 3 brought every
     // button on this row up to `Tokens::CONTROL_H`/24 px wide-or-taller,
     // which is wider, in total, than the narrowest legal window — wrapping
@@ -1435,90 +1761,202 @@ fn layer_tools(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut Time
         // dense inline text, wrong for the row's clickable buttons, which the
         // hit-target audit walks like any other. `LAYER_TOOLS_HEIGHT` above
         // already reserves the room for them at full size.
-        if crate::widgets::sheet_icon_button(
-            ui,
-            crate::icon_sheet::SheetIcon::NewLayer,
-            crate::Command::NewLayer.label(),
-        )
-        .clicked()
-        {
-            out.command = Some(crate::Command::NewLayer);
+        // New Layer and Delete Layer are on the headings' row above the
+        // layer names (see `ruler`), beside hide/lock/outline all.
+        // **The rest, as many as fit.** On the timeline's header line each
+        // goes on the line while there is room for it, and whatever does not
+        // fit is kept under More at the end — nothing is ever cut off out of
+        // reach, as it was when the line scrolled sideways with no bar to
+        // say so. In the strip under the layers there is room for them all.
+        // **Parent, Depth and Column under More** on the header line (user
+        // 2026-11-28: "hide parent, depth, column in More"), whatever the
+        // room; Folder, Camera and Shadows go there too only when the line
+        // runs out.
+        let items = [
+            ToolItem::Folder,
+            ToolItem::Camera,
+            ToolItem::Shadows,
+            ToolItem::Filter,
+            ToolItem::Search,
+            ToolItem::Compact,
+            ToolItem::Focus,
+            ToolItem::Locked,
+            ToolItem::Protect,
+            ToolItem::Count,
+            ToolItem::Size,
+        ];
+        let always_more = [ToolItem::Parent, ToolItem::Depth, ToolItem::Column];
+        if !inline {
+            for item in items.iter().take(3).chain(always_more.iter()).chain(items.iter().skip(3)) {
+                tool_item(ui, *item, scene, state, out, false);
+            }
+            return;
         }
-        // F1: spelled out — "Fld" read as a typo or an abbreviation nobody
-        // had agreed on, on a button that makes the one thing a folder
-        // button ought to say plainly.
-        if ui
-            .button("Folder")
-            .on_hover_text(crate::Command::NewLayerFolder.label())
-            .clicked()
-        {
-            out.command = Some(crate::Command::NewLayerFolder);
-        }
-
-        let can_delete = scene.layers().len() > 1 && state.active_layer.is_some();
-        if ui
-            .add_enabled_ui(can_delete, |ui| {
-                crate::widgets::sheet_icon_button(
-                    ui,
-                    crate::icon_sheet::SheetIcon::DeleteLayer,
-                    crate::Command::DeleteLayer.label(),
-                )
-            })
-            .inner
-            .on_disabled_hover_text(if state.active_layer.is_some() {
-                "The last layer cannot be deleted"
+        // "More" at full size and its spacing. The room left is measured on
+        // the line itself, so this need not be generous.
+        const MORE: f32 = 58.0;
+        // More always holds Parent, Depth and Column, so room is kept for it.
+        let keep = MORE;
+        let mut overflow = Vec::new();
+        for (i, item) in items.into_iter().enumerate() {
+            // What is left of *this* line: in a wrapping row egui's
+            // `available_width` is the whole line's, so what did not fit
+            // used to wrap onto a second line the header clips away.
+            let left = ui.max_rect().right() - ui.cursor().min.x;
+            let rest_fits = items[i..].iter().map(|it| it.width(state)).sum::<f32>() + keep <= left;
+            if overflow.is_empty() && (rest_fits || item.width(state) + MORE <= left) {
+                tool_item(ui, item, scene, state, out, true);
             } else {
-                "Select a layer first"
+                overflow.push(item);
+            }
+        }
+        // **One "More" for everything the one-line header leaves off**: the
+        // layer tools that did not fit, and the playback row's stage
+        // commands (unless one is mid-way, when it is on the row).
+        {
+            ui.menu_button("More", |ui| {
+                for item in always_more {
+                    ui.horizontal(|ui| tool_item(ui, item, scene, state, out, false));
+                }
+                for item in overflow {
+                    ui.horizontal(|ui| tool_item(ui, item, scene, state, out, false));
+                }
             })
-            .clicked()
-        {
-            out.command = Some(crate::Command::DeleteLayer);
+            .response
+            .on_hover_text("The rest of the timeline tools: Parent, Depth, Column, and whatever did not fit");
         }
+    });
+}
 
-        // **C1**: the camera row's own on/off, reachable from the layer
-        // tools the same way a layer's own eye is reachable from its row —
-        // Animate keeps "Show/Hide Camera" beside its layer buttons rather
-        // than making it a menu a user has to already know exists.
-        if ui
-            .add(egui::Button::new("Camera").selected(scene.camera().enabled))
-            .on_hover_text("Add/Remove Camera")
-            .clicked()
-        {
-            out.command = Some(crate::Command::ToggleCamera);
+/// The layer tools after the five buttons every timeline shows, in the order
+/// they are laid down — see [`layer_tools`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolItem {
+    Folder,
+    Camera,
+    Shadows,
+    Parent,
+    Depth,
+    Column,
+    Filter,
+    Search,
+    Compact,
+    Focus,
+    Locked,
+    Protect,
+    Count,
+    Size,
+}
+
+impl ToolItem {
+    /// About how wide it is drawn on the header line, spacing included.
+    fn width(self, state: &TimelineState) -> f32 {
+        match self {
+            Self::Folder => 60.0,
+            Self::Camera => 70.0,
+            Self::Shadows => 74.0,
+            Self::Parent => 62.0,
+            Self::Depth => 58.0,
+            Self::Column => 66.0,
+            Self::Filter => 132.0,
+            Self::Search => 96.0,
+            Self::Compact => 80.0,
+            Self::Focus => 62.0,
+            Self::Locked => 80.0,
+            Self::Protect => if state.protect_keyframes.is_some() { 240.0 } else { 86.0 },
+            Self::Count => 70.0,
+            Self::Size => 56.0,
         }
+    }
+}
 
-        // **Animate's parenting view**, on the same strip as the layer tools
-        // because it is one: it changes what the layer column is for. A toggle
-        // rather than a mode you have to leave — the frame grid and every
-        // switch keep working while it is on.
-        if ui
-            .add(
-                // **Named, not a pictogram.** This was three box-drawing
-                // characters meant to look like two nodes on a wire. The
-                // bundled fonts do not have them, so the one control that turns
-                // on the whole parenting view drew as an empty box — which is
-                // why it could not be found.
-                egui::Button::new("Parent").selected(state.parenting_view),
-            )
-            .on_hover_text(
-                "Parenting view: the layer column becomes a node graph. Drag a \
-                 layer's node onto another to make it follow that layer, or onto \
-                 empty space to detach it.",
-            )
-            .clicked()
-        {
-            out.toggle_parenting = true;
+/// One of the layer tools after the first five. `compact` draws Size as a
+/// menu rather than its two sliders.
+fn tool_item(ui: &mut Ui, item: ToolItem, scene: &Scene, state: &TimelineState, out: &mut TimelineResponse, compact: bool) {
+    match item {
+        ToolItem::Folder => {
+            // F1: spelled out — "Fld" read as a typo or an abbreviation nobody
+            // had agreed on, on a button that makes the one thing a folder
+            // button ought to say plainly.
+            if ui
+                .button("Folder")
+                .on_hover_text(crate::Command::NewLayerFolder.label())
+                .clicked()
+            {
+                out.command = Some(crate::Command::NewLayerFolder);
+            }
+
+
         }
+        ToolItem::Camera => {
+            // **C1**: the camera row's own on/off, reachable from the layer
+            // tools the same way a layer's own eye is reachable from its row —
+            // Animate keeps "Show/Hide Camera" beside its layer buttons rather
+            // than making it a menu a user has to already know exists.
+            let camera_on = scene.camera().enabled;
+            if ui
+                .add(egui::Button::new("Camera").selected(camera_on))
+                .on_hover_text(if camera_on {
+                    "The camera layer is on (highlighted) \u{2014} click to disable it; its keyframes are kept for when it is enabled again"
+                } else {
+                    "The camera layer is off \u{2014} click to enable it"
+                })
+                .clicked()
+            {
+                out.command = Some(crate::Command::ToggleCamera);
+            }
+        }
+        ToolItem::Shadows => {
+            // The Shadow layer, beside the Camera's button, added and removed the
+            // same way.
+            let shadows_on = scene.shadow_layer().enabled;
+            if ui
+                .add(egui::Button::new("Shadows").selected(shadows_on))
+                .on_hover_text(if shadows_on {
+                    "Remove the Shadow layer \u{2014} its keyframes are kept for when it is added again"
+                } else {
+                    "Add the Shadow layer: a row under the Camera's that gives each object on the stage its own shadow"
+                })
+                .clicked()
+            {
+                out.command = Some(crate::Command::ToggleShadowLayer);
+            }
 
+        }
+        ToolItem::Parent => {
+            // **Animate's parenting view**, on the same strip as the layer tools
+            // because it is one: it changes what the layer column is for. A toggle
+            // rather than a mode you have to leave — the frame grid and every
+            // switch keep working while it is on.
+            if ui
+                .add(
+                    // **Named, not a pictogram.** This was three box-drawing
+                    // characters meant to look like two nodes on a wire. The
+                    // bundled fonts do not have them, so the one control that turns
+                    // on the whole parenting view drew as an empty box — which is
+                    // why it could not be found.
+                    egui::Button::new("Parent").selected(state.parenting_view),
+                )
+                .on_hover_text(
+                    "Parenting view: the layer column becomes a node graph. Drag a \
+                     layer's node onto another to make it follow that layer, or onto \
+                     empty space to detach it.",
+                )
+                .clicked()
+            {
+                out.toggle_parenting = true;
+            }
+
+        }
+        ToolItem::Depth | ToolItem::Column => {
+            let depth = item == ToolItem::Depth;
         // **Layer depth, in the timeline.** Animate keeps this beside the layer
         // names because depth is a property of a *layer*, read down the stack:
         // the question is always "which of these is in front", and a panel on
         // the far side of the window cannot answer it next to the layer it is
         // about.
-        if ui
-            .add(
-                egui::Button::new("Depth").selected(state.depth_view),
-            )
+        if depth && ui
+            .add(egui::Button::new("Depth").selected(state.depth_view))
             .on_hover_text(
                 "Depth view: the layer column shows how far each layer sits \
                  from the camera. Drag a number to move that layer in space.",
@@ -1528,153 +1966,202 @@ fn layer_tools(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut Time
             out.toggle_depth = true;
         }
 
-        // How many, on the same line: the count is the one thing about the
-        // layer stack that is not visible when the list is scrolled.
-        ui.label(
-            egui::RichText::new(format!("{} layers", scene.layers().len()))
-                .small()
-                .weak(),
-        );
-
-        // **L1: the layer filter.** Hide empty rows, or show only what is on
-        // the playhead frame, plus a name search — view only, never the film.
-        ui.separator();
-        let mut filter = state.layer_filter;
-        egui::ComboBox::from_id_salt("timeline-layer-filter")
-            .width(112.0)
-            .selected_text(filter.label())
-            .show_ui(ui, |ui| {
-                for option in LayerFilter::EVERY {
-                    ui.selectable_value(&mut filter, option, option.label());
-                }
-            })
-            .response
-            .on_hover_text("Which layer rows to show");
-        if filter != state.layer_filter {
-            out.set_layer_filter = Some(filter);
-        }
-        let mut search = state.layer_search.clone();
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut search)
-                    .id_salt("timeline-layer-search")
-                    .hint_text("Find layer")
-                    .desired_width(80.0),
-            )
-            .on_hover_text("Show only layers whose name contains this")
-            .changed()
-        {
-            out.set_layer_search = Some(search);
-        }
-        if state.row_filter.hidden_count > 0
-            && ui
-                .add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("{} hidden", state.row_filter.hidden_count))
-                            .small()
-                            .color(Palette::warning()),
-                    )
-                    .sense(Sense::click()),
-                )
-                .on_hover_text("Show all layers")
-                .clicked()
-        {
-            out.set_layer_filter = Some(LayerFilter::All);
-            out.set_layer_search = Some(String::new());
-        }
-        if ui
-            .add(egui::Button::new("Compact").selected(state.compact))
-            .on_hover_text("Short rows, to see more layers at once")
-            .clicked()
-        {
-            out.toggle_compact = true;
-        }
-        // L3: Focus selection — open the active layer's folders, close the rest.
-        if ui
-            .add(egui::Button::new("Focus").selected(state.focus_folders))
-            .on_hover_text("Open the active layer's folder and close the other folders")
-            .clicked()
-        {
-            out.toggle_focus_folders = true;
-        }
-        // K2: Protect Other Keyframes — the lock, and its scope beside it.
-        if ui
-            .add(egui::Button::new("\u{1F512} Protect").selected(state.protect_keyframes.is_some()))
+        // **One click for a whole column**: the playhead frame on every shown
+        // layer, scrolled out of view or not — the same selection as a drag
+        // from the top row to the bottom, or Option-clicking a frame.
+        if !depth && ui
+            .button("Column")
             .on_hover_text(
-                "Protect Other Keyframes \u{2014} an edit inside a shared symbol opened \
-                 from the stage changes only the clicked keyframe (a copy is made); \
-                 Auto Keyframe stays on",
+                "Select this frame on every layer (Option-click a frame does the same)",
             )
             .clicked()
+            && let Some(&anchor) = display_rows(scene, &state.row_filter).first()
         {
-            out.toggle_protect_keyframes = true;
+            out.select_cells = Some(column_selection(
+                scene,
+                &state.row_filter,
+                state.current_frame,
+                state.active_layer.unwrap_or(anchor),
+            ));
         }
-        if let Some(scope) = state.protect_keyframes {
-            let name = |s: buzz_scene::ProtectScope| match s {
-                buzz_scene::ProtectScope::ThisKeyframe => "This keyframe",
-                buzz_scene::ProtectScope::FromHere => "This keyframe and later",
-            };
-            let mut picked = scope;
-            egui::ComboBox::from_id_salt("protect_scope")
-                .selected_text(name(scope))
+
+        }
+        ToolItem::Count => {
+            // The count is the one thing about the layer stack that is not
+            // visible when the list is scrolled.
+            ui.label(egui::RichText::new(format!("{} layers", scene.layers().len())).small().weak());
+        }
+        ToolItem::Filter => {
+            // **L1: the layer filter.** Hide empty rows, or show only what is
+            // on the playhead frame — view only, never the film.
+            let mut filter = state.layer_filter;
+            egui::ComboBox::from_id_salt("timeline-layer-filter")
+                .width(112.0)
+                .selected_text(filter.label())
                 .show_ui(ui, |ui| {
-                    for s in [buzz_scene::ProtectScope::ThisKeyframe, buzz_scene::ProtectScope::FromHere] {
-                        ui.selectable_value(&mut picked, s, name(s));
+                    for option in LayerFilter::EVERY {
+                        ui.selectable_value(&mut filter, option, option.label());
                     }
-                });
-            if picked != scope {
-                out.set_protect_scope = Some(picked);
+                })
+                .response
+                .on_hover_text("Which layer rows to show");
+            if filter != state.layer_filter {
+                out.set_layer_filter = Some(filter);
             }
         }
-
-        // **The two zooms.** Animate has a Tiny-to-Large menu for the frames
-        // and a Short/Normal/Tall one for the rows; these are the same two
-        // things as sliders, because the useful size depends on the film. A
-        // four-thousand-frame timeline wants narrow cells and a twelve-frame
-        // cycle wants wide ones, and neither is a setting anybody sets once.
-        ui.separator();
-        let mut width = state.frame_width;
-        let mut rows = state.row_scale;
-
-        // **The numbers are shown.** A bare slider says a size can be changed
-        // and not what it currently is, which is the one thing somebody
-        // matching two documents needs.
-        ui.label(egui::RichText::new("frame width").small().weak());
-        if ui
-            .add(
-                egui::Slider::new(&mut width, crate::workspace::FRAME_WIDTH_RANGE)
-                    .suffix(" px")
-                    .fixed_decimals(0)
-                    .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 }),
-            )
-            .on_hover_text("How wide one frame is drawn")
-            .changed()
-        {
-            out.set_frame_width = Some(width);
+        ToolItem::Search => {
+            let mut search = state.layer_search.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut search)
+                        .id_salt("timeline-layer-search")
+                        .hint_text("Find layer")
+                        .desired_width(80.0),
+                )
+                .on_hover_text("Show only layers whose name contains this")
+                .changed()
+            {
+                out.set_layer_search = Some(search);
+            }
+            if state.row_filter.hidden_count > 0
+                && ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{} hidden", state.row_filter.hidden_count))
+                                .small()
+                                .color(Palette::warning()),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text("Show all layers")
+                    .clicked()
+            {
+                out.set_layer_filter = Some(LayerFilter::All);
+                out.set_layer_search = Some(String::new());
+            }
         }
-
-        ui.label(egui::RichText::new("row height").small().weak());
-        if ui
-            .add(
-                egui::Slider::new(&mut rows, crate::workspace::ROW_SCALE_RANGE)
-                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                    .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 }),
-            )
-            .on_hover_text("How tall each layer's row is")
-            .changed()
-        {
-            out.set_row_scale = Some(rows);
+        ToolItem::Compact => {
+            if ui
+                .add(egui::Button::new("Compact").selected(state.compact))
+                .on_hover_text("Short rows, to see more layers at once")
+                .clicked()
+            {
+                out.toggle_compact = true;
+            }
         }
-
-        if ui
-            .button("Reset")
-            .on_hover_text("Back to the standard frame and row size")
-            .clicked()
-        {
-            out.set_frame_width = Some(Metrics::FRAME_WIDTH);
-            out.set_row_scale = Some(1.0);
+        ToolItem::Focus => {
+            // L3: Focus selection — open the active layer's folders, close the rest.
+            if ui
+                .add(egui::Button::new("Focus").selected(state.focus_folders))
+                .on_hover_text("Open the active layer's folder and close the other folders")
+                .clicked()
+            {
+                out.toggle_focus_folders = true;
+            }
         }
-    });
+        ToolItem::Locked => {
+            if ui
+                .add(egui::Button::new("\u{1F513} Locked").selected(state.frames_on_locked_layers))
+                .on_hover_text(
+                    "Edit Frames on Locked Layers \u{2014} insert and remove frames and \
+                     keyframes, tweens, and move, cut or paste frames on locked layers too. \
+                     The lock still keeps their artwork from being clicked or drawn over.",
+                )
+                .clicked()
+            {
+                out.toggle_frames_on_locked_layers = true;
+            }
+        }
+        ToolItem::Protect => {
+            // K2: Protect Other Keyframes — the lock, and its scope beside it.
+            if ui
+                .add(egui::Button::new("\u{1F512} Protect").selected(state.protect_keyframes.is_some()))
+                .on_hover_text(
+                    "Protect Other Keyframes \u{2014} an edit inside a shared symbol opened \
+                     from the stage changes only the clicked keyframe (a copy is made); \
+                     Auto Keyframe stays on",
+                )
+                .clicked()
+            {
+                out.toggle_protect_keyframes = true;
+            }
+            if let Some(scope) = state.protect_keyframes {
+                let name = |s: buzz_scene::ProtectScope| match s {
+                    buzz_scene::ProtectScope::ThisKeyframe => "This keyframe",
+                    buzz_scene::ProtectScope::FromHere => "This keyframe and later",
+                };
+                let mut picked = scope;
+                egui::ComboBox::from_id_salt("protect_scope")
+                    .selected_text(name(scope))
+                    .show_ui(ui, |ui| {
+                        for s in [buzz_scene::ProtectScope::ThisKeyframe, buzz_scene::ProtectScope::FromHere] {
+                            ui.selectable_value(&mut picked, s, name(s));
+                        }
+                    });
+                if picked != scope {
+                    out.set_protect_scope = Some(picked);
+                }
+            }
+        }
+        ToolItem::Size => {
+            // **The two zooms**, frame width and row height: sliders, because
+            // the useful size depends on the film. On the header line they
+            // open from a Size button.
+            if compact {
+                ui.menu_button("Size", |ui| size_controls(ui, state, out))
+                    .response
+                    .on_hover_text("Frame width and row height");
+            } else {
+                ui.separator();
+                size_controls(ui, state, out);
+            }
+        }
+    }
+}
+
+/// The frame width and row height sliders, and Reset.
+fn size_controls(ui: &mut Ui, state: &TimelineState, out: &mut TimelineResponse) {
+    let mut width = state.frame_width;
+    let mut rows = state.row_scale;
+
+    // **The numbers are shown.** A bare slider says a size can be changed
+    // and not what it currently is, which is the one thing somebody
+    // matching two documents needs.
+    ui.label(egui::RichText::new("frame width").small().weak());
+    if ui
+        .add(
+            egui::Slider::new(&mut width, crate::workspace::FRAME_WIDTH_RANGE)
+                .suffix(" px")
+                .fixed_decimals(0)
+                .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 }),
+        )
+        .on_hover_text("How wide one frame is drawn")
+        .changed()
+    {
+        out.set_frame_width = Some(width);
+    }
+
+    ui.label(egui::RichText::new("row height").small().weak());
+    if ui
+        .add(
+            egui::Slider::new(&mut rows, crate::workspace::ROW_SCALE_RANGE)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.5 }),
+        )
+        .on_hover_text("How tall each layer's row is")
+        .changed()
+    {
+        out.set_row_scale = Some(rows);
+    }
+
+    if ui
+        .button("Reset")
+        .on_hover_text("Back to the standard frame and row size")
+        .clicked()
+    {
+        out.set_frame_width = Some(Metrics::FRAME_WIDTH);
+        out.set_row_scale = Some(1.0);
+    }
 }
 
 /// Playback controls and readouts.
@@ -1691,7 +2178,7 @@ fn transport(ui: &mut Ui, scene: &Scene, state: &TimelineState, out: &mut Timeli
     ui.horizontal(|ui| {
         ui.add_space(leading);
         let start = ui.cursor().min.x;
-        transport_controls(ui, scene, state, out);
+        transport_controls(ui, scene, state, out, false, TransportPart::All);
         let width = ui.cursor().min.x - start;
         if width > 0.0 {
             ui.memory_mut(|m| m.data.insert_temp(id, width));
@@ -1775,8 +2262,11 @@ fn icon_button(ui: &mut Ui, active: bool, tip: &str, glyph: Glyph) -> bool {
     if let Some(bg) = bg {
         ui.painter().rect_filled(rect, 3.0, bg);
     }
+    // On the active fill, the role made to be read against it — the fill is
+    // the accent itself, so accent-coloured ink drew Pause blue on blue and
+    // the button looked empty while playing. Same fix as the tool buttons'.
     let ink = if active {
-        Palette::accent()
+        Palette::accent_text()
     } else {
         crate::icon_sheet::ink()
     };
@@ -1923,47 +2413,74 @@ fn draw_glyph(p: &egui::Painter, r: egui::Rect, g: Glyph, c: Color32) {
     p.extend(glyph_shapes(r, g, c));
 }
 
+/// Which part of the playback row to draw: all of it, or — on the one-line
+/// header, where the play buttons sit in the middle — the five play buttons
+/// or everything after them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransportPart {
+    All,
+    Play,
+    Rest,
+}
+
 fn transport_controls(
     ui: &mut Ui,
     scene: &Scene,
     state: &TimelineState,
     out: &mut TimelineResponse,
+    compact: bool,
+    part: TransportPart,
 ) {
     {
-        if icon_button(ui, false, "Go to first frame", Glyph::First) {
+        // Each button names the keys that do the same, from the user's keymap.
+        let tip = |label: &str, command: crate::Command| match state.key_names.get(&command).filter(|k| !k.is_empty()) {
+            Some(keys) => format!("{label} ({keys})"),
+            None => label.to_string(),
+        };
+        if part != TransportPart::Rest {
+        if icon_button(ui, false, &tip("Go to first frame", crate::Command::FirstFrame), Glyph::First) {
             out.go_to_start = true;
         }
-        if icon_button(ui, false, "Previous frame (,)", Glyph::PreviousFrame) {
+        if icon_button(ui, false, &tip("Previous frame", crate::Command::PreviousFrame), Glyph::PreviousFrame) {
             out.step -= 1;
         }
         // Play and Pause share one button, switching face with `playing` —
         // both painted glyphs now, the same as every other transport icon.
+        let play_tip = tip("Play or pause", crate::Command::PlayPause);
         let play_clicked = if state.playing {
-            icon_button(ui, true, "Play or pause (Enter)", Glyph::Pause)
+            icon_button(ui, true, &play_tip, Glyph::Pause)
         } else {
-            icon_button(ui, false, "Play or pause (Enter)", Glyph::Play)
+            icon_button(ui, false, &play_tip, Glyph::Play)
         };
         if play_clicked {
             out.toggle_play = true;
         }
-        if icon_button(ui, false, "Next frame (.)", Glyph::NextFrame) {
+        if icon_button(ui, false, &tip("Next frame", crate::Command::NextFrame), Glyph::NextFrame) {
             out.step += 1;
         }
-        if icon_button(ui, false, "Go to last frame", Glyph::Last) {
+        if icon_button(ui, false, &tip("Go to last frame", crate::Command::LastFrame), Glyph::Last) {
             out.go_to_end = true;
         }
+        }
+        if part == TransportPart::Play {
+            return;
+        }
+        if part == TransportPart::All {
+            ui.separator();
+        }
 
-        ui.separator();
-
-        if icon_button(ui, state.onion_enabled, "Onion skinning", Glyph::OnionSkin) {
+        if icon_button(ui, state.onion_enabled, &tip("Onion skinning", crate::Command::ToggleOnionSkin), Glyph::OnionSkin) {
             out.toggle_onion = true;
         }
         if icon_button(
             ui,
             state.auto_keyframe,
-            "Auto Keyframe \u{2014} changing anything at a frame that is not a \
-             keyframe makes one first, so the change starts here rather than \
-             reaching back to the start of the span",
+            &tip(
+                "Auto Keyframe \u{2014} changing anything at a frame that is not a \
+                 keyframe makes one first, so the change starts here rather than \
+                 reaching back to the start of the span",
+                crate::Command::ToggleAutoKeyframe,
+            ),
             Glyph::AutoKey,
         ) {
             out.toggle_auto_keyframe = true;
@@ -1971,8 +2488,11 @@ fn transport_controls(
         if icon_button(
             ui,
             state.edit_multiple,
-            "Edit Multiple Frames \u{2014} every keyframe inside the onion markers \
-             is drawn solid, can be clicked, and moves together",
+            &tip(
+                "Edit Multiple Frames \u{2014} every keyframe inside the onion markers \
+                 is drawn solid, can be clicked, and moves together",
+                crate::Command::ToggleEditMultipleFrames,
+            ),
             Glyph::EditMultiple,
         ) {
             out.toggle_edit_multiple = true;
@@ -2074,8 +2594,120 @@ fn transport_controls(
                 out.action = Some(action);
             }
         }
+
+        // On the one-line header they have their own place, before the play
+        // buttons (see `timeline_panel_with_tools_slot`).
+        if !compact {
+            stage_extras(ui, state, out);
+        }
     }
 }
+
+/// **Talk Range, Copy Stage and Bring Character** — the three stage
+/// commands, always on the row (user 2026-11-28): on the playback row in the
+/// two-row layout, just before the play buttons on the one-line header.
+fn stage_extras(ui: &mut Ui, state: &TimelineState, out: &mut TimelineResponse) {
+    let (talk, copy, bring) = (true, true, true);
+    if talk {
+        // **Talk Range**: one button, two presses, marked by hand — a click
+        // marks the start on the playhead; then it reads End Range, and a
+        // click after moving the playhead forward marks the end there (on the
+        // same frame, the end is taken from the line spoken there). A
+        // right-click clears them. Counted once there are some.
+        ui.separator();
+        let marked = state.talk_ranges.len();
+        let key = state
+            .key_names
+            .get(&crate::Command::MarkTalkRange)
+            .filter(|k| !k.is_empty())
+            .map(|k| format!(" ({k})"))
+            .unwrap_or_default();
+        let (label, tip) = match state.talk_range_marking {
+            Some((start, end)) => (
+                format!("End Range \u{00b7} {}", start + 1),
+                format!(
+                    "The range starts on frame {}. Move the playhead to the last frame they talk on and press to end it there (frame {} now){key}. \
+                     Pressed on its first frame, the end is where the line spoken there ends.",
+                    start + 1,
+                    end + 1
+                ),
+            ),
+            None => (
+                if marked == 0 { "Talk Range".to_string() } else { format!("Talk Ranges \u{00b7} {marked}") },
+                format!(
+                    "Mark the start of a range a talking command (Shift+A) runs over, on the playhead{key}; then move to its last frame and press End Range, and pick who talks in it. \
+                     Right-click to clear every range."
+                ),
+            ),
+        };
+        let button = egui::Button::new(egui::RichText::new(label).small()).selected(marked > 0 || state.talk_range_marking.is_some());
+        let response = ui.add(button).on_hover_text(tip);
+        if response.clicked() {
+            out.command = Some(crate::Command::MarkTalkRange);
+        }
+        // While one is being marked, its start can be put right: started
+        // over on the playhead, or the range let go of altogether.
+        if state.talk_range_marking.is_some() {
+            if response.secondary_clicked() {
+                out.restart_talk_range = Some(false);
+            }
+            if ui
+                .small_button("Start Here")
+                .on_hover_text("Start the range on the frame the playhead is on instead")
+                .clicked()
+            {
+                out.restart_talk_range = Some(true);
+            }
+            if ui.small_button("\u{2715}").on_hover_text("Let go of this range without marking it").clicked() {
+                out.restart_talk_range = Some(false);
+            }
+        } else if response.secondary_clicked() && marked > 0 {
+            out.command = Some(crate::Command::ClearTalkRanges);
+        }
+
+    }
+    if copy {
+        if !talk {
+            ui.separator();
+        }
+        // **Copy / Paste Stage**: one button, two presses — here, then on
+        // the frame to paste at.
+        let (label, tip) = match state.stage_copied {
+            None => ("Copy Stage".to_string(), "Copy everything on the stage at this frame, every layer, and the camera's position and zoom. Then go to another frame and press again to paste it there.".to_string()),
+            Some(from) => (
+                format!("Paste Stage \u{00b7} {}", from + 1),
+                format!("Paste the stage copied at frame {} here, every symbol set to this frame's number. The copy stays: press on more frames to paste it again. \u{2715} or right-click lets go of it.", from + 1),
+            ),
+        };
+        let button = egui::Button::new(egui::RichText::new(label).small()).selected(state.stage_copied.is_some());
+        let pressed = ui.add(button).on_hover_text(tip);
+        if pressed.clicked() {
+            out.command = Some(crate::Command::CopyPasteStage);
+        }
+        // Holding a copy: let go of it, to copy something else.
+        if state.stage_copied.is_some()
+            && (pressed.secondary_clicked()
+                || ui
+                    .small_button("\u{2715}")
+                    .on_hover_text("Clear Stage Copy \u{2014} let go of the copied stage, so the next press copies again")
+                    .clicked())
+        {
+            out.command = Some(crate::Command::ClearStageCopy);
+        }
+    }
+    if bring {
+        // **Bring Character Here**, beside it: a character from other frames,
+        // another scene or another open file, here with its frames aligned.
+        if ui
+            .add(egui::Button::new(egui::RichText::new("Bring Character").small()))
+            .on_hover_text("Put a character from another frame, scene or open file here, its frame number set to this frame's")
+            .clicked()
+        {
+            out.command = Some(crate::Command::BringCharacterHere);
+        }
+    }
+}
+
 
 /// The looping section's controls.
 ///
@@ -2147,6 +2779,7 @@ fn loop_controls(ui: &mut Ui, scene: &Scene, out: &mut TimelineResponse) {
 /// The frame-number strip, which also scrubs.
 fn ruler(
     ui: &mut Ui,
+    rect: egui::Rect,
     scene: &Scene,
     columns: u32,
     region: LoopRegion,
@@ -2154,14 +2787,17 @@ fn ruler(
     out: &mut TimelineResponse,
 ) {
     let cell_width = state.frame_width;
-    let width = columns as f32 * cell_width;
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(LAYER_COLUMN + width, 16.0),
-        Sense::click_and_drag(),
-    );
+    // `rect` is pinned to the top of the view (see the caller), not laid out.
+    let response = ui.interact(rect, ui.id().with("timeline-ruler"), Sense::click_and_drag());
     let grid_left = rect.min.x + LAYER_COLUMN;
     let pinned_left = ui.clip_rect().min.x;
-    let font = FontId::proportional(9.0);
+    // Where the frames start on screen: right of the pinned layer-names
+    // column. Once the grid scrolls sideways `grid_left` runs under that
+    // column, so a click on its hide/lock/outline-all headings must not also
+    // scrub to the hidden frame beneath it (each click on Lock All used to
+    // step the playhead back, the view followed, and the next went further).
+    let frames_left = grid_left.max(pinned_left + LAYER_COLUMN);
+    let font = FontId::proportional(crate::theme::Tokens::TEXT_SMALL);
 
     // The numbers, loop band and playhead scroll with the grid, clipped to the
     // area right of the pinned layer-names column so none of it draws over the
@@ -2200,6 +2836,40 @@ fn ruler(
         );
     }
 
+    // **Seconds**, under the numbers: a tick at each whole second and its
+    // label — 1s, 2s, 3s — so a line of dialogue or a beat can be timed by eye.
+    // The tick sits on the boundary where that second ends (between frames 24
+    // and 25 at 24 fps) and runs the ruler's height; a fractional rate (29.97)
+    // puts it between cells, where the second really falls. Labelled as often
+    // as there is room for, the way the frame numbers are.
+    let fps = scene.stage().frame_rate;
+    if fps.is_finite() && fps > 0.0 {
+        let per_second = fps as f32 * cell_width;
+        let every = [1u32, 2, 5, 10, 15, 30, 60].into_iter().find(|n| *n as f32 * per_second >= 26.0).unwrap_or(120);
+        let first = ((visible.start as f64) / fps).floor().max(1.0) as u32;
+        let last = ((visible.end as f64) / fps).ceil() as u32;
+        let seconds_font = FontId::proportional(crate::theme::Tokens::TEXT_SMALL);
+        // The theme's accent, so the seconds read apart from the grey frame numbers.
+        let seconds_colour = Palette::active();
+        for second in first..=last {
+            let x = grid_left + (second as f64 * fps) as f32 * cell_width;
+            let labelled = second % every == 0;
+            painter.line_segment(
+                [egui::pos2(x, if labelled { rect.min.y + 13.0 } else { rect.max.y - 4.0 }), egui::pos2(x, rect.max.y)],
+                egui::Stroke::new(1.0, seconds_colour),
+            );
+            if labelled {
+                painter.text(
+                    egui::pos2(x + 2.0, rect.max.y - 1.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{second}s"),
+                    seconds_font.clone(),
+                    seconds_colour,
+                );
+            }
+        }
+    }
+
     // Beat ticks, under the numbers: a small mark at each detected beat so
     // action can be keyed to the music. Drawn before the playhead, which stays
     // the brightest thing on the strip.
@@ -2217,6 +2887,11 @@ fn ruler(
     }
 
     draw_loop_band(&painter, rect, grid_left, columns, region, cell_width);
+    draw_talk_ranges(&painter, rect, grid_left, columns, &state.talk_ranges, cell_width);
+    if let Some((start, end)) = state.talk_range_marking {
+        let band = TalkRangeBand { start: start.min(end), end: start.max(end), label: "new range".into() };
+        draw_talk_ranges(&painter, rect, grid_left, columns, std::slice::from_ref(&band), cell_width);
+    }
     draw_playhead(&painter, rect, grid_left, state.current_frame, cell_width);
 
     // **P1: the grid pages to keep the playhead in view.** Animate does the
@@ -2233,9 +2908,7 @@ fn ruler(
             || ui
                 .ctx()
                 .data(|d| {
-                    d.get_temp::<FrameVerticalDrag>(egui::Id::new(
-                        "timeline_frame_vertical_drag",
-                    ))
+                    d.get_temp::<FrameVerticalDrag>(egui::Id::new("timeline_frame_vertical_drag"))
                 })
                 .is_some();
         if let Some(target_x) = playhead_follow_target(
@@ -2283,7 +2956,7 @@ fn ruler(
         // text colour) rather than any one layer's, since the heading is not
         // about a layer.
         let all_on = scene.layers().iter().all(|l| match icon {
-            crate::panels::LayerIcon::Eye => l.visible,
+            crate::panels::LayerIcon::Eye => l.shown(),
             crate::panels::LayerIcon::Lock => l.locked,
             crate::panels::LayerIcon::Outline => l.outline,
         });
@@ -2322,17 +2995,49 @@ fn ruler(
         }
     }
 
+    // **New Layer and Delete Layer on the headings' row**, left of the
+    // hide/lock/outline-all switches: the layer buttons beside the switches
+    // that act on every layer. Added after the ruler, so a click on them is
+    // theirs, not a scrub.
+    let side = crate::theme::Tokens::CONTROL_H;
+    let buttons = egui::Rect::from_min_size(
+        egui::pos2(name_row.min.x + 4.0, name_row.center().y - side / 2.0),
+        egui::vec2(2.0 * side + 4.0, side),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if crate::widgets::sheet_icon_button(ui, crate::icon_sheet::SheetIcon::NewLayer, crate::Command::NewLayer.label()).clicked() {
+                out.command = Some(crate::Command::NewLayer);
+            }
+            let can_delete = scene.layers().len() > 1 && state.active_layer.is_some();
+            if ui
+                .add_enabled_ui(can_delete, |ui| {
+                    crate::widgets::sheet_icon_button(ui, crate::icon_sheet::SheetIcon::DeleteLayer, crate::Command::DeleteLayer.label())
+                })
+                .inner
+                .on_disabled_hover_text(if state.active_layer.is_some() { "The last layer cannot be deleted" } else { "Select a layer first" })
+                .clicked()
+            {
+                out.command = Some(crate::Command::DeleteLayer);
+            }
+        },
+    );
+
     // Initiating drag downward from the ruler begins vertical column frame selection.
     if response.drag_started()
         && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
-        && pos.x >= grid_left
+        && pos.x >= frames_left
     {
-        let frame = ((pos.x - grid_left) / cell_width).floor().max(0.0) as u32;
+        let at = ((pos.x - grid_left) / cell_width).max(0.0);
+        let frame = at.floor() as u32;
         ui.ctx().data_mut(|d| {
             d.insert_temp(
                 egui::Id::new("timeline_frame_vertical_drag"),
                 FrameVerticalDrag {
                     start_y: rect.min.y,
+                    start_at: at,
                     start_frame: frame.min(columns.saturating_sub(1)),
                     current_frame: frame.min(columns.saturating_sub(1)),
                     anchor_layer: scene.layers().iter().next().map(|l| l.id),
@@ -2348,7 +3053,7 @@ fn ruler(
     // Clicking, dragging or double-clicking along the ruler scrubs.
     if (response.clicked() || response.dragged() || is_double_click)
         && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
-        && pos.x >= grid_left
+        && pos.x >= frames_left
     {
         let frame = ((pos.x - grid_left) / cell_width).floor().max(0.0) as u32;
         let clamped = frame.min(columns.saturating_sub(1));
@@ -2373,7 +3078,7 @@ fn ruler(
     let ruler_menu_id = egui::Id::new("timeline_ruler_menu_frame");
     if response.secondary_clicked()
         && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
-        && pos.x >= grid_left
+        && pos.x >= frames_left
     {
         let frame = ((pos.x - grid_left) / cell_width).floor().max(0.0) as u32;
         let clamped = frame.min(columns.saturating_sub(1));
@@ -2395,7 +3100,64 @@ fn ruler(
             out.scrub_to = Some(clamped);
             ui.close();
         }
+        ui.separator();
+        for (i, band) in state.talk_ranges.iter().enumerate() {
+            if (band.start..=band.end).contains(&clamped)
+                && ui.button(format!("Remove Talk Range: {}", band.label)).clicked()
+            {
+                out.remove_talk_range = Some(i);
+                ui.close();
+            }
+        }
+        if ui.button(crate::Command::MarkTalkRange.label()).clicked() {
+            out.command = Some(crate::Command::MarkTalkRange);
+            ui.close();
+        }
+        if !state.talk_ranges.is_empty() && ui.button(crate::Command::ClearTalkRanges.label()).clicked() {
+            out.command = Some(crate::Command::ClearTalkRanges);
+            ui.close();
+        }
     });
+}
+
+/// **The talk ranges**, along the ruler: a band over the frames each one
+/// covers, its edges marked, the characters' names written on it. Kept under
+/// the frame numbers' line so the numbers still read.
+fn draw_talk_ranges(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    grid_left: f32,
+    columns: u32,
+    bands: &[TalkRangeBand],
+    cell_width: f32,
+) {
+    let color = Palette::active();
+    for band in bands {
+        if band.start >= columns {
+            continue;
+        }
+        let last = band.end.min(columns.saturating_sub(1));
+        let left = grid_left + band.start as f32 * cell_width;
+        let right = (grid_left + (last + 1) as f32 * cell_width).max(left + 2.0);
+        let strip = egui::Rect::from_min_max(egui::pos2(left, rect.min.y + 12.0), egui::pos2(right, rect.max.y - 4.0));
+        painter.rect_filled(strip, 2.0, color.gamma_multiply(0.75));
+        for x in [left, right] {
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x - 1.0, rect.min.y), egui::pos2(x + 1.0, rect.max.y)),
+                0.0,
+                color,
+            );
+        }
+        // The names, as far as they fit.
+        let label = painter.with_clip_rect(strip.intersect(painter.clip_rect()));
+        label.text(
+            egui::pos2(left + 4.0, strip.center().y),
+            Align2::LEFT_CENTER,
+            &band.label,
+            FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
+            Color32::WHITE,
+        );
+    }
 }
 
 /// The looping section, marked along the ruler.
@@ -2485,13 +3247,21 @@ fn draw_playhead(
 fn draw_playhead_line(ui: &Ui, left: f32, top: f32, frame: u32, cell_width: f32) {
     let clip = ui.clip_rect();
     let x = left + LAYER_COLUMN + (frame as f32 + 0.5) * cell_width;
-    let grid_area = egui::Rect::from_min_max(egui::pos2(clip.min.x + LAYER_COLUMN, top.max(clip.min.y)), clip.max);
+    let grid_area = egui::Rect::from_min_max(
+        egui::pos2(clip.min.x + LAYER_COLUMN, top.max(clip.min.y)),
+        clip.max,
+    );
     if x < grid_area.min.x || x > grid_area.max.x || grid_area.height() <= 0.0 {
         return;
     }
-    let line = egui::Rect::from_min_max(egui::pos2(x - 0.5, grid_area.min.y), egui::pos2(x + 0.5, grid_area.max.y));
-    ui.painter_at(grid_area).rect_filled(line, 0.0, Palette::accent());
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(PLAYHEAD_LINE), line));
+    let line = egui::Rect::from_min_max(
+        egui::pos2(x - 0.5, grid_area.min.y),
+        egui::pos2(x + 0.5, grid_area.max.y),
+    );
+    ui.painter_at(grid_area)
+        .rect_filled(line, 0.0, Palette::accent());
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(PLAYHEAD_LINE), line));
 }
 
 /// Where [`draw_playhead_line`] drew the playhead through the rows, for tests.
@@ -2540,24 +3310,179 @@ fn playhead_follow_target(
 /// timeline, never inside a symbol: a camera row there would suggest each
 /// symbol carries a camera of its own, which it does not — the film has one.
 ///
-/// **C1**: shown once the camera is switched on, *or* once it has any keys —
-/// a camera someone switched off still has a shot worth seeing and a lock
-/// worth reaching, the same way a hidden layer keeps its row rather than
-/// vanishing from the timeline. Drawn dimmed while off; see `camera_row`.
+/// **Shown while the camera is switched on**, as Animate's Add/Remove Camera
+/// adds and takes away its layer: the Camera button on the layer tools (or
+/// the row's own eye) is how the camera layer is enabled and disabled. Off,
+/// the row is gone but its keyframes are kept, and come back with it. It
+/// used to stay, dimmed, once it had keys, so switching it off did not
+/// appear to do anything.
 fn shows_camera_row(scene: &Scene) -> bool {
-    scene.edit_path().is_empty() && (scene.camera().enabled || !scene.camera().is_empty())
+    scene.edit_path().is_empty() && scene.camera().enabled
 }
 
 /// The camera row's interpolated-run tint: a blue distinct from the accent,
-/// so a camera move reads apart from an ordinary tween. Lightened in a light
-/// theme rather than left at the dark-theme value regardless of which theme is
-/// current — the same "canvas follows the theme" rule the frame cells follow.
+/// so a camera move reads apart from an ordinary tween.
 fn camera_tween_tint() -> Color32 {
+    // Mid-toned in every theme, like a layer's own tween colours — a softer,
+    // greyer blue than a motion tween's so the two still read apart.
+    Color32::from_rgb(0x9C, 0xB4, 0xD6)
+}
+
+/// The camera row's occupied cells: the layers' own paper colour with a
+/// slight blue cast, so the row looks like a layer's but reads as the camera.
+fn camera_fill() -> Color32 {
     if crate::theme::theme().is_dark() {
-        Color32::from_rgb(0x3A, 0x4A, 0x60)
+        Color32::from_rgb(0xC6, 0xD4, 0xE8)
     } else {
-        Color32::from_rgb(0xC9, 0xD8, 0xEE)
+        Color32::from_rgb(0xD6, 0xE2, 0xF3)
     }
+}
+
+/// Whether the Shadow row belongs on the timeline: the document's own, with
+/// the Shadow layer added. Like the camera's, never inside a symbol.
+fn shows_shadow_row(scene: &Scene) -> bool {
+    scene.edit_path().is_empty() && scene.shadow_layer().enabled
+}
+
+/// The Shadow row's blend between keys: a cool grey-violet, apart from the
+/// camera's blue and a light's amber.
+fn shadow_tween_tint() -> Color32 {
+    if crate::theme::theme().is_dark() {
+        Color32::from_rgb(0x4A, 0x44, 0x5E)
+    } else {
+        Color32::from_rgb(0xDD, 0xD8, 0xEA)
+    }
+}
+
+/// The Shadow row's occupied cells.
+fn shadow_fill() -> Color32 {
+    if crate::theme::theme().is_dark() {
+        Color32::from_rgb(0x3A, 0x37, 0x44)
+    } else {
+        Color32::from_rgb(0xE4, 0xE1, 0xEC)
+    }
+}
+
+/// What one cell of the Shadow row shows: a key, a blank key (no shadows
+/// from there), the span after a key, or its end.
+fn shadow_cell(layer: &buzz_scene::ShadowLayer, frame: u32, end: u32) -> FrameKind {
+    match layer.keys().iter().find(|k| k.frame == frame) {
+        Some(key) if key.shadows.values().any(|s| s.on) => FrameKind::Keyframe,
+        Some(_) => FrameKind::BlankKeyframe,
+        None if !layer.keys().is_empty() && frame > layer.keys()[0].frame && frame < end => FrameKind::Span,
+        None if !layer.keys().is_empty() && frame > layer.keys()[0].frame && frame == end => FrameKind::SpanEnd,
+        None => FrameKind::Empty,
+    }
+}
+
+/// **The Shadow layer's row**, under the Camera's: its keys, its eye and
+/// padlock, a click selecting it, and the same frame menu a layer's frames
+/// have — the editor sends the frame commands to its keys while it is the
+/// row selected.
+fn shadow_row(
+    ui: &mut Ui,
+    scene: &Scene,
+    columns: u32,
+    state: &TimelineState,
+    out: &mut TimelineResponse,
+) {
+    let height = Metrics::LAYER_ROW * state.row_scale;
+    let cell_width = state.frame_width;
+    let width = columns as f32 * cell_width;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(LAYER_COLUMN + width, height), Sense::click());
+    let pinned_left = ui.clip_rect().min.x;
+    let name_row = egui::Rect::from_min_size(egui::pos2(pinned_left, rect.min.y), egui::vec2(LAYER_COLUMN, height));
+    let grid_left = rect.min.x + LAYER_COLUMN;
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(SHADOW_ROW_RECT), rect));
+
+    let painter = ui.painter_at(
+        egui::Rect::from_min_max(egui::pos2(pinned_left + LAYER_COLUMN, rect.min.y), rect.max).intersect(ui.clip_rect()),
+    );
+    let layer = scene.shadow_layer();
+    let last = layer.last_frame();
+    // Held to the end of the film after the last key, as the camera's is.
+    let end = last.max(scene.stage_layers().frame_count().saturating_sub(1));
+    let tint = shadow_tween_tint();
+    for frame in visible_columns(ui.clip_rect(), grid_left, cell_width, columns) {
+        let x = grid_left + frame as f32 * cell_width;
+        let cell = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(cell_width, height));
+        let kind = shadow_cell(layer, frame, end);
+        let blending = layer.keys().len() > 1 && frame < last && !layer.has_key_at(frame) && layer.keys()[0].frame < frame;
+        let tween = blending.then_some(TweenCell { tint, complete: true, arrow: false });
+        draw_frame_cell(
+            &painter,
+            cell,
+            kind,
+            tween,
+            false,
+            frame == state.current_frame,
+            None,
+            Some(shadow_fill()),
+            !layer.keys().is_empty() && frame == end,
+        );
+    }
+
+    let names = ui.painter_at(name_row.intersect(ui.clip_rect()));
+    names.rect_filled(name_row, 0.0, if state.shadow_selected { Palette::active() } else { names_bg() });
+    if !state.shadow_selected {
+        let [r, g, b, _] = shadow_fill().to_array();
+        names.rect_filled(name_row, 0.0, Color32::from_rgba_unmultiplied(r, g, b, 56));
+    }
+    names.with_clip_rect(name_area(name_row).intersect(name_row)).text(
+        egui::pos2(name_row.min.x + 4.0, name_row.center().y),
+        Align2::LEFT_CENTER,
+        "Shadow",
+        FontId::proportional(11.0),
+        if layer.hidden { Palette::text_dim() } else { Palette::text() },
+    );
+    let hover = ui.ctx().input(|i| i.pointer.hover_pos());
+    let switches = switch_columns(name_row);
+    let (eye, lock) = (switches[0], switches[1]);
+    let ink = crate::panels::from_egui(Palette::text());
+    crate::panels::paint_layer_icon(&names, eye, crate::panels::LayerIcon::Eye, !layer.hidden, ink, hover.is_some_and(|p| eye.contains(p) && response.hovered()));
+    crate::panels::paint_layer_icon(&names, lock, crate::panels::LayerIcon::Lock, layer.locked, ink, hover.is_some_and(|p| lock.contains(p) && response.hovered()));
+
+    if response.clicked() {
+        let hit = ui.ctx().input(|i| i.pointer.interact_pos());
+        if hit.is_some_and(|p| eye.contains(p)) {
+            out.toggle_shadow_eye = true;
+        } else if hit.is_some_and(|p| lock.contains(p)) {
+            out.toggle_shadow_lock = true;
+        } else {
+            out.select_shadow = true;
+            if let Some(pos) = hit
+                && pos.x > grid_left
+            {
+                out.scrub_to = Some((((pos.x - grid_left) / cell_width) as u32).min(columns.saturating_sub(1)));
+            }
+        }
+    }
+    let menu_frame_id = ui.id().with("timeline-shadow-menu-frame");
+    if response.secondary_clicked() {
+        let frame = ui
+            .ctx()
+            .input(|i| i.pointer.interact_pos())
+            .filter(|p| p.x >= grid_left)
+            .map(|p| (((p.x - grid_left) / cell_width) as u32).min(columns.saturating_sub(1)));
+        ui.ctx().data_mut(|d| d.insert_temp(menu_frame_id, frame));
+    }
+    response.context_menu(|ui| {
+        let frame = ui.ctx().data(|d| d.get_temp::<Option<u32>>(menu_frame_id)).flatten();
+        out.select_shadow = true;
+        if let Some(frame) = frame
+            && out.scrub_to.is_none()
+        {
+            out.scrub_to = Some(frame);
+        }
+        frame_action_items(ui, out);
+        ui.separator();
+        for tween in [TweenRequest::Classic, TweenRequest::Motion] {
+            if ui.button(tween.label()).clicked() {
+                out.tween = Some(tween);
+                ui.close();
+            }
+        }
+    });
 }
 
 /// [`camera_tween_tint`], for a light's channel — a warm amber rather than the
@@ -2568,6 +3493,31 @@ fn light_tween_tint() -> Color32 {
     } else {
         Color32::from_rgb(0xEE, 0xDD, 0xB8)
     }
+}
+
+/// The last frame any layer filed in `folder` (at any depth) runs to, or
+/// `None` when nothing in it has frames.
+fn folder_last_frame(scene: &Scene, folder: LayerId) -> Option<u32> {
+    let layers = scene.layers();
+    layers
+        .children_of(folder)
+        .into_iter()
+        .filter_map(|id| {
+            let child = layers.get(id)?;
+            if child.kind == LayerKind::Folder {
+                folder_last_frame(scene, id)
+            } else {
+                child.length().checked_sub(1)
+            }
+        })
+        .max()
+}
+
+/// A folder's span: the filled-frame paper, a shade darker.
+fn folder_fill() -> Color32 {
+    let c = Palette::timeline_cell_filled();
+    let dim = |v: u8| (v as f32 * 0.82) as u8;
+    Color32::from_rgb(dim(c.r()), dim(c.g()), dim(c.b()))
 }
 
 /// The camera's row, above every layer.
@@ -2581,6 +3531,20 @@ fn light_tween_tint() -> Color32 {
 /// smuggling it into the layer stack would mean every piece of code that walks
 /// layers had to know to skip it. Animate shows it as a layer; underneath, it
 /// is the camera.
+/// What one cell of the Camera row shows: a key, the held span after it up
+/// to `end`, the end of that span, or nothing.
+fn camera_cell(camera: &buzz_scene::CameraTrack, frame: u32, end: u32) -> FrameKind {
+    if camera.has_key_at(frame) {
+        FrameKind::Keyframe
+    } else if !camera.is_empty() && frame < end {
+        FrameKind::Span
+    } else if !camera.is_empty() && frame == end {
+        FrameKind::SpanEnd
+    } else {
+        FrameKind::Empty
+    }
+}
+
 fn camera_row(
     ui: &mut Ui,
     scene: &Scene,
@@ -2610,6 +3574,12 @@ fn camera_row(
     );
     let camera = scene.camera();
     let last = camera.last_frame();
+    // **Held to the end of the film.** After its last key the camera stays
+    // where that key put it (`CameraTrack::state_at`) for as long as anything
+    // plays, so the row runs to the last frame of the longest layer on the
+    // main timeline, the way a layer's held keyframe does — rather than
+    // stopping at the last key as if the shot ended there.
+    let end = last.max(scene.stage_layers().frame_count().saturating_sub(1));
     let tint = camera_tween_tint();
 
     for frame in visible_columns(ui.clip_rect(), grid_left, cell_width, columns) {
@@ -2617,16 +3587,10 @@ fn camera_row(
         let cell =
             egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(cell_width, height));
 
-        let kind = if camera.has_key_at(frame) {
-            FrameKind::Keyframe
-        } else if !camera.is_empty() && frame < last {
-            FrameKind::Span
-        } else if !camera.is_empty() && frame == last {
-            FrameKind::SpanEnd
-        } else {
-            FrameKind::Empty
-        };
-        let tween = (!camera.is_empty() && frame <= last && !camera.has_key_at(frame)).then_some(
+        let kind = camera_cell(camera, frame, end);
+        // The tween wash between keys only; the hold after the last key is a
+        // plain span.
+        let tween = (!camera.is_empty() && frame < last && !camera.has_key_at(frame)).then_some(
             TweenCell {
                 tint,
                 complete: true,
@@ -2642,6 +3606,8 @@ fn camera_row(
             false,
             frame == state.current_frame,
             None,
+            Some(camera_fill()),
+            !camera.is_empty() && frame == end,
         );
     }
 
@@ -2656,6 +3622,12 @@ fn camera_row(
             names_bg()
         },
     );
+    // The camera's row reads as a layer's, tinted blue so it is told apart
+    // at a glance — lighter than a highlighted layer's wash.
+    if !state.camera_selected {
+        let [r, g, b, _] = camera_fill().to_array();
+        names.rect_filled(name_row, 0.0, Color32::from_rgba_unmultiplied(r, g, b, 56));
+    }
     // **C1**: dimmed while the camera is switched off — the same treatment a
     // hidden layer's own name gets — so a row shown only because it still
     // carries keys reads at a glance as "off".
@@ -2839,39 +3811,49 @@ fn light_row(
             .intersect(ui.clip_rect()),
     );
 
-    let track = light.track.as_ref();
-    let has_key = |frame: u32| track.is_some_and(|t| t.has_key_at(frame));
-    let is_empty = track.is_none_or(|t| t.is_empty());
-    let last = track.map_or(0, |t| t.last_frame());
-    // A warm amber for the interpolated run, distinct from the camera's blue.
+    // **Drawn as a layer is**: a light shines the whole film, so its frames
+    // run unbroken to the film's end. A key is a keyframe dot — hollow where
+    // the light is switched off, as a blank keyframe shows nothing, its span
+    // the plainer grey — and only a tweened span, one that blends into the
+    // next key, is tinted with the tween's arrow. It used to stop at the last
+    // key and tint every span as a tween, though a key made now holds.
+    let keys: &[buzz_scene::LightKey] = light.track.as_ref().map_or(&[], |t| t.keys());
+    let end = scene.frame_count().max(1) - 1;
+    // This row's selected frames, when it is the row selected.
+    let selected_here = state
+        .light_cells
+        .filter(|_| state.light_row_selected && state.selected_light == Some(light.id));
+    // A warm amber for the blended run, distinct from the camera's blue.
     let tint = light_tween_tint();
 
     for frame in visible_columns(ui.clip_rect(), grid_left, cell_width, columns) {
         let x = grid_left + frame as f32 * cell_width;
         let cell =
             egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(cell_width, height));
-        let kind = if has_key(frame) {
-            FrameKind::Keyframe
-        } else if !is_empty && frame < last {
-            FrameKind::Span
-        } else if !is_empty && frame == last {
-            FrameKind::SpanEnd
-        } else {
-            FrameKind::Empty
+        let at = keys.partition_point(|k| k.frame <= frame);
+        let governing = at.checked_sub(1).map(|i| &keys[i]);
+        let kind = match governing {
+            _ if frame > end => FrameKind::Empty,
+            Some(k) if k.frame == frame && k.enabled => FrameKind::Keyframe,
+            Some(k) if k.frame == frame => FrameKind::BlankKeyframe,
+            _ if frame == end => FrameKind::SpanEnd,
+            _ => FrameKind::Span,
         };
-        let tween = (!is_empty && frame <= last && !has_key(frame)).then_some(TweenCell {
-            tint,
-            complete: true,
-            arrow: false,
-        });
+        let tween = governing
+            .filter(|k| k.tween && at < keys.len() && frame <= end)
+            .map(|_| TweenCell { tint, complete: true, arrow: true });
+        let selected = selected_here.is_some_and(|(a, b)| (a..=b).contains(&frame))
+            || (selected_here.is_none() && frame == state.current_frame);
         draw_frame_cell(
             &painter,
             cell,
             kind,
             tween,
-            false,
-            frame == state.current_frame,
+            governing.is_some_and(|k| !k.enabled),
+            selected,
             None,
+            None,
+            frame == end,
         );
     }
 
@@ -2879,7 +3861,7 @@ fn light_row(
     names.rect_filled(
         name_row,
         0.0,
-        if Some(light.id) == state.selected_light {
+        if state.light_row_selected && Some(light.id) == state.selected_light {
             Palette::active()
         } else {
             names_bg()
@@ -2894,13 +3876,54 @@ fn light_row(
         let d = egui::vec2(a.cos(), a.sin());
         names.line_segment([sun + d * 4.0, sun + d * 5.5], Stroke::new(1.0, ink));
     }
-    names.text(
-        egui::pos2(name_row.min.x + 18.0, name_row.center().y),
-        Align2::LEFT_CENTER,
-        &light.name,
-        FontId::proportional(11.0),
-        Palette::text(),
-    );
+    // **Named, switched and renamed as a layer is.** The name dims while
+    // the light is off, as a hidden layer's does; double-click renames it.
+    let rename_key = egui::Id::new("timeline-light-rename");
+    let rename_id = LayerId(light.id.0);
+    let name_rect = name_area(name_row).intersect(name_row);
+    let text_x = name_row.min.x + 18.0;
+    let renaming = layer_rename_in(ui.ctx(), rename_key).is_some_and(|(id, ..)| id == rename_id);
+    if renaming {
+        let field = egui::Rect::from_min_max(egui::pos2(text_x, name_rect.min.y + 1.0), egui::pos2(name_rect.max.x, name_rect.max.y - 1.0));
+        if let Some(name) = layer_rename_field(ui, rename_key, rename_id, &light.name, |ui, edit| {
+            ui.put(field, edit.font(FontId::proportional(11.0)).margin(egui::vec2(2.0, 0.0)))
+        }) {
+            out.rename_light = Some((light.id, name));
+        }
+    } else {
+        names.with_clip_rect(name_rect).text(
+            egui::pos2(text_x, name_row.center().y),
+            Align2::LEFT_CENTER,
+            &light.name,
+            FontId::proportional(11.0),
+            if light.enabled { Palette::text() } else { Palette::text_dim() },
+        );
+    }
+    let hover = ui.ctx().input(|i| i.pointer.hover_pos());
+    let switches = switch_columns(name_row);
+    let (eye, lock) = (switches[0], switches[1]);
+    let switch_ink = crate::panels::from_egui(Palette::text());
+    for (column, icon, on) in [
+        (eye, crate::panels::LayerIcon::Eye, light.enabled),
+        (lock, crate::panels::LayerIcon::Lock, light.locked),
+    ] {
+        let hovered = hover.is_some_and(|p| column.contains(p) && response.hovered());
+        crate::panels::paint_layer_icon(&names, column, icon, on, switch_ink, hovered);
+    }
+    let switch_hit = |pos: egui::Pos2| {
+        if eye.contains(pos) {
+            Some(crate::panels::LayerIcon::Eye)
+        } else if lock.contains(pos) {
+            Some(crate::panels::LayerIcon::Lock)
+        } else {
+            None
+        }
+    };
+    if response.double_clicked()
+        && response.interact_pointer_pos().is_some_and(|p| name_rect.contains(p) && switch_hit(p).is_none())
+    {
+        start_layer_rename_in(ui.ctx(), rename_key, rename_id, &light.name);
+    }
 
     // **Dragged by its name, like a layer**, to sit between any two layers.
     if response.drag_started()
@@ -2918,13 +3941,51 @@ fn light_row(
         out.place_light = Some(drop);
     }
 
-    if response.clicked() {
+    // **Frames are picked as on a layer**: a click takes one, a drag along
+    // the row takes the run it covers, Shift+click takes everything from the
+    // frame already picked. The playhead goes to the first of them, which is
+    // where the frame commands start.
+    let frame_at = |x: f32| (((x - grid_left) / cell_width).max(0.0) as u32).min(columns.saturating_sub(1));
+    let anchor_id = ui.id().with(("timeline-light-drag", light.id.0));
+    if response.drag_started()
+        && let Some(press) = ui.ctx().input(|i| i.pointer.press_origin())
+        && press.x > grid_left
+        && !name_row.contains(press)
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(anchor_id, frame_at(press.x)));
+    }
+    let anchor = ui.ctx().data(|d| d.get_temp::<u32>(anchor_id));
+    if let Some(anchor) = anchor
+        && response.dragged()
+        && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+    {
+        let here = frame_at(pos.x);
+        let (a, b) = (anchor.min(here), anchor.max(here));
+        out.select_light = Some(light.id);
+        out.select_light_cells = Some((light.id, a, b));
+        out.scrub_to = Some(a);
+    }
+    if response.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove::<u32>(anchor_id));
+    }
+    let switched = response
+        .clicked()
+        .then(|| ui.ctx().input(|i| i.pointer.interact_pos()).and_then(switch_hit))
+        .flatten();
+    if let Some(icon) = switched {
+        // A switch first: clicking the eye does not also select the light.
+        out.toggle_light = Some((light.id, icon));
+    } else if response.clicked() {
         out.select_light = Some(light.id);
         if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
             && pos.x > grid_left
         {
-            let frame = ((pos.x - grid_left) / cell_width) as u32;
-            out.scrub_to = Some(frame.min(columns.saturating_sub(1)));
+            let frame = frame_at(pos.x);
+            let shift = ui.input(|i| i.modifiers.shift);
+            let from = selected_here.map_or(state.current_frame, |(a, _)| a);
+            let (a, b) = if shift { (from.min(frame), from.max(frame)) } else { (frame, frame) };
+            out.select_light_cells = Some((light.id, a, b));
+            out.scrub_to = Some(a);
         }
     }
 
@@ -2932,7 +3993,10 @@ fn light_row(
     // see `ruler`'s own fix above for why.
     let id = light.id;
     let menu_frame_id = ui.id().with(("timeline-light-menu-frame", id.0));
+    let menu_on_name_id = ui.id().with(("timeline-light-menu-on-name", id.0));
     if response.secondary_clicked() {
+        let on_name = response.interact_pointer_pos().is_some_and(|p| name_row.contains(p));
+        ui.ctx().data_mut(|d| d.insert_temp(menu_on_name_id, on_name));
         let frame = response
             .interact_pointer_pos()
             .filter(|p| p.x > grid_left)
@@ -2940,20 +4004,82 @@ fn light_row(
             .unwrap_or(state.current_frame);
         ui.ctx().data_mut(|d| d.insert_temp(menu_frame_id, frame));
     }
+    // A layer's frame commands, as on the camera's row: the light's row is
+    // selected and the playhead moved to the frame first, so the command
+    // that follows keys this light there.
     response.context_menu(|ui| {
+        out.select_light = Some(id);
+        // On the name, the layer menu; on the frames, the frame commands.
+        if ui.ctx().data(|d| d.get_temp::<bool>(menu_on_name_id)).unwrap_or(false) {
+            light_context_menu(ui, light, out);
+            return;
+        }
         let menu_frame = ui
             .ctx()
             .data(|d| d.get_temp::<u32>(menu_frame_id))
             .unwrap_or(state.current_frame);
-        if ui.button("Add Keyframe Here").clicked() {
-            out.light_key = Some((id, menu_frame));
-            ui.close();
+        // Inside the frames picked, the menu acts on all of them; anywhere
+        // else it picks the frame it was opened on.
+        match selected_here.filter(|(a, b)| (*a..=*b).contains(&menu_frame)) {
+            Some((a, _)) => out.scrub_to = Some(a),
+            None => {
+                out.select_light_cells = Some((id, menu_frame, menu_frame));
+                out.scrub_to = Some(menu_frame);
+            }
         }
-        if has_key(menu_frame) && ui.button("Remove Keyframe").clicked() {
-            out.light_unkey = Some((id, menu_frame));
-            ui.close();
+        frame_action_items(ui, out);
+        ui.separator();
+        // A light blends or holds; it has no shape to tween.
+        for tween in [TweenRequest::Classic, TweenRequest::Motion, TweenRequest::Remove] {
+            if ui.button(tween.label()).clicked() {
+                out.tween = Some(tween);
+                ui.close();
+            }
         }
     });
+}
+
+/// **A light's layer menu**, from its name: what a layer's offers that a
+/// light can do — rename, show or hide, lock, duplicate, delete.
+fn light_context_menu(ui: &mut Ui, light: &Light, out: &mut TimelineResponse) {
+    ui.label(egui::RichText::new(&light.name).small().weak());
+    if ui.button("Rename Light").clicked() {
+        start_layer_rename_in(ui.ctx(), egui::Id::new("timeline-light-rename"), LayerId(light.id.0), &light.name);
+        ui.close();
+    }
+    ui.separator();
+    for (icon, label) in [
+        (crate::panels::LayerIcon::Eye, if light.enabled { "Hide Light" } else { "Show Light" }),
+        (crate::panels::LayerIcon::Lock, if light.locked { "Unlock Light" } else { "Lock Light" }),
+    ] {
+        if ui.button(label).clicked() {
+            out.toggle_light = Some((light.id, icon));
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button("Duplicate Light").clicked() {
+        out.duplicate_light = Some(light.id);
+        ui.close();
+    }
+    if ui.button("Delete Light").clicked() {
+        out.delete_light = Some(light.id);
+        ui.close();
+    }
+}
+
+/// **How many frame columns the grid has**: the film's frames, then enough
+/// empty ones that, scrolled fully right, the last frame stands three quarters
+/// of the way across `view` (the frames area's width). Never fewer than 10
+/// spare, so the span can always be extended by clicking past the end; 40
+/// before the view's width is known.
+fn frame_columns(frame_count: u32, view: f32, frame_width: f32) -> u32 {
+    let spare = if view.is_finite() && view > 0.0 && frame_width > 0.0 {
+        ((view * 0.25 / frame_width).round() as u32).max(10)
+    } else {
+        40
+    };
+    (frame_count + spare).min(9_999)
 }
 
 /// One layer's row: name on the left, frames on the right.
@@ -3018,11 +4144,17 @@ fn layer_row(
     // Where this row's frame cells are, for tests that drive the timeline
     // with pointer events the way a hand would (`ROW_GEOMETRY`). One small
     // entry per drawn row.
+    let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx().data_mut(|d| {
         d.insert_temp(
             egui::Id::new((ROW_GEOMETRY, layer.id)),
             (rect, grid_left, cell_width),
-        )
+        );
+        let drawn = d.get_temp_mut_or_default::<(u64, Vec<LayerId>)>(egui::Id::new(ROWS_DRAWN));
+        if drawn.0 != pass {
+            *drawn = (pass, Vec::new());
+        }
+        drawn.1.push(layer.id);
     });
 
     // -- frame grid, clipped to the area right of the pinned column -------
@@ -3037,6 +4169,10 @@ fn layer_row(
         let [r, g, b, _] = h.to_rgba8().to_u8_array();
         Color32::from_rgba_unmultiplied(r, g, b, HIGHLIGHT_WASH_ALPHA)
     });
+    // **A folder reads as a filled layer, a shade darker**: one unbroken span
+    // as far as the layers filed in it run, with no keyframe dots of its own.
+    // It used to be an empty strip, the same as a layer with nothing on it.
+    let folder_end = (layer.kind == LayerKind::Folder).then(|| folder_last_frame(scene, layer.id)).flatten();
     for frame in visible.clone() {
         let x = grid_left + frame as f32 * cell_width;
         let cell =
@@ -3050,6 +4186,16 @@ fn layer_row(
             .frames
             .keyframe_at(frame)
             .is_some_and(|k| k.is_blank() && k.sound.is_none());
+        if let Some(end) = folder_end {
+            let kind = match frame {
+                f if f > end => FrameKind::Empty,
+                f if f == end => FrameKind::SpanEnd,
+                _ => FrameKind::Span,
+            };
+            let selected = state.timeline_selection.as_ref().is_some_and(|s| s.contains(layer.id, frame));
+            draw_frame_cell(&grid, cell, kind, None, false, selected, highlight_wash, Some(folder_fill()), frame == end);
+            continue;
+        }
         draw_frame_cell(
             &grid,
             cell,
@@ -3065,7 +4211,19 @@ fn layer_row(
                     && (state.active_layer == Some(layer.id)
                         || state.selected_layers.contains(&layer.id))),
             highlight_wash,
+            None,
+            matches!(layer.frame_kind(frame + 1), FrameKind::Empty),
         );
+    }
+    // **A puppet's one row carries every part's keys**: a dot on each frame
+    // where any part is keyed, so its poses read as one strip.
+    if layer.puppet {
+        let keys = puppet_row_keys(scene, layer.id);
+        let ink = Palette::text();
+        for frame in visible.clone().filter(|f| keys.binary_search(f).is_ok()) {
+            let centre = egui::pos2(grid_left + (frame as f32 + 0.5) * cell_width, rect.center().y);
+            grid.circle_filled(centre, (cell_width * 0.3).clamp(2.0, 4.5), ink);
+        }
     }
     // A sound layer draws its waveform across the frames the sound covers, over
     // the cells and translucently, so an animator finds the accents by looking.
@@ -3092,7 +4250,11 @@ fn layer_row(
     if active {
         let [r, g, b, _] = Palette::active().to_array();
         let row = egui::Rect::from_min_max(egui::pos2(grid_left, rect.min.y), rect.max);
-        grid.rect_filled(row, 0.0, Color32::from_rgba_unmultiplied(r, g, b, ACTIVE_ROW_WASH_ALPHA));
+        grid.rect_filled(
+            row,
+            0.0,
+            Color32::from_rgba_unmultiplied(r, g, b, ACTIVE_ROW_WASH_ALPHA),
+        );
         let [r, g, b, _] = layer.color.to_rgba8().to_u8_array();
         grid.rect_filled(
             egui::Rect::from_min_max(egui::pos2(grid_left, rect.max.y - 2.0), rect.max),
@@ -3103,7 +4265,17 @@ fn layer_row(
 
     // -- name column, pinned and drawn over the grid ----------------------
     let painter = ui.painter_at(name_row.intersect(ui.clip_rect()));
-    if active {
+    // Only the layer being worked on takes the solid blue. The others in a
+    // multi-layer selection — a vertical frame drag selects a dozen — get a
+    // light wash instead, so their names stay readable and their own
+    // highlights still show: a column of solid blue hid every name in it.
+    // A collapsed folder stands for the active layer filed out of sight in
+    // it, so the picked object's row is highlighted even inside a puppet.
+    let current = state.active_layer.is_some_and(|active| {
+        active == layer.id
+            || (layer.kind == LayerKind::Folder && layer.collapsed && scene.layers().is_inside(active, layer.id))
+    });
+    if current {
         // Animate marks the selected layer with a blue name panel and its own
         // outline colour as a line along the bottom of the row — the theme's
         // own "active/selected" role, not a fixed blue.
@@ -3121,8 +4293,7 @@ fn layer_row(
         // Opaque, so the scrolling grid never shows through the pinned names.
         painter.rect_filled(name_row, 0.0, names_bg());
         // H2: the highlight wash. Painted only when the row is not the
-        // active one — the selected-layer blue above already owns the name
-        // cell, and this must not tint it.
+        // current one — the solid blue above already owns that name cell.
         if let Some(h) = layer.highlight {
             let [r, g, b, _] = h.to_rgba8().to_u8_array();
             painter.rect_filled(
@@ -3132,7 +4303,11 @@ fn layer_row(
             );
         }
     }
-    // H2: the highlight's own 4 px bar at the row's left edge, painted last
+    if active && !current {
+        let [r, g, b, _] = Palette::active().to_array();
+        painter.rect_filled(name_row, 0.0, Color32::from_rgba_unmultiplied(r, g, b, 0x50));
+    }
+    // H2: the highlight's own bar at the row's left edge, painted last
     // so it stays visible even on the active row, whose blue would otherwise
     // cover it.
     if let Some(h) = layer.highlight {
@@ -3150,46 +4325,60 @@ fn layer_row(
     // rather than a different set of layers.
     if state.depth_view {
         depth_cell(ui, layer, name_row, &painter, state, out);
-    } else if state.parenting_view {
-        parenting_node(ui, scene, layer, name_row, &painter, out);
     } else {
-        // Defects brief item 3c: a flat 12 px for "has any parent at all"
-        // drew a folder's grandchild at the same indent as its child — one
-        // step per folder, so nesting reads as nesting.
-        let indent = folder_depth(scene, layer.id) as f32 * 12.0;
-        let mark = match layer.kind {
-            LayerKind::Folder => "F ",
-            LayerKind::Mask => "M ",
-            LayerKind::InverseMask => "iM ",
-            LayerKind::Guide => "G ",
-            LayerKind::Masked | LayerKind::Guided => ". ",
-            LayerKind::Normal => "",
-        };
         let name_rect = name_area(name_row).intersect(name_row);
+        // Where the name's text starts (it is painted 2 px in from here), and
+        // where its own click zone starts.
+        let (text_x, click_left, mark) = if state.parenting_view {
+            // **The parenting view draws the graph where the names go, and the
+            // names after it** — still the layer's name, so it still selects,
+            // renames, opens the layer menu and **drags to reorder** as it does
+            // in the plain view. Its zone starts past the node's own 18 px hit
+            // box, so the node keeps its drag-to-parent and the two gestures
+            // never share a pixel.
+            let text_left = parenting_node(ui, scene, layer, name_row, &painter, out).min(name_rect.max.x);
+            (text_left - 2.0, text_left, "")
+        } else {
+            // Defects brief item 3c: a flat 12 px for "has any parent at all"
+            // drew a folder's grandchild at the same indent as its child — one
+            // step per folder, so nesting reads as nesting.
+            let indent = folder_depth(scene, layer.id) as f32 * 12.0;
+            let mark = match layer.kind {
+                LayerKind::Folder if layer.puppet => "P ",
+                LayerKind::Folder => "F ",
+                LayerKind::Mask => "M ",
+                LayerKind::InverseMask => "iM ",
+                LayerKind::Guide => "G ",
+                LayerKind::Masked | LayerKind::Guided => ". ",
+                LayerKind::Normal => "",
+            };
 
-        // I2: the disclosure triangle, one column reserved on every row so a
-        // folder's name and a plain layer's name still line up.
-        let triangle_rect = egui::Rect::from_min_size(
-            egui::pos2(name_row.min.x + 2.0 + indent, name_row.center().y - 5.0),
-            egui::vec2((DISCLOSURE_WIDTH - 2.0).max(1.0), 10.0),
-        );
-        if layer.kind == LayerKind::Folder {
-            let triangle_id = ui.id().with(("timeline-folder-triangle", layer.id.0));
-            if disclosure_triangle(ui, &painter, triangle_rect, triangle_id, layer.collapsed) {
-                out.toggle_collapsed = Some(layer.id);
+            // I2: the disclosure triangle, one column reserved on every row so a
+            // folder's name and a plain layer's name still line up.
+            let triangle_rect = egui::Rect::from_min_size(
+                egui::pos2(name_row.min.x + 2.0 + indent, name_row.center().y - 5.0),
+                egui::vec2((DISCLOSURE_WIDTH - 2.0).max(1.0), 10.0),
+            );
+            if layer.kind == LayerKind::Folder {
+                let triangle_id = ui.id().with(("timeline-folder-triangle", layer.id.0));
+                if disclosure_triangle(ui, &painter, triangle_rect, triangle_id, layer.collapsed) {
+                    out.toggle_collapsed = Some(layer.id);
+                }
             }
-        }
 
-        // The name's own click/drag zone starts past the triangle column, so
-        // clicking the triangle never also selects or drags the row.
-        let text_x = (name_row.min.x + indent + DISCLOSURE_WIDTH).min(name_rect.max.x);
+            // The name's own click/drag zone starts past the triangle column, so
+            // clicking the triangle never also selects or drags the row.
+            let text_x = (name_row.min.x + indent + DISCLOSURE_WIDTH).min(name_rect.max.x);
+            (text_x, text_x, mark)
+        };
         let name_click_rect =
-            egui::Rect::from_min_max(egui::pos2(text_x, name_rect.min.y), name_rect.max);
+            egui::Rect::from_min_max(egui::pos2(click_left, name_rect.min.y), name_rect.max);
         let name_id = ui.id().with(("timeline-layer-name", layer.id.0));
         let name_resp = ui.interact(name_click_rect, name_id, Sense::click_and_drag());
-        if !state.depth_view && !state.parenting_view {
-            name_resp.dnd_set_drag_payload(crate::rig_panel::DraggedPart::Layer(layer.id));
-        }
+        // In the parenting view too: once it showed the names, a view that
+        // looked like the plain one but would not let a layer be dragged read
+        // as reordering being broken.
+        name_resp.dnd_set_drag_payload(crate::rig_panel::DraggedPart::Layer(layer.id));
         if name_resp.clicked() {
             let shift = ui.input(|i| i.modifiers.shift);
             let toggle = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
@@ -3199,11 +4388,13 @@ fn layer_row(
                 // pulling in a collapsed folder's hidden children when the
                 // folder itself falls inside the range. The anchor itself
                 // does not move.
-                let anchor = state.range_anchor.or(state.active_layer).unwrap_or(layer.id);
+                let anchor = state
+                    .range_anchor
+                    .or(state.active_layer)
+                    .unwrap_or(layer.id);
                 let order = state.row_filter.visible_row_order(scene.layers());
                 let range = crate::selection::layer_range(&order, anchor, layer.id);
-                out.select_layers =
-                    Some(crate::selection::expand_collapsed_folders(scene, &range));
+                out.select_layers = Some(crate::selection::expand_collapsed_folders(scene, &range));
             } else if toggle {
                 let mut current = state.selected_layers.clone();
                 if !current.contains(&layer.id) {
@@ -3219,25 +4410,50 @@ fn layer_row(
                 out.select_layer = Some(layer.id);
             }
         }
+        if name_resp.double_clicked() {
+            start_layer_rename(ui.ctx(), layer);
+        }
         name_resp.context_menu(|ui| {
-            out.select_layer = Some(layer.id);
+            // Right-clicking one of several selected layers keeps them all
+            // selected — the menu then offers "Highlight Selected Layers"
+            // and acts on the lot. Re-selecting here, every frame the menu
+            // was open, collapsed the selection to this one layer.
+            if !state.selected_layers.contains(&layer.id) {
+                out.select_layer = Some(layer.id);
+            }
             layer_context_menu(ui, scene, layer, state, out);
         });
 
+        // Being renamed: a text field where the name is.
+        let renaming = layer_rename(ui.ctx()).is_some_and(|(id, ..)| id == layer.id);
+        if renaming {
+            let field = egui::Rect::from_min_max(egui::pos2(text_x, name_rect.min.y + 1.0), egui::pos2(name_rect.max.x, name_rect.max.y - 1.0));
+            let renamed = layer_rename_field(ui, timeline_rename_key(), layer.id, &layer.name, |ui, edit| {
+                ui.put(field, edit.font(FontId::proportional(11.0)).margin(egui::vec2(2.0, 0.0)))
+            });
+            if let Some(name) = renamed {
+                out.rename_layer = Some((layer.id, name));
+            }
+        } else
         // **Clipped to the name area.** A painted string does not wrap or
         // truncate itself, and a long layer name would otherwise be drawn
         // straight through the three switches to its right.
+        {
         painter.with_clip_rect(name_rect).text(
             egui::pos2(text_x + 2.0, name_row.center().y),
             Align2::LEFT_CENTER,
             format!("{mark}{}", layer.name),
             FontId::proportional(11.0),
-            if layer.visible {
-                Palette::text()
-            } else {
-                Palette::text_dim()
+            // On the selected row's blue, the ink made to be read against
+            // it; the ordinary text colour vanished into it in Light.
+            match (current, layer.shown()) {
+                (true, true) => Palette::accent_text(),
+                (true, false) => Palette::accent_text().gamma_multiply(0.6),
+                (false, true) => Palette::text(),
+                (false, false) => Palette::text_dim(),
             },
         );
+        }
     }
 
     // **Animate's three columns, beside the name** — eye, lock and outline,
@@ -3246,7 +4462,7 @@ fn layer_row(
     let switches = switch_columns(name_row);
     for (column, icon) in switches.iter().zip(crate::panels::LayerIcon::ALL) {
         let on = match icon {
-            crate::panels::LayerIcon::Eye => layer.visible,
+            crate::panels::LayerIcon::Eye => layer.shown(),
             crate::panels::LayerIcon::Lock => layer.locked,
             crate::panels::LayerIcon::Outline => layer.outline,
         };
@@ -3356,33 +4572,46 @@ fn layer_row(
         let frame = (((press.x - grid_left) / cell_width).floor().max(0.0) as u32)
             .min(columns.saturating_sub(1));
         let selection = state.timeline_selection.as_ref()?;
-        selection.contains(layer.id, frame).then_some(FrameMoveDrag {
-            press_frame: frame,
-            current_frame: frame,
-            press_layer: layer.id,
-            first_frame: selection.first_frame,
-            rows: 0,
-        })
+        selection
+            .contains(layer.id, frame)
+            .then_some(FrameMoveDrag {
+                press_frame: frame,
+                current_frame: frame,
+                press_layer: layer.id,
+                first_frame: selection.first_frame,
+                rows: 0,
+            })
     });
     if let Some(Some(drag)) = move_press {
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(FRAME_MOVE_DRAG), drag));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new(FRAME_MOVE_DRAG), drag));
     }
     frame_move_drag(
         ui, scene, &grid, layer.id, rect, grid_left, cell_width, columns, state, out,
     );
 
-    // Initiating vertical drag across frames on a column
+    // **A frame drag starts on the row and the frame that were pressed** —
+    // read from the press, not from wherever the pointer is once egui calls
+    // it a drag: by then a quick downward flick was already on the next row,
+    // and the row the drag began on was left out. Which rows it reaches is
+    // decided once per frame after every row is laid out
+    // (`frame_drag_select`), by row order, so rows scrolled out of view
+    // are included too.
     if response.drag_started()
         && !matches!(move_press, Some(Some(_)))
-        && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+        && let Some(pos) = ui
+            .ctx()
+            .input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
         && pos.x >= grid_edge
     {
-        let frame = ((pos.x - grid_left) / cell_width).floor().max(0.0) as u32;
+        let at = ((pos.x - grid_left) / cell_width).max(0.0);
+        let frame = at.floor() as u32;
         ui.ctx().data_mut(|d| {
             d.insert_temp(
                 drag_id,
                 FrameVerticalDrag {
                     start_y: pos.y,
+                    start_at: at,
                     start_frame: frame.min(columns.saturating_sub(1)),
                     current_frame: frame.min(columns.saturating_sub(1)),
                     anchor_layer: Some(layer.id),
@@ -3391,69 +4620,15 @@ fn layer_row(
         });
     }
 
-    // When vertical drag is active, check whether this layer row falls in the vertical drag range
-    let drag_active = ui.ctx().data(|d| d.get_temp::<FrameVerticalDrag>(drag_id));
-    if let Some(mut drag) = drag_active {
-        let cur_y = ui
-            .ctx()
-            .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
-            .map(|p| p.y)
-            .unwrap_or(drag.start_y);
-        let y_min = drag.start_y.min(cur_y);
-        let y_max = drag.start_y.max(cur_y);
-        if let Some(pos) = ui
-            .ctx()
-            .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
-        {
-            drag.current_frame = (((pos.x - grid_left) / cell_width).floor().max(0.0) as u32)
-                .min(columns.saturating_sub(1));
-            ui.ctx().data_mut(|d| d.insert_temp(drag_id, drag));
-        }
-
-        if rect.min.y <= y_max && rect.max.y >= y_min {
-            out.select_layers
-                .get_or_insert_with(Vec::new)
-                .push(layer.id);
-            out.scrub_to = Some(drag.current_frame);
-
-            // Highlight the dragged frame cell
-            let first = drag.start_frame.min(drag.current_frame);
-            let last = drag.start_frame.max(drag.current_frame);
-            let x = grid_left + first as f32 * cell_width;
-            let cell = egui::Rect::from_min_size(
-                egui::pos2(x, rect.min.y),
-                egui::vec2(cell_width * (last - first + 1) as f32, height),
-            );
-            let [r, g, b, _] = Palette::active().to_array();
-            grid.rect_filled(cell, 0.0, Color32::from_rgba_unmultiplied(r, g, b, 0xA0));
-            grid.rect_stroke(
-                cell,
-                0.0,
-                egui::Stroke::new(1.5, Palette::active()),
-                StrokeKind::Inside,
-            );
-
-            // Highlight the layer name panel
-            painter.rect_filled(name_row, 0.0, Palette::active());
-        }
-
-        if ui.input(|i| i.pointer.any_released())
-            && let Some(layers) = out.select_layers.clone()
-            && let Some(anchor) = drag.anchor_layer.or_else(|| layers.first().copied())
-        {
-            out.select_cells = Some(crate::TimelineSelection::new(
-                layers,
-                drag.start_frame,
-                drag.current_frame,
-                anchor,
-                drag.start_frame,
-            ));
-            ui.ctx()
-                .data_mut(|d| d.remove_temp::<FrameVerticalDrag>(drag_id));
-        }
+    // **Option/Alt-click selects the whole column**: this frame on every
+    // layer, the one-click version of a drag from the top row to the bottom.
+    let column_click = response.clicked() && ui.input(|i| i.modifiers.alt);
+    if column_click && let Some(frame) = clicked_frame(ui) {
+        out.select_cells = Some(column_selection(scene, &state.row_filter, frame, layer.id));
+        out.scrub_to = Some(frame);
     }
 
-    if response.clicked() {
+    if response.clicked() && !column_click {
         // A switch first: clicking the eye hides the layer, it does not also
         // select it and move the playhead to frame one.
         let hit = ui
@@ -3514,9 +4689,9 @@ fn layer_row(
             .ctx()
             .input(|i| i.pointer.interact_pos())
             .is_some_and(|pos| pos.x < grid_edge);
-        // Read the pointer *before* taking the data lock: `clicked_frame`
-        // reads input, and doing that inside `data_mut` deadlocks egui's
-        // context lock — the frame menu never opened.
+        // Read the frame before taking the data lock: `clicked_frame` reads
+        // the pointer through `ctx.input`, and egui's context lock is not
+        // re-entrant — calling it inside `data_mut` froze the app.
         let frame = clicked_frame(ui);
         ui.ctx().data_mut(|d| {
             d.insert_temp(
@@ -3542,7 +4717,8 @@ fn layer_row(
         }) {
             if let Some(frame) = clicked {
                 out.select_cells = Some(crate::TimelineSelection::cell(layer.id, frame));
-            } else {
+            } else if !state.selected_layers.contains(&layer.id) {
+                // A layer already among several selected keeps them all.
                 out.select_layer = Some(layer.id);
             }
         }
@@ -3601,7 +4777,7 @@ fn depth_cell(
             Align2::LEFT_CENTER,
             layer.name.clone(),
             FontId::proportional(11.0),
-            if layer.visible {
+            if layer.shown() {
                 Palette::text()
             } else {
                 Palette::text_dim()
@@ -3724,7 +4900,7 @@ fn parenting_node(
     name_row: egui::Rect,
     painter: &egui::Painter,
     out: &mut TimelineResponse,
-) {
+) -> f32 {
     let ctx = ui.ctx().clone();
     let generation = parenting::generation(scene, layer.id);
     let centre = parenting::node_centre(name_row, generation);
@@ -3734,21 +4910,9 @@ fn parenting_node(
 
     // The name still has to be readable — a graph of anonymous dots says which
     // layers are linked but not which layers they are — so it runs from just
-    // right of the node to where the switches begin.
+    // right of the node to where the switches begin. `layer_row` paints it
+    // (and lets it be clicked and renamed) from the x handed back.
     let text_left = centre.x + parenting::RADIUS + 5.0;
-    painter
-        .with_clip_rect(name_area(name_row).intersect(name_row))
-        .text(
-            egui::pos2(text_left, name_row.center().y),
-            Align2::LEFT_CENTER,
-            layer.name.clone(),
-            FontId::proportional(11.0),
-            if layer.visible {
-                Palette::text()
-            } else {
-                Palette::text_dim()
-            },
-        );
 
     let hit = egui::Rect::from_center_size(centre, egui::vec2(18.0, 18.0));
     let response = ui.interact(
@@ -3805,15 +4969,13 @@ fn parenting_node(
     // **The drop.** Read on the *source* node's response, because that is the
     // widget egui gives the drag to for its whole life — the node under the
     // pointer at the end never sees a release of its own.
+    // Only noted here: which node it landed on is decided after the last
+    // row, when every node on screen is known (`parenting::take_dropped`).
     if response.drag_stopped() {
-        let dropped_on = ui.ctx().input(|i| i.pointer.interact_pos()).and_then(|p| {
-            parenting::nodes(&ctx)
-                .into_iter()
-                .find(|(_, at)| at.distance(p) <= 11.0)
-                .map(|(id, _)| id)
-        });
-        out.set_follows = parenting::drop_decision(scene.layers(), layer.id, dropped_on)
-            .map(|parent| (layer.id, parent));
+        match ui.ctx().input(|i| i.pointer.interact_pos()) {
+            Some(at) => parenting::set_dropped(&ctx, layer.id, at),
+            None => out.set_follows = parenting::drop_decision(scene.layers(), layer.id, None).map(|parent| (layer.id, parent)),
+        }
         parenting::set_dragging(&ctx, None);
     }
 
@@ -3851,6 +5013,100 @@ fn parenting_node(
         };
         response.clone().on_hover_text(tip);
     }
+    text_left
+}
+
+/// Every keyframe start on the layers filed under a puppet folder, sorted.
+fn puppet_row_keys(scene: &Scene, folder: LayerId) -> Vec<u32> {
+    let layers = scene.layers();
+    let under = |id: LayerId| {
+        let mut at = layers.get(id).and_then(|l| l.parent);
+        for _ in 0..layers.len() + 1 {
+            match at {
+                Some(p) if p == folder => return true,
+                Some(p) => at = layers.get(p).and_then(|l| l.parent),
+                None => return false,
+            }
+        }
+        false
+    };
+    let mut keys: Vec<u32> = layers
+        .iter()
+        .filter(|l| under(l.id))
+        .flat_map(|l| l.frames.keyframes().iter().map(|k| k.start).collect::<Vec<_>>())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// Where the timeline keeps the layer it is renaming; the Layers panel has a
+/// key of its own, so a name is edited in one place at a time.
+fn timeline_rename_key() -> egui::Id {
+    egui::Id::new("timeline-layer-rename")
+}
+
+/// The layer being renamed in the panel keyed `panel`, the text typed so far,
+/// and whether its field has had focus yet; kept in egui's memory between
+/// frames.
+pub(crate) fn layer_rename_in(ctx: &egui::Context, panel: egui::Id) -> Option<(LayerId, String, bool)> {
+    ctx.data(|d| d.get_temp(panel))
+}
+
+pub(crate) fn set_layer_rename_in(ctx: &egui::Context, panel: egui::Id, layer: LayerId, text: String, focused: bool) {
+    ctx.data_mut(|d| d.insert_temp(panel, (layer, text, focused)));
+}
+
+/// Begin renaming `layer` in `panel`, starting from `name` as it stands.
+pub(crate) fn start_layer_rename_in(ctx: &egui::Context, panel: egui::Id, layer: LayerId, name: &str) {
+    set_layer_rename_in(ctx, panel, layer, name.to_string(), false);
+}
+
+pub(crate) fn end_layer_rename_in(ctx: &egui::Context, panel: egui::Id) {
+    ctx.data_mut(|d| d.remove::<(LayerId, String, bool)>(panel));
+}
+
+/// **A layer's name being edited in place**, when `layer` is the one `panel`
+/// is renaming: the text field holding what has been typed so far, placed by
+/// `place` where the name would otherwise be drawn, and focused on its first
+/// frame. Enter, or focus leaving, keeps the name — an empty or unchanged one
+/// does not — and Escape leaves it as it was; either ends the rename. The
+/// new name, on the frame it is kept. `None` when `layer` is not being
+/// renamed here, so the caller draws the name as usual.
+pub(crate) fn layer_rename_field(
+    ui: &mut Ui,
+    panel: egui::Id,
+    layer: LayerId,
+    current: &str,
+    place: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> egui::Response,
+) -> Option<String> {
+    let (_, mut text, focused) = layer_rename_in(ui.ctx(), panel).filter(|(id, ..)| *id == layer)?;
+    let edit = place(ui, egui::TextEdit::singleline(&mut text));
+    if !focused {
+        edit.request_focus();
+    }
+    let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    if escape {
+        end_layer_rename_in(ui.ctx(), panel);
+        None
+    } else if focused && edit.lost_focus() || enter {
+        // Enter, or a click anywhere else, keeps it — an empty name does not.
+        end_layer_rename_in(ui.ctx(), panel);
+        let name = text.trim().to_string();
+        (!name.is_empty() && name != current).then_some(name)
+    } else {
+        set_layer_rename_in(ui.ctx(), panel, layer, text, true);
+        None
+    }
+}
+
+/// The layer being renamed in the timeline; see [`layer_rename_in`].
+fn layer_rename(ctx: &egui::Context) -> Option<(LayerId, String, bool)> {
+    layer_rename_in(ctx, timeline_rename_key())
+}
+
+fn start_layer_rename(ctx: &egui::Context, layer: &buzz_scene::Layer) {
+    start_layer_rename_in(ctx, timeline_rename_key(), layer.id, &layer.name);
 }
 
 fn layer_context_menu(
@@ -3861,12 +5117,16 @@ fn layer_context_menu(
     out: &mut TimelineResponse,
 ) {
     ui.label(egui::RichText::new(&layer.name).small().weak());
+    if ui.button("Rename Layer").clicked() {
+        start_layer_rename(ui.ctx(), layer);
+        ui.close();
+    }
     ui.separator();
 
     for (icon, label) in [
         (
             crate::panels::LayerIcon::Eye,
-            if layer.visible {
+            if layer.shown() {
                 "Hide Layer"
             } else {
                 "Show Layer"
@@ -3897,6 +5157,8 @@ fn layer_context_menu(
 
     // H2: Animate's Highlight Layer — a colour to pick this layer out down
     // the track, independent of its automatic colour chip.
+    // This layer only, so layers can be coloured one after another and each
+    // keeps its own; "Highlight Selected Layers" below colours a selection.
     ui.menu_button("Highlight", |ui| {
         crate::panels::highlight_menu_body(ui, layer.highlight, |picked| {
             out.set_highlight = Some((vec![layer.id], picked));
@@ -3908,6 +5170,51 @@ fn layer_context_menu(
             crate::panels::highlight_menu_body(ui, None, |picked| {
                 out.set_highlight = Some((selected.clone(), picked));
             });
+        });
+    }
+
+    // **Mask**, as Animate's layer menu has it: this layer masks the one
+    // below, and both are locked — the stage shows a mask's effect only on
+    // locked layers, so without the lock it looked as if nothing happened.
+    // Ticked on a mask layer, where it turns the pair back into plain layers.
+    if layer.kind != LayerKind::Folder {
+        use buzz_scene::LayerKind as K;
+        let is_mask = matches!(layer.kind, K::Mask | K::InverseMask);
+        let rows: Vec<&std::sync::Arc<buzz_scene::Layer>> = scene.layers().iter().collect();
+        let below = rows
+            .iter()
+            .position(|l| l.id == layer.id)
+            .and_then(|i| rows.get(i + 1))
+            .filter(|l| l.kind != K::Folder)
+            .map(|l| l.id);
+        if ui.checkbox(&mut is_mask.clone(), "Mask").clicked() {
+            out.set_kinds = Some(if is_mask {
+                // Unmask: the mask and every layer it was clipping go back.
+                let mut kinds = vec![(layer.id, K::Normal, false)];
+                let start = rows.iter().position(|l| l.id == layer.id).unwrap_or(0) + 1;
+                kinds.extend(
+                    rows[start.min(rows.len())..]
+                        .iter()
+                        .take_while(|l| l.kind == K::Masked)
+                        .map(|l| (l.id, K::Normal, false)),
+                );
+                kinds
+            } else {
+                let mut kinds = vec![(layer.id, K::Mask, true)];
+                if let Some(below) = below {
+                    kinds.push((below, K::Masked, true));
+                }
+                kinds
+            });
+            ui.close();
+        }
+        ui.menu_button("Layer Type", |ui| {
+            for choice in [K::Normal, K::Mask, K::InverseMask, K::Masked, K::Guide, K::Guided] {
+                if ui.selectable_label(layer.kind == choice, choice.display_name()).clicked() {
+                    out.set_kinds = Some(vec![(layer.id, choice, false)]);
+                    ui.close();
+                }
+            }
         });
     }
 
@@ -3986,6 +5293,23 @@ fn layer_context_menu(
         }
     });
 
+    // **Tweens on whole layers** (user 2026-11-28): on the layers picked,
+    // or this one when it is not among them — every span on them, as
+    // Animate's layer selection is every frame.
+    ui.separator();
+    for tween in [TweenRequest::Classic, TweenRequest::Remove] {
+        if ui.button(tween.label()).clicked() {
+            let layers = if state.selected_layers.contains(&layer.id) {
+                state.selected_layers.clone()
+            } else {
+                vec![layer.id]
+            };
+            out.select_layers = Some(layers);
+            out.tween = Some(tween);
+            ui.close();
+        }
+    }
+
     ui.separator();
     if ui.button("Select All Layers").clicked() {
         out.select_layers = Some(scene.layers().iter().map(|l| l.id).collect());
@@ -3997,8 +5321,15 @@ fn layer_context_menu(
         crate::Command::MoveLayerUp,
         crate::Command::MoveLayerDown,
         crate::Command::DeleteLayer,
+        crate::Command::GroupEmptyLayers,
+        crate::Command::RemoveFolder,
+        crate::Command::RemoveAllFolders,
     ] {
         if ui.button(command.label()).clicked() {
+            // The folder right-clicked is the one it means.
+            if command == crate::Command::RemoveFolder {
+                out.select_layer = Some(layer.id);
+            }
             out.command = Some(command);
             ui.close();
         }
@@ -4045,21 +5376,7 @@ fn frame_context_menu(ui: &mut Ui, scene: &Scene, out: &mut TimelineResponse) {
         ui.close();
     }
     ui.separator();
-
-    for action in [
-        FrameAction::InsertFrame,
-        FrameAction::RemoveFrame,
-        FrameAction::InsertKeyframe,
-        FrameAction::InsertBlankKeyframe,
-        FrameAction::ClearKeyframe,
-    ] {
-        let button = egui::Button::new(action.label()).shortcut_text(action.shortcut_text());
-        if ui.add(button).clicked() {
-            out.action = Some(action);
-            ui.close();
-        }
-    }
-
+    frame_action_items(ui, out);
     ui.separator();
 
     for tween in [
@@ -4070,6 +5387,24 @@ fn frame_context_menu(ui: &mut Ui, scene: &Scene, out: &mut TimelineResponse) {
     ] {
         if ui.button(tween.label()).clicked() {
             out.tween = Some(tween);
+            ui.close();
+        }
+    }
+}
+
+/// Insert/Remove Frame, Insert Keyframe, Insert Blank Keyframe and Clear
+/// Keyframe, with their shortcuts: the frame menu's own commands.
+fn frame_action_items(ui: &mut Ui, out: &mut TimelineResponse) {
+    for action in [
+        FrameAction::InsertFrame,
+        FrameAction::RemoveFrame,
+        FrameAction::InsertKeyframe,
+        FrameAction::InsertBlankKeyframe,
+        FrameAction::ClearKeyframe,
+    ] {
+        let button = egui::Button::new(action.label()).shortcut_text(action.shortcut_text());
+        if ui.add(button).clicked() {
+            out.action = Some(action);
             ui.close();
         }
     }
@@ -4094,46 +5429,218 @@ fn draw_waveform(
 ) {
     let middle = row.center().y;
     let half = (height * 0.5 - 2.0).max(1.0);
-    let colour = Color32::from_rgb(220, 30, 30);
+    // Deep red, nearly opaque, so the accents an animator times to stand out
+    // on Animate's light paper; a thin centre line keeps silence readable.
+    let colour = Color32::from_rgba_unmultiplied(150, 18, 28, 230);
 
     // Only the trimmed section of the clip is drawn, laid out from the sound's
-    // start frame: timeline frame `start_frame + i` shows clip level
+    // start frame: timeline frame `start_frame + i` shows clip frame
     // `level_start + i`, up to the out-point (`level_end`) or the clip's end.
     let last_level = waveform
         .level_end
         .unwrap_or(waveform.levels.len())
         .min(waveform.levels.len());
-    let mut i = 0u32;
-    loop {
-        let level_idx = waveform.level_start + i as usize;
-        if level_idx >= last_level {
-            break;
+    let first = waveform.start_frame.max(visible.start);
+    let stop = {
+        let clip_end = waveform.start_frame as u64 + last_level.saturating_sub(waveform.level_start) as u64;
+        // The sound also stops at the next keyframe (a blank keyframe cuts
+        // it), so the waveform does too.
+        let mut stop = clip_end.min(visible.end as u64);
+        if let Some(e) = end {
+            stop = stop.min(e as u64);
         }
-        let frame = waveform.start_frame + i;
-        i += 1;
-        // The sound also stops at the next keyframe (a blank keyframe cuts it),
-        // so the waveform does too.
-        if end.is_some_and(|e| frame >= e) {
-            break;
+        stop as u32
+    };
+    if first >= stop {
+        return;
+    }
+    let x0 = grid_left + first as f32 * cell_width;
+    let x1 = grid_left + stop as f32 * cell_width;
+    painter.line_segment(
+        [egui::pos2(x0, middle), egui::pos2(x1, middle)],
+        Stroke::new(1.0, colour.gamma_multiply(0.6)),
+    );
+
+    let per = WAVE_PEAKS_PER_FRAME;
+    let has_peaks = !waveform.peaks.is_empty();
+    // One vertical stroke per screen pixel at most: below that the slices
+    // would overdraw each other for nothing.
+    let slices = if has_peaks { (cell_width.floor() as usize).clamp(1, per) } else { 1 };
+    let slice_w = cell_width / slices as f32;
+    for frame in first..stop {
+        let clip_frame = waveform.level_start + (frame - waveform.start_frame) as usize;
+        let x = grid_left + frame as f32 * cell_width;
+        for k in 0..slices {
+            let (lo, hi) = if has_peaks {
+                // The slices this column covers, merged.
+                let from = clip_frame * per + k * per / slices;
+                let to = (clip_frame * per + (k + 1) * per / slices).max(from + 1);
+                waveform.peaks.get(from..to.min(waveform.peaks.len())).map_or((0.0, 0.0), |s| {
+                    s.iter().fold((0.0f32, 0.0f32), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)))
+                })
+            } else {
+                let level = waveform.levels.get(clip_frame).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                (-level, level)
+            };
+            let top = middle - hi.clamp(-1.0, 1.0) * half;
+            let bottom = (middle - lo.clamp(-1.0, 1.0) * half).max(top + 1.0);
+            let left = x + k as f32 * slice_w;
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + slice_w.max(1.0), bottom)),
+                0.0,
+                colour,
+            );
         }
-        // Only the bars in view — the strip is virtualized with the cells.
-        if frame >= visible.end {
-            break;
-        }
-        if frame < visible.start {
+    }
+}
+
+/// Every shown row at `frame` — the whole column — anchored on `anchor`.
+fn column_selection(scene: &Scene, filter: &RowFilter, frame: u32, anchor: LayerId) -> crate::TimelineSelection {
+    let rows = display_rows(scene, filter);
+    let anchor = if rows.contains(&anchor) { anchor } else { rows.first().copied().unwrap_or(anchor) };
+    crate::TimelineSelection::new(rows, frame, frame, anchor, frame)
+}
+
+/// **The rows a frame drag covers**, decided once all of them are laid out:
+/// every shown row from the one the drag began on to the one under the
+/// pointer, in timeline order — so a row scrolled out of view between the two
+/// is in it as surely as one on screen. Past the last row (or above the
+/// first) the drag reaches the end, and near the edge of the view the
+/// timeline scrolls, so rows below the fold can be reached at all.
+fn frame_drag_select(ui: &mut Ui, scene: &Scene, columns: u32, state: &TimelineState, out: &mut TimelineResponse) {
+    let drag_id = egui::Id::new("timeline_frame_vertical_drag");
+    let Some(mut drag) = ui.ctx().data(|d| d.get_temp::<FrameVerticalDrag>(drag_id)) else {
+        return;
+    };
+    let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) else {
+        return;
+    };
+    let rows = display_rows(scene, &state.row_filter);
+    let geometry: Vec<(LayerId, egui::Rect, f32, f32)> = rows
+        .iter()
+        .filter_map(|&id| {
+            ui.ctx()
+                .data(|d| d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((ROW_GEOMETRY, id))))
+                .map(|(r, g, w)| (id, r, g, w))
+        })
+        .collect();
+    // The frames' left edge and cell width from a row drawn this pass: a row scrolled out of view
+    // keeps the geometry it had when last drawn, from before any scroll since.
+    let pass = ui.ctx().cumulative_pass_nr();
+    let drawn: Vec<LayerId> = ui
+        .ctx()
+        .data(|d| d.get_temp::<(u64, Vec<LayerId>)>(egui::Id::new(ROWS_DRAWN)))
+        .filter(|(stamp, _)| *stamp == pass)
+        .map(|(_, rows)| rows)
+        .unwrap_or_default();
+    let Some(&(_, _, grid_left, cell_width)) = geometry.iter().find(|(id, ..)| drawn.contains(id)).or(geometry.first()) else {
+        return;
+    };
+    let under = geometry
+        .iter()
+        .find(|(_, r, _, _)| pos.y < r.max.y)
+        .or(geometry.last())
+        .map(|(id, ..)| *id);
+    let from = drag.anchor_layer.and_then(|a| rows.iter().position(|&id| id == a)).unwrap_or(0);
+    let to = under.and_then(|u| rows.iter().position(|&id| id == u)).unwrap_or(from);
+    let picked: Vec<LayerId> = rows[from.min(to)..=from.max(to)].to_vec();
+
+    let at = ((pos.x - grid_left) / cell_width).max(0.0);
+    drag.current_frame = if (at - drag.start_at).abs() < 1.0 { drag.start_frame } else { (at.floor() as u32).min(columns.saturating_sub(1)) };
+    ui.ctx().data_mut(|d| d.insert_temp(drag_id, drag));
+    out.select_layers = Some(picked.clone());
+    out.scrub_to = Some(drag.current_frame);
+
+    // The block being swept, washed over the frames — never over the names,
+    // which stay readable while the drag is on.
+    let clip = ui.clip_rect();
+    let grid = ui.painter_at(egui::Rect::from_min_max(egui::pos2(clip.min.x + LAYER_COLUMN, clip.min.y), clip.max));
+    let first = drag.start_frame.min(drag.current_frame);
+    let last = drag.start_frame.max(drag.current_frame);
+    let [r, g, b, _] = Palette::active().to_array();
+    for (id, row, grid_left, cell_width) in &geometry {
+        if !picked.contains(id) {
             continue;
         }
-        let level = waveform.levels[level_idx];
-        let x = grid_left + frame as f32 * cell_width;
-        let amplitude = (level.clamp(0.0, 1.0) * half).max(0.5);
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(x + 0.5, middle - amplitude),
-                egui::pos2((x + cell_width - 0.5).max(x + 1.0), middle + amplitude),
-            ),
-            0.0,
-            colour,
+        let block = egui::Rect::from_min_max(
+            egui::pos2(grid_left + first as f32 * cell_width, row.min.y),
+            egui::pos2(grid_left + (last + 1) as f32 * cell_width, row.max.y),
         );
+        grid.rect_filled(block, 0.0, Color32::from_rgba_unmultiplied(r, g, b, 0x70));
+        grid.rect_stroke(block, 0.0, Stroke::new(1.5, Palette::active()), StrokeKind::Inside);
+    }
+
+    edge_scroll(ui, pos);
+}
+
+/// **Moving frames scrolls the timeline too.** Dragging a selection of
+/// frames up or down to another layer used to stop at the edge of the view:
+/// a layer scrolled out of sight could not be reached without letting go.
+/// Now the drag scrolls the rows (and the frames) under it, exactly as
+/// sweeping out a selection does; the row under the pointer is read from where
+/// each row is drawn, so the ghost and the drop follow the scroll.
+///
+/// Past the top or bottom edge the pointer is over no row, so the drag aims
+/// at the first or last row in view — the one the scroll keeps bringing in.
+fn frame_move_autoscroll(ui: &mut Ui, scene: &Scene, state: &TimelineState) {
+    let id = egui::Id::new(FRAME_MOVE_DRAG);
+    let Some(mut drag) = ui.ctx().data(|d| d.get_temp::<FrameMoveDrag>(id)) else {
+        return;
+    };
+    let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) else {
+        return;
+    };
+    let clip = ui.clip_rect();
+    if pos.y < clip.min.y || pos.y >= clip.max.y {
+        let rows = display_rows(scene, &state.row_filter);
+        let pass = ui.ctx().cumulative_pass_nr();
+        let drawn: Vec<LayerId> = ui
+            .ctx()
+            .data(|d| d.get_temp::<(u64, Vec<LayerId>)>(egui::Id::new(ROWS_DRAWN)))
+            .filter(|(stamp, _)| *stamp == pass)
+            .map(|(_, rows)| rows)
+            .unwrap_or_default();
+        let in_view: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| drawn.contains(layer))
+            .filter_map(|(index, &layer)| {
+                ui.ctx()
+                    .data(|d| d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((ROW_GEOMETRY, layer))))
+                    .filter(|(row, ..)| row.min.y >= clip.min.y - 0.5 && row.max.y <= clip.max.y + 0.5)
+                    .map(|_| index)
+            })
+            .collect();
+        let edge_row = if pos.y < clip.min.y { in_view.first() } else { in_view.last() };
+        if let (Some(&here), Some(pressed)) =
+            (edge_row, rows.iter().position(|&layer| layer == drag.press_layer))
+        {
+            drag.rows = here as i32 - pressed as i32;
+            ui.ctx().data_mut(|d| d.insert_temp(id, drag));
+        }
+    }
+    edge_scroll(ui, pos);
+}
+
+/// Auto-scroll at the edges of the timeline while a drag is on, faster the
+/// further past them the pointer is.
+fn edge_scroll(ui: &mut Ui, pos: egui::Pos2) {
+    let clip = ui.clip_rect();
+    const EDGE: f32 = 12.0;
+    let mut delta = egui::Vec2::ZERO;
+    if pos.y > clip.max.y - EDGE {
+        delta.y = -(pos.y - (clip.max.y - EDGE)).min(40.0);
+    } else if pos.y < clip.min.y + EDGE {
+        delta.y = ((clip.min.y + EDGE) - pos.y).min(40.0);
+    }
+    if pos.x > clip.max.x - EDGE {
+        delta.x = -(pos.x - (clip.max.x - EDGE)).min(40.0);
+    } else if pos.x < clip.min.x + LAYER_COLUMN + EDGE && pos.x > clip.min.x + LAYER_COLUMN - EDGE * 4.0 {
+        delta.x = ((clip.min.x + LAYER_COLUMN + EDGE) - pos.x).min(40.0);
+    }
+    if delta != egui::Vec2::ZERO && ui.input(|i| i.pointer.primary_down()) {
+        ui.scroll_with_delta(delta);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -4146,6 +5653,11 @@ fn draw_frame_cell(
     blank: bool,
     playhead: bool,
     highlight_wash: Option<Color32>,
+    // The row's own fill for an occupied cell, in place of the paper colour
+    // — the camera's light blue. `None` for an ordinary layer.
+    occupied_fill: Option<Color32>,
+    // A span closes at this cell's right edge: the next frame is empty.
+    span_ends: bool,
 ) {
     // The frame grid, brightest where there is the most to see: a frame that
     // **holds art** stands out light; a **blank** keyframe and the span it holds
@@ -4162,18 +5674,15 @@ fn draw_frame_cell(
         (FrameKind::Empty, _) => empty,
         (_, Some(t)) => t.tint,
         _ if blank => blank_fill,
-        _ => filled,
+        _ => occupied_fill.unwrap_or(filled),
     };
     painter.rect_filled(cell, 0.0, background);
 
-    // **Ruled, not boxed.** A full rectangle round every cell draws each line
-    // twice — once as one cell's right edge and again as its neighbour's left
-    // — and at twelve pixels a cell that doubled ink was most of what the
-    // timeline showed: rows looked separated by a gap they did not have, and
-    // the frames themselves were hard to count. One hairline down the right
-    // and one along the bottom is Animate's grid, and it is half the ink.
-    // A subtle grid: a darker hairline on the light occupied cells, a lighter
-    // one on the dark empty cells, so the columns read without boxing each frame.
+    // **Rows ruled, frames notched** — Animate's grid. A hairline along the
+    // bottom of every row separates the layers; between frames only a short
+    // notch at the foot of the row counts them, so the grid reads as rows
+    // rather than as a wall of boxes. The one full-height line is where a
+    // span begins or ends — the edge of a keyframe's block, as in Animate.
     let on_empty = matches!(kind, FrameKind::Empty) && tween.is_none();
     let rule = if on_empty {
         Palette::timeline_rule_empty()
@@ -4181,15 +5690,32 @@ fn draw_frame_cell(
         Palette::timeline_rule_filled()
     };
     painter.rect_filled(
-        egui::Rect::from_min_max(egui::pos2(cell.max.x - 1.0, cell.min.y), cell.max),
-        0.0,
-        rule,
-    );
-    painter.rect_filled(
         egui::Rect::from_min_max(egui::pos2(cell.min.x, cell.max.y - 1.0), cell.max),
         0.0,
         rule,
     );
+    let notch = (cell.height() * 0.2).clamp(3.0, 5.0);
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(cell.max.x - 1.0, cell.max.y - notch), cell.max),
+        0.0,
+        rule,
+    );
+    // The same near-black ink as the keyframe dots.
+    let edge = Palette::handle_stroke();
+    if matches!(kind, FrameKind::Keyframe | FrameKind::BlankKeyframe) {
+        painter.rect_filled(
+            egui::Rect::from_min_max(cell.min, egui::pos2(cell.min.x + 1.0, cell.max.y)),
+            0.0,
+            edge,
+        );
+    }
+    if span_ends && !matches!(kind, FrameKind::Empty) {
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(cell.max.x - 1.0, cell.min.y), cell.max),
+            0.0,
+            edge,
+        );
+    }
 
     // H2: the highlight wash — over the background and its ruling, under
     // every mark the frame draws next, exactly like the name cell's own.
@@ -4284,6 +5810,28 @@ fn draw_tween_mark(painter: &egui::Painter, cell: egui::Rect, tween: TweenCell) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The Camera row runs to the end of the film**: a camera keyed at 0
+    /// and 10 on a timeline whose longest layer is 40 frames shows its span
+    /// to frame 39 — the hold after its last key — and nothing past it.
+    #[test]
+    fn the_camera_row_runs_to_the_longest_layer() {
+        let mut scene = Scene::default();
+        let layer = scene.add_layer("Long", LayerKind::Normal);
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(39);
+        });
+        let centre = scene.stage().stage_rect().center();
+        scene.camera_mut().enabled = true;
+        scene.camera_mut().set_key(buzz_scene::CameraKey::new(0, centre));
+        scene.camera_mut().set_key(buzz_scene::CameraKey::new(10, centre));
+        let end = scene.camera().last_frame().max(scene.stage_layers().frame_count() - 1);
+        assert_eq!(end, 39);
+        assert_eq!(camera_cell(scene.camera(), 10, end), FrameKind::Keyframe);
+        assert_eq!(camera_cell(scene.camera(), 25, end), FrameKind::Span, "held after the last key");
+        assert_eq!(camera_cell(scene.camera(), 39, end), FrameKind::SpanEnd);
+        assert_eq!(camera_cell(scene.camera(), 40, end), FrameKind::Empty);
+    }
     use buzz_geom::Shape as _;
     use buzz_scene::ShapeData;
     use kurbo::Rect;
@@ -4292,6 +5840,27 @@ mod tests {
     /// The visible-column range is the heart of the timeline's virtualization:
     /// only cells overlapping the clip rectangle are painted, padded a column
     /// each side. Pins plan 1.6's arithmetic.
+    /// Scrolled fully right, the film's end sits at three quarters of the
+    /// frames view (user 2026-11-29), with at least 10 spare frames.
+    #[test]
+    fn the_last_frame_stands_three_quarters_across_when_scrolled_to_the_end() {
+        // 2000 px of frames at 4 px a frame: 500 show, a quarter is 125.
+        assert_eq!(frame_columns(100, 2000.0, 4.0), 100 + 125);
+        // At the standard 12 px and several widths, the end lands at 3/4.
+        for view in [700.0f32, 1200.0, 1600.0, 2400.0] {
+            let (count, w) = (4567u32, 12.0f32);
+            let columns = frame_columns(count, view, w);
+            // Scrolled fully right the view's right edge is the last column's.
+            let end_x = count as f32 * w - (columns as f32 * w - view);
+            assert!((end_x / view - 0.75).abs() < 0.02, "{view}: end at {:.3} of the view", end_x / view);
+        }
+        // A tiny view still leaves 10 spare frames to click into.
+        assert_eq!(frame_columns(10, 100.0, 40.0), 20);
+        // No width known yet (first frame): the old 40 spare frames.
+        assert_eq!(frame_columns(10, f32::NAN, 8.0), 50);
+        assert_eq!(frame_columns(9_990, 4000.0, 4.0), 9_999);
+    }
+
     #[test]
     fn visible_columns_covers_the_clip_and_pads_by_one() {
         let grid_left = 100.0;
@@ -4371,6 +5940,7 @@ mod tests {
 
     fn state() -> TimelineState {
         TimelineState {
+            reveal_layer: None,
             beats: Vec::new(),
             waveforms: Default::default(),
             current_frame: 4,
@@ -4379,7 +5949,12 @@ mod tests {
             range_anchor: None,
             timeline_selection: None,
             camera_selected: false,
+            shadow_selected: false,
+            show_options: true,
+            master_audio_layer: None,
             selected_light: None,
+            light_row_selected: false,
+            light_cells: None,
             playing: false,
             onion_enabled: false,
             auto_keyframe: false,
@@ -4391,6 +5966,8 @@ mod tests {
             compact: false,
             focus_folders: false,
             protect_keyframes: None,
+            frames_on_locked_layers: true,
+            key_names: Default::default(),
             layer_filter: Default::default(),
             layer_search: String::new(),
             row_filter: Default::default(),
@@ -4399,6 +5976,9 @@ mod tests {
             focal_distance: 1000.0,
             nearest_depth: -900.0,
             shot_end: None,
+            stage_copied: None,
+            talk_range_marking: None,
+            talk_ranges: Vec::new(),
         }
     }
 
@@ -4553,7 +6133,10 @@ mod tests {
         let mut st = state();
         st.current_frame = 4;
         let screen = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
             ..Default::default()
         };
         let _ = ctx.run_ui(screen, |ui| {
@@ -4563,14 +6146,220 @@ mod tests {
             .data(|d| d.get_temp(egui::Id::new(PLAYHEAD_LINE)))
             .expect("the playhead line is drawn");
         let row = |id: LayerId| -> (egui::Rect, f32, f32) {
-            ctx.data(|d| d.get_temp(egui::Id::new((ROW_GEOMETRY, id)))).expect("row drawn")
+            ctx.data(|d| d.get_temp(egui::Id::new((ROW_GEOMETRY, id))))
+                .expect("row drawn")
         };
         let (first, grid_left, cell) = row(ids[0]);
         let (last, _, _) = row(*ids.last().unwrap());
-        assert!(line.min.y <= first.min.y + 0.5, "starts at the first row: {line:?} vs {first:?}");
-        assert!(line.max.y >= last.max.y - 0.5, "reaches past the last row: {line:?} vs {last:?}");
+        assert!(
+            line.min.y <= first.min.y + 0.5,
+            "starts at the first row: {line:?} vs {first:?}"
+        );
+        assert!(
+            line.max.y >= last.max.y - 0.5,
+            "reaches past the last row: {line:?} vs {last:?}"
+        );
         let x = grid_left + 4.5 * cell;
-        assert!((line.center().x - x).abs() < 0.6, "at frame 5's centre: {} vs {x}", line.center().x);
+        assert!(
+            (line.center().x - x).abs() < 0.6,
+            "at frame 5's centre: {} vs {x}",
+            line.center().x
+        );
+    }
+
+    /// **The frame numbers stay in sight** while the layers scroll up under
+    /// them (user 2026-11-17): after scrolling down to the last layer, the
+    /// ruler's "10" is where it was, above that row.
+    #[test]
+    fn the_ruler_stays_on_top_while_the_layers_scroll() {
+        let mut scene = Scene::empty();
+        let names: Vec<String> = (0..40).map(|i| format!("Row {}", (b'A' + (i % 26) as u8) as char)).collect();
+        for name in &names {
+            scene.add_layer(name, LayerKind::Normal);
+        }
+        let last = scene.layers().iter().last().map(|l| l.id).expect("a layer");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut drive = |st: &TimelineState| -> Option<f32> {
+            time += 0.1;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let _ = timeline_panel(ui, &scene, st);
+            });
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "10" => Some(t.pos.y),
+                _ => None,
+            })
+        };
+        // Rows out of view are not drawn, so the last row is read: it
+        // comes into view only once the layers have scrolled.
+        let row_top = |ctx: &egui::Context| -> Option<f32> {
+            ctx.data(|d| d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((ROW_GEOMETRY, last)))).map(|r| r.0.min.y)
+        };
+        let still = state();
+        drive(&still);
+        let before = drive(&still).expect("the ruler's 10");
+        assert!(row_top(&ctx).is_none_or(|y| y > 400.0), "the last row starts out of view");
+        // Scrolled down to the last layer, as picking it on the stage does.
+        let mut down = state();
+        down.reveal_layer = Some(last);
+        drive(&down);
+        let after = (0..10).filter_map(|_| drive(&still)).last().expect("the ruler's 10, still drawn");
+        let row_after = row_top(&ctx).expect("the last row is drawn");
+        assert!(row_after < 400.0, "the layers scrolled the last row into view: {row_after}");
+        assert!(row_after > after, "below the ruler: {row_after} vs {after}");
+        assert!((after - before).abs() < 0.5, "the frame numbers stayed: {before} -> {after}");
+    }
+
+    /// **A picked object's row comes to the middle** even when it was
+    /// already on screen, near the bottom.
+    #[test]
+    fn a_revealed_row_already_in_view_is_brought_to_the_middle() {
+        let mut scene = Scene::empty();
+        for i in 0..40 {
+            scene.add_layer(&format!("Row {i}"), LayerKind::Normal);
+        }
+        let ids: Vec<LayerId> = scene.layers().iter().map(|l| l.id).collect();
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut drive = |st: &TimelineState| {
+            time += 0.1;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let _ = timeline_panel(ui, &scene, st);
+            });
+        };
+        let top = |ctx: &egui::Context, id: LayerId| {
+            ctx.data(|d| d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((ROW_GEOMETRY, id)))).map(|r| r.0)
+        };
+        let still = state();
+        drive(&still);
+        drive(&still);
+        // The lowest row fully on screen.
+        let (low, before) = ids
+            .iter()
+            .filter_map(|id| top(&ctx, *id).filter(|r| r.max.y < 390.0).map(|r| (*id, r)))
+            .max_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y))
+            .expect("rows on screen");
+        assert!(before.min.y > 250.0, "picked near the bottom: {before:?}");
+        let mut pick = state();
+        pick.reveal_layer = Some(low);
+        drive(&pick);
+        for _ in 0..10 {
+            drive(&still);
+        }
+        let after = top(&ctx, low).expect("still drawn");
+        assert!(after.min.y < before.min.y - 40.0, "brought up towards the middle: {before:?} -> {after:?}");
+    }
+
+    /// Right-clicking a frame cell must not freeze the app. Capturing the
+    /// menu's frame used to read the pointer inside `ctx.data_mut`, and
+    /// egui's context lock is not re-entrant, so the UI thread waited on
+    /// itself forever. Run on a thread so a regression fails instead of hangs.
+    #[test]
+    fn right_clicking_a_frame_does_not_freeze() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut scene = Scene::empty();
+            let id = scene.add_layer("L1", LayerKind::Normal);
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let st = state();
+            let drive = |events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let _ = timeline_panel(ui, &scene, &st);
+                });
+            };
+            drive(vec![]);
+            let (row, grid_left, cell) = ctx
+                .data(|d| d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((ROW_GEOMETRY, id))))
+                .expect("row drawn");
+            let at = egui::pos2(grid_left + 3.5 * cell, row.center().y);
+            let click = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            drive(vec![egui::Event::PointerMoved(at)]);
+            drive(vec![click(true)]);
+            drive(vec![click(false)]);
+            drive(vec![]);
+            let _ = done.send(());
+        });
+        assert!(
+            wait.recv_timeout(std::time::Duration::from_secs(20))
+                .is_ok(),
+            "right-clicking a frame deadlocked the timeline"
+        );
+    }
+
+    /// **A light's row works like a layer's**: its eye switches it, and the
+    /// master audio's layer is pinned right under the Camera, above every
+    /// other row.
+    #[test]
+    fn a_light_row_has_switches_and_the_master_audio_is_pinned_on_top() {
+        let mut scene = Scene::default();
+        // A new layer goes in front, so the audio layer ends at the bottom.
+        let audio = scene.add_stage_layer("Audio", LayerKind::Normal);
+        for name in ["L1", "L2"] {
+            scene.add_stage_layer(name, LayerKind::Normal);
+        }
+        let light = scene.add_light(buzz_scene::LightKind::lamp(buzz_geom::Point::new(10.0, 10.0)));
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut st = state();
+        st.master_audio_layer = Some(audio);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(rect), events, ..Default::default() };
+            let mut out = TimelineResponse::default();
+            let _ = ctx.run_ui(input, |ui| out = timeline_panel(ui, &scene, &st));
+            out
+        };
+        frame(vec![]);
+        let row = |id: LayerId| ctx.data(|d| d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((ROW_GEOMETRY, id)))).unwrap().0;
+        let audio_row = row(audio);
+        for id in scene.stage_layers().iter().map(|l| l.id).filter(|id| *id != audio) {
+            assert!(audio_row.max.y <= row(id).min.y + 0.5, "the master audio is above every layer");
+        }
+
+        // The lamp's row sits between the pinned audio row and the first layer.
+        let first = scene.stage_layers().iter().map(|l| l.id).find(|id| *id != audio).unwrap();
+        let light_row = egui::Rect::from_min_max(egui::pos2(audio_row.min.x, audio_row.max.y), egui::pos2(audio_row.min.x + LAYER_COLUMN, row(first).min.y));
+        let eye = switch_columns(light_row)[0].center();
+        let press = |pressed| egui::Event::PointerButton { pos: eye, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(vec![egui::Event::PointerMoved(eye)]);
+        frame(vec![press(true)]);
+        let out = frame(vec![press(false)]);
+        assert_eq!(out.toggle_light, Some((light, crate::panels::LayerIcon::Eye)));
+        assert_eq!(out.select_light, None, "a switch does not also select the light");
+
+        let lock = switch_columns(light_row)[1].center();
+        let press = |pressed| egui::Event::PointerButton { pos: lock, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(vec![egui::Event::PointerMoved(lock)]);
+        frame(vec![press(true)]);
+        let out = frame(vec![press(false)]);
+        assert_eq!(out.toggle_light, Some((light, crate::panels::LayerIcon::Lock)));
     }
 
     /// The selected layer's row is marked across the frames too, with its
@@ -4587,7 +6376,10 @@ mod tests {
         let mut st = state();
         st.active_layer = Some(ids[1]);
         let screen = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
             ..Default::default()
         };
         let out = ctx.run_ui(screen, |ui| {
@@ -4596,7 +6388,13 @@ mod tests {
         let (row, grid_left, _) = ctx
             .data(|d| d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((ROW_GEOMETRY, ids[1]))))
             .expect("row drawn");
-        let [r, g, b, _] = scene.layers().get(ids[1]).unwrap().color.to_rgba8().to_u8_array();
+        let [r, g, b, _] = scene
+            .layers()
+            .get(ids[1])
+            .unwrap()
+            .color
+            .to_rgba8()
+            .to_u8_array();
         let colour = Color32::from_rgb(r, g, b);
         let underline = out.shapes.iter().any(|c| match &c.shape {
             egui::Shape::Rect(s) => {
@@ -4608,7 +6406,178 @@ mod tests {
             }
             _ => false,
         });
-        assert!(underline, "the layer's colour runs along the bottom of its frames");
+        assert!(
+            underline,
+            "the layer's colour runs along the bottom of its frames"
+        );
+    }
+
+    /// **Parenting by dragging a node, downwards as well as up.** The drop
+    /// was read while the dragged row was drawn, when only the rows above it
+    /// had placed their nodes: a head dragged down onto the body below it
+    /// found nothing there and was detached instead of linked.
+    #[test]
+    fn a_node_dragged_onto_a_layer_below_it_links_them() {
+        let mut scene = Scene::empty();
+        let body = scene.add_layer("body", LayerKind::Normal);
+        let head = scene.add_layer("head", LayerKind::Normal);
+        let rows: Vec<LayerId> = scene.layers().iter().map(|l| l.id).collect();
+        assert_eq!(rows, [head, body], "the fixture puts the head above the body");
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut st = state();
+        st.parenting_view = true;
+        let mut time = 1.0;
+        let mut frame = |events: Vec<egui::Event>| -> TimelineResponse {
+            time += 0.05;
+            let mut response = TimelineResponse::default();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| response = timeline_panel(ui, &scene, &st),
+            );
+            response
+        };
+        frame(vec![]);
+        let nodes = parenting::nodes(&ctx);
+        let node = |id: LayerId| nodes.iter().find(|(l, _)| *l == id).map(|(_, p)| *p).expect("a node");
+        let mut drag = |from: egui::Pos2, to: egui::Pos2| -> Option<(LayerId, Option<LayerId>)> {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let mut linked = None;
+            frame(vec![egui::Event::PointerMoved(from)]);
+            frame(vec![button(from, true)]);
+            for step in 1..=6 {
+                let at = from + (to - from) * (step as f32 / 6.0);
+                linked = linked.or(frame(vec![egui::Event::PointerMoved(at)]).set_follows);
+            }
+            linked = linked.or(frame(vec![button(to, false)]).set_follows);
+            linked.or(frame(vec![]).set_follows)
+        };
+
+        assert_eq!(drag(node(head), node(body)), Some((head, Some(body))), "down: the head follows the body");
+        assert_eq!(drag(node(body), node(head)), Some((body, Some(head))), "up still links");
+    }
+
+    /// **Renaming a layer**: double-click its name, type, Enter. Esc leaves it.
+    #[test]
+    fn a_layer_is_renamed_by_double_clicking_its_name() {
+        let mut scene = Scene::empty();
+        scene.add_layer("arm", LayerKind::Normal);
+        let id = scene.layers().iter().next().unwrap().id;
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let st = state();
+        let mut time = 1.0;
+        let mut frame = |events: Vec<egui::Event>| -> TimelineResponse {
+            time += 0.05;
+            let mut response = TimelineResponse::default();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| response = timeline_panel(ui, &scene, &st),
+            );
+            response
+        };
+        let names_bg = names_bg();
+        let out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0))), ..Default::default() },
+            |ui| {
+                let _ = timeline_panel(ui, &scene, &st);
+            },
+        );
+        let row = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == names_bg && (r.rect.width() - LAYER_COLUMN).abs() < 0.5 => Some(r.rect),
+                _ => None,
+            })
+            .expect("the layer's row");
+        let at = egui::pos2(row.min.x + 40.0, row.center().y);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..2 {
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+        }
+        frame(vec![]);
+        frame(vec![egui::Event::Text("Left".into())]);
+        let out = frame(vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)]);
+        assert_eq!(out.rename_layer, Some((id, "armLeft".to_string())));
+
+        // Esc: nothing renamed.
+        for _ in 0..2 {
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+        }
+        frame(vec![]);
+        frame(vec![egui::Event::Text("X".into())]);
+        let out = frame(vec![key(egui::Key::Escape, true), key(egui::Key::Escape, false)]);
+        assert_eq!(out.rename_layer, None);
+    }
+
+    /// **Renaming a layer with the parenting view on**, where the graph's
+    /// nodes sit beside the names: the name was only painted there, so a
+    /// double-click on it fell through to the row and never opened the field.
+    #[test]
+    fn a_layer_is_renamed_in_the_parenting_view() {
+        let mut scene = Scene::empty();
+        scene.add_layer("arm", LayerKind::Normal);
+        let id = scene.layers().iter().next().unwrap().id;
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut st = state();
+        st.parenting_view = true;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let mut time = 1.0;
+        let mut frame = |events: Vec<egui::Event>| -> (TimelineResponse, egui::FullOutput) {
+            time += 0.05;
+            let mut response = TimelineResponse::default();
+            let out = ctx.run_ui(
+                egui::RawInput { events, time: Some(time), screen_rect: Some(screen), ..Default::default() },
+                |ui| response = timeline_panel(ui, &scene, &st),
+            );
+            (response, out)
+        };
+        let (_, out) = frame(vec![]);
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "arm" => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            })
+            .expect("the layer's name, painted after its node");
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        let (first, _) = frame(vec![button(true)]);
+        let (released, _) = frame(vec![button(false)]);
+        assert!(
+            first.select_layer == Some(id) || released.select_layer == Some(id),
+            "a click on the name still selects the layer"
+        );
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        frame(vec![]);
+        frame(vec![egui::Event::Text("Left".into())]);
+        let (out, _) = frame(vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)]);
+        assert_eq!(out.rename_layer, Some((id, "armLeft".to_string())));
     }
 
     #[test]
@@ -4657,40 +6626,41 @@ mod tests {
         assert_eq!(rows.len(), 6, "expected one row per layer");
         let click_pos = |row: egui::Rect| egui::pos2(row.min.x + 60.0, row.center().y);
 
-        let click = |pos: egui::Pos2, modifiers: egui::Modifiers, st: &TimelineState| -> TimelineResponse {
-            let _ = ctx.run_ui(
-                egui::RawInput {
-                    events: vec![egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
+        let click =
+            |pos: egui::Pos2, modifiers: egui::Modifiers, st: &TimelineState| -> TimelineResponse {
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers,
+                        }],
                         modifiers,
-                    }],
-                    modifiers,
-                    ..screen()
-                },
-                |ui| {
-                    let _ = timeline_panel(ui, &scene, st);
-                },
-            );
-            let mut response = TimelineResponse::default();
-            let _ = ctx.run_ui(
-                egui::RawInput {
-                    events: vec![egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
+                        ..screen()
+                    },
+                    |ui| {
+                        let _ = timeline_panel(ui, &scene, st);
+                    },
+                );
+                let mut response = TimelineResponse::default();
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers,
+                        }],
                         modifiers,
-                    }],
-                    modifiers,
-                    ..screen()
-                },
-                |ui| {
-                    response = timeline_panel(ui, &scene, st);
-                },
-            );
-            response
-        };
+                        ..screen()
+                    },
+                    |ui| {
+                        response = timeline_panel(ui, &scene, st);
+                    },
+                );
+                response
+            };
 
         // A plain click on row 2 becomes the anchor.
         let r = click(click_pos(rows[1]), egui::Modifiers::NONE, &st);
@@ -4748,6 +6718,7 @@ mod tests {
     #[test]
     fn the_frame_grid_canvas_tracks_the_panel_role() {
         use crate::theme::{self, Theme};
+        let _theme = crate::theme::lock_theme_for_test();
 
         fn luminance(c: Color32) -> f32 {
             0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
@@ -4779,18 +6750,22 @@ mod tests {
             // clipped to the frame grid's own region — not just anywhere past
             // x=260, which the transport row's separators and slider handles
             // also satisfy — so this can only be a cell's own background fill.
-            let canvas = output.shapes.iter().find_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(r)
-                    if r.rect.min.x > LAYER_COLUMN + 50.0
-                        && r.rect.width() > 1.0
-                        && clipped.clip_rect.min.x >= LAYER_COLUMN - 1.0 =>
-                {
-                    Some(r.fill)
-                }
-                _ => None,
+            let canvas = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.min.x > LAYER_COLUMN + 50.0
+                            && r.rect.width() > 1.0
+                            && clipped.clip_rect.min.x >= LAYER_COLUMN - 1.0 =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                });
+            let canvas = canvas.unwrap_or_else(|| {
+                panic!("{t:?}: no frame-grid cell painted past the name column")
             });
-            let canvas = canvas
-                .unwrap_or_else(|| panic!("{t:?}: no frame-grid cell painted past the name column"));
             assert_eq!(
                 canvas, panel,
                 "{t:?}: an empty frame cell should read as the panel behind it, \
@@ -4827,16 +6802,23 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
+                // In a header slot a thousand points wide: what does not fit
+                // goes under More rather than past the slot's end.
                 let mut out = TimelineResponse::default();
-                let row = ui.horizontal(|ui| layer_tools(ui, &scene, &state(), &mut out));
-                width = row.response.rect.width();
+                let slot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 30.0));
+                let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                layer_tools(&mut tools, &scene, &state(), &mut out, true);
+                width = tools.min_rect().width();
+                assert!(tools.min_rect().height() <= 30.0, "one line, nothing wrapped onto a hidden second: {:?}", tools.min_rect());
             },
         );
-        assert!(width > 300.0, "the layer tools drew nothing measurable ({width})");
         assert!(
-            width <= LAYER_TOOLS_INLINE_WIDTH,
-            "the layer tools are {width:.0} points wide, more than the              {LAYER_TOOLS_INLINE_WIDTH} the header line reserves for them"
+            width > LAYER_TOOLS_INLINE_WIDTH,
+            "the layer tools drew nothing measurable ({width})"
         );
+        // On the header line beside the Timeline tab, with a laptop's side
+        // columns open, there are about a thousand points; narrower, it scrolls.
+        assert!(width <= 1000.0, "the header-line layer tools are {width:.0} points wide");
     }
 
     /// Defects brief item 3b: the New Layer / New Folder / Delete strip is
@@ -4849,6 +6831,7 @@ mod tests {
     /// ordered the other way round.
     #[test]
     fn the_footer_never_overlaps_the_layer_list() {
+        let _theme = crate::theme::lock_theme_for_test();
         let mut scene = Scene::empty();
         for i in 0..10 {
             scene.add_layer(format!("Layer {i}"), LayerKind::Normal);
@@ -5003,30 +6986,71 @@ mod tests {
         // Off-screen to the right, but the frame did not just change and
         // playback is not running: a manual scroll is left alone.
         assert_eq!(
-            playhead_follow_target(false, false, false, 2000.0, pinned_left, clip_right, cell_width),
+            playhead_follow_target(
+                false,
+                false,
+                false,
+                2000.0,
+                pinned_left,
+                clip_right,
+                cell_width
+            ),
             None
         );
 
         // The frame changed, and the playhead sits well past the right edge:
         // page to it.
         let target = playhead_follow_target(
-            true, false, false, 2000.0, pinned_left, clip_right, cell_width,
+            true,
+            false,
+            false,
+            2000.0,
+            pinned_left,
+            clip_right,
+            cell_width,
         );
         assert_eq!(target, Some(2000.0 - LAYER_COLUMN));
 
         // Playback running has the same effect as a frame change.
-        assert!(playhead_follow_target(false, true, false, 2000.0, pinned_left, clip_right, cell_width).is_some());
+        assert!(
+            playhead_follow_target(
+                false,
+                true,
+                false,
+                2000.0,
+                pinned_left,
+                clip_right,
+                cell_width
+            )
+            .is_some()
+        );
 
         // Already inside the visible band: nothing to do.
         let visible_x = pinned_left + LAYER_COLUMN + 20.0;
         assert_eq!(
-            playhead_follow_target(true, false, false, visible_x, pinned_left, clip_right, cell_width),
+            playhead_follow_target(
+                true,
+                false,
+                false,
+                visible_x,
+                pinned_left,
+                clip_right,
+                cell_width
+            ),
             None
         );
 
         // Dragging the grid or ruler always wins, even off-screen.
         assert_eq!(
-            playhead_follow_target(true, true, true, 2000.0, pinned_left, clip_right, cell_width),
+            playhead_follow_target(
+                true,
+                true,
+                true,
+                2000.0,
+                pinned_left,
+                clip_right,
+                cell_width
+            ),
             None
         );
     }
@@ -5062,7 +7086,19 @@ mod tests {
             };
             let out = ctx.run_ui(input, |ui| {
                 let mut response = TimelineResponse::default();
-                ruler(ui, &scene, columns, LoopRegion::default(), &st, &mut response);
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(LAYER_COLUMN + columns as f32 * st.frame_width, RULER_HEIGHT),
+                    Sense::hover(),
+                );
+                ruler(
+                    ui,
+                    rect,
+                    &scene,
+                    columns,
+                    LoopRegion::default(),
+                    &st,
+                    &mut response,
+                );
             });
             texts = out
                 .shapes
@@ -5102,6 +7138,48 @@ mod tests {
             "the menu must not have re-picked the frame under the pointer's \
              later position: {texts:?}"
         );
+    }
+
+    /// **Lock All does not move the playhead** (user 2026-11-21: "when I lock
+    /// all the layers from the top, the current frame moves to previous
+    /// frames each time I click the lock"). With the grid scrolled sideways
+    /// the frames run under the pinned headings; a click on a heading flips
+    /// its switch on every layer and scrubs nowhere.
+    #[test]
+    fn clicking_lock_all_on_a_scrolled_timeline_does_not_scrub() {
+        let ctx = egui::Context::default();
+        let mut scene = Scene::default();
+        scene.add_layer("A", buzz_scene::LayerKind::Normal);
+        let st = state();
+        let columns = 400u32;
+        // Scrolled 600 points to the right: the ruler starts off screen.
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(-600.0, 0.0),
+            egui::vec2(LAYER_COLUMN + columns as f32 * st.frame_width, RULER_HEIGHT),
+        );
+        let name_row = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(LAYER_COLUMN, RULER_HEIGHT));
+        let lock = switch_columns(name_row)[1].center();
+        let mut got = TimelineResponse::default();
+        let mut drive = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 600.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let mut response = TimelineResponse::default();
+                ruler(ui, rect, &scene, columns, LoopRegion::default(), &st, &mut response);
+                if response.toggle_all.is_some() || response.scrub_to.is_some() {
+                    got = response;
+                }
+            });
+        };
+        let mods = egui::Modifiers::default();
+        drive(vec![egui::Event::PointerMoved(lock)]);
+        drive(vec![egui::Event::PointerButton { pos: lock, button: egui::PointerButton::Primary, pressed: true, modifiers: mods }]);
+        drive(vec![egui::Event::PointerButton { pos: lock, button: egui::PointerButton::Primary, pressed: false, modifiers: mods }]);
+        assert_eq!(got.toggle_all, Some(crate::panels::LayerIcon::Lock), "the heading still locks every layer");
+        assert_eq!(got.scrub_to, None, "and the playhead stays where it was");
     }
 
     /// The layer column has three things it can be, and each has to draw for
@@ -5236,11 +7314,39 @@ mod tests {
         );
     }
 
-    /// **C1**: a camera switched off still shows its row once it carries any
-    /// keys — a shot already cut, and a lock worth reaching, do not vanish
-    /// from the timeline just because the eye is closed.
+    /// **A folder's span runs as far as its layers do**, through folders
+    /// inside it; an empty folder has none.
     #[test]
-    fn the_camera_row_stays_once_it_has_keys_even_when_switched_off() {
+    fn a_folder_spans_as_far_as_its_layers() {
+        let mut scene = Scene::default();
+        let outer = scene.add_layer("Outer", LayerKind::Folder);
+        assert_eq!(folder_last_frame(&scene, outer), None, "nothing in it");
+        let inner = scene.add_layer("Inner", LayerKind::Folder);
+        let short = scene.add_layer("Short", LayerKind::Normal);
+        let long = scene.add_layer("Long", LayerKind::Normal);
+        scene.update_layer(short, |l| {
+            l.frames.insert_frame(4);
+        });
+        scene.update_layer(long, |l| {
+            l.frames.insert_frame(29);
+        });
+        scene.edit_open_layers(|stack| {
+            let at = stack.index_of(outer).unwrap() + 1;
+            stack.move_to(inner, at, Some(outer));
+            let at = stack.index_of(outer).unwrap() + 1;
+            stack.move_to(short, at, Some(outer));
+            let at = stack.index_of(inner).unwrap() + 1;
+            stack.move_to(long, at, Some(inner));
+        });
+        let length = |id| scene.layers().get(id).unwrap().length();
+        assert_eq!(folder_last_frame(&scene, inner), Some(length(long) - 1));
+        assert_eq!(folder_last_frame(&scene, outer), Some(length(long).max(length(short)) - 1));
+    }
+
+    /// **Disabling the camera takes its row away**, keys and all kept: on
+    /// again, it is back as it was.
+    #[test]
+    fn the_camera_row_goes_when_the_camera_is_switched_off() {
         let mut scene = Scene::default();
         assert!(
             !shows_camera_row(&scene),
@@ -5251,10 +7357,10 @@ mod tests {
             .camera_mut()
             .set_key(buzz_scene::CameraKey::new(0, kurbo::Point::ZERO));
         scene.camera_mut().enabled = false;
-        assert!(
-            shows_camera_row(&scene),
-            "a keyed camera keeps its row even switched off"
-        );
+        assert!(!shows_camera_row(&scene), "switched off, the camera layer is gone");
+        assert!(!scene.camera().is_empty(), "with its keys kept");
+        scene.camera_mut().enabled = true;
+        assert!(shows_camera_row(&scene), "and back when switched on");
     }
 
     /// **F1's drop-zone decision, as a pure fn:** the outer quarters are
@@ -5695,13 +7801,25 @@ mod light_drop_tests {
         assert!([a, b].contains(&first), "a new layer goes in front");
 
         // Top half of a layer: directly above it.
-        assert_eq!(light_drop_slot(&scene, DropRow::Layer(first), false), Some(Some(first)));
+        assert_eq!(
+            light_drop_slot(&scene, DropRow::Layer(first), false),
+            Some(Some(first))
+        );
         // Bottom half: above the layer beneath it.
-        assert_eq!(light_drop_slot(&scene, DropRow::Layer(first), true), Some(Some(next)));
+        assert_eq!(
+            light_drop_slot(&scene, DropRow::Layer(first), true),
+            Some(Some(next))
+        );
         // Bottom half of the last layer is not a place — it would light nothing.
         assert_eq!(light_drop_slot(&scene, DropRow::Layer(last), true), None);
         // Onto another light: that light's own slot, top of stack included.
-        assert_eq!(light_drop_slot(&scene, DropRow::Light(None), true), Some(None));
-        assert_eq!(light_drop_slot(&scene, DropRow::Light(Some(last)), false), Some(Some(last)));
+        assert_eq!(
+            light_drop_slot(&scene, DropRow::Light(None), true),
+            Some(None)
+        );
+        assert_eq!(
+            light_drop_slot(&scene, DropRow::Light(Some(last)), false),
+            Some(Some(last))
+        );
     }
 }

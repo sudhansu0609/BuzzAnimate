@@ -152,6 +152,19 @@ impl Theme {
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
+/// **Held by every test that switches the theme**, and by a test that reads
+/// colours while one could be running: the theme is process-wide and tests
+/// run in parallel, so without it a test drawing in Dark could read Light's
+/// colours halfway through.
+#[cfg(test)]
+pub(crate) static TEST_THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`TEST_THEME_LOCK`], taken even after a test holding it failed.
+#[cfg(test)]
+pub(crate) fn lock_theme_for_test() -> std::sync::MutexGuard<'static, ()> {
+    TEST_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The theme every colour below is answering for.
 pub fn theme() -> Theme {
     let i = CURRENT.load(Ordering::Relaxed) as usize;
@@ -230,9 +243,17 @@ palette!(
     /// than the frost blue everyone pictures for exactly this reason, and
     /// `the_accent_can_be_written_on` holds every theme to it.
     active,
-    /// The line **between** panels — dock columns, sections. Recedes rather
-    /// than rises: a groove, not a rule.
+    /// The line **between** panels — dock columns, sections — and round the
+    /// stage. **At least 3:1 against the panel and the window behind it**
+    /// (user 2026-11-28, the accessibility pass: at 1.4:1 the edge of the
+    /// tools column, the stage and the right column could not be told apart
+    /// in Dark mode). In a dark theme no line darker than its panel can reach
+    /// that, so it is a mid grey above it, not a groove below.
     hairline,
+    /// The outline of a control — a button, a field, a tab. The soft groove
+    /// the panel edges used to be: a control is told apart by its fill, and
+    /// a bright ring on every button would be noise.
+    control_edge,
     /// A line **inside** a panel — a disclosure row, a section separator.
     /// Softer than [`Colors::hairline`]: it reads as structure within
     /// something rather than the edge of it.
@@ -293,7 +314,7 @@ palette!(
     /// An irreversible or destructive action.
     danger,
     /// A frame-grid cell that holds artwork — the timeline's own "paper",
-    /// kept close to white in every theme the way Animate's frame grid is,
+    /// a light grey in every theme (not glaring white), as Animate's frame grid is,
     /// rather than following the chrome's own polarity. See
     /// `docs/WORKSPACE_DESIGN_PLAN.md` Stage 5 and `timeline_panel`'s
     /// `draw_frame_cell`.
@@ -468,11 +489,17 @@ fn derive(seed: Seed, extras: Extras) -> Colors {
     // theme still gets the "visible border on every edge" its own
     // description promises.
     let hairline_recede = nudge(seed.bg, away_text, 6.0);
-    let hairline = if contrast(hairline_recede, seed.bg) > 1.05 {
+    let control_edge = if contrast(hairline_recede, seed.bg) > 1.05 {
         hairline_recede
     } else {
         divider
     };
+    // The panel edge: from the panel toward the text, the least step that
+    // reads at 3:1 against both the panel and the window background.
+    let hairline = (0..=100)
+        .map(|l| nudge(panel, toward_text, l as f32))
+        .find(|c| contrast(*c, panel) >= 3.0 && contrast(*c, seed.bg) >= 3.0)
+        .unwrap_or(toward_text);
 
     let accent_text = if contrast(Color32::WHITE, seed.accent) >= contrast(Color32::BLACK, seed.accent)
     {
@@ -532,6 +559,7 @@ fn derive(seed: Seed, extras: Extras) -> Colors {
         hover,
         active: seed.accent,
         hairline,
+        control_edge,
         divider,
         text,
         text_dim,
@@ -575,7 +603,7 @@ const DARK_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFFFFFF),
     handle_stroke: rgb(0x202020),
     snap: rgb(0xFF4080),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -598,7 +626,7 @@ const LIGHT_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFFFFFF),
     handle_stroke: rgb(0x202020),
     snap: rgb(0xD00050),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -622,7 +650,7 @@ const MIDNIGHT_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFFFFFF),
     handle_stroke: rgb(0x0B0E13),
     snap: rgb(0xFB7185),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -645,7 +673,7 @@ const SLATE_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFFFFFF),
     handle_stroke: rgb(0x232830),
     snap: rgb(0xFF6088),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -669,7 +697,7 @@ const SEPIA_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFFFFFF),
     handle_stroke: rgb(0x2A2116),
     snap: rgb(0xC02050),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -694,7 +722,7 @@ const CONTRAST_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFFFFFF),
     handle_stroke: rgb(0x000000),
     snap: rgb(0xFF2D95),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -719,7 +747,7 @@ const FOREST_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFFFFFF),
     handle_stroke: rgb(0x08110C),
     snap: rgb(0xFF7A59),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -748,7 +776,7 @@ const DRACULA_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFFFFFF),
     handle_stroke: rgb(0x21222C),
     snap: rgb(0xFF5555),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -783,7 +811,7 @@ const SOLARIZED_DARK_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xFDF6E3),
     handle_stroke: rgb(0x00212B),
     snap: rgb(0xDC322F),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -808,7 +836,7 @@ const NORD_EXTRAS: Extras = Extras {
     handle_fill: rgb(0xECEFF4),
     handle_stroke: rgb(0x2E3440),
     snap: rgb(0xBF616A),
-    timeline_cell_filled: rgb(0xE8E8E8),
+    timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
     timeline_rule_filled: rgb(0x7C7C7C),
     timeline_rule_empty: rgb(0x333333),
@@ -1050,6 +1078,13 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.interact_size.y = Tokens::CONTROL_H;
         style.spacing.indent = Tokens::SPACE_4;
 
+        // **No text smaller than `Tokens::TEXT_SMALL`** (user 2026-11-28, the
+        // accessibility pass): egui's own small style is 9 px, and the
+        // program leans on it — hints under every panel, the timeline's own
+        // counters, a hundred small buttons — so the 11 px the tokens promise
+        // is set on the style itself, where every one of them reads it.
+        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(Tokens::TEXT_SMALL));
+
         // **Scroll bars take space; they do not sit on top of the panel.**
         //
         // egui's default bar floats over the content, and every dock column is
@@ -1080,11 +1115,13 @@ fn build_visuals() -> Visuals {
     // The one accent, on the one thing egui itself paints a link with.
     visuals.hyperlink_color = Palette::accent();
 
-    let hairline = Stroke::new(Tokens::HAIRLINE, Palette::hairline());
+    let hairline = Stroke::new(Tokens::HAIRLINE, Palette::control_edge());
 
     visuals.widgets.noninteractive.bg_fill = Palette::panel();
     visuals.widgets.noninteractive.weak_bg_fill = Palette::panel();
-    visuals.widgets.noninteractive.bg_stroke = hairline;
+    // What egui draws a panel's edge and a dock column's separator with:
+    // the readable panel edge, not a control's soft outline.
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(Tokens::HAIRLINE, Palette::hairline());
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(Tokens::HAIRLINE, Palette::text_dim());
 
     visuals.widgets.inactive.bg_fill = Palette::field();
@@ -1183,6 +1220,36 @@ fn contrast(a: Color32, b: Color32) -> f32 {
 mod tests {
     use super::*;
 
+    /// **Panel edges read** (user 2026-11-28, the accessibility pass): in
+    /// Dark and Light the line between panels is at least 3:1 against both
+    /// the panel and the window behind it — WCAG's floor for a graphical
+    /// object — and a control's own outline stays the soft one.
+    #[test]
+    fn panel_edges_meet_three_to_one_in_dark_and_light() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let c = theme.colors();
+            assert!(contrast(c.hairline, c.panel) >= 3.0, "{theme:?}: edge on panel {}", contrast(c.hairline, c.panel));
+            assert!(contrast(c.hairline, c.bg) >= 3.0, "{theme:?}: edge on window {}", contrast(c.hairline, c.bg));
+            assert!(contrast(c.control_edge, c.panel) < 3.0, "{theme:?}: a control's outline stays soft");
+        }
+    }
+
+    /// **No text smaller than `Tokens::TEXT_SMALL`**: egui's own small
+    /// style is 9 px; the theme sets it to the 11 the tokens promise.
+    #[test]
+    fn no_text_style_is_smaller_than_the_small_token() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut sizes = Vec::new();
+        ctx.all_styles_mut(|style| {
+            sizes.extend(style.text_styles.iter().map(|(name, font)| (format!("{name:?}"), font.size)));
+        });
+        assert!(!sizes.is_empty());
+        for (name, size) in sizes {
+            assert!(size >= Tokens::TEXT_SMALL, "{name} is {size} px");
+        }
+    }
+
     fn lum(c: Color32) -> f32 {
         0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
     }
@@ -1192,6 +1259,7 @@ mod tests {
     /// The current theme is process-wide, so a test that changed it and walked
     /// away would make its neighbours fail depending on the order they ran in.
     fn in_each_theme(mut body: impl FnMut(Theme)) {
+        let _theme = lock_theme_for_test();
         let was = theme();
         for t in Theme::ALL {
             set_theme(t);
@@ -1320,6 +1388,7 @@ mod tests {
     /// the dark one.
     #[test]
     fn the_light_theme_is_lighter_than_the_dark_one() {
+        let _theme = lock_theme_for_test();
         set_theme(Theme::Dark);
         let dark_panel = lum(Palette::panel());
         let dark_text = lum(Palette::text());
@@ -1358,6 +1427,7 @@ mod tests {
     /// shows up as one panel in the wrong colours much later.
     #[test]
     fn every_theme_sets_and_reads_back() {
+        let _theme = lock_theme_for_test();
         let was = theme();
         for t in Theme::ALL {
             set_theme(t);

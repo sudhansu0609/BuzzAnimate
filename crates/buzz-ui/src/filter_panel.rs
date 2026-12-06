@@ -51,6 +51,8 @@ pub struct FilterResponse {
     /// A new blend mode for the selected object.
     pub set_blend: Option<Blend>,
     pub set_layer_alpha: Option<f64>,
+    /// Put the layer's old whole-layer opacity back to 100 %.
+    pub reset_whole_layer_alpha: bool,
     pub set_layer_brightness: Option<f32>,
     pub set_layer_tint: Option<(peniko::Color, f32)>,
     /// Attach this live modifier to the selected object.
@@ -64,6 +66,10 @@ pub struct FilterResponse {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerEffects {
     pub alpha: f64,
+    /// The layer's own opacity from before opacity was per keyframe: it
+    /// still fades the whole layer on the stage, every frame, so it is shown
+    /// (and can be put back to 100 %) rather than left where no slider reads it.
+    pub whole_layer_alpha: f64,
     pub brightness: f32,
     pub tint: peniko::Color,
     pub tint_amount: f32,
@@ -139,13 +145,35 @@ pub fn filter_panel(
         let mut opacity = current.alpha * 100.0;
         if ui
             .add(egui::Slider::new(&mut opacity, 0.0..=100.0).text("Opacity %"))
+            .on_hover_text("From this frame on: the frames before keep their opacity. In the film too.")
             .changed()
         {
             out.set_layer_alpha = Some((opacity / 100.0).clamp(0.0, 1.0));
         }
+        if current.whole_layer_alpha < 0.999 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "\u{26a0} The whole layer is also at {:.0}% on the stage \u{2014} everything on it, every frame. \
+                         An opacity set before opacity was per frame.",
+                        current.whole_layer_alpha * 100.0
+                    ))
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+                );
+                if ui
+                    .small_button("Reset to 100%")
+                    .on_hover_text("Only the slider above sets this layer's opacity from then on")
+                    .clicked()
+                {
+                    out.reset_whole_layer_alpha = true;
+                }
+            });
+        }
         let mut brightness = current.brightness * 100.0;
         if ui
             .add(egui::Slider::new(&mut brightness, -100.0..=100.0).text("Brightness %"))
+            .on_hover_text("From this frame on: the frames before keep their brightness.")
             .changed()
         {
             out.set_layer_brightness = Some((brightness / 100.0).clamp(-1.0, 1.0));
@@ -154,7 +182,7 @@ pub fn filter_panel(
         let mut amount = current.tint_amount * 100.0;
         ui.horizontal(|ui| {
             ui.label("Tint");
-            if ui.color_edit_button_srgba(&mut tint).changed() {
+            if crate::widgets::color_button(ui, &mut tint).changed() {
                 out.set_layer_tint = Some((from_egui(tint), current.tint_amount));
             }
         });
@@ -292,13 +320,49 @@ pub fn filter_panel(
                     });
                     ui.close();
                 }
+                // Ten units up and down, once every two seconds: a boat at rest.
+                if ui
+                    .button("Bob")
+                    .on_hover_text(
+                        "Goes up and down, smoothly and for ever: a boat on water, a \
+                         balloon, a floating ghost. Set how high (amplitude) and how \
+                         often (frequency).",
+                    )
+                    .clicked()
+                {
+                    out.add_modifier = Some(Modifier::Bob { amplitude: 10.0, frequency: 0.5 });
+                    ui.close();
+                }
+                if ui
+                    .button("Pendulum")
+                    .on_hover_text(
+                        "Swings from a pivot at the top of the drawing like a lamp or a \
+                         sign, shaken by the object's own keyframed motion.",
+                    )
+                    .clicked()
+                {
+                    out.add_modifier = Some(Modifier::pendulum());
+                    ui.close();
+                }
+                if ui
+                    .button("Hair / Cloth")
+                    .on_hover_text(
+                        "Bends the drawing from a pinned edge like a scarf, ponytail or \
+                         flag, trailing the object's own motion. Stays live when baked.",
+                    )
+                    .clicked()
+                {
+                    out.add_modifier = Some(Modifier::hair());
+                    ui.close();
+                }
             });
         });
         if modifiers.is_empty() {
             ui.label(
                 RichText::new(
-                    "Springs and wiggles are added from the Scene menu; look-at, \
-                     squash & stretch, breathing, blinking, turning and sway, here.",
+                    "Springs, wiggles, pendulums and hair / cloth are added from the Scene menu; \
+                     look-at, squash & stretch, breathing, blinking, turning and \
+                     sway, here.",
                 )
                 .small()
                 .weak(),
@@ -307,7 +371,9 @@ pub fn filter_panel(
         for (i, modifier) in modifiers.iter().enumerate() {
             let mut edited = *modifier;
             let mut changed = false;
-            ui.horizontal(|ui| {
+            // Wrapped: a pendulum has eight numbers, more than a narrow panel
+            // holds on one line.
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .small_button("\u{2715}")
                     .on_hover_text("Remove")
@@ -441,6 +507,165 @@ pub fn filter_panel(
                                  different values and they scatter instead of crossing in \
                                  formation.",
                             )
+                            .changed();
+                    }
+                    Modifier::Bob { amplitude, frequency } => {
+                        changed |= ui
+                            .add(egui::DragValue::new(amplitude).prefix("amplitude ").speed(0.5).range(0.0..=10_000.0))
+                            .on_hover_text("How far it goes up, and down, from where it is placed (stage units)")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(frequency)
+                                    .prefix("frequency ")
+                                    .suffix(" /s")
+                                    .speed(0.01)
+                                    .range(0.0..=30.0),
+                            )
+                            .on_hover_text("How many times a second it goes up and down")
+                            .changed();
+                    }
+                    Modifier::Pendulum {
+                        period,
+                        damping,
+                        reaction,
+                        initial_angle,
+                        sway,
+                        max_angle,
+                        pivot_dx,
+                        pivot_dy,
+                    } => {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(period)
+                                    .prefix("T ")
+                                    .suffix(" s")
+                                    .speed(0.02)
+                                    .range(0.1..=30.0),
+                            )
+                            .on_hover_text("Seconds for one small swing")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(damping)
+                                    .prefix("damp ")
+                                    .speed(0.01)
+                                    .range(0.0..=2.0),
+                            )
+                            .on_hover_text("Damping ratio: 0 never settles, 1 does not overshoot")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(reaction)
+                                    .prefix("react ")
+                                    .speed(0.01)
+                                    .range(0.0..=4.0),
+                            )
+                            .on_hover_text("How much the object's own motion shakes the swing")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(initial_angle)
+                                    .prefix("start ")
+                                    .suffix("\u{b0}")
+                                    .range(-180.0..=180.0),
+                            )
+                            .on_hover_text("Starting angle, in degrees")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(sway)
+                                    .prefix("sway ")
+                                    .suffix("\u{b0}")
+                                    .speed(0.05)
+                                    .range(0.0..=45.0),
+                            )
+                            .on_hover_text("Idle sway, in degrees (0 for none)")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(max_angle)
+                                    .prefix("max ")
+                                    .suffix("\u{b0}")
+                                    .range(1.0..=170.0),
+                            )
+                            .on_hover_text("Hard stop either side, in degrees")
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(pivot_dx).prefix("pivot x "))
+                            .on_hover_text("Pivot offset from the drawing's top-centre")
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(pivot_dy).prefix("y "))
+                            .changed();
+                    }
+                    Modifier::Hair {
+                        side,
+                        segments,
+                        stiffness,
+                        damping,
+                        wind,
+                        wind_rate,
+                        lag,
+                    } => {
+                        egui::ComboBox::from_id_salt(("hair-side", i))
+                            .selected_text(side.label())
+                            .width(60.0)
+                            .show_ui(ui, |ui| {
+                                for choice in buzz_scene::PinSide::ALL {
+                                    changed |= ui.selectable_value(side, choice, choice.label()).changed();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Pinned edge");
+                        changed |= ui
+                            .add(egui::DragValue::new(segments).prefix("links ").range(2..=12))
+                            .on_hover_text("How many links the drawing bends at")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(stiffness)
+                                    .prefix("k ")
+                                    .speed(1.0)
+                                    .range(1.0..=1500.0),
+                            )
+                            .on_hover_text("Link stiffness")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(damping)
+                                    .prefix("d ")
+                                    .speed(0.2)
+                                    .range(0.0..=120.0),
+                            )
+                            .on_hover_text("Link damping")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(lag)
+                                    .prefix("lag ")
+                                    .speed(0.01)
+                                    .range(0.0..=4.0),
+                            )
+                            .on_hover_text("How far the tip is left behind a move")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(wind)
+                                    .prefix("wind ")
+                                    .speed(0.01)
+                                    .range(0.0..=5.0),
+                            )
+                            .on_hover_text("Wind strength (0 for none)")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(wind_rate)
+                                    .prefix("Hz ")
+                                    .speed(0.01)
+                                    .range(0.05..=10.0),
+                            )
+                            .on_hover_text("Gusts per second")
                             .changed();
                     }
                     Modifier::HairFlow {
@@ -799,7 +1024,7 @@ fn colour_field(ui: &mut Ui, label: &str, color: &mut peniko::Color) -> bool {
     let mut changed = false;
     crate::panels::property_row(ui, label, None, |ui| {
         let mut rgba = to_egui(*color);
-        if ui.color_edit_button_srgba(&mut rgba).changed() {
+        if crate::widgets::color_button(ui, &mut rgba).changed() {
             *color = from_egui(rgba);
             changed = true;
         }

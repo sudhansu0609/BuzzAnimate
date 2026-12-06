@@ -603,3 +603,202 @@ pub fn classify_motion(sequence: &MotionSequence) -> MotionClassification {
         confidence: 0.90,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    fn frame(i: u32, f: impl Fn(&mut [(f32, f32, f32); 133])) -> KeypointFrame {
+        let mut k = [(0.0f32, 0.0f32, 1.0f32); 133];
+        k[0] = (100.0, 0.0, 1.0); // head
+        k[15] = (100.0, 200.0, 1.0);
+        k[16] = (100.0, 200.0, 1.0);
+        f(&mut k);
+        KeypointFrame::from_keypoints(i, k)
+    }
+
+    fn sequence(n: u32, fps: f64, f: impl Fn(u32, &mut [(f32, f32, f32); 133])) -> MotionSequence {
+        let mut s = MotionSequence::new(fps);
+        for i in 0..n {
+            s.push(frame(i, |k| f(i, k)));
+        }
+        s
+    }
+
+    /// Pins the angle convention (y points down): right is 0, down is +pi/2,
+    /// up is -pi/2. Every bone angle in the pose estimate is built on it.
+    #[test]
+    fn vector_angle_uses_a_y_down_convention() {
+        assert!(vector_angle((0.0, 0.0), (1.0, 0.0)).abs() < 1e-12);
+        assert!((vector_angle((0.0, 0.0), (0.0, 1.0)) - FRAC_PI_2).abs() < 1e-12);
+        assert!((vector_angle((5.0, 5.0), (5.0, 0.0)) + FRAC_PI_2).abs() < 1e-12);
+        assert!((vector_angle((0.0, 0.0), (-1.0, 0.0)).abs() - PI).abs() < 1e-12);
+    }
+
+    /// Pins the autocorrelation helper: lag 0 is 1, a sinusoid peaks again at
+    /// its period, and a constant series (zero variance) yields zeros rather
+    /// than NaN.
+    #[test]
+    fn autocorrelation_finds_the_period_and_survives_a_flat_series() {
+        let s: Vec<f64> = (0..80).map(|i| (i as f64 * 2.0 * PI / 10.0).sin()).collect();
+        let ac = autocorrelation(&s, 20);
+        assert!((ac[0] - 1.0).abs() < 1e-9);
+        assert!(ac[10] > ac[5] && ac[10] > 0.5, "{ac:?}");
+        assert!(ac[5] < 0.0);
+        assert_eq!(autocorrelation(&[3.0; 10], 4), vec![0.0; 5]);
+        assert!(autocorrelation(&[], 4).is_empty());
+    }
+
+    /// Pins the standard library's contents and case-insensitive lookup;
+    /// every pose carries one delta per humanoid bone (11).
+    #[test]
+    fn the_standard_library_has_six_named_poses_of_eleven_angles() {
+        let lib = PoseLibrary::standard();
+        let names: Vec<&str> = lib.poses.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["idle", "walk", "run", "wave", "point", "sit"]);
+        assert!(lib.poses.iter().all(|p| p.angles.len() == 11));
+        assert_eq!(lib.get("WAVE").map(|p| p.name.as_str()), Some("wave"));
+        assert!(lib.get("cartwheel").is_none());
+        assert_eq!(PoseLibrary::default(), lib);
+    }
+
+    /// Pins the wave pose: a raised shoulder and a bent elbow as rest-relative
+    /// deltas, everything else untouched.
+    #[test]
+    fn wave_only_moves_the_right_arm() {
+        let lib = PoseLibrary::standard();
+        let wave = lib.get("wave").unwrap();
+        for (i, a) in wave.angles.iter().enumerate() {
+            if i == Joint::ShoulderR.index() || i == Joint::ElbowR.index() {
+                assert!(a.abs() > 0.5, "joint {i}: {a}");
+            } else {
+                assert_eq!(*a, 0.0, "joint {i}");
+            }
+        }
+    }
+
+    /// Pins the builder helpers on a pose.
+    #[test]
+    fn a_pose_carries_its_offset() {
+        let p = CharacterPose::new("x", "y", vec![0.0; 11]).with_offset((3.0, -4.0));
+        assert_eq!(p.offset, (3.0, -4.0));
+        assert_eq!(CharacterPose::new("x", "y", vec![]).offset, (0.0, 0.0));
+    }
+
+    /// Pins the pose estimate on a skeleton with no joints: every bone falls
+    /// back to the documented standing defaults, so a straight-up spine gives
+    /// zero relative chest and head angles and vertical thighs and shins.
+    #[test]
+    fn an_empty_skeleton_estimates_the_default_standing_pose() {
+        let skel = Skeleton {
+            joints: vec![],
+            bones: vec![],
+            face: Default::default(),
+            character_height: 400.0,
+        };
+        let pose = pose_from_skeleton(&skel, "stand");
+        assert_eq!(pose.name, "stand");
+        assert_eq!(pose.angles.len(), 11);
+        assert!((pose.angles[0] + FRAC_PI_2).abs() < 1e-6, "hips point up: {}", pose.angles[0]);
+        assert!(pose.angles[1].abs() < 1e-6 && pose.angles[2].abs() < 1e-6);
+        assert!((pose.angles[7] - FRAC_PI_2).abs() < 1e-6, "thigh points down");
+        assert!(pose.angles[8].abs() < 1e-6 && pose.angles[10].abs() < 1e-6);
+        assert!(pose.description.contains("400"));
+    }
+
+    /// Pins that every estimated angle is wrapped into (-pi, pi], including
+    /// for a skeleton whose joints force a large raw difference.
+    #[test]
+    fn estimated_angles_are_wrapped() {
+        let j = |n: &str, x: f32, y: f32| buzz_ai_joint(n, x, y);
+        let skel = Skeleton {
+            joints: vec![j("Shoulder L", 0.0, 0.0), j("Elbow L", -10.0, -1.0)],
+            bones: vec![],
+            face: Default::default(),
+            character_height: 100.0,
+        };
+        let pose = pose_from_skeleton(&skel, "p");
+        assert!(pose.angles.iter().all(|a| a.abs() <= PI + 1e-9), "{:?}", pose.angles);
+    }
+
+    fn buzz_ai_joint(name: &str, x: f32, y: f32) -> crate::character::Joint {
+        crate::character::Joint { name: name.into(), x, y, confidence: 1.0 }
+    }
+
+    /// Pins that too-short and motionless sequences are Idle (a still
+    /// character must never be reported walking).
+    #[test]
+    fn short_or_still_sequences_are_idle() {
+        let short = sequence(3, 30.0, |_, _| {});
+        let c = classify_motion(&short);
+        assert_eq!(c.locomotion, LocomotionClassification::Idle);
+        assert_eq!(c.confidence, 0.5);
+        let still = sequence(60, 30.0, |_, _| {});
+        let c = classify_motion(&still);
+        assert_eq!(c.locomotion, LocomotionClassification::Idle);
+        assert!(!c.has_flight_phase && !c.hand_gesture && !c.eye_movement);
+        assert_eq!(c.strides_per_second, 0.0);
+        assert!(MotionSequence::new(0.0).is_empty());
+        assert_eq!(MotionSequence::new(0.0).fps, 1.0, "fps is clamped to at least 1");
+    }
+
+    /// Pins walk detection: feet swing apart and together on the ground (no
+    /// flight), at a stride rate near fps / period.
+    #[test]
+    fn feet_swinging_on_the_ground_is_a_walk() {
+        let seq = sequence(120, 30.0, |i, k| {
+            let s = (i as f64 * 2.0 * PI / 20.0).sin() as f32 * 40.0;
+            k[15].0 = 100.0 + s;
+            k[16].0 = 100.0 - s;
+        });
+        let c = classify_motion(&seq);
+        assert_eq!(c.locomotion, LocomotionClassification::Walk);
+        assert!(!c.has_flight_phase);
+        assert!((c.strides_per_second - 1.5).abs() < 0.3, "{}", c.strides_per_second);
+    }
+
+    /// Pins run detection: both feet off the ground at once is a Run.
+    #[test]
+    fn both_feet_leaving_the_ground_is_a_run() {
+        let seq = sequence(120, 30.0, |i, k| {
+            let s = (i as f64 * 2.0 * PI / 20.0).sin() as f32 * 40.0;
+            let lift = 30.0 * (1.0 - (i as f64 * 2.0 * PI / 10.0).cos() as f32) / 2.0;
+            k[15] = (100.0 + s, 200.0 - lift, 1.0);
+            k[16] = (100.0 - s, 200.0 - lift, 1.0);
+        });
+        let c = classify_motion(&seq);
+        assert_eq!(c.locomotion, LocomotionClassification::Run);
+        assert!(c.has_flight_phase);
+    }
+
+    /// Pins gesture and gaze detection: a fast wrist marks a hand gesture,
+    /// and a jumping pupil offset marks eye movement, independent of
+    /// locomotion.
+    #[test]
+    fn fast_wrists_and_jumping_pupils_are_flagged() {
+        let mut gesture = sequence(30, 30.0, |i, k| {
+            k[9] = (50.0 + (i % 2) as f32 * 40.0, 100.0, 1.0);
+        });
+        let c = classify_motion(&gesture);
+        assert!(c.hand_gesture);
+        assert!(!c.eye_movement);
+        assert_eq!(c.locomotion, LocomotionClassification::Idle);
+
+        gesture.frames.iter_mut().enumerate().for_each(|(i, f)| {
+            f.pupil_offset = Some(if i % 2 == 0 { (-1.0, 0.0) } else { (1.0, 0.0) });
+        });
+        assert!(classify_motion(&gesture).eye_movement);
+        let calm = sequence(30, 30.0, |_, _| {});
+        assert!(!classify_motion(&calm).hand_gesture);
+    }
+
+    /// Pins that an empty library finds no pose, and that with_pupil attaches the gaze offset.
+    #[test]
+    fn an_empty_library_finds_nothing_and_a_frame_keeps_its_pupil() {
+        let lib = PoseLibrary { poses: vec![] };
+        assert!(lib.get("idle").is_none());
+        let kf = KeypointFrame::from_keypoints(0, [(0.0, 0.0, 0.0); 133]).with_pupil((0.5, 0.5));
+        assert_eq!(kf.pupil_offset, Some((0.5, 0.5)));
+    }
+}

@@ -1429,3 +1429,359 @@ impl Coverage {
         sum == 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
+        let mut p = BezPath::new();
+        p.move_to((x0, y0));
+        p.line_to((x1, y0));
+        p.line_to((x1, y1));
+        p.line_to((x0, y1));
+        p.close_path();
+        p
+    }
+
+    fn ink(path: BezPath) -> ShapeData {
+        ShapeData::filled(path, Color::from_rgb8(10, 10, 10))
+    }
+
+    fn ink_rgb(path: BezPath, rgb: [u8; 3]) -> ShapeData {
+        ShapeData::filled(path, Color::from_rgb8(rgb[0], rgb[1], rgb[2]))
+    }
+
+    /// A rectangle OUTLINE made as one filled path: outer ring plus an inner
+    /// hole wound the other way -- how the user's real drawings are stored
+    /// (stroke-shaped fills with no brush spine).
+    fn outline_ring(x0: f64, y0: f64, x1: f64, y1: f64, wall: f64) -> BezPath {
+        let mut p = rect(x0, y0, x1, y1);
+        p.move_to((x0 + wall, y0 + wall));
+        p.line_to((x0 + wall, y1 - wall));
+        p.line_to((x1 - wall, y1 - wall));
+        p.line_to((x1 - wall, y0 + wall));
+        p.close_path();
+        p
+    }
+
+    fn strokes_of(r: &EvenLines) -> &[ShapeData] {
+        &r.shapes[r.solids..]
+    }
+
+    fn widths(r: &EvenLines) -> Vec<f64> {
+        strokes_of(r).iter().map(|s| s.stroke.as_ref().unwrap().width).collect()
+    }
+
+    fn opts(width: f64, keep: bool) -> EvenLinesOptions {
+        EvenLinesOptions { width, keep_weight: keep, ..EvenLinesOptions::default() }
+    }
+
+    /// Nothing in, nothing out: no shapes, only stroke shapes, or only
+    /// gradient-less/unfilled shapes give an empty result with no median.
+    #[test]
+    fn empty_and_unfilled_inputs_give_nothing() {
+        let r = even_lines(&[], &EvenLinesOptions::default());
+        assert!(r.shapes.is_empty());
+        assert_eq!((r.strokes, r.solids, r.kept), (0, 0, 0));
+        assert_eq!(r.measured_median, None);
+        let stroke_only = ShapeData::stroked(rect(0.0, 0.0, 50.0, 4.0), Color::from_rgb8(0, 0, 0), 2.0);
+        assert!(even_lines(&[stroke_only.clone()], &EvenLinesOptions::default()).shapes.is_empty());
+        assert_eq!(measured_line_width(&[stroke_only]), None);
+        assert_eq!(measured_line_width(&[]), None);
+    }
+
+    /// Zero-area and non-finite paths are skipped without a panic.
+    #[test]
+    fn degenerate_paths_are_ignored() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((40.0, 0.0));
+        line.close_path();
+        let mut nan = BezPath::new();
+        nan.move_to((f64::NAN, 0.0));
+        nan.line_to((1.0, f64::INFINITY));
+        nan.close_path();
+        for (name, shape) in [("line", ink(line.clone())), ("nan", ink(nan.clone())), ("empty", ink(BezPath::new()))] {
+            let r = even_lines(&[shape], &EvenLinesOptions::default());
+            assert!(r.shapes.is_empty(), "{name}: {r:?}");
+        }
+        let r = even_lines(&[ink(line.clone()), ink(BezPath::new())], &EvenLinesOptions::default());
+        assert!(r.shapes.is_empty(), "line+empty: {r:?}");
+        let _ = nan;
+    }
+
+    /// A non-finite shape next to a real one is excluded from the bounds but
+    /// still rasterised; it must not conjure ink. (It does: a phantom stroke
+    /// appears along the zero-area line it was grouped with.)
+    #[test]
+    #[ignore = "BUG: a shape with NaN/inf coordinates is skipped by bounds_of but still rasterised, producing a phantom stroke"]
+    fn non_finite_shape_adds_no_ink() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((40.0, 0.0));
+        line.close_path();
+        let mut nan = BezPath::new();
+        nan.move_to((f64::NAN, 0.0));
+        nan.line_to((1.0, f64::INFINITY));
+        nan.close_path();
+        let r = even_lines(&[ink(line), ink(nan)], &EvenLinesOptions::default());
+        assert!(r.shapes.is_empty(), "{r:?}");
+    }
+
+    /// The measured default width of a 4-unit-wide bar is about 4.
+    #[test]
+    fn measured_width_of_a_bar() {
+        let w = measured_line_width(&[ink(rect(0.0, 0.0, 100.0, 4.0))]).expect("measure");
+        assert!((w - 4.0).abs() < 1.0, "measured {w}");
+    }
+
+    /// The same measure holds for an outline-only ring (the user's real
+    /// stroke-shaped fills): wall thickness, not the ring's overall size.
+    #[test]
+    fn measured_width_of_an_outline_ring() {
+        let w = measured_line_width(&[ink(outline_ring(0.0, 0.0, 80.0, 50.0, 3.0))]).expect("measure");
+        assert!((w - 3.0).abs() < 1.0, "measured {w}");
+    }
+
+    /// One bar becomes a stroke of exactly the requested width, along the bar,
+    /// in the ink's colour (not black-from-the-mask).
+    #[test]
+    fn bar_becomes_one_even_stroke_in_ink_colour() {
+        let shapes = [ink_rgb(rect(0.0, 0.0, 100.0, 4.0), [200, 30, 30])];
+        let r = even_lines(&shapes, &opts(2.0, false));
+        assert!(r.strokes >= 1, "{r:?}");
+        assert_eq!(r.solids, 0);
+        for w in widths(&r) {
+            assert_eq!(w, 2.0);
+        }
+        for s in strokes_of(&r) {
+            let c = match &s.stroke.as_ref().unwrap().paint {
+                Paint::Solid(c) => c.to_rgba8(),
+                _ => panic!("solid expected"),
+            };
+            assert_eq!((c.r, c.g, c.b), (200, 30, 30));
+        }
+        let bb = strokes_of(&r).iter().map(|s| s.path.bounding_box()).reduce(|a, b| a.union(b)).unwrap();
+        assert!(bb.width() > 85.0, "stroke runs the bar's length: {bb:?}");
+        assert!((bb.center().y - 2.0).abs() < 1.0, "on the bar's centreline: {bb:?}");
+    }
+
+    /// An outline-only ring (no spine) is traced into strokes that follow
+    /// the ring: all inside its box, covering most of its extent.
+    #[test]
+    fn outline_only_ring_becomes_strokes_along_the_ring() {
+        let ring = outline_ring(0.0, 0.0, 80.0, 50.0, 3.0);
+        let r = even_lines(&[ink(ring)], &opts(2.0, false));
+        assert!(r.strokes >= 1, "{r:?}");
+        let bb = strokes_of(&r).iter().map(|s| s.path.bounding_box()).reduce(|a, b| a.union(b)).unwrap();
+        assert!(bb.x0 > -2.0 && bb.y0 > -2.0 && bb.x1 < 82.0 && bb.y1 < 52.0, "{bb:?}");
+        assert!(bb.width() > 65.0 && bb.height() > 35.0, "covers the ring: {bb:?}");
+        assert!(widths(&r).iter().all(|&w| w == 2.0));
+    }
+
+    /// keep_weight: widths stay within 0.5x..2x of the target; and a fat line
+    /// is never thinner than a thin one.
+    #[test]
+    fn keep_weight_preserves_thick_and_thin_within_clamp() {
+        let shapes = [ink(rect(0.0, 0.0, 120.0, 2.0)), ink(rect(0.0, 40.0, 120.0, 46.0))];
+        let r = even_lines(&shapes, &opts(4.0, true));
+        assert_eq!(r.strokes, 2, "{r:?}");
+        let w = widths(&r);
+        assert!(w.iter().all(|&x| (2.0..=8.0).contains(&x)), "{w:?}");
+        assert_eq!(r.measured.len(), 2);
+        // strokes are ordered longest first; recover each by its y.
+        let (mut thin, mut thick) = (0.0, 0.0);
+        for s in strokes_of(&r) {
+            let y = s.path.bounding_box().center().y;
+            let width = s.stroke.as_ref().unwrap().width;
+            if y < 20.0 { thin = width } else { thick = width }
+        }
+        assert!(thick > thin, "thick {thick} vs thin {thin}");
+    }
+
+    /// `set_widths` re-widths in place without tracing again, and is
+    /// idempotent; without keep_weight every stroke gets the same width;
+    /// zero/negative width is clamped, never 0.
+    #[test]
+    fn set_widths_is_idempotent_and_clamped() {
+        let shapes = [ink(rect(0.0, 0.0, 120.0, 2.0)), ink(rect(0.0, 40.0, 120.0, 46.0))];
+        let mut r = even_lines(&shapes, &opts(4.0, true));
+        r.set_widths(3.0, false);
+        assert!(widths(&r).iter().all(|&w| w == 3.0));
+        let once = format!("{:?}", r.shapes);
+        r.set_widths(3.0, false);
+        assert_eq!(format!("{:?}", r.shapes), once);
+        r.set_widths(0.0, false);
+        assert!(widths(&r).iter().all(|&w| w == 0.01));
+        r.set_widths_centred(5.0, true);
+        assert!(widths(&r).iter().all(|&w| (2.5..=10.0).contains(&w)));
+    }
+
+    /// Deterministic: the same input twice gives byte-identical output.
+    #[test]
+    fn same_input_same_output() {
+        let shapes = [ink(outline_ring(0.0, 0.0, 60.0, 40.0, 3.0)), ink_rgb(rect(10.0, 60.0, 70.0, 63.0), [200, 0, 0])];
+        let a = even_lines(&shapes, &opts(2.0, true));
+        let b = even_lines(&shapes, &opts(2.0, true));
+        assert_eq!(format!("{:?}", a.shapes), format!("{:?}", b.shapes));
+        assert_eq!(a.measured, b.measured);
+    }
+
+    /// Ink of different colours is traced separately and keeps its colour.
+    #[test]
+    fn colours_are_grouped_and_kept() {
+        let shapes = [ink_rgb(rect(0.0, 0.0, 100.0, 4.0), [0, 0, 0]), ink_rgb(rect(0.0, 40.0, 100.0, 44.0), [220, 0, 0])];
+        let r = even_lines(&shapes, &opts(2.0, false));
+        let mut cols: Vec<u8> = strokes_of(&r)
+            .iter()
+            .filter_map(|s| match &s.stroke.as_ref()?.paint {
+                Paint::Solid(c) => Some(c.to_rgba8().r),
+                _ => None,
+            })
+            .collect();
+        cols.sort_unstable();
+        cols.dedup();
+        assert_eq!(cols, vec![0, 220]);
+        assert_eq!(group_by_colour(&shapes).len(), 2);
+        // Near-identical colours (dE < 3) share one group.
+        let near = [ink_rgb(rect(0.0, 0.0, 10.0, 4.0), [10, 10, 10]), ink_rgb(rect(0.0, 9.0, 10.0, 13.0), [11, 10, 10])];
+        assert_eq!(group_by_colour(&near).len(), 1);
+    }
+
+    /// Ink fatter than `solid_above` is kept as a filled area rather than
+    /// turned into a stroke.
+    #[test]
+    fn fat_blob_stays_a_solid_area() {
+        let r = even_lines(&[ink(rect(0.0, 0.0, 60.0, 60.0))], &EvenLinesOptions { solid_above: 4.0, ..EvenLinesOptions::default() });
+        assert!(r.solids >= 1, "{r:?}");
+        assert!(r.shapes[..r.solids].iter().all(|s| s.fill.is_some()));
+        assert!(r.deepest > 4.0);
+    }
+
+    /// Draft mode (slider preview) still produces strokes with the same
+    /// requested width.
+    #[test]
+    fn draft_mode_still_traces() {
+        let r = even_lines(&[ink(rect(0.0, 0.0, 100.0, 4.0))], &EvenLinesOptions { draft: true, width: 2.0, keep_weight: false, ..Default::default() });
+        assert!(r.strokes >= 1);
+        assert!(widths(&r).iter().all(|&w| w == 2.0));
+    }
+
+    /// Straighten is clamped to 0..=1: out-of-range values do not panic and
+    /// behave like the limits.
+    #[test]
+    fn straighten_out_of_range_is_clamped() {
+        let s = [ink(outline_ring(0.0, 0.0, 60.0, 40.0, 3.0))];
+        let hi = even_lines(&s, &EvenLinesOptions { straighten: 7.0, ..Default::default() });
+        let one = even_lines(&s, &EvenLinesOptions { straighten: 1.0, ..Default::default() });
+        assert_eq!(format!("{:?}", hi.shapes), format!("{:?}", one.shapes));
+        let lo = even_lines(&s, &EvenLinesOptions { straighten: -3.0, ..Default::default() });
+        let zero = even_lines(&s, &EvenLinesOptions { straighten: 0.0, ..Default::default() });
+        assert_eq!(format!("{:?}", lo.shapes), format!("{:?}", zero.shapes));
+    }
+
+    /// Output strokes are not ink fills: running Even Lines on its own
+    /// strokes finds nothing to do (they have no fill), so it cannot
+    /// double-process.
+    #[test]
+    fn output_strokes_are_not_reprocessed() {
+        let r = even_lines(&[ink(rect(0.0, 0.0, 100.0, 4.0))], &opts(2.0, false));
+        let again = even_lines(strokes_of(&r), &opts(2.0, false));
+        assert!(again.shapes.is_empty());
+    }
+
+    /// Strokes are longest first.
+    #[test]
+    fn strokes_are_sorted_longest_first() {
+        let shapes = [ink(rect(0.0, 0.0, 40.0, 4.0)), ink(rect(0.0, 30.0, 140.0, 34.0))];
+        let r = even_lines(&shapes, &opts(2.0, false));
+        assert_eq!(r.strokes, 2);
+        let lens: Vec<f64> = strokes_of(&r).iter().map(|s| s.path.perimeter(0.1)).collect();
+        assert!(lens[0] >= lens[1], "{lens:?}");
+    }
+
+    /// With a silhouette whose edge is the ink's outer side, the stroke's
+    /// outer edge is pinned: thinning the line moves its centre inward, so
+    /// the centre line sits closer to the body than it would unpinned.
+    #[test]
+    fn silhouette_pins_the_outer_edge() {
+        // Body y 4..100; the ink bar y 0..4 sits just outside its top edge...
+        // make the bar overlap the body's top: body y 0..100, bar y 0..6.
+        let body = ink_rgb(rect(0.0, 0.0, 100.0, 100.0), [240, 200, 160]);
+        let bar = ink(rect(0.0, 0.0, 100.0, 6.0));
+        let free = even_lines(&[bar.clone()], &opts(2.0, false));
+        let pinned = even_lines_within(&[bar], &[body], &opts(2.0, false));
+        assert!(pinned.strokes >= 1 && free.strokes >= 1);
+        let y_free = strokes_of(&free)[0].path.bounding_box().center().y;
+        let y_pin = strokes_of(&pinned)[0].path.bounding_box().center().y;
+        assert!(y_pin <= y_free + 0.6, "pinned {y_pin} vs free {y_free}");
+        // Re-widthing the pinned result keeps it valid.
+        let mut p = pinned;
+        p.set_widths(4.0, false);
+        assert!(widths(&p).iter().all(|&w| w == 4.0));
+        assert!(strokes_of(&p).iter().all(|s| s.path.elements().len() >= 2));
+    }
+
+    /// An empty silhouette is exactly plain `even_lines`.
+    #[test]
+    fn empty_silhouette_equals_plain() {
+        let s = [ink(outline_ring(0.0, 0.0, 60.0, 40.0, 3.0))];
+        let a = even_lines(&s, &opts(2.0, true));
+        let b = even_lines_within(&s, &[], &opts(2.0, true));
+        assert_eq!(format!("{:?}", a.shapes), format!("{:?}", b.shapes));
+    }
+
+    /// `bounds_of` skips non-finite shapes and rejects a point-sized set.
+    #[test]
+    fn bounds_of_cases() {
+        let a = ink(rect(0.0, 0.0, 10.0, 10.0));
+        let b = ink(rect(20.0, 5.0, 30.0, 15.0));
+        let r = bounds_of(&[&a, &b]).unwrap();
+        assert_eq!((r.x0, r.y0, r.x1, r.y1), (0.0, 0.0, 30.0, 15.0));
+        assert!(bounds_of(&[]).is_none());
+        let mut nan = BezPath::new();
+        nan.move_to((f64::NAN, 0.0));
+        nan.line_to((1.0, 1.0));
+        let n = ink(nan);
+        assert_eq!(bounds_of(&[&n, &a]).unwrap(), a.path.bounding_box());
+        let dot = ink(rect(5.0, 5.0, 5.0, 5.0));
+        assert!(bounds_of(&[&dot]).is_none());
+    }
+
+    /// `cap_ppu` never exceeds the requested scale, MAX_PPU, or what fits the
+    /// grid, and never reaches zero.
+    #[test]
+    fn cap_ppu_limits() {
+        let b = Rect::new(0.0, 0.0, 100.0, 10.0);
+        assert!(cap_ppu(b, 1024, 1000.0) <= MAX_PPU);
+        assert!(cap_ppu(b, 1024, 1.0) <= 1.0);
+        let huge = Rect::new(0.0, 0.0, 1.0e7, 1.0);
+        let p = cap_ppu(huge, 1024, 16.0);
+        assert!(p > 0.0 && p * 1.0e7 <= 1024.0);
+        assert!(cap_ppu(Rect::new(0.0, 0.0, 0.0, 0.0), 64, 4.0) > 0.0);
+    }
+
+    /// Coverage: a box well inside the covered region is covered; one
+    /// poking out is not; no shapes or a zero-sized area gives `None`.
+    #[test]
+    fn coverage_inside_vs_outside() {
+        let a = ink(rect(0.0, 0.0, 100.0, 100.0));
+        let boxes = [a.path.bounding_box()];
+        let c = Coverage::new(&[a], &boxes).expect("coverage");
+        assert!(c.covers(Rect::new(40.0, 40.0, 60.0, 60.0), 5.0));
+        assert!(!c.covers(Rect::new(90.0, 40.0, 110.0, 60.0), 0.0));
+        assert!(!c.covers(Rect::new(-5.0, 40.0, 10.0, 60.0), 0.0));
+        assert!(Coverage::new(&[], &[]).is_none());
+        assert!(Coverage::new(&[ink(rect(0.0, 0.0, 0.0, 0.0))], &[Rect::new(0.0, 0.0, 0.0, 0.0)]).is_none());
+    }
+
+    /// Coverage sees holes: an outline ring does not cover its own middle.
+    #[test]
+    fn coverage_respects_holes_in_outline_fills() {
+        let ring = ink(outline_ring(0.0, 0.0, 100.0, 100.0, 4.0));
+        let boxes = [ring.path.bounding_box()];
+        let c = Coverage::new(&[ring], &boxes).unwrap();
+        assert!(!c.covers(Rect::new(40.0, 40.0, 60.0, 60.0), 0.0), "the hole is not covered");
+    }
+}

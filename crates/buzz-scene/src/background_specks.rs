@@ -584,3 +584,178 @@ pub fn find_background_specks(shapes: &[SpeckShape], options: &SpeckOptions) -> 
         .collect();
     report
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peniko::Color;
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
+        let mut p = BezPath::new();
+        p.move_to((x0, y0));
+        p.line_to((x1, y0));
+        p.line_to((x1, y1));
+        p.line_to((x0, y1));
+        p.close_path();
+        p
+    }
+
+    fn fill(path: BezPath, rgb: [u8; 3]) -> SpeckShape {
+        SpeckShape { shape: ShapeData::filled(path, Color::from_rgb8(rgb[0], rgb[1], rgb[2])), protected: false }
+    }
+
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const DARK: [u8; 3] = [40, 30, 30];
+
+    fn opts() -> SpeckOptions {
+        SpeckOptions { colour: Some(WHITE), ..SpeckOptions::default() }
+    }
+
+    fn cut_shapes(r: &SpeckReport) -> Vec<usize> {
+        r.cuts.iter().map(|c| c.shape).collect()
+    }
+
+    /// No shapes: nothing found, no colour claimed, no panic.
+    #[test]
+    fn empty_input_finds_nothing() {
+        assert_eq!(find_background_specks(&[], &opts()), SpeckReport::default());
+    }
+
+    /// Only zero-area shapes: there is no picture to scan, so no cuts.
+    #[test]
+    fn degenerate_shapes_find_nothing() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((50.0, 0.0));
+        line.close_path();
+        let r = find_background_specks(&[fill(line, WHITE)], &opts());
+        assert!(r.cuts.is_empty());
+    }
+
+    /// A small paper-white fill sitting outside the character (touching the
+    /// outside) is a speck and the whole shape is cut; the body is not.
+    #[test]
+    fn small_paper_fill_outside_is_removed() {
+        let shapes = vec![fill(rect(0.0, 0.0, 100.0, 100.0), DARK), fill(rect(104.0, 10.0, 109.0, 15.0), WHITE)];
+        let r = find_background_specks(&shapes, &opts());
+        assert_eq!(cut_shapes(&r), vec![1]);
+        assert!(r.cuts[0].whole);
+        assert_eq!(r.cuts[0].subpaths, vec![0]);
+        assert!((r.cuts[0].area - 25.0).abs() < 8.0, "area {}", r.cuts[0].area);
+        assert_eq!(r.colour, Some(WHITE));
+    }
+
+    /// A white patch buried deep inside the body (further than `reach` from
+    /// the outside) is a legitimate white, not paper: kept.
+    #[test]
+    fn white_deep_inside_is_kept() {
+        let shapes = vec![fill(rect(0.0, 0.0, 200.0, 200.0), DARK), fill(rect(95.0, 95.0, 100.0, 100.0), WHITE)];
+        assert!(find_background_specks(&shapes, &opts()).cuts.is_empty());
+    }
+
+    /// Protected shapes (eyes, mouth) are never specks, however paper-like.
+    #[test]
+    fn protected_shape_is_kept() {
+        let mut eye = fill(rect(104.0, 10.0, 109.0, 15.0), WHITE);
+        eye.protected = true;
+        let shapes = vec![fill(rect(0.0, 0.0, 100.0, 100.0), DARK), eye];
+        assert!(find_background_specks(&shapes, &opts()).cuts.is_empty());
+    }
+
+    /// Larger than `max_area` is not a speck; raising `max_area` makes it one.
+    #[test]
+    fn max_area_bounds_what_is_a_speck() {
+        let shapes = vec![fill(rect(0.0, 0.0, 100.0, 100.0), DARK), fill(rect(104.0, 0.0, 154.0, 50.0), WHITE)];
+        // rim_reach 0 keeps every ink-paper rim, isolating the speck rule.
+        let opts = SpeckOptions { rim_reach: 0.0, ..opts() };
+        let r0 = find_background_specks(&shapes, &opts);
+        assert!(r0.cuts.is_empty(), "{r0:?}");
+        let big = SpeckOptions { max_area: 5000.0, ..opts };
+        assert_eq!(cut_shapes(&find_background_specks(&shapes, &big)), vec![1]);
+    }
+
+    /// A dark outline-only fill (the user's real art: a stroke-shaped outline
+    /// with no spine) is ink, never paper: never cut as a speck.
+    #[test]
+    fn dark_outline_fills_are_never_specks() {
+        // A ring: outer square with a reverse-wound hole.
+        let mut ring = rect(0.0, 0.0, 60.0, 60.0);
+        for el in [
+            PathEl::MoveTo(Point::new(5.0, 5.0)),
+            PathEl::LineTo(Point::new(5.0, 55.0)),
+            PathEl::LineTo(Point::new(55.0, 55.0)),
+            PathEl::LineTo(Point::new(55.0, 5.0)),
+            PathEl::ClosePath,
+        ] {
+            ring.push(el);
+        }
+        let shapes = vec![fill(ring, DARK)];
+        assert!(find_background_specks(&shapes, &opts()).cuts.is_empty());
+    }
+
+    /// Running on the survivors a second time finds nothing more (idempotent
+    /// once the cuts are applied).
+    #[test]
+    fn second_pass_after_removal_is_clean() {
+        let shapes = vec![
+            fill(rect(0.0, 0.0, 100.0, 100.0), DARK),
+            fill(rect(104.0, 10.0, 109.0, 15.0), WHITE),
+            fill(rect(-9.0, 40.0, -4.0, 45.0), WHITE),
+        ];
+        let r = find_background_specks(&shapes, &opts());
+        assert_eq!(cut_shapes(&r), vec![1, 2]);
+        let keep: Vec<SpeckShape> =
+            shapes.iter().enumerate().filter(|(i, _)| !cut_shapes(&r).contains(i)).map(|(_, s)| s.clone()).collect();
+        assert!(find_background_specks(&keep, &opts()).cuts.is_empty());
+    }
+
+    /// With no colour given the paper is guessed from light grey fills that
+    /// touch the outside, then used to find the speck.
+    #[test]
+    fn paper_colour_is_guessed_when_absent() {
+        let shapes = vec![fill(rect(0.0, 0.0, 100.0, 100.0), DARK), fill(rect(104.0, 10.0, 109.0, 15.0), WHITE)];
+        let r = find_background_specks(&shapes, &SpeckOptions { colour: None, ..opts() });
+        assert_eq!(r.colour, Some(WHITE));
+        assert_eq!(cut_shapes(&r), vec![1]);
+    }
+
+    /// `subpaths` splits at each MoveTo; `without_subpaths` drops by index and
+    /// keeps the rest in order; dropping nothing round-trips.
+    #[test]
+    fn subpath_helpers() {
+        let mut p = rect(0.0, 0.0, 1.0, 1.0);
+        for el in rect(5.0, 5.0, 6.0, 6.0).elements() {
+            p.push(*el);
+        }
+        assert_eq!(subpaths(&p).len(), 2);
+        assert_eq!(subpaths(&BezPath::new()).len(), 0);
+        assert_eq!(without_subpaths(&p, &[]).elements(), p.elements());
+        let kept = without_subpaths(&p, &[0]);
+        assert_eq!(subpaths(&kept).len(), 1);
+        assert_eq!(kept.elements(), rect(5.0, 5.0, 6.0, 6.0).elements());
+        assert!(without_subpaths(&p, &[0, 1]).elements().is_empty());
+    }
+
+    /// A piece is an outer outline plus the holes inside it: a ring is one
+    /// piece with two subpaths; two separate squares are two pieces.
+    #[test]
+    fn pieces_group_holes_with_their_outer() {
+        let mut ring = rect(0.0, 0.0, 60.0, 60.0);
+        for el in [
+            PathEl::MoveTo(Point::new(5.0, 5.0)),
+            PathEl::LineTo(Point::new(5.0, 55.0)),
+            PathEl::LineTo(Point::new(55.0, 55.0)),
+            PathEl::LineTo(Point::new(55.0, 5.0)),
+            PathEl::ClosePath,
+        ] {
+            ring.push(el);
+        }
+        assert_eq!(pieces(&ring), vec![vec![0, 1]]);
+        let mut two = rect(0.0, 0.0, 10.0, 10.0);
+        for el in rect(50.0, 0.0, 60.0, 10.0).elements() {
+            two.push(*el);
+        }
+        assert_eq!(pieces(&two).len(), 2);
+        assert!(pieces(&BezPath::new()).is_empty());
+    }
+}

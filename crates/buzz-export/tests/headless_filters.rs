@@ -563,3 +563,133 @@ fn animated_symbol_layer_shadow_uses_the_interpolated_pose() {
         assert!(filtered.pixel(230, 190)[0] > 245, "shadow remained at first stored pose");
     });
 }
+
+/// **A filter inside a symbol scales with the symbol** (the user's glowing
+/// pupils, 2026-12-01: right inside the head, far too big on the stage). A
+/// square with a 24-unit glow inside a symbol placed at half size must look
+/// like a half-size square with a 12-unit glow drawn straight on the stage.
+#[test]
+fn a_glow_inside_a_shrunk_symbol_shrinks_with_it() {
+    let glow = |r: f64| FilterKind::Glow {
+        x: r,
+        y: r,
+        strength: 1.0,
+        color: Color::from_rgb8(0xFF, 0x00, 0x00),
+        inner: false,
+        knockout: false,
+        quality: Quality::High,
+    };
+    with_exporter(|exporter| {
+        // Nested: a 120-unit square with a 24-unit glow, inside a symbol
+        // placed at half size.
+        let mut nested = Scene::default();
+        nested.stage_mut().background = Color::WHITE;
+        let sym = nested.add_symbol("eye", SymbolKind::Graphic, None);
+        let sym_layer = nested.library().get(sym).unwrap().layers.iter().next().unwrap().id;
+        nested.library_mut().update(sym, |s| {
+            s.layers.update(sym_layer, |l| {
+                let mut square = buzz_scene::Object::shape(
+                    ObjectId(100),
+                    ShapeData::filled(Rect::new(0.0, 0.0, 120.0, 120.0).to_path(1e-9), ART),
+                );
+                square.filters = vec![Filter::new(glow(24.0))];
+                l.frames.push_object(0, std::sync::Arc::new(square));
+            });
+        });
+        let layer = nested.add_layer("Stage", LayerKind::Normal);
+        nested.add_instance_at(layer, 0, sym, Affine::translate((200.0, 150.0)) * Affine::scale(0.5));
+
+        // Flat: the same thing as it should come out on the stage.
+        let (mut flat, id) = {
+            let mut scene = Scene::default();
+            scene.stage_mut().background = Color::WHITE;
+            let layer = scene.add_layer("Art", LayerKind::Normal);
+            let id = scene
+                .add_shape(layer, ShapeData::filled(Rect::new(200.0, 150.0, 260.0, 210.0).to_path(1e-9), ART))
+                .unwrap();
+            (scene, id)
+        };
+        flat.update_object(id, |o| o.filters = vec![Filter::new(glow(12.0))]);
+
+        let a = render(exporter, &nested);
+        let b = render(exporter, &flat);
+        // Outward from the right edge (x = 260) along the middle (y = 180).
+        let mut worst = 0.0f32;
+        for x in 262..300u32 {
+            let (pa, pb) = (a.pixel(x, 180), b.pixel(x, 180));
+            worst = worst.max((pa[1] as f32 - pb[1] as f32).abs());
+        }
+        assert!(worst <= 12.0, "the nested glow should match the flat one; worst green difference {worst}");
+        // And the glow is really there, and really ends near 12 units out.
+        assert!(b.pixel(264, 180)[1] < 200, "the flat glow is visible next to the edge");
+        assert!(a.pixel(290, 180)[1] > 245, "30 units out the nested glow has faded: {:?}", a.pixel(290, 180));
+    });
+}
+
+/// **A glow round stroked artwork in a shrunk symbol hugs the artwork**
+/// (2026-12-01, the user's pupils: a 10-wide ring inside a head shrunk to a
+/// tenth). The silhouette the glow is built round outlined each stroke at its
+/// own width in document space, not the width it is drawn at, so the glow
+/// wrapped a shape several times the eye's size on the stage — and sat tight
+/// only inside the character, where the shrink is the view's, not `doc`'s.
+#[test]
+fn a_glow_round_a_stroke_in_a_shrunk_symbol_hugs_the_drawn_stroke() {
+    let glow = |r: f64| FilterKind::Glow {
+        x: r,
+        y: r,
+        strength: 1.0,
+        color: Color::from_rgb8(0xFF, 0x00, 0x00),
+        inner: false,
+        knockout: false,
+        quality: Quality::High,
+    };
+    let ringed = |rect: Rect, width: f64| {
+        let mut shape = ShapeData::filled(rect.to_path(1e-9), ART);
+        shape.stroke = ShapeData::stroked(rect.to_path(1e-9), ART, width).stroke;
+        shape
+    };
+    with_exporter(|exporter| {
+        // A 120-unit square with a 20-wide outline, in a symbol placed at a
+        // quarter size, glowing 8 units.
+        let mut nested = Scene::default();
+        nested.stage_mut().background = Color::WHITE;
+        let sym = nested.add_symbol("pupil", SymbolKind::Graphic, None);
+        let sym_layer = nested.library().get(sym).unwrap().layers.iter().next().unwrap().id;
+        nested.library_mut().update(sym, |s| {
+            s.layers.update(sym_layer, |l| {
+                l.frames.push_object(
+                    0,
+                    std::sync::Arc::new(buzz_scene::Object::shape(
+                        ObjectId(100),
+                        ringed(Rect::new(0.0, 0.0, 120.0, 120.0), 20.0),
+                    )),
+                );
+            });
+        });
+        let layer = nested.add_layer("Stage", LayerKind::Normal);
+        let eye = nested
+            .add_instance_at(layer, 0, sym, Affine::translate((200.0, 150.0)) * Affine::scale(0.25))
+            .expect("the pupil");
+        nested.update_object(eye, |o| o.filters = vec![Filter::new(glow(8.0))]);
+
+        // What it is drawn as: a 30-unit square with a 5-wide outline.
+        let mut flat = Scene::default();
+        flat.stage_mut().background = Color::WHITE;
+        let flat_layer = flat.add_layer("Art", LayerKind::Normal);
+        let id = flat
+            .add_shape(flat_layer, ringed(Rect::new(200.0, 150.0, 230.0, 180.0), 5.0))
+            .expect("the square");
+        flat.update_object(id, |o| o.filters = vec![Filter::new(glow(8.0))]);
+
+        let a = render(exporter, &nested);
+        let b = render(exporter, &flat);
+        // Outward from the outline's outer edge (x = 232.5) along the middle.
+        let mut worst = 0.0f32;
+        for x in 234..260u32 {
+            let (pa, pb) = (a.pixel(x, 165), b.pixel(x, 165));
+            worst = worst.max((pa[1] as f32 - pb[1] as f32).abs());
+        }
+        assert!(worst <= 12.0, "the glow should hug the stroke as drawn; worst green difference {worst}");
+        assert!(a.pixel(250, 165)[1] > 245, "18 units out the glow has faded: {:?}", a.pixel(250, 165));
+    });
+}

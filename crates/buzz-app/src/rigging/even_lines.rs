@@ -829,3 +829,162 @@ pub fn apply_even_lines(
     }
     report
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::Rect;
+    use buzz_scene::{LayerKind, SymbolKind};
+    use peniko::Color;
+
+    fn bar(x: f64, y: f64, w: f64, h: f64, c: Color) -> ShapeData {
+        ShapeData::filled(Rect::new(x, y, x + w, y + h).to_path(1e-9), c)
+    }
+
+    fn whole() -> EvenLinesScope {
+        EvenLinesScope { whole_timeline: true, ..Default::default() }
+    }
+
+    fn blank() -> Scene {
+        let mut scene = Scene::default();
+        for id in scene.stage_layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+            scene.remove_layer(id);
+        }
+        scene
+    }
+
+    fn settings(width: f64) -> EvenLinesSettings {
+        EvenLinesSettings { face_width: width, body_width: width, keep_weight: false, straighten: 0.0, solid_above: 50.0, bold: false }
+    }
+
+    /// Eyes, brows, mouths, noses and the base are face lines; hands and legs
+    /// are body lines, so each gets its own width.
+    #[test]
+    fn face_parts_are_face_lines() {
+        for n in ["eyeWhite", "eyeLid", "brow", "moustache", "mouth", "nose", "head base"] {
+            assert!(is_face(n), "{n}");
+        }
+        for n in ["leg", "arm", "torso", "hair", "Ink"] {
+            assert!(!is_face(n), "{n}");
+        }
+    }
+
+    /// Luma weights green over red over blue and runs 0..1.
+    #[test]
+    fn luma_is_a_weighted_brightness() {
+        assert_eq!(luma(Color::BLACK), 0.0);
+        assert!((luma(Color::WHITE) - 1.0).abs() < 1e-3);
+        assert!(luma(Color::from_rgba8(0, 255, 0, 255)) > luma(Color::from_rgba8(255, 0, 0, 255)));
+        assert!(luma(Color::from_rgba8(255, 0, 0, 255)) > luma(Color::from_rgba8(0, 0, 255, 255)));
+    }
+
+    /// Ink is a solid, unstroked fill; a stroked shape or a gradient is not ink.
+    #[test]
+    fn only_solid_unstroked_fills_are_ink() {
+        let mut s = bar(0.0, 0.0, 10.0, 2.0, Color::BLACK);
+        assert!(ink_colour(&s).is_some());
+        s.stroke = Some(buzz_scene::StrokeSpec::new(Color::BLACK, 1.0));
+        assert!(ink_colour(&s).is_none());
+    }
+
+    /// The median of widths: none for nothing, the middle (upper middle for an
+    /// even count) otherwise, whatever the order.
+    #[test]
+    fn median_picks_the_middle() {
+        assert_eq!(median(vec![]), None);
+        assert_eq!(median(vec![5.0]), Some(5.0));
+        assert_eq!(median(vec![9.0, 1.0, 5.0]), Some(5.0));
+        assert_eq!(median(vec![4.0, 1.0, 3.0, 2.0]), Some(3.0));
+    }
+
+    /// Instances inside groups are reached once each, in order.
+    #[test]
+    fn nested_symbols_walks_groups_and_dedupes() {
+        let (a, b) = (SymbolId(1), SymbolId(2));
+        let inst = |id: u64, s: SymbolId| Arc::new(Object::instance_of(ObjectId(id), s));
+        let mut group = Object::instance_of(ObjectId(9), a);
+        group.kind = ObjectKind::Group(vec![inst(1, a), inst(2, b), inst(3, a)]);
+        assert_eq!(nested_symbols(&group), vec![a, b]);
+        assert_eq!(nested_symbols(&Object::instance_of(ObjectId(4), b)), vec![b]);
+        let shape = Object::shape(ObjectId(5), bar(0.0, 0.0, 1.0, 1.0, Color::BLACK));
+        assert!(nested_symbols(&shape).is_empty());
+    }
+
+    /// With nothing in scope there is no plan; the default Solid-above is 8
+    /// until ink is measured, then 1.25 times the measured width.
+    #[test]
+    fn an_empty_plan_has_the_default_solid_above() {
+        let plan = plan_even_lines(&blank(), &whole());
+        assert!(plan.is_empty());
+        assert_eq!(plan.ink_shapes, 0);
+        assert_eq!(default_solid_above(&plan), 8.0);
+        let measured = EvenLinesPlan { ink_measured: Some(4.0), ..Default::default() };
+        assert_eq!(default_solid_above(&measured), 5.0);
+        assert!(!plan_even_lines(&blank(), &EvenLinesScope::default()).has_face());
+    }
+
+    /// A dark fill on a plain layer is found as ink when the scope has no Ink
+    /// layer, a light one is not; an "Ink" layer's shape counts whatever its
+    /// colour, and once an Ink layer exists the dark art beside it is left
+    /// alone.
+    #[test]
+    fn ink_is_the_ink_layer_else_dark_fills() {
+        let mut dark_only = blank();
+        let art = dark_only.add_stage_layer("lines", LayerKind::Normal);
+        dark_only.add_shape(art, bar(0.0, 0.0, 100.0, 4.0, Color::BLACK));
+        let light = dark_only.add_stage_layer("fill", LayerKind::Normal);
+        dark_only.add_shape(light, bar(0.0, 20.0, 100.0, 40.0, Color::from_rgba8(240, 220, 200, 255)));
+        let plan = plan_even_lines(&dark_only, &whole());
+        assert_eq!(plan.ink_shapes, 1);
+        assert!(plan.has_body() && !plan.has_face());
+
+        let mut with_ink = blank();
+        let ink = with_ink.add_stage_layer("Ink", LayerKind::Normal);
+        with_ink.add_shape(ink, bar(0.0, 0.0, 100.0, 4.0, Color::from_rgba8(30, 30, 90, 255)));
+        let dark = with_ink.add_stage_layer("shadow", LayerKind::Normal);
+        with_ink.add_shape(dark, bar(0.0, 30.0, 100.0, 4.0, Color::BLACK));
+        assert_eq!(plan_even_lines(&with_ink, &whole()).ink_shapes, 1);
+    }
+
+    /// Ink in a symbol named for a face part is a face line, and the symbols
+    /// of an explicit scope are searched too.
+    #[test]
+    fn ink_inside_a_face_symbol_is_a_face_line() {
+        let mut scene = blank();
+        let eye = scene.add_symbol("eyeLid", SymbolKind::Graphic, None);
+        let id = scene.next_object_id();
+        let object = Arc::new(Object::shape(id, bar(0.0, 0.0, 100.0, 4.0, Color::BLACK)));
+        scene.library_mut().update(eye, |s| {
+            let layer = s.layers.iter().next().unwrap().id;
+            s.layers.update(layer, |l| {
+                l.push_object_at(0, object.clone());
+            });
+        });
+        let plan = plan_even_lines(&scene, &EvenLinesScope { symbols: vec![eye], ..Default::default() });
+        assert_eq!(plan.ink_shapes, 1);
+        assert!(plan.has_face() && !plan.has_body());
+    }
+
+    /// Tracing and applying turns a filled bar into one even stroke at the
+    /// requested width, in place of the shape.
+    #[test]
+    fn applying_replaces_a_bar_with_one_even_stroke() {
+        let mut scene = blank();
+        let ink = scene.add_stage_layer("Ink", LayerKind::Normal);
+        scene.add_shape(ink, bar(0.0, 0.0, 120.0, 6.0, Color::BLACK));
+        // Colour art under it, so the line sits inside a silhouette.
+        let fill = scene.add_stage_layer("colour", LayerKind::Normal);
+        scene.add_shape(fill, bar(-20.0, -20.0, 160.0, 46.0, Color::from_rgba8(240, 200, 160, 255)));
+        let plan = plan_even_lines(&scene, &whole());
+        assert_eq!(plan.ink_shapes, 1);
+        let mut trace = trace_even_lines(&plan, 0.0, 50.0, false);
+        let report = apply_even_lines(&mut scene, &plan, &mut trace, &settings(3.0));
+        assert_eq!(report.body_lines, 1, "{report:?}");
+        assert_eq!(report.body_width, 3.0);
+        let layer = scene.stage_layers().iter().find(|l| l.name == "Ink").unwrap().clone();
+        let objects = layer.objects_at(0);
+        assert!(!objects.is_empty());
+        let stroked = objects.iter().any(|o| matches!(&o.kind, ObjectKind::Shape(s) if s.stroke.as_ref().is_some_and(|k| (k.width - 3.0).abs() < 1e-9)));
+        assert!(stroked, "a stroke of the asked width replaced the filled bar");
+    }
+}

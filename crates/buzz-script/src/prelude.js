@@ -113,7 +113,8 @@
       scaleY: partOf("scaleY"),
       skewX: partOf("skewX"),
       skewY: partOf("skewY"),
-      // "loop" | "play once" | "single frame"; "" on anything not an instance.
+      // "loop" | "play once" | "single frame" | "play once reverse" |
+      // "loop reverse"; "" on anything not an instance.
       loop: partOf("loop"),
       name: partOf("name"),
     });
@@ -300,6 +301,12 @@
         set: function (v) { host.setFrameTweenKind(layerIndex, frame, String(v)); },
         enumerable: true,
       },
+      // Animate's ease slider: -100 eases in, 100 eases out, 0 is none.
+      tweenEasing: {
+        get: function () { return host.frameTweenEasing(layerIndex, frame); },
+        set: function (v) { host.setFrameTweenEasing(layerIndex, frame, Number(v) || 0); },
+        enumerable: true,
+      },
       // `{name, sourceFilePath}` if a sound starts on this keyframe, else
       // `null`. BuzzAnimate's sound library holds decoded audio rather than
       // a path on disk, so `sourceFilePath` is a synthesised `file:///name`
@@ -369,14 +376,19 @@
         },
         enumerable: true,
       },
-      // Animate's layer parenting: the layer this one follows, or null.
+      // **Animate's `parentLayer`: the layer's container** — the folder it is
+      // in, or the mask / guide over a masked / guided layer — or null. Not
+      // layer parenting: that is `getRigParentAtFrame` / `setRigParentAtFrame`
+      // below, as in Animate. The shelf's Ctrl+R and Shift+R skip layers whose
+      // `parentLayer` is set, meaning "inside a folder"; reading parenting here
+      // made them skip every parented arm, wrist and palm.
       parentLayer: {
         get: function () {
-          var p = host.layerFollows(index);
+          var p = host.layerContainerIndex(index);
           return p < 0 ? null : new Layer(p);
         },
         set: function (v) {
-          host.setLayerFollows(index, v && typeof v.index === "number" ? v.index : -1, 0);
+          host.setLayerParentFolder(index, v && typeof v.index === "number" ? v.index : -1);
         },
         enumerable: true,
       },
@@ -426,7 +438,8 @@
   // the shelf's own unparent spelling `setRigParentAtFrame(0, -1)` and a null /
   // -1 parent both unlink.
   Layer.prototype.getRigParentAtFrame = function () {
-    return this.parentLayer;
+    var p = host.layerFollows(this.index);
+    return p < 0 ? null : new Layer(p);
   };
   Layer.prototype.setRigParentAtFrame = function (parent, frame) {
     var idx = -1;
@@ -532,6 +545,10 @@
   // What `removeFrames`, `clearKeyframes`, `copyFrames`, `pasteFrames` and
   // `createMotionTween` below all act on, exactly as their JSFL originals
   // act on Animate's own timeline selection rather than on an argument.
+  // Animate's `getSelectedLayers()`: the indices of the selected layers.
+  Timeline.prototype.getSelectedLayers = function () {
+    return JSON.parse(host.selectedLayerIndices());
+  };
   Timeline.prototype.setSelectedLayers = function (indexOrArray) {
     var arr = Array.isArray(indexOrArray) ? indexOrArray : [indexOrArray];
     host.setSelectedLayers(JSON.stringify(arr.map(Number)));
@@ -1230,6 +1247,23 @@
   // doing the work and saying it was asked.
   globalThis.confirm = function (message) {
     return host.confirmAsk(message === undefined ? "" : String(message));
+  };
+
+  // **BuzzAnimate's own, not Animate's.** A command asks `if (fl.buzzAnimate)`
+  // and Animate, which has no such object, skips the line.
+  fl.buzzAnimate = {
+    // The frame the spoken line at `frame` ends on (the next half second of
+    // quiet in the dialogue), or -1 when nothing is spoken from there on.
+    lineEnd: function (frame) { return host.dialogueLineEnd(Number(frame)); },
+    // Lip sync the selected mouth from `start` to `end` once the command ends.
+    lipSync: function (start, end) { host.requestLipSync(Number(start), Number(end)); },
+    // Which way the selected character's eyes turn to look at the one it is
+    // talking to (the nearest other character on the stage), in its head:
+    // { dx, dy }, a unit vector, x right and y down. null: nobody else there.
+    listener: function () {
+      var v = host.listenerDirection();
+      return (v && v.length === 2) ? { dx: Number(v[0]), dy: Number(v[1]) } : null;
+    },
   };
 
   globalThis.fl = fl;

@@ -401,7 +401,7 @@ fn filters_apply(app: &mut App, target: &Target, req: &Req) -> Result<Value, Str
 // -- modifiers --------------------------------------------------------------------------
 
 const MODIFIER_KINDS: &[&str] =
-    &["wiggle", "spring", "look_at", "squash_stretch", "breathe", "blink", "turn", "sway", "hair_flow", "drift"];
+    &["wiggle", "spring", "look_at", "squash_stretch", "breathe", "blink", "turn", "sway", "hair_flow", "drift", "bob", "pendulum", "hair"];
 
 fn modifier_fields(m: &Modifier) -> (&'static str, Vec<(&'static str, f64)>) {
     match *m {
@@ -432,6 +432,32 @@ fn modifier_fields(m: &Modifier) -> (&'static str, Vec<(&'static str, f64)>) {
         Modifier::Drift { dx, dy, span, phase } => {
             ("drift", vec![("dx", dx), ("dy", dy), ("span", span), ("phase", phase)])
         }
+        Modifier::Bob { amplitude, frequency } => ("bob", vec![("amplitude", amplitude), ("frequency", frequency)]),
+        Modifier::Pendulum { period, damping, reaction, initial_angle, sway, max_angle, pivot_dx, pivot_dy } => (
+            "pendulum",
+            vec![
+                ("period", period),
+                ("damping", damping),
+                ("reaction", reaction),
+                ("initial_angle", initial_angle),
+                ("sway", sway),
+                ("max_angle", max_angle),
+                ("pivot_dx", pivot_dx),
+                ("pivot_dy", pivot_dy),
+            ],
+        ),
+        Modifier::Hair { side, segments, stiffness, damping, wind, wind_rate, lag } => (
+            "hair",
+            vec![
+                ("side", side.index() as f64),
+                ("segments", segments as f64),
+                ("stiffness", stiffness),
+                ("damping", damping),
+                ("wind", wind),
+                ("wind_rate", wind_rate),
+                ("lag", lag),
+            ],
+        ),
     }
 }
 
@@ -456,6 +482,9 @@ fn modifier_default(kind: &str) -> Option<Modifier> {
             root: 0.0,
         },
         "drift" => Modifier::Drift { dx: 12.0, dy: 0.0, span: 0.0, phase: 0.0 },
+        "bob" | "bobbing" => Modifier::Bob { amplitude: 10.0, frequency: 0.5 },
+        "pendulum" => Modifier::pendulum(),
+        "hair" | "cloth" | "haircloth" => Modifier::hair(),
         _ => return None,
     })
 }
@@ -538,6 +567,36 @@ fn build_modifier(item: &Map<String, Value>, base: Option<&Modifier>) -> Result<
         "blink" => Modifier::Blink { rate: f("rate"), duration: f("duration") },
         "turn" => Modifier::Turn { round: f("round") },
         "sway" => Modifier::Sway { amount: f("amount"), rate: f("rate") },
+        "bob" => Modifier::Bob { amplitude: f("amplitude").max(0.0), frequency: f("frequency").clamp(0.0, 30.0) },
+        "pendulum" => Modifier::Pendulum {
+            period: f("period").clamp(0.1, 30.0),
+            damping: f("damping").clamp(0.0, 2.0),
+            reaction: f("reaction").clamp(0.0, 4.0),
+            initial_angle: f("initial_angle").clamp(-180.0, 180.0),
+            sway: f("sway").clamp(0.0, 45.0),
+            max_angle: f("max_angle").clamp(1.0, 170.0),
+            pivot_dx: f("pivot_dx"),
+            pivot_dy: f("pivot_dy"),
+        },
+        "hair" => {
+            let side = f("side");
+            if !(0.0..=3.0).contains(&side) || side.fract() != 0.0 {
+                return Err("'side' needs 0 (top), 1 (left), 2 (right) or 3 (bottom)".into());
+            }
+            let segments = f("segments");
+            if !(2.0..=12.0).contains(&segments) || segments.fract() != 0.0 {
+                return Err("'segments' needs a whole number 2..12".into());
+            }
+            Modifier::Hair {
+                side: buzz_scene::PinSide::from_index(side as usize),
+                segments: segments as usize,
+                stiffness: f("stiffness").clamp(1.0, 1500.0),
+                damping: f("damping").clamp(0.0, 120.0),
+                wind: f("wind").clamp(0.0, 5.0),
+                wind_rate: f("wind_rate").clamp(0.05, 10.0),
+                lag: f("lag").clamp(0.0, 4.0),
+            }
+        }
         "hair_flow" => Modifier::HairFlow {
             strength: f("strength"),
             rate: f("rate"),
@@ -875,4 +934,191 @@ fn rig_apply(app: &mut App, target: &Target, req: &Req) -> Result<Value, String>
         _ => editor.rig_reset_pose(object),
     }
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().expect("an object").clone()
+    }
+
+    fn req<'a>(op: &'a str, index: Option<usize>, item: Option<&'a Value>) -> Req<'a> {
+        Req { op, index, to: None, item }
+    }
+
+    /// An index is required, and must be in range; the message tells the AI
+    /// the valid range so it can correct itself.
+    #[test]
+    fn index_of_checks_presence_and_range() {
+        assert_eq!(index_of(&req("remove", Some(2), None), 3, "filter"), Ok(2));
+        let missing = index_of(&req("remove", None, None), 3, "filter").unwrap_err();
+        assert!(missing.contains("needs 'index' (0..2)"), "{missing}");
+        let past = index_of(&req("remove", Some(3), None), 3, "filter").unwrap_err();
+        assert!(past.contains("out of range") && past.contains("0..2"), "{past}");
+        let empty = index_of(&req("remove", Some(0), None), 0, "filter").unwrap_err();
+        assert!(empty.contains("list is empty"), "{empty}");
+    }
+
+    /// `item` must be a JSON object.
+    #[test]
+    fn item_object_requires_an_object() {
+        let ok = json!({"kind": "wiggle"});
+        assert!(item_object(&req("add", None, Some(&ok))).is_ok());
+        let bad = json!([1, 2]);
+        assert!(item_object(&req("add", None, Some(&bad))).unwrap_err().contains("needs 'item' as an object"));
+        assert!(item_object(&req("add", None, None)).is_err());
+    }
+
+    /// An unknown field is refused and the valid ones are listed.
+    #[test]
+    fn unknown_keys_names_the_valid_ones() {
+        let item = obj(json!({"name": "a", "colour": "#fff"}));
+        assert!(unknown_keys(&item, &["name", "colour"]).is_ok());
+        let err = unknown_keys(&item, &["name"]).unwrap_err();
+        assert!(err.contains("'colour'") && err.contains("valid: name"), "{err}");
+    }
+
+    /// CamelCase variant names become snake_case, without a leading underscore.
+    #[test]
+    fn snake_cases_variant_names() {
+        assert_eq!(snake("DropShadow"), "drop_shadow");
+        assert_eq!(snake("Blur"), "blur");
+        assert_eq!(snake("GradientBevel"), "gradient_bevel");
+        assert_eq!(snake("already_snake"), "already_snake");
+        assert_eq!(snake(""), "");
+    }
+
+    /// serde-form colours become hex strings wherever they sit in the JSON;
+    /// other objects and values pass through.
+    #[test]
+    fn hexify_turns_serde_colours_into_hex_deeply() {
+        let color = serde_json::to_value(peniko::Color::from_rgba8(255, 0, 0, 255)).unwrap();
+        assert!(is_colour(&color));
+        let out = hexify(json!({"glow": color, "list": [color], "blur": 4.0, "name": "x"}));
+        assert_eq!(out["glow"], json!("#ff0000"));
+        assert_eq!(out["list"][0], json!("#ff0000"));
+        assert_eq!(out["blur"], json!(4.0));
+        assert!(!is_colour(&json!({"components": 3})));
+        assert!(!is_colour(&json!({"components": [1], "other": 2})));
+    }
+
+    /// Adding a filter by name (any case, with its label too) starts from the
+    /// panel's defaults; an unknown kind lists the valid ones.
+    #[test]
+    fn build_filter_adds_by_kind_name() {
+        let f = build_filter(&obj(json!({"kind": "blur"})), None).unwrap();
+        assert!(f.enabled);
+        assert_eq!(f.kind.label(), FilterKind::all().into_iter().find(|k| k.label().eq_ignore_ascii_case("blur")).unwrap().label());
+        let shadow = build_filter(&obj(json!({"kind": "Drop Shadow"})), None).or_else(|_| build_filter(&obj(json!({"kind": "dropshadow"})), None));
+        assert!(shadow.is_ok());
+        let err = build_filter(&obj(json!({"kind": "sparkle"})), None).unwrap_err();
+        assert!(err.contains("unknown filter kind 'sparkle'") && err.contains("blur"), "{err}");
+        assert!(build_filter(&obj(json!({})), None).unwrap_err().contains("needs a 'kind'"));
+    }
+
+    /// Setting parameters changes only those; an unknown parameter is refused
+    /// with the valid ones; `enabled` toggles; a different kind is refused.
+    #[test]
+    fn build_filter_sets_parameters_on_an_existing_filter() {
+        let blur = build_filter(&obj(json!({"kind": "blur"})), None).unwrap();
+        let wider = build_filter(&obj(json!({"x": 9.0})), Some(&blur)).unwrap();
+        let (a, b) = (serde_json::to_value(&blur).unwrap(), serde_json::to_value(&wider).unwrap());
+        let key = a["kind"].as_object().unwrap().keys().next().unwrap().clone();
+        assert_eq!(b["kind"][&key]["x"], json!(9.0));
+        assert_eq!(b["kind"][&key]["y"], a["kind"][&key]["y"], "y untouched");
+
+        let off = build_filter(&obj(json!({"enabled": false})), Some(&blur)).unwrap();
+        assert!(!off.enabled);
+        assert!(build_filter(&obj(json!({"enabled": "no"})), Some(&blur)).is_err());
+
+        let err = build_filter(&obj(json!({"wobble": 1})), Some(&blur)).unwrap_err();
+        assert!(err.contains("unknown parameter 'wobble'") && err.contains("valid:"), "{err}");
+
+        let other = build_filter(&obj(json!({"kind": "glow"})), Some(&blur)).unwrap_err();
+        assert!(other.contains("cannot become 'glow'"), "{other}");
+        assert!(build_filter(&obj(json!({"kind": "blur", "x": 2.0})), Some(&blur)).is_ok(), "the same kind named again is fine");
+    }
+
+    /// Every kind the AI may ask for has a default, and each default reports
+    /// the kind name it was asked under.
+    #[test]
+    fn every_listed_modifier_kind_has_a_default_with_that_name() {
+        for kind in MODIFIER_KINDS {
+            let m = modifier_default(kind).unwrap_or_else(|| panic!("no default for {kind}"));
+            assert_eq!(modifier_fields(&m).0, *kind);
+        }
+        assert!(modifier_default("nonsense").is_none());
+        assert_eq!(modifier_fields(&modifier_default("LookAt").unwrap()).0, "look_at");
+        assert_eq!(modifier_fields(&modifier_default("Squash-Stretch").unwrap()).0, "squash_stretch");
+        assert_eq!(modifier_fields(&modifier_default("bobbing").unwrap()).0, "bob");
+    }
+
+    /// A modifier's JSON lists its index, kind and every parameter.
+    #[test]
+    fn modifier_json_lists_index_kind_and_parameters() {
+        let j = modifier_json(3, &Modifier::Wiggle { amplitude: 5.0, frequency: 2.0 });
+        assert_eq!(j, json!({"index": 3, "kind": "wiggle", "amplitude": 5.0, "frequency": 2.0}));
+    }
+
+    /// Building a modifier from a kind starts at the default, overrides what is
+    /// given, and clamps what must not go negative.
+    #[test]
+    fn build_modifier_from_a_kind_applies_overrides_and_clamps() {
+        let m = build_modifier(&obj(json!({"kind": "wiggle", "amplitude": 30.0})), None).unwrap();
+        assert_eq!(m, Modifier::Wiggle { amplitude: 30.0, frequency: 1.5 });
+        let neg = build_modifier(&obj(json!({"kind": "wiggle", "amplitude": -4.0})), None).unwrap();
+        assert_eq!(neg, Modifier::Wiggle { amplitude: 0.0, frequency: 1.5 });
+        let bob = build_modifier(&obj(json!({"kind": "bob", "frequency": 99.0})), None).unwrap();
+        assert!(matches!(bob, Modifier::Bob { frequency, .. } if frequency == 30.0));
+    }
+
+    /// Editing keeps the other parameters of the same kind; a different kind
+    /// starts from its own defaults rather than inheriting.
+    #[test]
+    fn build_modifier_edit_keeps_values_of_the_same_kind_only() {
+        let base = Modifier::Wiggle { amplitude: 7.0, frequency: 3.0 };
+        let edited = build_modifier(&obj(json!({"frequency": 4.0})), Some(&base)).unwrap();
+        assert_eq!(edited, Modifier::Wiggle { amplitude: 7.0, frequency: 4.0 });
+        let same = build_modifier(&obj(json!({"kind": "wiggle", "amplitude": 1.0})), Some(&base)).unwrap();
+        assert_eq!(same, Modifier::Wiggle { amplitude: 1.0, frequency: 3.0 });
+        let other = build_modifier(&obj(json!({"kind": "breathe"})), Some(&base)).unwrap();
+        assert_eq!(other, modifier_default("breathe").unwrap());
+    }
+
+    /// Bad input is refused with a message saying what is valid.
+    #[test]
+    fn build_modifier_refuses_bad_input() {
+        let err = build_modifier(&obj(json!({})), None).unwrap_err();
+        assert!(err.contains("needs a 'kind'") && err.contains("wiggle"), "{err}");
+        assert!(build_modifier(&obj(json!({"kind": "sparkle"})), None).unwrap_err().contains("unknown modifier kind"));
+        let err = build_modifier(&obj(json!({"kind": "wiggle", "speed": 1})), None).unwrap_err();
+        assert!(err.contains("unknown parameter 'speed'") && err.contains("amplitude"), "{err}");
+        assert!(build_modifier(&obj(json!({"kind": "wiggle", "amplitude": "big"})), None).unwrap_err().contains("needs a number"));
+        assert!(build_modifier(&obj(json!({"kind": "spring", "root": 1.5})), None).unwrap_err().contains("bone index"));
+        assert!(build_modifier(&obj(json!({"kind": "spring", "root": -1})), None).is_err());
+        assert!(build_modifier(&obj(json!({"kind": "hair", "side": 7})), None).unwrap_err().contains("'side'"));
+        assert!(build_modifier(&obj(json!({"kind": "hair", "segments": 20})), None).unwrap_err().contains("segments"));
+    }
+
+    /// Pendulum and hair parameters are clamped into the ranges the solvers
+    /// are stable in.
+    #[test]
+    fn build_modifier_clamps_pendulum_and_hair() {
+        let p = build_modifier(&obj(json!({"kind": "pendulum", "period": 0.0, "damping": 9.0, "initial_angle": 500.0})), None).unwrap();
+        match p {
+            Modifier::Pendulum { period, damping, initial_angle, .. } => {
+                assert_eq!((period, damping, initial_angle), (0.1, 2.0, 180.0));
+            }
+            other => panic!("{other:?}"),
+        }
+        let h = build_modifier(&obj(json!({"kind": "hair", "stiffness": 99999.0, "segments": 4})), None).unwrap();
+        match h {
+            Modifier::Hair { stiffness, segments, .. } => assert_eq!((stiffness, segments), (1500.0, 4)),
+            other => panic!("{other:?}"),
+        }
+        let flow = build_modifier(&obj(json!({"kind": "hair_flow", "root": 9.0})), None).unwrap();
+        assert!(matches!(flow, Modifier::HairFlow { root, .. } if root == 4.0));
+    }
 }

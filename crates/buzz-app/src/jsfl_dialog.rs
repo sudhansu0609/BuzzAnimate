@@ -282,3 +282,136 @@ fn control_ui(ui: &mut egui::Ui, control: &Control, value: &mut String) -> bool 
     }
     enter
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn control(id: &str, kind: ControlKind, value: &str) -> Control {
+        Control { id: id.into(), kind, label: id.into(), value: value.into(), options: vec![], min: 0.0, max: 0.0 }
+    }
+
+    fn form() -> Form {
+        Form {
+            title: "Options".into(),
+            buttons: vec!["accept".into(), "cancel".into()],
+            controls: vec![
+                control("", ControlKind::Label, "Pick one"),
+                control("name", ControlKind::Text, "Ann"),
+                control("note", ControlKind::Label, "ignored even with an id"),
+                control("loud", ControlKind::Checkbox, "true"),
+                control("", ControlKind::Text, "no id"),
+            ],
+        }
+    }
+
+    /// An accepted panel answers `(id, value)` for controls that have an id and
+    /// are not static text, in order, so the script reads what the animator typed.
+    #[test]
+    fn form_values_skip_labels_and_unnamed_controls() {
+        let f = form();
+        let values: Vec<String> = f.controls.iter().map(|c| c.value.clone()).collect();
+        assert_eq!(
+            form_values(&f, &values),
+            vec![("name".to_string(), "Ann".to_string()), ("loud".to_string(), "true".to_string())]
+        );
+    }
+
+    /// A prompt arrives on screen with its default text, and OK answers with
+    /// whatever the box then holds.
+    #[test]
+    fn a_prompt_is_shown_with_its_default_and_answers_text() {
+        let mut d = ScriptDialogs::default();
+        assert!(d.pending().is_none());
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        d.sender().send((Question::Prompt { message: "Name?".into(), default: "Bob".into() }, reply)).unwrap();
+        d.pump();
+        assert!(matches!(d.pending(), Some(Question::Prompt { .. })));
+        assert_eq!(d.current_answer(), Some(Answer::Text("Bob".into())));
+        d.answer(Answer::Text("Cy".into()));
+        assert_eq!(answer.recv().unwrap(), Answer::Text("Cy".into()));
+        assert!(d.pending().is_none());
+    }
+
+    /// Questions queue one at a time: a second does not replace the one the
+    /// person is answering.
+    #[test]
+    fn questions_are_shown_one_at_a_time_in_order() {
+        let mut d = ScriptDialogs::default();
+        let (r1, a1) = crossbeam_channel::bounded(1);
+        let (r2, a2) = crossbeam_channel::bounded(1);
+        d.sender().send((Question::Confirm { message: "one".into() }, r1)).unwrap();
+        d.sender().send((Question::Confirm { message: "two".into() }, r2)).unwrap();
+        d.pump();
+        d.pump();
+        assert_eq!(d.pending(), Some(&Question::Confirm { message: "one".into() }));
+        d.answer(Answer::Yes(true));
+        assert_eq!(a1.recv().unwrap(), Answer::Yes(true));
+        d.pump();
+        assert_eq!(d.pending(), Some(&Question::Confirm { message: "two".into() }));
+        d.answer(Answer::Yes(false));
+        assert_eq!(a2.recv().unwrap(), Answer::Yes(false));
+    }
+
+    /// An XMLUI panel's accept answer starts from the controls' own values.
+    #[test]
+    fn a_form_answers_with_its_starting_values() {
+        let mut d = ScriptDialogs::default();
+        let (reply, _answer) = crossbeam_channel::bounded(1);
+        d.sender().send((Question::Form(form()), reply)).unwrap();
+        d.pump();
+        assert_eq!(
+            d.current_answer(),
+            Some(Answer::Form(vec![("name".into(), "Ann".into()), ("loud".into(), "true".into())]))
+        );
+    }
+
+    /// Closing (Esc / Stop) cancels the open dialog and every one queued, so a
+    /// stopped script never stays blocked on a question nobody will answer.
+    #[test]
+    fn close_cancels_the_open_and_the_queued_questions() {
+        let mut d = ScriptDialogs::default();
+        let (r1, a1) = crossbeam_channel::bounded(1);
+        let (r2, a2) = crossbeam_channel::bounded(1);
+        d.sender().send((Question::Confirm { message: "one".into() }, r1)).unwrap();
+        d.sender().send((Question::Prompt { message: "two".into(), default: String::new() }, r2)).unwrap();
+        d.pump();
+        d.close();
+        assert_eq!(a1.recv().unwrap(), Answer::Cancelled);
+        assert_eq!(a2.recv().unwrap(), Answer::Cancelled);
+        assert!(d.pending().is_none());
+        assert_eq!(d.current_answer(), None);
+    }
+
+    /// Answering with nothing open is harmless.
+    #[test]
+    fn answering_with_nothing_open_does_nothing() {
+        let mut d = ScriptDialogs::default();
+        d.answer(Answer::Yes(true));
+        d.close();
+        assert!(d.pending().is_none());
+    }
+
+    /// The script-side hook waits for the UI's answer and hands it back.
+    #[test]
+    fn the_ask_hook_returns_what_the_ui_answers() {
+        let mut d = ScriptDialogs::default();
+        let hook = ask_hook(d.sender(), Arc::new(|| false));
+        let handle = std::thread::spawn(move || hook(Question::Confirm { message: "ok?".into() }));
+        let started = std::time::Instant::now();
+        while d.pending().is_none() && started.elapsed() < Duration::from_secs(5) {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        d.answer(Answer::Yes(true));
+        assert_eq!(handle.join().unwrap(), Answer::Yes(true));
+    }
+
+    /// Stopping the run while a question waits ends the wait as a cancel.
+    #[test]
+    fn the_ask_hook_gives_up_when_the_run_is_cancelled() {
+        let d = ScriptDialogs::default();
+        let hook = ask_hook(d.sender(), Arc::new(|| true));
+        assert_eq!(hook(Question::Confirm { message: "ok?".into() }), Answer::Cancelled);
+    }
+}

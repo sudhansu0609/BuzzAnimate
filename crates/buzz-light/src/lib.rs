@@ -443,6 +443,10 @@ pub struct Light {
     /// as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub above: Option<u64>,
+    /// **Locked on its timeline row**, as a layer is: the stage will not
+    /// pick up its handles. Its settings still change from the Lights panel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 /// The serde default for [`Light::glow`]: a lamp in a file written before the
@@ -540,6 +544,7 @@ impl Light {
             storm: 0.0,
             track: None,
             above: None,
+            locked: false,
         };
 
         // **A gloom reads every one of these backwards**, so it cannot take the
@@ -1234,6 +1239,42 @@ pub struct LightRig {
     /// better model can simply be the one it starts with.
     #[serde(default)]
     pub model: ShadeModel,
+    /// **Shadows only**: the characters throw their cast shadows, and that is
+    /// all — no shading or tint on the artwork, no lamp pools, no gloom. For a
+    /// flat cartoon look that still has people standing on the ground.
+    #[serde(default)]
+    pub shadows_only: bool,
+    /// **Keep painted colours** (user 2026-11-22: with the lights on "the
+    /// screen becomes dark and dull; shadows only is much clearer and
+    /// crisp"). Light is the artwork's colour times what arrives, and with a
+    /// dim base and lamps that fall off, what arrives is under full nearly
+    /// everywhere — lit white came out a fifth darker, its shaded side half
+    /// and blue. With this on, the lit side is the painted colour at full
+    /// brightness (a lamp's colour still warms it), artwork no light reaches
+    /// keeps its painted colour, and the shaded side darkens only where light
+    /// falls, half as deep ([`PAINTED_SHADE_DEPTH`]). Cast shadows, pools and
+    /// gloom are as ever. Off by default.
+    #[serde(default)]
+    pub painted_colours: bool,
+    /// **Character shadows with no light set up** turned off. Off by default
+    /// (so the shadows are on): with no light of its own, a document still
+    /// gives its characters the cast shadow a light would give them, from a
+    /// built-in sun that changes nothing else — see
+    /// [`LightRig::with_character_shadows`]. A light added by hand replaces it.
+    #[serde(default)]
+    pub no_character_shadows: bool,
+    /// **The built-in character shadows' light, as the animator set it** in
+    /// the Lighting panel — which way the shadows fall, how long and dark
+    /// they are, and where they sit. `None` is the built-in sun
+    /// ([`LightRig::character_shadow_light`]). Its shadows still come from
+    /// characters only, and a light switched on still takes over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_light: Option<Light>,
+    /// Only characters throw shadows from this rig: set on the built-in rig of
+    /// [`LightRig::with_character_shadows`], so a tree or the grass does not
+    /// throw one. Never saved.
+    #[serde(skip)]
+    pub characters_only: bool,
 }
 
 /// **Where a light's terminator comes from.**
@@ -1426,6 +1467,8 @@ impl LightRig {
         self.modelling.to_bits().hash(&mut hasher);
         self.edges.hash(&mut hasher);
         self.model.hash(&mut hasher);
+        self.shadows_only.hash(&mut hasher);
+        self.painted_colours.hash(&mut hasher);
         self.lights.len().hash(&mut hasher);
 
         // Each light hashes itself, through the same routine `Light::fingerprint`
@@ -1454,6 +1497,11 @@ impl Default for LightRig {
             // mentioned `model` is a different question, and
             // `#[serde(default)]` answers it `Crescent` instead.
             model: ShadeModel::Form,
+            shadows_only: false,
+            painted_colours: false,
+            no_character_shadows: false,
+            character_light: None,
+            characters_only: false,
         }
     }
 }
@@ -1553,7 +1601,52 @@ impl LightRig {
             modelling: self.modelling,
             edges: self.edges,
             model: self.model,
+            shadows_only: self.shadows_only,
+            painted_colours: self.painted_colours,
+            no_character_shadows: self.no_character_shadows,
+            character_light: self.character_light.clone(),
+            characters_only: self.characters_only,
         }
+    }
+
+    /// **The light the characters' shadows come from when there is none.**
+    /// A sun from the front left, high enough that a shadow falls back and to
+    /// the side about a character's height: the shadow a sun added by hand
+    /// throws, and nothing else of it.
+    pub fn character_shadow_light() -> Light {
+        let mut light = Light::new(LightId(u64::MAX), "Character shadows", LightKind::sun());
+        light.shadows = true;
+        light
+    }
+
+    /// **The light the built-in character shadows come from**: the one set in
+    /// the Lighting panel ([`Self::character_light`]), else the built-in sun.
+    /// Always switched on and always casting, whatever was stored.
+    pub fn character_light(&self) -> Light {
+        let mut light = self.character_light.clone().unwrap_or_else(Self::character_shadow_light);
+        light.id = LightId(u64::MAX);
+        light.enabled = true;
+        light.shadows = true;
+        light
+    }
+
+    /// **This rig, or the built-in one that gives characters their shadows.**
+    /// With no light of its own switched on, and the shadows not turned off
+    /// ([`Self::no_character_shadows`]), a rig of one built-in sun set to
+    /// Shadows only, throwing shadows from characters only: the same cast
+    /// shadow a light gives them, and no shading, tint, glow or pools.
+    /// `None` when this rig is what lights the picture.
+    pub fn with_character_shadows(&self) -> Option<LightRig> {
+        if self.is_active() || self.no_character_shadows {
+            return None;
+        }
+        Some(LightRig {
+            lights: vec![self.character_light()],
+            enabled: true,
+            shadows_only: true,
+            characters_only: true,
+            ..self.clone_settings()
+        })
     }
 
     pub fn is_active(&self) -> bool {
@@ -1835,6 +1928,7 @@ impl LightRig {
             direct[2] += d[2];
         }
 
+        let (ambient, direct) = if self.painted_colours { painted(ambient, direct) } else { (ambient, direct) };
         Illumination {
             ambient,
             direct,
@@ -1880,6 +1974,13 @@ impl LightRig {
             return LightField::unlit();
         }
         let here = bounds.center();
+        // Keep Painted Colours scales the light at each place by what arrives
+        // there, which a straight ramp across a shape cannot carry: each shape
+        // takes the light at its middle.
+        if self.painted_colours {
+            let at = self.illuminate(here, depth, stage_height);
+            return LightField { ambient: at.ambient, uniform: at.direct, lamp: None, key: at.key };
+        }
 
         let mut ambient = to_linear(self.base);
         for light in self.lights.iter().filter(|l| l.enabled) {
@@ -2012,6 +2113,33 @@ fn radii(bounds: Rect, at: Point) -> (f64, f64) {
     let fy = (at.y - bounds.y0).abs().max((at.y - bounds.y1).abs());
     (near, fx.hypot(fy))
 }
+
+/// **Keep Painted Colours**: the light arriving (`ambient`, `direct`, linear)
+/// scaled so the lit side is at full — its strongest channel exactly one, so
+/// the painted colour, warmed or cooled by the light's own colour and never
+/// brightened past it — with the fill taken as neutral, and
+/// the shaded side darkened by [`PAINTED_SHADE_DEPTH`] of what the light
+/// would darken it. Where no direct light falls, the painted colour exactly.
+fn painted(ambient: [f32; 3], direct: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let fill = luma(ambient).max(0.0);
+    let total = [fill + direct[0].max(0.0), fill + direct[1].max(0.0), fill + direct[2].max(0.0)];
+    // By the strongest channel, not the brightness: no channel is ever over
+    // full, which the renderer would make up by screening towards white — a
+    // warm lamp then lifted every dark colour towards red. The light's colour
+    // warms (or cools) by holding the other channels a little under.
+    let full = total[0].max(total[1]).max(total[2]);
+    if !(full > 1e-4) {
+        return ([1.0; 3], [0.0; 3]);
+    }
+    let lit = total.map(|c| c / full);
+    let shade = 1.0 - (1.0 - (fill / full).clamp(0.0, 1.0)) * PAINTED_SHADE_DEPTH;
+    ([shade; 3], lit.map(|c| (c - shade).max(0.0)))
+}
+
+/// How deep the shaded side goes under Keep Painted Colours, as a share of
+/// how deep the light alone would take it: half, so a form reads without the
+/// shaded side going muddy.
+pub const PAINTED_SHADE_DEPTH: f32 = 0.5;
 
 /// Perceived brightness of a linear-light triple, for comparing two lights.
 fn luma(c: [f32; 3]) -> f32 {
@@ -2450,6 +2578,73 @@ mod tests {
 
     fn sun(azimuth: f64, elevation: f64) -> Light {
         Light::new(LightId(1), "Sun", LightKind::Sun { azimuth, elevation })
+    }
+
+    /// **Keep Painted Colours** (user 2026-11-22: with the lights on "the
+    /// screen becomes dark and dull"): under a warm lamp the lit side of
+    /// white is full — its strongest channel 255, none screened past it, so a
+    /// dark colour is not lifted towards the lamp's colour — far from the
+    /// lamp a colour is as painted, and the shaded side is gentler than the
+    /// light alone makes it. Off, the same rig dims the lit side.
+    #[test]
+    fn keep_painted_colours_lights_without_dimming() {
+        let mut rig = LightRig { enabled: true, ..LightRig::default() };
+        let mut lamp = Light::new(LightId(1), "Lamp", LightKind::Lamp { position: Point::new(1250.0, 100.0), height: 160.0, radius: 900.0 });
+        lamp.color = Color::from_rgb8(255, 242, 216);
+        lamp.intensity = 1.15;
+        rig.lights.push(lamp);
+        let skin = Color::from_rgb8(230, 180, 140);
+        let at = |rig: &LightRig, p: Point| rig.illuminate(p, 0.0, 1080.0);
+        let centre = Point::new(960.0, 540.0);
+
+        let dim = at(&rig, centre).apply(Color::WHITE).to_rgba8();
+        assert!(dim.r < 230, "off: the lit side of white is dimmed ({dim:?})");
+
+        rig.painted_colours = true;
+        let lit = at(&rig, centre);
+        let white = lit.apply(Color::WHITE).to_rgba8();
+        assert_eq!(white.r.max(white.g).max(white.b), 255, "the lit side is at full: {white:?}");
+        assert!(white.b < white.r, "and warmed by the lamp: {white:?}");
+        assert!(lit.as_filter(true).screen.is_none(), "nothing is screened past full");
+        let dark = lit.apply(Color::from_rgb8(6, 5, 1)).to_rgba8();
+        assert!(dark.r <= 8 && dark.g <= 6, "a dark colour stays dark: {dark:?}");
+
+        let far = at(&rig, Point::new(-3000.0, 3000.0)).apply(skin).to_rgba8();
+        assert!(far.r.abs_diff(230) <= 2 && far.g.abs_diff(180) <= 2 && far.b.abs_diff(140) <= 2, "no light: as painted ({far:?})");
+
+        let shaded = lit.apply_shaded(skin).to_rgba8();
+        rig.painted_colours = false;
+        let real = at(&rig, centre).apply_shaded(skin).to_rgba8();
+        assert!(shaded.r > real.r + 40 && shaded.r < 230, "the shaded side is gentler, still shaded: {shaded:?} vs {real:?}");
+    }
+
+    /// **The built-in character shadows can be set**: a sun turned and a
+    /// length chosen in the Lighting panel is what the characters' shadows
+    /// come from, still switched on and casting whatever was stored, and a
+    /// light switched on still takes over.
+    #[test]
+    fn the_built_in_character_light_is_the_one_set() {
+        let mut rig = LightRig::default();
+        let built_in = rig.with_character_shadows().expect("characters cast with no light");
+        assert_eq!(built_in.lights[0].kind, LightRig::character_shadow_light().kind);
+
+        let mut set = LightRig::character_shadow_light();
+        set.kind = LightKind::Sun { azimuth: 1.2, elevation: 0.4 };
+        set.shadow_length = 0.5;
+        set.shadow_adjustment.offset = Vec2::new(30.0, -8.0);
+        set.enabled = false;
+        set.shadows = false;
+        rig.character_light = Some(set);
+        let thrown = rig.with_character_shadows().expect("still on");
+        let light = &thrown.lights[0];
+        assert_eq!(light.kind, LightKind::Sun { azimuth: 1.2, elevation: 0.4 });
+        assert_eq!(light.shadow_length, 0.5);
+        assert_eq!(light.shadow_adjustment.offset, Vec2::new(30.0, -8.0));
+        assert!(light.enabled && light.shadows, "the built-in light always casts");
+        assert!(thrown.characters_only && thrown.shadows_only);
+
+        let lit = LightRig { lights: vec![sun(0.3, 0.6)], enabled: true, ..rig.clone() };
+        assert!(lit.with_character_shadows().is_none(), "a light switched on takes over");
     }
 
     fn rig_with(light: Light) -> LightRig {

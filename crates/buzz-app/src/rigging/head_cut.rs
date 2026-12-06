@@ -123,7 +123,11 @@ fn plain(region: &(BezPath, FillMode)) -> BezPath {
         FillMode::EvenOdd => {
             let mut o = BooleanOptions::for_shape_size(region.0.bounding_box().size().to_vec2().hypot()).fast();
             o.fill = FillMode::EvenOdd;
-            buzz_geom::boolean(&region.0, &BezPath::new(), BoolOp::Union, o)
+            // Through the solver against a box round it: a union with an empty path is returned
+            // as it was (its hole winding 2, filled under non-zero), so it is intersected with a
+            // rectangle covering it, which resolves the even-odd fill into plain contours.
+            let cover = region.0.bounding_box().inflate(1.0, 1.0).to_path(1e-9);
+            buzz_geom::boolean(&region.0, &cover, BoolOp::Intersect, o)
         }
     }
 }
@@ -1272,4 +1276,114 @@ pub(super) fn cut_merged_head(scene: &mut Scene, head: SymbolId, style: &HeadSty
     }
     scene.library_mut().update(head, |s| s.layers = stack);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(r: u8, g: u8, b: u8) -> Color {
+        Color::from_rgba8(r, g, b, 255)
+    }
+
+    /// Lips and the inside of a mouth are pink or red, never the orange of
+    /// skin or a plain grey.
+    #[test]
+    fn reddish_is_lips_not_skin_or_grey() {
+        assert!(is_reddish(c(200, 60, 80)));
+        assert!(is_reddish(c(180, 20, 20)));
+        assert!(is_reddish(c(230, 120, 150)));
+        assert!(!is_reddish(c(230, 180, 140)), "skin");
+        assert!(!is_reddish(c(128, 128, 128)));
+        assert!(!is_reddish(c(30, 90, 200)));
+    }
+
+    /// Skin is a warm mid tone: not white, not black, not red, not blue.
+    #[test]
+    fn skin_like_is_a_warm_mid_tone() {
+        assert!(is_skin_like(c(230, 180, 140)));
+        assert!(is_skin_like(c(180, 120, 80)));
+        assert!(!is_skin_like(Color::WHITE));
+        assert!(!is_skin_like(Color::BLACK));
+        assert!(!is_skin_like(c(200, 60, 80)), "lips are not skin");
+        assert!(!is_skin_like(c(80, 120, 200)));
+        assert!(!is_skin_like(Color::from_rgba8(230, 180, 140, 40)), "see-through is not skin");
+    }
+
+    /// Ink is dark.
+    #[test]
+    fn dark_is_ink() {
+        assert!(is_dark(Color::BLACK));
+        assert!(is_dark(c(30, 20, 40)));
+        assert!(!is_dark(c(230, 180, 140)));
+    }
+
+    /// Colour distance is zero for the same colour, symmetric, and larger for
+    /// colours further apart.
+    #[test]
+    fn colour_distance_orders_colours() {
+        assert_eq!(colour_distance(Color::WHITE, Color::WHITE), 0.0);
+        let near = colour_distance(c(100, 100, 100), c(110, 100, 100));
+        let far = colour_distance(c(100, 100, 100), c(250, 0, 0));
+        assert!(near < far);
+        assert_eq!(colour_distance(c(1, 2, 3), c(9, 8, 7)), colour_distance(c(9, 8, 7), c(1, 2, 3)));
+    }
+
+    /// The share of a box inside another: all, half, none, and a degenerate
+    /// (zero-area) box counts by its centre.
+    #[test]
+    fn box_inside_is_the_share_of_the_area() {
+        let outer = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(box_inside(Rect::new(2.0, 2.0, 4.0, 4.0), outer), 1.0);
+        assert_eq!(box_inside(Rect::new(5.0, 0.0, 15.0, 10.0), outer), 0.5);
+        assert_eq!(box_inside(Rect::new(20.0, 20.0, 30.0, 30.0), outer), 0.0);
+        assert_eq!(box_inside(Rect::new(3.0, 3.0, 3.0, 3.0), outer), 1.0);
+        assert_eq!(box_inside(Rect::new(30.0, 3.0, 30.0, 3.0), outer), 0.0);
+    }
+
+    /// Boxes that touch edge to edge overlap; separated ones do not.
+    #[test]
+    fn overlaps_includes_touching_edges() {
+        let a = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert!(overlaps(a, Rect::new(10.0, 0.0, 20.0, 10.0)));
+        assert!(overlaps(a, Rect::new(5.0, 5.0, 6.0, 6.0)));
+        assert!(!overlaps(a, Rect::new(10.1, 0.0, 20.0, 10.0)));
+        assert!(!overlaps(a, Rect::new(0.0, -5.0, 10.0, -0.1)));
+    }
+
+    /// An even-odd region made plain must keep its hole under a non-zero fill,
+    /// since `plain` exists so even-odd regions can go into unions.
+    #[test]
+    fn plain_keeps_the_hole_of_an_even_odd_region() {
+        use buzz_geom::Shape as _;
+        let mut ring = Rect::new(0.0, 0.0, 100.0, 100.0).to_path(1e-9);
+        for el in Rect::new(25.0, 25.0, 75.0, 75.0).to_path(1e-9).elements() {
+            ring.push(*el);
+        }
+        let flat = plain(&(ring, FillMode::EvenOdd));
+        assert_eq!(flat.winding(Point::new(10.0, 50.0)).abs(), 1, "the ring is filled");
+        assert_eq!(flat.winding(Point::new(50.0, 50.0)), 0, "the hole is a hole");
+    }
+
+    /// A non-zero region is already plain and comes back as it was.
+    #[test]
+    fn plain_leaves_a_nonzero_region_alone() {
+        use buzz_geom::Shape as _;
+        let square = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9);
+        assert_eq!(plain(&(square.clone(), FillMode::NonZero)).elements(), square.elements());
+    }
+
+    /// The union of paths ignores empty ones: nothing gives nothing, one gives
+    /// itself, two overlapping give their combined area.
+    #[test]
+    fn union_of_skips_empty_paths_and_combines_overlaps() {
+        use buzz_geom::Shape as _;
+        assert!(union_of(&[]).elements().is_empty());
+        assert!(union_of(&[BezPath::new()]).elements().is_empty());
+        let a = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9);
+        let b = Rect::new(5.0, 0.0, 15.0, 10.0).to_path(1e-9);
+        assert_eq!(union_of(&[BezPath::new(), a.clone()]).elements(), a.elements());
+        let u = union_of(&[a, b]);
+        assert!((u.area().abs() - 150.0).abs() < 0.5, "{}", u.area());
+    }
 }

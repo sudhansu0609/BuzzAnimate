@@ -177,6 +177,9 @@ pub struct StageInputs {
     pub area_px: Rect,
     pub scale: f64,
     pub buffer_scale: u32,
+    /// The layer being drawn on — the one mask the stage leaves unclipped
+    /// (see [`MaskDisplay::Editing`]).
+    pub active_layer: Option<buzz_scene::LayerId>,
 }
 
 impl StageInputs {
@@ -191,6 +194,7 @@ impl StageInputs {
             area_px: area,
             scale,
             buffer_scale: buzz_render::vello_encoding::buffer_scale(),
+            active_layer: editor.selection.active_layer(),
         }
     }
 }
@@ -261,16 +265,25 @@ pub fn encode_plain(
     let area = inputs.area_px;
     let mut builder = SceneBuilder::new(vello, &inputs.camera)
         .with_output_scale(inputs.scale)
-        .with_viewport_offset(Vec2::new(area.x0, area.y0));
+        .with_viewport_offset(Vec2::new(area.x0, area.y0))
+        // **Thin line art at its true weight** (user 2026-11-28: "on lesser
+        // zooms the lines of my character seem smudged"). Holding every line
+        // to a pixel drew the shirt's checks and the face's lines two and
+        // three times as heavy as they are; with the colour regions' seals
+        // lifted beneath the line work once it is drawn shrunk
+        // (`SEAL_RUN_BELOW_SCALE`), nothing eats the lines any more, and the
+        // stage draws them as the export does.
+        .with_held_lines(false);
 
     let scene = &*inputs.scene;
     builder.fill_shape(&scene.stage().stage_rect(), scene.stage().background);
 
     let frame = inputs.frame;
-    let camera = scene.camera_transform(frame);
+    let camera = scene.edit_camera(frame);
     let live = FrameOptions {
-        masks: MaskDisplay::WhenLocked,
-        lit: true,
+        masks: MaskDisplay::Always,
+        // Lights belong to the main timeline: an open symbol is drawn unlit.
+        lit: scene.edit_path().is_empty(),
         layer_alpha: true,
         place: scene.edit_place(),
         cull,
@@ -278,6 +291,7 @@ pub fn encode_plain(
         ..FrameOptions::default()
     };
     draw_frame_within(&mut builder, scene, frame, camera, &live, cache);
+    camera_veil(&mut builder, scene, &inputs.camera);
     (builder.encoded_segments(), builder.estimated_lines())
 }
 
@@ -356,7 +370,15 @@ fn encode(
 ) -> (u32, u64) {
     let mut builder = SceneBuilder::new(vello, &editor.camera)
         .with_output_scale(scale)
-        .with_viewport_offset(Vec2::new(area.x0, area.y0));
+        .with_viewport_offset(Vec2::new(area.x0, area.y0))
+        // **Thin line art at its true weight** (user 2026-11-28: "on lesser
+        // zooms the lines of my character seem smudged"). Holding every line
+        // to a pixel drew the shirt's checks and the face's lines two and
+        // three times as heavy as they are; with the colour regions' seals
+        // lifted beneath the line work once it is drawn shrunk
+        // (`SEAL_RUN_BELOW_SCALE`), nothing eats the lines any more, and the
+        // stage draws them as the export does.
+        .with_held_lines(false);
 
     let scene = editor.scene();
 
@@ -367,7 +389,9 @@ fn encode(
     let frame = editor.current_frame;
     // The camera is part of the document, so it transforms artwork but not the
     // stage rectangle the artwork sits on.
-    let camera = scene.camera_transform(frame);
+    // Inside a symbol opened in place, the shot it was opened through — see
+    // `Scene::edit_camera` — so opening it never moves it.
+    let camera = scene.edit_camera(frame);
 
     // **Edit in place.** Inside a symbol, the scene it was opened from is drawn
     // first and then veiled: the artwork being edited has to be judged against
@@ -382,7 +406,7 @@ fn encode(
     // edge a part is being extended under (TRACE_SPILL_AND_OUTPAINT_PLAN C2).
     if !scene.edit_path().is_empty() && editor.view.show_neighbours {
         let context = FrameOptions {
-            masks: MaskDisplay::WhenLocked,
+            masks: MaskDisplay::Always,
             // Not lit: shading and cast shadows on artwork that is only there
             // for reference read as dirt on the stage.
             lit: false,
@@ -390,7 +414,10 @@ fn encode(
             stamp_view,
             ..FrameOptions::default()
         };
-        draw_stage_context(&mut builder, scene, frame, camera, &context, cache);
+        // The stage as it stood when the symbol was opened: the document's
+        // frame and camera, not the symbol's own playhead.
+        let around = scene.context_frame(frame);
+        draw_stage_context(&mut builder, scene, around, scene.camera_transform(around), &context, cache);
 
         // The veil, over everything visible rather than over the stage
         // rectangle: the context runs off the edges of the stage as freely as
@@ -407,11 +434,13 @@ fn encode(
     // frame. Ghosting them would be onion skinning, and the difference between
     // the two modes is exactly that these drawings are the thing being edited
     // rather than a reference to work against.
+    // No colour effect: an open symbol shows its own colours, as in Animate —
+    // the brightness or tint on the instance outside belongs to the instance.
     let place = scene.edit_place();
     for other in editor.multi_frames() {
         let options = FrameOptions {
-            masks: MaskDisplay::WhenLocked,
-            lit: true,
+            masks: MaskDisplay::Always,
+            lit: scene.edit_path().is_empty(),
             // The lamps' pools belong to the frame, and the live frame below
             // lays them. Letting every keyframe under Edit Multiple Frames lay
             // its own would stack six copies of the same light on one picture.
@@ -431,8 +460,9 @@ fn encode(
         let options = FrameOptions {
             ghost: Some(strength),
             ghost_outlines: editor.onion.outlines,
-            masks: MaskDisplay::WhenLocked,
+            masks: MaskDisplay::Always,
             place,
+            effect: Default::default(),
             // Ghosts are reference, not picture: shading and cast shadows on a
             // faded copy of another frame read as dirt on the stage.
             lit: false,
@@ -451,12 +481,17 @@ fn encode(
         draw_frame_within(&mut builder, scene, ghost_frame, camera, &options, cache);
     }
 
-    // Animate shows the mask effect only once the mask layer is locked,
-    // because you cannot draw inside a region you cannot see. An export
-    // always masks; this is the stage.
+    // **Masks clip on the stage exactly as in the film**, locked or not and
+    // whichever layer is active: a pupil stays inside its eye while the head
+    // is being worked on. Showing the active mask layer's raw shape instead
+    // (`MaskDisplay::Editing`) covered the pupils the moment a click in the
+    // eye made `eyeMask` the active layer. A selected mask shape still shows
+    // by its selection outline.
     let live = FrameOptions {
-        masks: MaskDisplay::WhenLocked,
-        lit: true,
+        masks: MaskDisplay::Always,
+        // Lights belong to the main timeline: inside a symbol the artwork is
+        // drawn in its own colours, unlit, with no light handles over it.
+        lit: scene.edit_path().is_empty(),
         // The working view, and the only place a dimmed layer is dimmed.
         layer_alpha: true,
         place,
@@ -519,7 +554,14 @@ fn encode(
                         }
                     }
                     if let Some(stroke) = &shape.stroke {
-                        builder.stroke_shape_paint(&path, &stroke.paint, stroke.width, to_doc);
+                        // A hairline is one screen pixel at any zoom, as it is
+                        // once committed.
+                        let width = if stroke.hairline {
+                            1.0 / editor.camera.zoom.max(f64::MIN_POSITIVE)
+                        } else {
+                            stroke.width
+                        };
+                        builder.stroke_shape_paint(&path, &stroke.paint, width, to_doc);
                     }
                 }
             }
@@ -552,7 +594,38 @@ fn encode(
         _ => {}
     }
 
+    camera_veil(&mut builder, scene, &editor.camera);
+
     (builder.encoded_segments(), builder.estimated_lines())
+}
+
+/// **What the camera does not see, dimmed.** With the camera on, the stage
+/// rectangle is the shot — the camera moves the artwork, never the frame — so
+/// everything drawn outside it is off camera. A dark veil over the pasteboard
+/// makes the edge of the shot plain at a glance, while what is out there stays
+/// visible to be worked on. Four strips around the frame rather than one shape
+/// with a hole, so no fill rule is involved.
+///
+/// Drawn by **both** stage paths — [`encode`] (a symbol open, onion skins…)
+/// and [`encode_plain`] (the main timeline as it usually is); it was in the
+/// first alone, so the veil showed inside a symbol and never on the main
+/// timeline.
+fn camera_veil(builder: &mut SceneBuilder<'_>, scene: &buzz_scene::Scene, view: &buzz_geom::Camera) {
+    if !scene.camera().enabled {
+        return;
+    }
+    let shot = scene.stage().stage_rect();
+    let seen = view.visible_doc_rect();
+    let all = seen.union(shot).inflate(seen.width(), seen.height());
+    let veil = peniko::Color::from_rgba8(0x10, 0x10, 0x14, 0x80);
+    for strip in [
+        Rect::new(all.x0, all.y0, all.x1, shot.y0),
+        Rect::new(all.x0, shot.y1, all.x1, all.y1),
+        Rect::new(all.x0, shot.y0, shot.x0, shot.y1),
+        Rect::new(shot.x1, shot.y0, all.x1, shot.y1),
+    ] {
+        builder.fill_shape(&strip, veil);
+    }
 }
 
 /// Draw the chrome over the rendered stage.
@@ -586,7 +659,7 @@ pub fn draw_chrome(ui: &mut Ui, editor: &Editor, area: egui::Rect) -> ChromeResp
     // is not there at all is not.
     let shot = editor
         .scene()
-        .camera_projection_at_depth(editor.current_frame, 0.0)
+        .edit_projection(editor.current_frame)
         .unwrap_or(buzz_geom::Projection::IDENTITY);
     // And through the place, so that inside a symbol opened *in place* the
     // handles, bones and the transformation point land on the artwork rather
@@ -1023,6 +1096,20 @@ fn draw_selection(
         return;
     }
 
+    // **Rotate Mode has nothing to scale**, so it draws no square handles —
+    // squares are a promise of resizing. A round grip at each corner says
+    // "turn from here" instead, and the ring hint is left out because the
+    // whole box turns, not only the band outside the corners.
+    if editor.machine.rotate_only() {
+        const GRIP: f32 = 3.5;
+        for corner in corners {
+            painter.circle_filled(corner, GRIP, Palette::handle_fill());
+            painter.circle_stroke(corner, GRIP, Stroke::new(1.0, Palette::handle_stroke()));
+        }
+        draw_pivot(painter, editor, &to_screen);
+        return;
+    }
+
     draw_rotate_hint(painter, corners, pointer);
     const HANDLE: f32 = 6.0;
     for corner in handles {
@@ -1293,6 +1380,11 @@ fn draw_lights(painter: &egui::Painter, editor: &Editor, to_screen: impl Fn(Poin
     if !editor.scene().lights().enabled {
         // Handles for a rig that is switched off would promise an effect the
         // document is not applying.
+        return;
+    }
+    // Lights are the main timeline's alone: inside a symbol they neither light
+    // the artwork nor show their handles.
+    if !editor.scene().edit_path().is_empty() {
         return;
     }
 
@@ -1582,7 +1674,17 @@ fn draw_preview(painter: &egui::Painter, editor: &Editor, to_screen: impl Fn(Poi
 
     let stroke = Stroke::new(1.0, Palette::selection());
 
-    match editor.preview() {
+    let preview = editor.preview();
+    // **The eraser shows the band it rubs**, as wide as it really is, under
+    // the 1 px centreline — a hairline for a 20-unit eraser said nothing about
+    // what was about to go.
+    let band = match &preview {
+        Preview::Stroke { width, .. } if editor.tool() == buzz_ui::ToolId::Eraser => {
+            Some((*width * editor.camera.zoom) as f32)
+        }
+        _ => None,
+    };
+    match preview {
         Preview::None => {}
         // Painted into the Vello scene by `build_scene`, in its real colour.
         Preview::Artwork(_) | Preview::Painted { .. } => {}
@@ -1633,6 +1735,13 @@ fn draw_preview(painter: &egui::Painter, editor: &Editor, to_screen: impl Fn(Poi
                     _ => {}
                 });
                 if points.len() >= 2 {
+                    if let Some(band) = band {
+                        let wash = Color32::from_rgba_unmultiplied(0, 168, 255, 50);
+                        painter.add(egui::Shape::line(points.clone(), Stroke::new(band, wash)));
+                        for end in [points[0], points[points.len() - 1]] {
+                            painter.circle_filled(end, band / 2.0, wash);
+                        }
+                    }
                     painter.add(egui::Shape::line(points, stroke));
                 }
             }
@@ -1654,7 +1763,7 @@ fn draw_rulers(ui: &mut Ui, area: egui::Rect, editor: &Editor) -> Option<buzz_ui
 
     let step = editor.view.ruler_step(camera.zoom);
     let visible = camera.visible_doc_rect();
-    let font = FontId::proportional(9.0);
+    let font = FontId::proportional(buzz_ui::theme::Tokens::TEXT_SMALL);
     let tick = Stroke::new(1.0, Palette::ruler_tick());
 
     const MAX_TICKS: i64 = 2_000;
@@ -1814,6 +1923,30 @@ mod tests {
             rotate_hint_at(quad, far).is_none(),
             "out here a drag marquees, and the mark must not say otherwise"
         );
+    }
+
+    /// **The camera's veil is on the main timeline too.** The plain stage
+    /// path — the one the main timeline takes — draws the four strips around
+    /// the shot when the camera is on, as the full path does inside a symbol.
+    #[test]
+    fn the_main_timeline_dims_what_the_camera_does_not_see() {
+        let mut editor = Editor::default();
+        editor.camera.viewport = buzz_geom::Size::new(1000.0, 800.0);
+        assert!(is_plain(&editor), "the main timeline takes the plain path");
+        let area = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let segments = |editor: &Editor| {
+            let inputs = StageInputs::from_editor(editor, area, 1.0);
+            let mut vello = vello::Scene::new();
+            let mut cache = DrawCache::default();
+            cache.begin();
+            let (segments, _) = encode_plain(&mut vello, &inputs, &mut cache, None);
+            cache.end();
+            segments
+        };
+        let off = segments(&editor);
+        editor.doc.edit("Camera", |scene| scene.camera_mut().enabled = true);
+        let on = segments(&editor);
+        assert!(on >= off + 16, "four strips of four sides each: {off} -> {on}");
     }
 
     fn editor_with_art() -> Editor {

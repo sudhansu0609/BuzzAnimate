@@ -85,6 +85,17 @@ pub enum PanelId {
     /// redrawn and exported as sheets. Hidden until asked for (Window >
     /// Storyboard); its home is the bottom, beside the Timeline.
     Storyboard,
+    /// **Character voices** (`docs/VOICES_AND_ACTING_PLAN.md`): record a
+    /// line, make a voice from it with sliders, give each character a voice,
+    /// and put a character's line on the timeline with only that character's
+    /// mouth lip-synced over it. A column of its own on the far right.
+    Voices,
+    /// **The JSFL command shelf** — every command a button, grouped, with its
+    /// key; the shelf's shared settings; importing Animate's keymap. Below
+    /// Voices in the far-right column.
+    Commands,
+    /// Fill textures for the selected shapes, beside Color.
+    Textures,
 }
 
 impl PanelId {
@@ -113,6 +124,9 @@ impl PanelId {
             Self::Tasks => "Tasks",
             Self::Ai => "AI",
             Self::Storyboard => "Storyboard",
+            Self::Voices => "Voices",
+            Self::Commands => "Commands",
+            Self::Textures => "Textures",
         }
     }
 
@@ -143,7 +157,7 @@ impl PanelId {
         !matches!(self, Self::Tools | Self::Timeline | Self::Sequence | Self::Ai)
     }
 
-    pub const ALL: [PanelId; 22] = [
+    pub const ALL: [PanelId; 25] = [
         PanelId::Tools,
         PanelId::ToolOptions,
         PanelId::Layers,
@@ -166,6 +180,9 @@ impl PanelId {
         PanelId::Tasks,
         PanelId::Ai,
         PanelId::Storyboard,
+        PanelId::Voices,
+        PanelId::Commands,
+        PanelId::Textures,
     ];
 }
 
@@ -444,6 +461,13 @@ pub struct Workspace {
     pub left_width: f32,
     pub right_width: f32,
     pub right_outer_width: f32,
+    /// **The Far Right column as a strip of icons**, as Animate's Essentials
+    /// docks Color, Swatches, Transform, Align… down the right edge: one icon
+    /// per panel, the panel opening beside the strip when its icon is
+    /// clicked, and [`ICON_STRIP_WIDTH`] wide. Off, the column draws its panels
+    /// as any column does.
+    #[serde(default)]
+    pub icon_strip: bool,
     pub bottom_height: f32,
     /// How wide one frame cell is drawn, in points.
     ///
@@ -457,6 +481,10 @@ pub struct Workspace {
     /// Row height, as a multiple of the standard row.
     #[serde(default = "default_row_scale")]
     pub row_scale: f32,
+    /// **The timeline's layer tools shown** on its header (Options; user
+    /// 2026-11-28). Off leaves the play buttons and the frame counter.
+    #[serde(default = "default_true_options")]
+    pub timeline_options: bool,
     /// The row height to go back to when the timeline's **Compact** toggle is
     /// switched off. `Some` while Compact is on. L1 of
     /// `docs/LAYER_MANAGEMENT_PLAN.md`.
@@ -477,10 +505,11 @@ pub struct Workspace {
     /// and close the other top-level folders. Off by default. L3.
     #[serde(default)]
     pub focus_folders: bool,
-    /// How big the Assets panel draws its pictures, and so how it lays them
-    /// out. A way of looking at the library rather than part of any film.
+    /// How big the Assets panel draws its pictures, in points, and so how it
+    /// lays them out (Cmd+scroll over the panel). A way of looking at the
+    /// library rather than part of any film. `0` is the default size.
     #[serde(default)]
-    pub asset_thumbnail_size: crate::assets_panel::ThumbnailSize,
+    pub asset_thumbnail_edge: f32,
     /// The timeline's layer column shows the **parenting view** — Animate's
     /// node graph — instead of layer names.
     ///
@@ -506,6 +535,37 @@ pub struct Workspace {
     /// Ctrl+wheel zoom. A person's own preference, not part of any one film.
     #[serde(default = "default_pan_speed")]
     pub pan_speed: f32,
+    /// **How far Smooth, Straighten and Curvier go** in one press, `0`–`1` —
+    /// the Strength under the Selection tool's buttons, and what Animate asks
+    /// for in Advanced Smooth and Advanced Straighten. Pressing again goes
+    /// further, as it does there. A person's preference, not any one film's.
+    #[serde(default = "default_reshape_strength")]
+    pub reshape_strength: f32,
+    /// **File ▸ Auto-Save**: a document that has a file of its own is
+    /// written back to it a moment after each change, so it never needs
+    /// saving by hand. On unless switched off; a person's preference, like the
+    /// rest of this struct, not a property of any one film.
+    #[serde(default = "default_auto_save")]
+    pub auto_save: bool,
+    /// **Auto Keyframe**, remembered: a change at a frame with no keyframe of
+    /// its own makes one there first, so it never reaches back into the
+    /// frames before. On unless switched off — a change on one keyframe
+    /// leaving the earlier ones alone is what people expect.
+    #[serde(default = "default_auto_keyframe")]
+    pub auto_keyframe: bool,
+    /// **Edit Frames on Locked Layers**: the frame commands (insert and remove
+    /// frames, insert, blank and clear keyframes, tweens, move, cut and paste
+    /// frames) work on a locked layer too. The lock still keeps its artwork
+    /// from being clicked, moved or drawn over. On unless switched off — a
+    /// lock is usually there to stop stray clicks on the stage, not to stop
+    /// the timing being worked on.
+    #[serde(default = "yes")]
+    pub frames_on_locked_layers: bool,
+    /// **Equal Layer Lengths**: after any edit every layer of the timeline
+    /// being edited runs as long as the longest, so whatever is put on a
+    /// layer is there to the end. On unless switched off.
+    #[serde(default = "yes")]
+    pub equal_layer_lengths: bool,
     /// **Exports at once** — how many exports the queue runs side by side
     /// (step P of `docs/PRODUCTION_SPEED_PLAN.md`), set in the Tasks panel.
     /// The queue still holds it under what the GPU's free memory allows. A
@@ -544,6 +604,22 @@ pub struct Workspace {
     /// here because a keymap belongs to the person, not to any one film.
     #[serde(default)]
     pub keymap: std::collections::BTreeMap<String, Option<KeyChord>>,
+    /// **Second (and further) keys for a command or tool**, by the same id as
+    /// [`Self::keymap`] — Animate lets one command have several (Insert
+    /// Keyframe on both F6 and S), and a keymap brought over from it should
+    /// keep them all.
+    #[serde(default)]
+    pub extra_keys: std::collections::BTreeMap<String, Vec<KeyChord>>,
+    /// **Keys that run a JSFL command from the shelf**, by its file stem
+    /// (`eyeLeft` → `Commands/eyeLeft.jsfl`). See [`crate::animate_keys`].
+    #[serde(default)]
+    pub script_keys: std::collections::BTreeMap<String, Vec<KeyChord>>,
+    /// **Who's who** for Lip Sync All Characters: a script's speaker name
+    /// (normalised: lower case, words only) and the character on the stage
+    /// who says those lines, as the person answered once. An empty character
+    /// is nobody on screen (narration, off screen).
+    #[serde(default)]
+    pub speaker_cast: std::collections::BTreeMap<String, String>,
     /// Settings for local AI models, vision, and LLM backends.
     #[serde(default)]
     pub ai: AiSettings,
@@ -631,7 +707,7 @@ impl Default for AiSettings {
 
 /// A serialisable keyboard chord — the modifiers and the key, stored by name so
 /// the keymap is plain, editable JSON.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KeyChord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command: bool,
@@ -674,14 +750,19 @@ impl KeyChord {
         Some(egui::KeyboardShortcut::new(modifiers, key))
     }
 
-    /// How this chord reads on screen — "Ctrl+Shift+S" and the like.
+    /// How this chord reads on screen — "Ctrl+Shift+S" on Windows, "⌘⇧S"-style
+    /// names on a Mac, where the command key is ⌘ and Alt is Option.
     pub fn label(&self) -> String {
+        let mac = cfg!(target_os = "macos");
         let mut parts: Vec<&str> = Vec::new();
-        if self.command || self.ctrl {
+        if self.ctrl && (mac || !self.command) {
             parts.push("Ctrl");
         }
+        if self.command {
+            parts.push(if mac { "Cmd" } else { "Ctrl" });
+        }
         if self.alt {
-            parts.push("Alt");
+            parts.push(if mac { "Option" } else { "Alt" });
         }
         if self.shift {
             parts.push("Shift");
@@ -724,21 +805,30 @@ pub const ROW_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.6..=2.5;
 pub const COLUMN_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 216.0..=900.0;
 /// The tool strip, which holds icons rather than rows.
 ///
-/// Wide enough for **two** 28 px tool buttons side by side, the gap between
-/// them, the panel frame's margins either side, and the scroll bar's own
-/// width — not one, as it was measured at before the workspace defects brief:
-/// `panels::tool_bar` falls back to two columns (`tool_strip_columns`)
-/// whenever the strip is too short to stack all twenty-four tools in one,
-/// which most window heights are once Properties, Library and the Timeline
-/// are also on screen, and a column too narrow to actually hold two side by
-/// side turned that fallback into tools silently scrolled out of reach
-/// sideways rather than a second column anyone could see.
-pub const LEFT_WIDTH_RANGE: std::ops::RangeInclusive<f32> = (2.0
-    * crate::theme::Metrics::TOOL_BUTTON
+/// As narrow as **one** 28 px tool button, its margins and the scroll bar:
+/// dragged that narrow, the tools collapse to one per line, each line its
+/// group's tool with the rest a click away (`panels::tool_bar`), as Animate's
+/// narrow toolbar does.
+///
+/// The column's frames and scroll bar take 32 points (see [`TOOL_ROWS_WIDTH`]),
+/// so the floor is one button and those 32 and a little over: dragged to
+/// it, every tool is whole. It was the button and the margins without the
+/// scroll bar, which cut each button down to three quarters of itself.
+pub const LEFT_WIDTH_RANGE: std::ops::RangeInclusive<f32> = (crate::theme::Metrics::TOOL_BUTTON + 34.0)..=400.0;
+/// The tool strip's own width: **three** 28 px buttons side by side — the
+/// longest line of related tools (`tools::TOOL_ROWS`) — the gaps between
+/// them, the margins and the scroll bar.
+///
+/// The column's frames and scroll bar take 32 points of it (measured: a 125
+/// point column leaves 93 for the tools), so this is the line of three, the
+/// few points `panels::tool_bar` asks above it, and those 32 — no more.
+pub const TOOL_ROWS_WIDTH: f32 = 3.0 * crate::theme::Metrics::TOOL_BUTTON + 3.0 * crate::theme::Tokens::SPACE_1 + 32.0;
+/// What the tool strip shipped at before it held rows: two buttons wide. Only
+/// for recognising a layout saved untouched from that default.
+const LEGACY_LEFT_WIDTH: f32 = 2.0 * crate::theme::Metrics::TOOL_BUTTON
     + crate::theme::Tokens::SPACE_1
     + 2.0 * crate::theme::Tokens::SPACE_2
-    + crate::theme::Metrics::SCROLL_BAR)
-    ..=400.0;
+    + crate::theme::Metrics::SCROLL_BAR;
 /// The timeline, which needs a couple of layer rows to be worth having.
 pub const BOTTOM_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 80.0..=900.0;
 
@@ -771,6 +861,25 @@ const GROUP_INSPECTOR: GroupId = 103;
 const GROUP_PALETTE: GroupId = 104;
 /// Essentials' own right column: Properties and the Library, tabbed.
 const GROUP_ESSENTIALS_RIGHT: GroupId = 105;
+/// The panels on Essentials' icon strip, top to bottom.
+pub const ESSENTIALS_STRIP: [PanelId; 11] = [
+    PanelId::Color,
+    PanelId::Swatches,
+    PanelId::Lighting,
+    PanelId::ToolOptions,
+    PanelId::Filters,
+    PanelId::Layers,
+    PanelId::Depth,
+    PanelId::Rig,
+    PanelId::Sound,
+    PanelId::Cast,
+    PanelId::Sequence,
+];
+/// The first of the strip's sections; each panel on it has its own.
+const GROUP_ESSENTIALS_STRIP: GroupId = 120;
+/// The Far Right column drawn as an icon strip (see [`Workspace::icon_strip`]):
+/// one icon button and the padding round it.
+pub const ICON_STRIP_WIDTH: f32 = 36.0;
 
 /// What the three dock columns are actually drawn at this frame.
 ///
@@ -954,6 +1063,19 @@ fn default_pan_speed() -> f32 {
     1.0
 }
 
+/// Halfway: a wobbly stroke comes out even in one press, and its bend stays.
+fn default_reshape_strength() -> f32 {
+    0.5
+}
+
+fn default_auto_save() -> bool {
+    true
+}
+
+fn default_auto_keyframe() -> bool {
+    true
+}
+
 /// 4 — the knee of P0's measurements: four scenes in about a third of the
 /// serial time, without filling the card.
 fn default_exports_at_once() -> u8 {
@@ -963,6 +1085,10 @@ fn default_exports_at_once() -> u8 {
 /// 100 % — the middle of Stage 6's 100–200 % UI Size range is 150, but the
 /// range a workspace with no saved preference starts at is the one that
 /// changes nothing until asked.
+fn default_true_options() -> bool {
+    true
+}
+
 fn default_ui_scale() -> f32 {
     1.0
 }
@@ -1026,6 +1152,35 @@ impl Workspace {
     }
 
     /// Whether the user has changed this command's shortcut from its default.
+    /// **Every key that raises `command`**: its main key (the override, else
+    /// the built-in one), its built-in extra keys
+    /// ([`crate::command::Command::extra_shortcuts`]) unless the user unbound
+    /// the command, and any extra keys a keymap gave it. A tool's main key is
+    /// its letter unless the keymap moved or removed it.
+    pub fn shortcuts_for(&self, command: crate::command::Command) -> Vec<egui::KeyboardShortcut> {
+        let id = command_id(command);
+        let main = match (self.keymap.get(&id), command) {
+            (Some(chord), _) => chord.as_ref().and_then(KeyChord::to_shortcut),
+            (None, crate::command::Command::SelectTool(tool)) => tool
+                .shortcut()
+                .map(|key| egui::KeyboardShortcut::new(egui::Modifiers::NONE, key)),
+            (None, other) => other.shortcut(),
+        };
+        let unbound = matches!(self.keymap.get(&id), Some(None));
+        let mut keys: Vec<egui::KeyboardShortcut> = main.into_iter().collect();
+        for key in command
+            .extra_shortcuts()
+            .into_iter()
+            .filter(|_| !unbound)
+            .chain(self.extra_keys.get(&id).into_iter().flatten().filter_map(KeyChord::to_shortcut))
+        {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
     pub fn has_shortcut_override(&self, command: crate::command::Command) -> bool {
         self.keymap.contains_key(&command_id(command))
     }
@@ -1094,21 +1249,22 @@ impl Workspace {
     /// directories, the UI scale and reduced-motion preference all belong to
     /// the person rather than to any one arrangement of panels, and picking
     /// a different arrangement is not asking to lose any of them.
+    ///
+    /// **Only the arrangement changes**: which panels sit where, as tabs or
+    /// rolled up, the column widths and the icon strip. Everything else — the
+    /// keymap and script keys, brush tips, AI and rig settings, the timeline's
+    /// look — is the person's, and stays. Picking a workspace used to rebuild
+    /// the whole file from the preset, so it also wiped a keymap built up
+    /// over months.
     pub fn apply_preset(&mut self, preset: WorkspacePreset) {
-        let recovery_dirs = std::mem::take(&mut self.recovery_dirs);
-        let new_document = self.new_document.clone();
-        let theme = self.theme;
-        let ui_scale = self.ui_scale;
-        let reduce_motion = self.reduce_motion;
-
-        *self = Self {
-            recovery_dirs,
-            new_document,
-            theme,
-            ui_scale,
-            reduce_motion,
-            ..preset.build()
-        };
+        let layout = preset.build();
+        self.name = layout.name;
+        self.slots = layout.slots;
+        self.left_width = layout.left_width;
+        self.right_width = layout.right_width;
+        self.right_outer_width = layout.right_outer_width;
+        self.icon_strip = layout.icon_strip;
+        self.bottom_height = layout.bottom_height;
     }
 
     /// The layout this program opens with: Animate's, near enough — tools down
@@ -1183,6 +1339,42 @@ impl Workspace {
                     false,
                     false,
                 ),
+                // **Color and Swatches tab in with the inspector**, beside Tool
+                // Options: what you are holding, what you have selected, and
+                // the colour you are about to give it are one stack, one click
+                // apart, rather than a second section pushing the rest of the
+                // column down. Swatches stays next to Color, where a palette
+                // is reached for.
+                tab(
+                    PanelId::Color,
+                    Dock::Right,
+                    4,
+                    Dock::Right,
+                    GROUP_INSPECTOR,
+                    false,
+                    false,
+                ),
+                tab(
+                    PanelId::Swatches,
+                    Dock::Right,
+                    5,
+                    Dock::Right,
+                    GROUP_INSPECTOR,
+                    false,
+                    false,
+                ),
+                // Textures, its own tab beside Color — it used to be a section
+                // at the foot of the Color panel that could be neither rolled
+                // up, docked elsewhere nor closed.
+                tab(
+                    PanelId::Textures,
+                    Dock::Right,
+                    6,
+                    Dock::Right,
+                    GROUP_INSPECTOR,
+                    false,
+                    false,
+                ),
                 // **One tab stack.** Library, Assets and Cast join Properties,
                 // Effects and Tool Options rather than keep a second column of
                 // their own — a character is an asset with a face, and the
@@ -1194,7 +1386,7 @@ impl Workspace {
                 tab(
                     PanelId::Library,
                     Dock::Right,
-                    4,
+                    7,
                     Dock::Right,
                     GROUP_INSPECTOR,
                     false,
@@ -1203,7 +1395,7 @@ impl Workspace {
                 tab(
                     PanelId::Assets,
                     Dock::Right,
-                    5,
+                    8,
                     Dock::Right,
                     GROUP_INSPECTOR,
                     false,
@@ -1212,30 +1404,9 @@ impl Workspace {
                 tab(
                     PanelId::Cast,
                     Dock::Right,
-                    6,
+                    9,
                     Dock::Right,
                     GROUP_INSPECTOR,
-                    false,
-                    false,
-                ),
-                tab(
-                    PanelId::Color,
-                    Dock::Right,
-                    7,
-                    Dock::Right,
-                    GROUP_PALETTE,
-                    true,
-                    false,
-                ),
-                // Beside the colour controls, which is where a palette is
-                // reached for. Animate docks Swatches with Color for the same
-                // reason.
-                tab(
-                    PanelId::Swatches,
-                    Dock::Right,
-                    8,
-                    Dock::Right,
-                    GROUP_PALETTE,
                     false,
                     false,
                 ),
@@ -1244,7 +1415,7 @@ impl Workspace {
                 tab(
                     PanelId::Story,
                     Dock::Right,
-                    9,
+                    10,
                     Dock::Right,
                     GROUP_UTILITY,
                     true,
@@ -1253,7 +1424,7 @@ impl Workspace {
                 tab(
                     PanelId::Depth,
                     Dock::Right,
-                    10,
+                    11,
                     Dock::Right,
                     GROUP_UTILITY,
                     false,
@@ -1262,7 +1433,7 @@ impl Workspace {
                 tab(
                     PanelId::Rig,
                     Dock::Right,
-                    11,
+                    12,
                     Dock::Right,
                     GROUP_UTILITY,
                     false,
@@ -1271,7 +1442,7 @@ impl Workspace {
                 tab(
                     PanelId::Lighting,
                     Dock::Right,
-                    12,
+                    13,
                     Dock::Right,
                     GROUP_UTILITY,
                     false,
@@ -1280,7 +1451,7 @@ impl Workspace {
                 tab(
                     PanelId::Sound,
                     Dock::Right,
-                    13,
+                    14,
                     Dock::Right,
                     GROUP_UTILITY,
                     false,
@@ -1308,6 +1479,12 @@ impl Workspace {
                 // Closed until asked for (Window > Storyboard); a row of
                 // pictures wants the width under the stage.
                 slot(PanelId::Storyboard, Dock::Hidden, 5, Dock::Bottom),
+                // **Voices has a column of its own**, the far right one the
+                // inspector stack leaves empty: designing a voice is a long
+                // list of sliders, and the lines go to whichever character is
+                // selected on the stage beside it.
+                slot(PanelId::Voices, Dock::RightOuter, 0, Dock::RightOuter),
+                slot(PanelId::Commands, Dock::RightOuter, 1, Dock::RightOuter),
             ],
             locked: false,
             theme: crate::theme::Theme::default(),
@@ -1316,12 +1493,14 @@ impl Workspace {
             // One tool column, its padding and the scroll bar — the strip is
             // Animate's narrow one, and the extra half-column of empty space
             // beside it was the first thing anybody noticed.
-            left_width: *LEFT_WIDTH_RANGE.start(),
+            left_width: TOOL_ROWS_WIDTH,
             right_width: 300.0,
             right_outer_width: 240.0,
+            icon_strip: false,
             bottom_height: 170.0,
             frame_width: default_frame_width(),
             row_scale: default_row_scale(),
+            timeline_options: true,
             row_scale_before_compact: None,
             layer_filter: crate::timeline_panel::LayerFilter::All,
             auto_tidy_layers: true,
@@ -1330,6 +1509,11 @@ impl Workspace {
             depth_view: false,
             rig: RigOptions::default(),
             pan_speed: default_pan_speed(),
+            reshape_strength: default_reshape_strength(),
+            auto_save: default_auto_save(),
+            auto_keyframe: default_auto_keyframe(),
+            frames_on_locked_layers: true,
+            equal_layer_lengths: true,
             exports_at_once: default_exports_at_once(),
             brush_tips: crate::brush::BrushTips::default(),
             drawing_modes: crate::style::ToolDrawingModes::default(),
@@ -1341,8 +1525,11 @@ impl Workspace {
                 even_lines: Some(0.0),
                 ..buzz_scene::TraceOptions::default()
             },
-            asset_thumbnail_size: crate::assets_panel::ThumbnailSize::default(),
+            asset_thumbnail_edge: 0.0,
             keymap: std::collections::BTreeMap::new(),
+            extra_keys: std::collections::BTreeMap::new(),
+            script_keys: std::collections::BTreeMap::new(),
+            speaker_cast: std::collections::BTreeMap::new(),
             ai: AiSettings::default(),
             ui_scale: default_ui_scale(),
             reduce_motion: false,
@@ -1368,18 +1555,11 @@ impl Workspace {
         let mut workspace = Self::animate();
         workspace.name = "Essentials".into();
 
-        // Properties fronts the stack; the other five come along behind it,
-        // one click away rather than hidden in Window.
-        for (order, (id, front)) in [
-            (PanelId::Properties, true),
-            (PanelId::Filters, false),
-            (PanelId::ToolOptions, false),
-            (PanelId::Library, false),
-            (PanelId::Assets, false),
-            (PanelId::Cast, false),
-        ]
-        .into_iter()
-        .enumerate()
+        // **Animate's Essentials**: Properties, Library and Assets as tabs in
+        // the right column, Properties in front…
+        for (order, (id, front)) in [(PanelId::Properties, true), (PanelId::Library, false), (PanelId::Assets, false)]
+            .into_iter()
+            .enumerate()
         {
             if let Some(slot) = workspace.slot_mut(id) {
                 slot.dock = Dock::Right;
@@ -1390,19 +1570,26 @@ impl Workspace {
                 slot.collapsed = false;
             }
         }
+        // …and beside it, down the right edge, a strip of icons, each opening
+        // its panel: Color, Swatches and the rest, as Animate keeps Color,
+        // Swatches, Transform, Align, Info and Layer Depth there.
+        for (order, id) in ESSENTIALS_STRIP.into_iter().enumerate() {
+            if let Some(slot) = workspace.slot_mut(id) {
+                slot.dock = Dock::RightOuter;
+                slot.home = Dock::RightOuter;
+                slot.order = order as u32;
+                // A section of its own each: one icon, one panel.
+                slot.group = GROUP_ESSENTIALS_STRIP + order as GroupId;
+                slot.selected = true;
+                slot.collapsed = false;
+            }
+        }
+        workspace.icon_strip = true;
 
         for id in PanelId::ALL {
-            if matches!(
-                id,
-                PanelId::Tools
-                    | PanelId::Properties
-                    | PanelId::Filters
-                    | PanelId::ToolOptions
-                    | PanelId::Library
-                    | PanelId::Assets
-                    | PanelId::Cast
-                    | PanelId::Timeline
-            ) {
+            if matches!(id, PanelId::Tools | PanelId::Properties | PanelId::Library | PanelId::Assets | PanelId::Timeline)
+                || ESSENTIALS_STRIP.contains(&id)
+            {
                 continue;
             }
             if let Some(slot) = workspace.slot_mut(id) {
@@ -1495,7 +1682,7 @@ impl Workspace {
     fn wanted_widths(&self) -> ColumnWidths {
         ColumnWidths {
             left: if self.occupied(Dock::Left) {
-                self.left_width
+                self.left_width.max(*LEFT_WIDTH_RANGE.start())
             } else {
                 0.0
             },
@@ -1504,20 +1691,22 @@ impl Workspace {
             } else {
                 0.0
             },
-            right_outer: if self.occupied(Dock::RightOuter) {
-                self.right_outer_width
-            } else {
+            right_outer: if !self.occupied(Dock::RightOuter) {
                 0.0
+            } else if self.icon_strip {
+                ICON_STRIP_WIDTH
+            } else {
+                self.right_outer_width
             },
         }
     }
 
     /// The narrowest each column may be drawn.
-    fn floor_widths() -> ColumnWidths {
+    fn floor_widths(&self) -> ColumnWidths {
         ColumnWidths {
             left: *LEFT_WIDTH_RANGE.start(),
             right: *COLUMN_WIDTH_RANGE.start(),
-            right_outer: *COLUMN_WIDTH_RANGE.start(),
+            right_outer: if self.icon_strip { ICON_STRIP_WIDTH } else { *COLUMN_WIDTH_RANGE.start() },
         }
     }
 
@@ -1537,7 +1726,7 @@ impl Workspace {
         fit_columns_keeping(
             available,
             self.wanted_widths(),
-            Self::floor_widths(),
+            self.floor_widths(),
             dragging,
         )
     }
@@ -1558,7 +1747,9 @@ impl Workspace {
         if self.occupied(Dock::Right) {
             self.right_width = clamp_to(fitted.right, COLUMN_WIDTH_RANGE);
         }
-        if self.occupied(Dock::RightOuter) {
+        // An icon strip's width is fixed; the column keeps the width it will
+        // have again as a column.
+        if self.occupied(Dock::RightOuter) && !self.icon_strip {
             self.right_outer_width = clamp_to(fitted.right_outer, COLUMN_WIDTH_RANGE);
         }
     }
@@ -1573,7 +1764,7 @@ impl Workspace {
     /// has caught up.
     pub fn column_cap(&self, dock: Dock, available: f32) -> f32 {
         let wanted = self.wanted_widths();
-        let floor = Self::floor_widths();
+        let floor = self.floor_widths();
         let others = match dock {
             Dock::Left => {
                 (if wanted.right > 0.0 { floor.right } else { 0.0 })
@@ -2314,6 +2505,11 @@ impl Workspace {
                 selected: false,
             });
         }
+        // **Color and Swatches fold into the inspector's tab stack**, once.
+        // See `VERSION_PALETTE_IN_INSPECTOR`.
+        if self.version < VERSION_PALETTE_IN_INSPECTOR {
+            self.fold_palette_into_inspector();
+        }
         self.version = LAYOUT_VERSION;
 
         for id in PanelId::ALL {
@@ -2415,6 +2611,66 @@ impl Workspace {
         self.bottom_height = clamp_to(self.bottom_height, BOTTOM_HEIGHT_RANGE);
     }
 
+    /// Tab Color and Swatches in with Properties, straight after its Tool
+    /// Options tab — but only while they are still the pair the last default
+    /// left them: the two of them alone in one section on Properties' side.
+    /// Moved, split up or tabbed with anything else, they are where the user
+    /// put them and stay there.
+    fn fold_palette_into_inspector(&mut self) {
+        let (Some(props), Some(color), Some(swatches)) = (
+            self.slot(PanelId::Properties).copied(),
+            self.slot(PanelId::Color).copied(),
+            self.slot(PanelId::Swatches).copied(),
+        ) else {
+            return;
+        };
+        let dock = props.dock;
+        let untouched = dock.is_docked()
+            && color.dock == dock
+            && swatches.dock == dock
+            && color.group == swatches.group
+            && color.group != props.group
+            && self
+                .slots
+                .iter()
+                .filter(|s| s.dock == dock && s.group == color.group)
+                .count()
+                == 2;
+        if !untouched {
+            return;
+        }
+        // Tabs follow `order`, so the column is renumbered with the pair
+        // straight after the inspector's Tool Options tab, or after its last
+        // tab where Tool Options has gone elsewhere. Everything else keeps its
+        // place relative to everything else.
+        let in_inspector =
+            |workspace: &Self, id: PanelId| workspace.slot(id).is_some_and(|s| s.group == props.group);
+        let mut column: Vec<PanelId> = self
+            .on(dock)
+            .into_iter()
+            .filter(|id| !matches!(id, PanelId::Color | PanelId::Swatches))
+            .collect();
+        let after = column
+            .iter()
+            .position(|id| *id == PanelId::ToolOptions && in_inspector(self, *id))
+            .or_else(|| column.iter().rposition(|id| in_inspector(self, *id)))
+            .map_or(column.len(), |at| at + 1);
+        column.splice(after..after, [PanelId::Color, PanelId::Swatches]);
+        for (order, id) in column.into_iter().enumerate() {
+            if let Some(slot) = self.slot_mut(id) {
+                slot.order = order as u32;
+            }
+        }
+        for id in [PanelId::Color, PanelId::Swatches] {
+            if let Some(slot) = self.slot_mut(id) {
+                slot.group = props.group;
+                slot.home = props.home;
+                slot.selected = false;
+                slot.collapsed = props.collapsed;
+            }
+        }
+    }
+
     /// Whether a saved layout still has the old untouched default geometry.
     /// Group zero is accepted for files written before tab groups existed;
     /// otherwise the utility and asset relationships must still be intact.
@@ -2497,7 +2753,7 @@ impl Workspace {
             (PanelId::MotionEditor, Dock::Hidden, Dock::Right, 3, 3, true, false),
         ];
         self.slots.len() == EXPECTED.len()
-            && self.left_width == *LEFT_WIDTH_RANGE.start()
+            && self.left_width == LEGACY_LEFT_WIDTH
             && self.right_width == 300.0
             && self.right_outer_width == 240.0
             && self.bottom_height == 170.0
@@ -2547,7 +2803,7 @@ impl Workspace {
 
 /// Bumped when the *default arrangement* changes in a way a saved layout
 /// should adopt. See [`Workspace::version`].
-pub const LAYOUT_VERSION: u32 = VERSION_SEQUENCE_PANEL;
+pub const LAYOUT_VERSION: u32 = VERSION_PALETTE_IN_INSPECTOR;
 
 /// Panels gained the roll-up, and five of them started rolled.
 const VERSION_ROLL_UPS: u32 = 1;
@@ -2577,6 +2833,11 @@ const VERSION_PROPERTIES_STACK: u32 = 6;
 /// beside the Timeline it did not choose. See `docs/SEQUENCE_SETUPS_PLAN.md`
 /// S5.
 const VERSION_SEQUENCE_PANEL: u32 = 7;
+/// **Color and Swatches join the inspector.** They tab in beside Properties,
+/// Effects and Tool Options instead of keeping a section of their own below
+/// it — for a saved layout only while the pair is still where the last
+/// default put them. See [`Workspace::fold_palette_into_inspector`].
+const VERSION_PALETTE_IN_INSPECTOR: u32 = 8;
 
 /// The home a slot takes when a saved layout predates the field.
 fn default_home() -> Dock {
@@ -2612,6 +2873,12 @@ pub fn claim_user_workspace() {
     IS_THE_APPLICATION.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Has the application claimed the user's files ([`claim_user_workspace`])? `false` in tests, so
+/// whatever else keeps per-user records (the split's run records) can keep a test's apart.
+pub fn is_the_application() -> bool {
+    IS_THE_APPLICATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where the layout is kept.
 ///
 /// Beside the user's other application data, never beside the document: a
@@ -2626,11 +2893,15 @@ pub fn workspace_path() -> std::path::PathBuf {
     }
 
     // Nobody has claimed the user's layout, so this is not the application:
-    // a scratch file per process, which behaves exactly like the real one and
-    // is nobody's to lose.
+    // a scratch file per process and thread, which behaves exactly like the
+    // real one and is nobody's to lose. **Per thread** because a test runner
+    // runs each test on a thread of its own in one process: one test moving a
+    // panel and saving used to rearrange the layout every other test then
+    // loaded, so tests passed alone and failed together.
     if !IS_THE_APPLICATION.load(std::sync::atomic::Ordering::Relaxed) {
+        let thread = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
         return std::env::temp_dir().join(format!(
-            "buzzanimate-scratch-workspace-{}.json",
+            "buzzanimate-scratch-workspace-{}-{thread}.json",
             std::process::id()
         ));
     }
@@ -2784,7 +3055,7 @@ mod tests {
         // above the floor" width, standing in for whatever the left column
         // happens to be, not a claim about what that floor is.
         let wanted = ColumnWidths {
-            left: 100.0,
+            left: *LEFT_WIDTH_RANGE.start(),
             right: 300.0,
             right_outer: 240.0,
         };
@@ -2822,7 +3093,7 @@ mod tests {
     #[test]
     fn an_empty_side_takes_nothing() {
         let wanted = ColumnWidths {
-            left: 100.0,
+            left: *LEFT_WIDTH_RANGE.start(),
             right: 900.0,
             right_outer: 0.0,
         };
@@ -2830,7 +3101,7 @@ mod tests {
         assert_eq!(fitted.right_outer, 0.0);
         assert_eq!(
             fitted.right,
-            1000.0 - MIN_STAGE_WIDTH - 100.0,
+            1000.0 - MIN_STAGE_WIDTH - *LEFT_WIDTH_RANGE.start(),
             "the hidden column's points were reserved anyway"
         );
     }
@@ -2840,12 +3111,12 @@ mod tests {
     #[test]
     fn the_widest_column_gives_up_the_space() {
         let wanted = ColumnWidths {
-            left: 100.0,
+            left: *LEFT_WIDTH_RANGE.start(),
             right: 800.0,
             right_outer: 240.0,
         };
         let fitted = fit_columns(1200.0, wanted, floors());
-        assert_eq!(fitted.left, 100.0, "the tool strip was trimmed");
+        assert_eq!(fitted.left, *LEFT_WIDTH_RANGE.start(), "the tool strip was trimmed");
         assert_eq!(fitted.right_outer, 240.0, "the narrow column was trimmed");
         assert!(fitted.right < 800.0);
         assert!((fitted.total() - (1200.0 - MIN_STAGE_WIDTH)).abs() < 1.0);
@@ -2918,10 +3189,9 @@ mod tests {
     fn a_boundary_stops_where_its_neighbours_run_out() {
         let workspace = Workspace::animate();
         let cap = workspace.column_cap(Dock::Left, 1200.0);
-        // `Dock::RightOuter` is empty by default now that the inspector's
-        // one tab stack holds everything Right used to share the side with
-        // — so Left's only occupied neighbour is Right.
-        let neighbours = *COLUMN_WIDTH_RANGE.start();
+        // Left's occupied neighbours are Right (the inspector stack) and
+        // RightOuter (the Voices panel), each squeezed to its floor.
+        let neighbours = 2.0 * *COLUMN_WIDTH_RANGE.start();
         assert!((cap - (1200.0 - MIN_STAGE_WIDTH - neighbours)).abs() < 0.5);
 
         // And a drag to the cap leaves a layout that fits.
@@ -2976,60 +3246,27 @@ mod tests {
         }
     }
 
-    /// **Stage 4, item 4: Essentials shows three regions** — Tools, one tab
-    /// stack (Properties in front, Effects, Tool Options, Library, Assets and
-    /// Cast behind it) and Timeline — and hides the rest without losing them:
-    /// every hidden panel still has a slot and a `home` to reopen into.
+    /// **Essentials is Animate's Essentials**: Tools down the left,
+    /// Properties, Library and Assets as tabs on the right with Properties in
+    /// front, beside them a strip of icons — Color, Swatches, Lighting and
+    /// the rest, each a section of its own — and the Timeline along the
+    /// bottom; everything else hidden, without being lost.
     #[test]
     fn essentials_shows_three_regions() {
         let workspace = Workspace::essentials();
         assert_eq!(workspace.name, "Essentials");
+        assert!(workspace.icon_strip, "the Far Right column is an icon strip");
 
-        let shown: Vec<PanelId> = PanelId::ALL
-            .into_iter()
-            .filter(|id| workspace.dock_of(*id) != Dock::Hidden)
-            .collect();
-        assert_eq!(
-            shown.len(),
-            8,
-            "Essentials should show exactly eight panels (Tools, the six-tab \
-             stack, Timeline), shows {shown:?}"
-        );
-        for id in [
-            PanelId::Tools,
-            PanelId::Properties,
-            PanelId::Filters,
-            PanelId::ToolOptions,
-            PanelId::Library,
-            PanelId::Assets,
-            PanelId::Cast,
-            PanelId::Timeline,
-        ] {
-            assert_ne!(
-                workspace.dock_of(id),
-                Dock::Hidden,
-                "{id:?} should be one of Essentials' things"
-            );
-        }
-
-        // Properties, Effects, Tool Options, the Library, Assets and Cast
-        // all share the one column Essentials keeps beside the stage.
-        let section = workspace
-            .section_of(PanelId::Properties)
-            .expect("Properties is on screen");
-        for id in [
-            PanelId::Filters,
-            PanelId::ToolOptions,
-            PanelId::Library,
-            PanelId::Assets,
-            PanelId::Cast,
-        ] {
-            assert!(
-                section.panels.contains(&id),
-                "{id:?} should ride in Properties' stack"
-            );
-        }
+        assert_eq!(workspace.on(Dock::Left), vec![PanelId::Tools]);
+        assert_eq!(workspace.on(Dock::Right), vec![PanelId::Properties, PanelId::Library, PanelId::Assets]);
+        let section = workspace.section_of(PanelId::Properties).expect("Properties is on screen");
+        assert_eq!(section.panels, vec![PanelId::Properties, PanelId::Library, PanelId::Assets], "one tab stack");
         assert_eq!(section.front, PanelId::Properties);
+
+        assert_eq!(workspace.on(Dock::RightOuter), ESSENTIALS_STRIP.to_vec(), "the strip, in order");
+        assert_eq!(workspace.sections(Dock::RightOuter).len(), ESSENTIALS_STRIP.len(), "one icon, one panel");
+        assert!(workspace.on(Dock::Bottom).contains(&PanelId::Timeline));
+        assert_eq!(workspace.column_widths(1920.0).right_outer, ICON_STRIP_WIDTH, "drawn as narrow as an icon");
         assert_eq!(workspace.right_width, 300.0);
         assert_eq!(workspace.bottom_height, 220.0);
 
@@ -3098,9 +3335,14 @@ mod tests {
         workspace.reduce_motion = true;
         workspace.recovery_dirs = vec![std::path::PathBuf::from("B:/films/one")];
 
+        workspace.auto_tidy_layers = false;
+        workspace.frame_width = 13.0;
+
         workspace.apply_preset(WorkspacePreset::Essentials);
 
         assert_eq!(workspace.name, "Essentials");
+        assert!(!workspace.auto_tidy_layers, "a setting, not layout: kept");
+        assert_eq!(workspace.frame_width, 13.0, "kept");
         assert_eq!(workspace.theme, crate::theme::Theme::Light);
         assert_eq!(workspace.ui_scale, 1.5);
         assert!(workspace.reduce_motion);
@@ -3815,10 +4057,10 @@ mod migration_tests {
         );
     }
 
-    /// **One tab stack.** Properties, Effects, Tool Options, Library, Assets
-    /// and Cast all share the one section `Dock::Right` docks by default —
-    /// Properties in front, the rest one click behind it — and none of the
-    /// six is hidden. `Dock::RightOuter` is left empty.
+    /// **One tab stack.** Properties, Effects, Tool Options, Color, Swatches,
+    /// Library, Assets and Cast all share the one section `Dock::Right` docks
+    /// by default — Properties in front, the rest one click behind it — and
+    /// none of the eight is hidden. `Dock::RightOuter` is left empty.
     #[test]
     fn the_default_right_section_holds_all_six_inspector_tabs() {
         let workspace = Workspace::animate();
@@ -3831,6 +4073,9 @@ mod migration_tests {
                 PanelId::Properties,
                 PanelId::Filters,
                 PanelId::ToolOptions,
+                PanelId::Color,
+                PanelId::Swatches,
+                PanelId::Textures,
                 PanelId::Library,
                 PanelId::Assets,
                 PanelId::Cast,
@@ -3844,9 +4089,10 @@ mod migration_tests {
             );
             assert_ne!(workspace.dock_of(id), Dock::Hidden);
         }
-        assert!(
-            workspace.on(Dock::RightOuter).is_empty(),
-            "RightOuter should be empty now the tab stack holds everything it used to"
+        assert_eq!(
+            workspace.on(Dock::RightOuter),
+            vec![PanelId::Voices, PanelId::Commands],
+            "RightOuter holds only Voices and Commands now the tab stack holds everything it used to"
         );
     }
 
@@ -3877,7 +4123,10 @@ mod migration_tests {
 
         assert_eq!(saved.version, LAYOUT_VERSION);
         assert!(
-            saved.on(Dock::RightOuter).is_empty(),
+            saved
+                .on(Dock::RightOuter)
+                .iter()
+                .all(|id| !matches!(id, PanelId::Library | PanelId::Assets | PanelId::Cast)),
             "Library, Assets and Cast should have moved out of the outer column"
         );
         let section = saved
@@ -3890,6 +4139,9 @@ mod migration_tests {
                 PanelId::Properties,
                 PanelId::Filters,
                 PanelId::ToolOptions,
+                PanelId::Color,
+                PanelId::Swatches,
+                PanelId::Textures,
                 PanelId::Library,
                 PanelId::Assets,
                 PanelId::Cast,
@@ -4165,15 +4417,15 @@ mod group_tests {
             "a tabbed section that starts rolled up shows nothing at all"
         );
 
-        // Five panels, one section. The right column holds ten panels — Layers,
-        // Tool Options, Properties, Color, Swatches and these five — and the
-        // grouping makes that six sections rather than ten.
+        // Five panels, one section. The right column holds Layers, the
+        // inspector's eight tabs and these five, and the grouping makes that
+        // three sections rather than fourteen.
         let inspector = workspace
             .section_of(PanelId::Properties)
             .expect("the inspector is on screen");
         assert!(inspector.panels.contains(&PanelId::Filters));
         assert_eq!(inspector.front, PanelId::Properties);
-        assert_eq!(workspace.sections(Dock::Right).len(), 4);
+        assert_eq!(workspace.sections(Dock::Right).len(), 3);
     }
 
     /// **Every section has exactly one front tab, always.**
@@ -4411,8 +4663,8 @@ mod group_tests {
     }
 
     /// **Floating the inspector floats the whole section**, not just its
-    /// front tab — all six of Properties, Filters, Tool Options, Library,
-    /// Assets and Cast arrive in one window.
+    /// front tab — all eight of Properties, Filters, Tool Options, Color,
+    /// Swatches, Library, Assets and Cast arrive in one window.
     #[test]
     fn the_inspector_floats_as_one_window() {
         let mut workspace = Workspace::animate();
@@ -4422,7 +4674,7 @@ mod group_tests {
         assert_eq!(floating.len(), 1, "one window, not several");
         assert_eq!(
             floating[0].panels.len(),
-            6,
+            9,
             "the whole inspector should have floated: {:?}",
             floating[0].panels
         );
@@ -4441,7 +4693,7 @@ mod group_tests {
         }
     }
 
-    /// **Tabbing the inspector in with the Library groups all six panels**,
+    /// **Tabbing the inspector in with the Library groups all eight panels**,
     /// with Properties still in front. The default already docks the two
     /// together (Impl W's one tab stack), so this also covers the operation
     /// being a no-op on an already-merged pair rather than duplicating tabs
@@ -4463,6 +4715,9 @@ mod group_tests {
             PanelId::Properties,
             PanelId::Filters,
             PanelId::ToolOptions,
+            PanelId::Color,
+            PanelId::Swatches,
+            PanelId::Textures,
         ] {
             assert!(
                 section.panels.contains(&id),
@@ -4470,7 +4725,7 @@ mod group_tests {
                 section.panels
             );
         }
-        assert_eq!(section.panels.len(), 6);
+        assert_eq!(section.panels.len(), 9);
     }
 
     /// **A floated inspector docks back as one section**, in the same tab
@@ -4487,11 +4742,14 @@ mod group_tests {
             .section_of(PanelId::Properties)
             .expect("docked");
         assert_eq!(section.front, PanelId::Properties);
-        assert_eq!(section.panels.len(), 6);
+        assert_eq!(section.panels.len(), 9);
         for id in [
             PanelId::Properties,
             PanelId::Filters,
             PanelId::ToolOptions,
+            PanelId::Color,
+            PanelId::Swatches,
+            PanelId::Textures,
             PanelId::Library,
             PanelId::Assets,
             PanelId::Cast,
@@ -4534,6 +4792,90 @@ mod group_tests {
             .section_of(PanelId::Properties)
             .expect("still on screen");
         assert_eq!(section.front, PanelId::Properties);
-        assert_eq!(section.panels.len(), 6);
+        assert_eq!(section.panels.len(), 9);
+    }
+
+    /// The layout the last build shipped: Color and Swatches tabbed together
+    /// in a section of their own, below the inspector.
+    fn palette_apart() -> Workspace {
+        let mut workspace = Workspace::animate();
+        let order = |workspace: &Workspace| {
+            workspace
+                .slots
+                .iter()
+                .map(|s| s.order)
+                .max()
+                .unwrap_or(0)
+        };
+        // Push the pair to the end of the column, under the inspector, in a
+        // group nothing else shares — which is what version 7 shipped.
+        let base = order(&workspace) + 1;
+        for (i, id) in [PanelId::Color, PanelId::Swatches].into_iter().enumerate() {
+            let slot = workspace.slot_mut(id).expect("in the default layout");
+            slot.group = GROUP_PALETTE;
+            slot.selected = i == 0;
+            slot.order = base + i as u32;
+        }
+        workspace.version = VERSION_SEQUENCE_PANEL;
+        workspace
+    }
+
+    /// **Color and Swatches fold into the inspector**, beside Tool Options,
+    /// for a saved layout that still has them where the last default put them.
+    #[test]
+    fn the_palette_folds_into_the_inspector_once() {
+        let mut workspace = palette_apart();
+        assert_ne!(
+            workspace.section_of(PanelId::Color).map(|s| s.group),
+            workspace.section_of(PanelId::Properties).map(|s| s.group),
+            "the fixture must start with the palette apart"
+        );
+
+        workspace.fill_gaps();
+
+        let section = workspace
+            .section_of(PanelId::Properties)
+            .expect("on screen");
+        assert_eq!(section.front, PanelId::Properties, "Properties stays in front");
+        let tool = section
+            .panels
+            .iter()
+            .position(|id| *id == PanelId::ToolOptions)
+            .expect("Tool Options is in the inspector");
+        assert_eq!(
+            section.panels[tool + 1..tool + 3],
+            [PanelId::Color, PanelId::Swatches],
+            "Color and Swatches tab in straight after Tool Options: {:?}",
+            section.panels
+        );
+        assert_eq!(workspace.version, LAYOUT_VERSION);
+    }
+
+    /// …and a palette the user has moved is theirs: left where it is.
+    #[test]
+    fn a_moved_palette_is_left_where_the_user_put_it() {
+        let mut workspace = palette_apart();
+        workspace.move_section(PanelId::Color, Dock::Left);
+        let before = workspace.section_of(PanelId::Color).expect("on screen");
+
+        workspace.fill_gaps();
+
+        assert_eq!(workspace.dock_of(PanelId::Color), Dock::Left);
+        assert_eq!(
+            workspace.section_of(PanelId::Color).expect("on screen").panels,
+            before.panels
+        );
+    }
+
+    /// The default arrangement already has them in the inspector.
+    #[test]
+    fn the_default_inspector_holds_the_palette() {
+        let workspace = Workspace::animate();
+        let section = workspace
+            .section_of(PanelId::Properties)
+            .expect("on screen");
+        assert!(section.panels.contains(&PanelId::Color));
+        assert!(section.panels.contains(&PanelId::Swatches));
+        assert_eq!(section.front, PanelId::Properties);
     }
 }

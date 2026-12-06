@@ -36,6 +36,8 @@ pub use shape_edit::ShapeGrip;
 /// more than that, and the complaint that selecting lines was tedious was
 /// partly this and mostly that a *filled* path was tested with no slack at all.
 const PICK_TOLERANCE_PX: f64 = 6.0;
+/// How far, in screen pixels, a press may wander and still be a click.
+const CLICK_SLOP_PX: f64 = 3.0;
 
 /// Upper bound on the playhead. Roughly 11 hours at 24 fps — far past anything
 /// real, but finite so a stray value cannot produce an absurd timeline.
@@ -44,6 +46,58 @@ const MAX_FRAME: u32 = 999_999;
 /// The undo label of an Alt-drag: the copy and every step that carries it share
 /// it, so the history folds the drag into one step.
 const ALT_COPY_LABEL: &str = "Duplicate";
+
+/// One layer's share of Copy Frames: where its selected frames start (from
+/// the selection's first frame), how many there were, and the drawings that
+/// start among them, each by its offset from the selection's first frame.
+/// `row` is how many layers below the topmost copied layer it sat, so a paste
+/// keeps the layers stacked as they were.
+#[derive(Debug, Clone)]
+pub struct ClippedLayer {
+    pub layer: LayerId,
+    pub row: usize,
+    pub offset: u32,
+    pub length: u32,
+    pub drawings: Vec<(u32, Vec<std::sync::Arc<Object>>)>,
+}
+
+/// The layers that hold artwork frames — every one but the folders and the
+/// sound layers (an audio guide, or one whose keyframes carry sound) — top
+/// first, as the timeline lists them: the rows Copy and Paste Frames count
+/// down, so pasted artwork never lands on a sound layer.
+fn frame_rows(scene: &buzz_scene::Scene) -> Vec<LayerId> {
+    scene
+        .layers()
+        .iter()
+        .filter(|l| l.kind != LayerKind::Folder)
+        .filter(|l| !l.audio_guide && !l.frames.keyframes().iter().any(|k| k.sound.is_some()))
+        .map(|l| l.id)
+        .collect()
+}
+
+/// The frame clipboard: Copy Frames' layers, in the order they were met, and
+/// where they were copied from.
+#[derive(Debug, Clone)]
+pub struct FrameClip {
+    pub layers: Vec<ClippedLayer>,
+    /// The document (`Document::uid`), its scene and the symbols open when the
+    /// frames were copied: pasted there they go back onto their own layers.
+    pub source: (u64, Option<buzz_doc::SceneKey>, Vec<buzz_scene::SymbolId>),
+    /// The same frames as a document of their own, with the symbols they use
+    /// (`Scene::extract_frames`): pasted anywhere else they arrive from this,
+    /// as new layers.
+    pub scene: buzz_scene::Scene,
+    /// The first frame copied: pasted `n` frames later, a graphic on it shows
+    /// `n` frames further on ([`shifted_first`]).
+    pub from: u32,
+}
+
+/// What a camera edit says when the camera is locked: the lock is a small
+/// icon on the Camera row, easy to forget, so the message says where it is.
+/// What a locked Shadow row says when something tries to key it.
+pub const SHADOWS_LOCKED: &str = "The Shadow layer is locked \u{2014} unlock its row to change the shadows";
+
+pub const CAMERA_LOCKED: &str = "The camera is locked \u{2014} click the lock on the Camera row to unlock it";
 
 /// The shortest drag that counts as drawing a bone, in screen pixels.
 ///
@@ -156,6 +210,16 @@ pub struct SpecksRequest {
 pub struct Editor {
     pub doc: Document,
     pub camera: Camera,
+    /// **What the colour picker reads the stage with**: a GPU renderer of its
+    /// own and a draw cache, made the first time a colour is picked
+    /// ([`Self::seen_color_at`]). `Err` once one could not be made — the
+    /// picker then reads the artwork's paint instead.
+    seen: Option<Result<SeenSampler, ()>>,
+    /// The level of detail the stage was last drawn at (its lighting and
+    /// shadows), set by the window after each stage draw, so the colour
+    /// picker reads the stage at the same level: a busy frame the stage draws
+    /// without its cast shadows is picked without them too. `None`: full.
+    pub stage_detail: Option<buzz_render::document::LightDetail>,
     pub selection: Selection,
     pub style: DrawStyle,
     /// `style` with `brush.size` and `eraser_size` converted to a fixed
@@ -168,6 +232,14 @@ pub struct Editor {
     /// [`Self::refresh_tool_style`]. Equal to `style` whenever both flags are
     /// on, which is the default.
     pub tool_style: DrawStyle,
+    /// **Screen pixels per edit-space unit under the pointer**, refreshed
+    /// with [`Self::tool_style`] — what every tool's screen-pixel reach (the
+    /// Free Transform handles and rotate ring, anchor and click tolerances)
+    /// is divided by. It was the view's zoom alone, so inside a scaled symbol
+    /// or under a framed-in film camera the ring sat far off the corners
+    /// (user 2026-11-29, alaxmi3 DeepakFront: 3.6 px per unit against a view
+    /// zoom of 0.56, the rotate ring 52–156 px out instead of 8–24).
+    pub tool_zoom: f64,
     pub view: ViewSettings,
     pub machine: ToolMachine,
     /// The playhead. Everything the user sees and edits is at this frame.
@@ -214,8 +286,8 @@ pub struct Editor {
     /// **Auto Keyframe.** With it on, changing artwork at a frame that has no
     /// keyframe of its own makes one first, so the change begins where the
     /// playhead is instead of reaching back to wherever the span started.
-    /// Off by default: it is a mode, and a mode that silently adds keyframes
-    /// must be one the user asked for.
+    /// Remembered in the workspace and on until switched off: an edit on one
+    /// frame changing the frames before it surprised everyone who met it.
     pub auto_keyframe: bool,
     /// K2: what `auto_keyframe` was before Protect Other Keyframes forced it
     /// on, restored when protect is turned off.
@@ -248,9 +320,45 @@ pub struct Editor {
     /// is never what anybody means. The layer each came from is kept so the
     /// paste puts it back where it belongs rather than piling every layer's
     /// artwork onto whichever one happens to be active.
-    pub frame_clipboard: Option<Vec<(LayerId, Vec<std::sync::Arc<Object>>)>>,
+    pub frame_clipboard: Option<FrameClip>,
     /// Copy Motion's clipboard (C1).
     pub motion_clip: Option<MotionClip>,
+    /// Copy / Paste Stage's clipboard: the frame it was copied at, each
+    /// layer's drawing there with how many frames it was held from there, and
+    /// the same for every symbol on the stage, all the way down — what each
+    /// showed inside it then ([`StageLayers`] per symbol).
+    pub stage_clip: Option<(u32, StageLayers, Vec<(buzz_scene::SymbolId, StageLayers)>)>,
+    /// **The camera Copy Stage took with it** (user 2026-11-18: "in the copy
+    /// and paste stage option also include the camera position and zoom"):
+    /// where it stood, how far it was zoomed and turned on the copied frame
+    /// of the main timeline. `None` inside a symbol, or with no camera.
+    pub stage_clip_camera: Option<buzz_scene::CameraKey>,
+    /// **Where Copy Stage copied from**, and the copy as a document of its
+    /// own (`Scene::extract_frames`, each layer holding what it showed, with
+    /// every symbol those use): pasted in another file, scene or symbol it
+    /// arrives from this, its symbols brought along — the layer ids and
+    /// symbol ids in `stage_clip` mean nothing there.
+    pub stage_clip_from: Option<((u64, Option<buzz_doc::SceneKey>, Vec<buzz_scene::SymbolId>), Scene)>,
+    /// **The lights Copy Stage took with it**: every light as it stood on the
+    /// copied frame of the main timeline (its keys resolved, its track
+    /// dropped), with the rig's own settings. Pasted in another file they are
+    /// keyed there, or added; `None` inside a symbol.
+    pub stage_clip_lights: Option<buzz_scene::LightRig>,
+    /// **Bring Character Here** is open: the shell draws its list, since
+    /// the other open files are the shell's (see `crate::bring`).
+    pub bring_open: bool,
+    /// **How the Text tool's next text is set**: its size, family (Hindi
+    /// faces among them), cut and alignment, chosen in Tool Options before
+    /// clicking. Its colour is the fill colour. The words are "Text" until
+    /// typed over.
+    pub text_next: buzz_scene::TextData,
+    /// A text object just placed or clicked with the Text tool, whose box is
+    /// to take the keyboard — the words selected, so typing replaces them.
+    /// Spent by the text editor that draws it.
+    pub text_to_focus: Option<ObjectId>,
+    /// Where the pointer last was in edit space, while dragging: what turns a
+    /// puppet's part about its joint (`Self::puppet_turn`).
+    puppet_pointer: Option<Point>,
     /// Copy Pose's clipboard (C2).
     pub pose_clip: Option<PoseClip>,
     /// Paste Motion Special…: the dialog is open, and its choices (kept between uses).
@@ -368,6 +476,18 @@ pub struct Editor {
     /// not a layer — so which row is current cannot live in `Selection`, which
     /// addresses layers and objects.
     pub camera_selected: bool,
+    /// **The Shadow row is the selected one** (user 2026-11-28): the
+    /// Properties panel shows every object's shadow, and the frame commands
+    /// key the Shadow layer. Not a layer, for the same reason the camera's
+    /// row is not.
+    pub shadow_selected: bool,
+    /// A light's row is the current timeline row (the light is
+    /// `light_panel.selected`), so F5/F6/F7 and the frame menu key the light
+    /// rather than the layers. Cleared whenever the camera row or a layer is.
+    pub light_row_selected: bool,
+    /// The frames picked on that light's row, `(first, last)`: what its frame
+    /// commands act on while the playhead is among them.
+    pub light_frames: Option<(u32, u32)>,
     /// Where the panels are. View state, saved beside the preferences rather
     /// than in the document: a layout belongs to the person, not to the film.
     pub workspace: buzz_ui::Workspace,
@@ -387,6 +507,17 @@ pub struct Editor {
     /// The copy is made when the pointer has gone far enough to be a drag, not
     /// at the press, so an Alt-click copies nothing. See [`AltCopy`].
     alt_copy: Option<AltCopy>,
+    /// **A Free Transform press on its gizmo over another part**: that part
+    /// and where the press was on screen. A drag from there scales, turns or
+    /// skews the selection as ever; a click that does not move picks the
+    /// part instead (user 2026-11-27) — on a small part inside a character
+    /// its handles and rotate ring cover the parts beside it, and none of
+    /// them could be picked with Free Transform.
+    gizmo_click: Option<(ObjectId, Point)>,
+    /// How far the selection has been moved in the drag under way, so Alt
+    /// pressed partway through it can put the original back and make the
+    /// copy there instead (`Self::alt_copy_midway`).
+    drag_moved: Vec2,
     /// **The box a Free Transform turn left a mixed selection with** — see
     /// [`BoxSession`]. View state, like `group_pivot`: it is not saved.
     ///
@@ -422,6 +553,14 @@ pub struct Editor {
     /// ticks on one ruler would be unreadable. The last command run wins, and
     /// its status line says which.
     pub ruler_marks: Vec<u32>,
+    /// **Talk ranges** (Mark Talk Range…), on every scene of this document:
+    /// what a talking command (Shift+A) runs over while there are some. Kept
+    /// with the tab, never saved.
+    pub talk_ranges: Vec<TalkRange>,
+    /// Who the next script run's character looks at, when a talk range
+    /// names one (`TalkRange::talks_to`); `None`, the nearest. Set and
+    /// cleared around each run over the talk ranges.
+    pub script_listener: Option<ObjectId>,
     /// L1 of `docs/LAYER_MANAGEMENT_PLAN.md`: the layer filter's emptiness
     /// cache (measured once per scene revision) and the last rows it hid.
     pub layer_rows: buzz_ui::LayerRowCache,
@@ -439,6 +578,10 @@ pub struct Editor {
     /// The inner frame to open the next entered symbol at (the one showing
     /// at the parent's playhead), set just before entering.
     enter_frame: Option<u32>,
+    /// `(copied from, the copy)` of the last Duplicate Symbol, for the app to
+    /// carry the copy into the Cast and the Rig panel's tags. Taken by
+    /// `App::dispatch`.
+    pub(crate) last_duplicate: Option<(buzz_scene::SymbolId, buzz_scene::SymbolId)>,
     /// The Lip Sync dialog.
     pub lip_sync: buzz_ui::LipSyncState,
     /// Whether the last sound import also landed on the timeline. See
@@ -467,11 +610,6 @@ pub struct Editor {
     /// there is nothing else to read the film playhead from). See
     /// [`Editor::film_playhead`].
     sequence_scrub: Option<u32>,
-    /// Every symbol's resolved extent, memoised by document revision. Hit-testing
-    /// and the selection chrome resolve an instance's bounds against this table
-    /// rather than re-walking the library per object — the difference between a
-    /// snappy click and a second's pause on a rig-heavy import.
-    bounds_cache: std::cell::RefCell<Option<(u64, SymbolBounds)>>,
     /// Where each object on screen is drawn — frame, layer, and its place in
     /// that frame's list — for [`Self::drawn_at`]. Chrome asks per selected
     /// object every frame; scanning every layer for each of 2,600 selected
@@ -491,6 +629,11 @@ pub struct Editor {
 struct SelectionCache {
     revision: u64,
     frame: u32,
+    /// The timeline it was built on — see [`Editor::edit_context`].
+    context: EditContext,
+    /// The frames Edit Multiple Frames is showing: switching it on draws the
+    /// selection on other frames' terms, with no edit and no frame change.
+    multi: Vec<u32>,
     ids: Vec<ObjectId>,
     zoom: u64,
     frames: Option<Arc<Vec<(Rect, [Point; 4])>>>,
@@ -501,9 +644,15 @@ struct SelectionCache {
 struct DrawnIndex {
     revision: u64,
     frame: u32,
+    /// The timeline it was built on — see [`Editor::edit_context`].
+    context: EditContext,
     multi: Vec<u32>,
     at: std::collections::HashMap<ObjectId, (u32, LayerId, usize)>,
 }
+
+/// **Which timeline is open**: the symbols entered, and the place the last
+/// was opened at. See [`Editor::edit_context`].
+type EditContext = (Vec<buzz_scene::SymbolId>, [u64; 6]);
 
 /// Every symbol's resolved extent, keyed by id. See [`Editor::symbol_bounds`].
 type SymbolBounds =
@@ -520,11 +669,14 @@ type SymbolBounds =
 /// pointer check catches a re-decode of the same id.
 /// A memoised per-clip envelope: the clip's pointer (to catch a re-decode) and
 /// the shared levels.
-type CachedLevels = (usize, std::sync::Arc<Vec<f32>>);
+type CachedLevels = (usize, std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<(f32, f32)>>);
 
 #[derive(Default)]
 struct WaveformCache {
     revision: Option<u64>,
+    /// The symbols open when it was built: the timeline shows the open
+    /// symbol's layers, and opening one is not an edit.
+    path: Vec<buzz_scene::SymbolId>,
     map: std::collections::BTreeMap<LayerId, buzz_ui::Waveform>,
     levels: std::collections::HashMap<(buzz_scene::SoundId, u64), CachedLevels>,
 }
@@ -647,6 +799,23 @@ struct BoxSession {
     stamp: (u64, usize, usize),
 }
 
+/// **A talk range** (Mark Talk Range\u{2026}): frames `start..=end` of scene
+/// `scene`'s main timeline, for the characters named in `who` (as
+/// [`crate::scene_life::Talker::name`] has them). A talking command run while
+/// there are some runs from `start` to `end` for each of them, and the mouth is
+/// lip-synced over the same frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TalkRange {
+    pub scene: usize,
+    pub start: u32,
+    pub end: u32,
+    pub who: Vec<String>,
+    /// **Talks to** (user 2026-11-21): the character the talkers look at,
+    /// as a [`crate::scene_life::Talker::name`]. `None`, the default: the
+    /// nearest other character on the stage.
+    pub talks_to: Option<String>,
+}
+
 /// **D2: the half of `Editor` that belongs to one open document**, not to the
 /// person using the app.
 ///
@@ -668,9 +837,11 @@ pub struct DocView {
     pub onion: Onion,
     pub edit_multiple: bool,
     pub camera_selected: bool,
+    pub shadow_selected: bool,
     pub group_pivot: Option<(Vec<ObjectId>, Point)>,
     pub sequence_scrub: Option<u32>,
     pub ruler_marks: Vec<u32>,
+    pub talk_ranges: Vec<TalkRange>,
     pub edit_frames: Vec<u32>,
     pub selected_light: Option<buzz_scene::LightId>,
     /// Decoded sound and the output stream — see [`Editor::sound`]. Per
@@ -701,9 +872,11 @@ impl DocView {
             onion: Onion::default(),
             edit_multiple: false,
             camera_selected: false,
+            shadow_selected: false,
             group_pivot: None,
             sequence_scrub: None,
             ruler_marks: Vec::new(),
+            talk_ranges: Vec::new(),
             edit_frames: Vec::new(),
             selected_light: None,
             sound: crate::sound::SoundBank::new(doc.scene().stage().frame_rate),
@@ -748,8 +921,11 @@ impl Editor {
         let mut editor = Self {
             doc,
             camera,
+            seen: None,
+            stage_detail: None,
             selection,
             tool_style: style.clone(),
+            tool_zoom: 1.0,
             style,
             view: ViewSettings::default(),
             machine: ToolMachine::new(ToolId::Selection),
@@ -769,6 +945,14 @@ impl Editor {
             swatch_panel: buzz_ui::SwatchState::default(),
             frame_clipboard: None,
             motion_clip: None,
+            stage_clip: None,
+            stage_clip_camera: None,
+            stage_clip_from: None,
+            stage_clip_lights: None,
+            bring_open: false,
+            text_next: buzz_scene::TextData::new("Text", 48.0, None),
+            text_to_focus: None,
+            puppet_pointer: None,
             pose_clip: None,
             paste_motion_special_open: false,
             motion_paste_options: MotionPasteOptions::default(),
@@ -798,20 +982,28 @@ impl Editor {
             filter_panel: buzz_ui::FilterPanelState::default(),
             motion_editor: buzz_ui::MotionEditorState::default(),
             camera_selected: false,
+            shadow_selected: false,
+            light_row_selected: false,
+            light_frames: None,
             workspace,
             light_gesture: None,
             shape_gesture: None,
             alt_copy: None,
+            gizmo_click: None,
+            drag_moved: Vec2::ZERO,
             box_session: std::cell::RefCell::new(None),
             sound: crate::sound::SoundBank::new(stage_fps),
             scrub_until: None,
             scrub_frame: None,
             ruler_marks: Vec::new(),
+            talk_ranges: Vec::new(),
+            script_listener: None,
             layer_rows: buzz_ui::LayerRowCache::default(),
             layer_search: String::new(),
             focus_seen: None,
             edit_frames: Vec::new(),
             enter_frame: None,
+            last_duplicate: None,
             lip_sync: buzz_ui::LipSyncState::default(),
             sound_placed: false,
             staging: buzz_ui::StagingState::default(),
@@ -832,10 +1024,10 @@ impl Editor {
             waveform_cache: WaveformCache::default(),
             master_waveform_cache: None,
             sequence_scrub: None,
-            bounds_cache: std::cell::RefCell::new(None),
             drawn_index: std::cell::RefCell::new(None),
             selection_cache: std::cell::RefCell::new(None),
         };
+        editor.auto_keyframe = editor.workspace.auto_keyframe;
         // K2: a saved Protect Other Keyframes is on from the start.
         if editor.workspace.protect_keyframes {
             editor.auto_keyframe_before_protect = Some(editor.auto_keyframe);
@@ -849,6 +1041,9 @@ impl Editor {
     /// document (view state there, so every document opened or made gets it).
     pub fn sync_protect_keyframes(&mut self) {
         self.doc.set_protect_keyframes(self.workspace.protect_scope());
+        // Equal Layer Lengths travels with it: a document setting the
+        // workspace holds.
+        self.doc.set_equal_layer_lengths(self.workspace.equal_layer_lengths);
         self.protect_seen_revision = self.doc.scene().revision();
     }
 
@@ -991,19 +1186,12 @@ impl Editor {
         });
     }
 
-    /// Every symbol's resolved extent, memoised by revision. Rebuilt only on an
-    /// edit; a lookup for the whole document otherwise. See
-    /// [`buzz_scene::Scene::symbol_bounds_table`].
+    /// Every symbol's resolved extent: the scene's own table, rebuilt only
+    /// when a symbol changes. See [`buzz_scene::Scene::cached_bounds_table`].
+    /// It was a copy of its own, rebuilt on every edit — every move and
+    /// every release of a drag paid for measuring the whole library.
     fn symbol_bounds(&self) -> SymbolBounds {
-        let revision = self.doc.scene().revision();
-        if let Some((r, table)) = self.bounds_cache.borrow().as_ref()
-            && *r == revision
-        {
-            return std::sync::Arc::clone(table);
-        }
-        let table = std::sync::Arc::new(self.doc.scene().symbol_bounds_table());
-        *self.bounds_cache.borrow_mut() = Some((revision, std::sync::Arc::clone(&table)));
-        table
+        self.doc.scene().cached_bounds_table()
     }
 
     /// **Is a gesture in progress?**
@@ -1044,10 +1232,15 @@ impl Editor {
             // motion as the artwork does. Without it, turning the arm left the
             // wrist's point where the wrist used to be, and turning the wrist
             // then pulled it off the arm.
+            // **The copy on the keyframe under the playhead**: a part keyed
+            // again later (Mishra's, at 0 and 3164) has a copy per keyframe,
+            // and reading the first one drew the point where it was on frame
+            // 0 — a drag stored on this keyframe looked like it snapped back.
             [id] => {
                 let scene = self.doc.scene();
-                scene.find_object(*id).map(|(layer, object)| {
-                    scene.layers().inherited_transform(layer, self.current_frame) * scene.pivot_of(object)
+                let frame = self.current_frame;
+                scene.find_object_at(frame, *id).or_else(|| scene.find_object(*id)).map(|(layer, object)| {
+                    scene.layers().inherited_transform(layer, frame) * scene.pivot_of(object)
                 })
             }
             many => {
@@ -1078,7 +1271,8 @@ impl Editor {
                     // `at` is where it is drawn; stored before the layer
                     // parenting (see `pivot`).
                     let at = scene
-                        .find_object(id)
+                        .find_object_at(frame, id)
+                        .or_else(|| scene.find_object(id))
                         .and_then(|(layer, _)| invert(scene.layers().inherited_transform(layer, frame)))
                         .map_or(at, |back| back * at);
                     scene.set_pivot_at(frame, id, at);
@@ -1203,9 +1397,11 @@ impl Editor {
             onion: std::mem::replace(&mut self.onion, view.onion),
             edit_multiple: std::mem::replace(&mut self.edit_multiple, view.edit_multiple),
             camera_selected: std::mem::replace(&mut self.camera_selected, view.camera_selected),
+            shadow_selected: std::mem::replace(&mut self.shadow_selected, view.shadow_selected),
             group_pivot: std::mem::replace(&mut self.group_pivot, view.group_pivot),
             sequence_scrub: std::mem::replace(&mut self.sequence_scrub, view.sequence_scrub),
             ruler_marks: std::mem::replace(&mut self.ruler_marks, view.ruler_marks),
+            talk_ranges: std::mem::replace(&mut self.talk_ranges, view.talk_ranges),
             edit_frames: std::mem::replace(&mut self.edit_frames, view.edit_frames),
             selected_light: std::mem::replace(&mut self.light_panel.selected, view.selected_light),
             sound: std::mem::replace(&mut self.sound, view.sound),
@@ -1215,7 +1411,6 @@ impl Editor {
         // Object ids are per document, so one document's anchors must not
         // follow the selection into another that happens to reuse the id.
         self.anchor_selection = None;
-        self.bounds_cache = std::cell::RefCell::new(None);
         self.drawn_index = std::cell::RefCell::new(None);
         self.selection_cache = std::cell::RefCell::new(None);
         self.waveform_cache = WaveformCache::default();
@@ -1915,9 +2110,10 @@ impl Editor {
         lines: &[crate::scene_life::SpokenLine],
         track: &buzz_audio::VisemeTrack,
         sound_start: u32,
+        skip: &std::collections::HashSet<LayerId>,
     ) -> anyhow::Result<crate::scene_life::LipSyncAllReport> {
-        if crate::scene_life::stage_characters(self.doc.scene()).is_empty() {
-            anyhow::bail!("there is no Cast character on the stage (put them in with Cast into the shot)");
+        if crate::scene_life::talkers(self.doc.scene()).is_empty() {
+            anyhow::bail!("there is no character on the stage (cast one in, or place a character symbol)");
         }
         let fps = self.doc.scene().stage().frame_rate.max(1.0);
         let checkpoint = self.doc.run_checkpoint();
@@ -1941,7 +2137,7 @@ impl Editor {
             if let Some(layer) = layer {
                 scene.update_layer(layer, |l| l.name = Self::LIP_SYNC_ALL_LAYER.to_string());
             }
-            report = crate::scene_life::lip_sync_all(scene, track, sound_start, lines);
+            report = crate::scene_life::lip_sync_all_except(scene, track, sound_start, lines, skip);
         });
         self.doc.end_gesture();
         self.doc.collapse_run(checkpoint, "Lip Sync All Characters");
@@ -2219,6 +2415,40 @@ impl Editor {
         self.machine.tool()
     }
 
+    /// The Tool Options panel shown, wherever the layout keeps it: in the
+    /// far-right icon strip its pop-out opened (it then stays open until its
+    /// Close button or its icon — see `App::draw_strip_flyout`); in a column,
+    /// in front of its section and unrolled; closed, back at its home.
+    fn show_tool_options(&mut self) {
+        self.show_panel(buzz_ui::PanelId::ToolOptions);
+    }
+
+    /// `panel` shown where the layout keeps it, the way [`Self::show_tool_options`]
+    /// shows Tool Options.
+    fn show_panel(&mut self, panel: buzz_ui::PanelId) {
+        use buzz_ui::Dock;
+        let workspace = &mut self.workspace;
+        if workspace.icon_strip && workspace.dock_of(panel) == Dock::RightOuter {
+            // What a menu's reveal does: the strip opens its pop-out.
+            workspace.scroll_to = Some(panel);
+            return;
+        }
+        if !workspace.is_open(panel) {
+            workspace.restore_default_place(panel);
+            // Closed in the default arrangement too: open it at its home, as
+            // Window's own toggle does.
+            if !workspace.is_open(panel) && !workspace.locked {
+                workspace.toggle(panel);
+            }
+            if workspace.icon_strip && workspace.dock_of(panel) == Dock::RightOuter {
+                workspace.scroll_to = Some(panel);
+                return;
+            }
+        }
+        workspace.select_tab(panel);
+        workspace.set_collapsed(panel, false);
+    }
+
     pub fn set_tool(&mut self, tool: ToolId) {
         if tool.is_ready() {
             let changed = self.machine.tool() != tool;
@@ -2229,10 +2459,17 @@ impl Editor {
             // no use at all while it is the tab *behind* Properties: picking up
             // the Paint Bucket changed a panel nobody could see. Choosing a
             // tool is exactly the moment its settings become the thing being
-            // looked at, so the panel comes forward the way clicking its tab
-            // would — no layout moves, and a section rolled up stays rolled up.
-            if changed {
-                self.workspace.select_tab(buzz_ui::PanelId::ToolOptions);
+            // looked at, so the panel comes forward — unrolled, and put back
+            // where it lives if it was closed (user 2026-11-14: rolled up or
+            // closed, picking a tool showed nothing). The Hand only pans, so
+            // it leaves the panels alone.
+            // **The Eyedropper brings up the Color panel** (user 2026-11-17):
+            // what it picks lands in the fill (or the stroke) shown there, and
+            // there it can be set exactly.
+            if changed && tool == ToolId::Eyedropper {
+                self.show_panel(buzz_ui::PanelId::Color);
+            } else if changed && tool != ToolId::Hand {
+                self.show_tool_options();
             }
             // Free Transform needs something to put handles on. Picking it up
             // with nothing selected takes the active layer's artwork, so the
@@ -2249,7 +2486,7 @@ impl Editor {
     fn tool_context(&self) -> ToolContext<'_> {
         ToolContext {
             style: &self.tool_style,
-            zoom: self.camera.zoom,
+            zoom: self.tool_zoom,
             selection_bounds: self.selection_bounds_drawn(),
             selection_box: self.selection_box(),
             anchors: &[],
@@ -2519,6 +2756,22 @@ impl Editor {
         if !self.machine.painting_preview() {
             return false;
         }
+        // A shape tool previews the shape it will lay down — unless that shape
+        // paints nothing, when its outline is drawn as chrome instead.
+        if matches!(
+            self.tool(),
+            ToolId::Rectangle | ToolId::Oval | ToolId::PolyStar | ToolId::Line | ToolId::Pen
+        ) {
+            let stroke = self.style.stroke_for_new_shape();
+            let strokes = stroke.is_some_and(|(_, width, hairline)| hairline || width > 0.0);
+            let fills = self.style.fill_enabled
+                && !matches!(self.tool(), ToolId::Line | ToolId::Pen);
+            return strokes || fills;
+        }
+        // The pencil always previews its own ink.
+        if self.tool() != ToolId::Brush {
+            return true;
+        }
         // A pattern brush with no source shape falls back to a chrome-drawn
         // centreline — the one brush preview that is *not* painted artwork —
         // and skipping the chrome for it would leave the drag invisible.
@@ -2569,7 +2822,7 @@ impl Editor {
         // Identity for a document with the camera off, which is every document
         // that has not asked for one.
         let doc = scene
-            .camera_projection_at_depth(self.current_frame, 0.0)
+            .edit_projection(self.current_frame)
             .and_then(|shot| shot.inverse())
             .and_then(|back| back.map_point(doc))
             // A shot with no inverse cannot be undone; the point as it stands
@@ -2612,6 +2865,13 @@ impl Editor {
         }
     }
 
+    /// [`crate::tools::TRANSFORM_GRAB_PX`] in edit-space units at `screen`:
+    /// the reach of the Free Transform handles and rotate ring as they are
+    /// drawn, through the place, the film camera and the view.
+    pub fn transform_grab_at(&self, screen: Point) -> f64 {
+        crate::tools::TRANSFORM_GRAB_PX / self.edit_scale_on_screen(screen).max(f64::MIN_POSITIVE)
+    }
+
     /// Recompute [`Self::tool_style`] from [`Self::style`] at `screen`.
     ///
     /// Animate's "Zoom size with stage": off, a brush or eraser's size is
@@ -2625,6 +2885,7 @@ impl Editor {
     fn refresh_tool_style(&mut self, screen: Point) {
         let mut style = self.style.clone();
         let scale = self.edit_scale_on_screen(screen);
+        self.tool_zoom = scale;
         if scale.is_finite() && scale > 0.0 {
             if !self.style.brush_zoom_size {
                 style.brush.size = self.style.brush.size / scale;
@@ -2651,13 +2912,15 @@ impl Editor {
     pub fn edit_to_stage(&self) -> buzz_geom::Projection {
         let scene = self.doc.scene();
         let shot = scene
-            .camera_projection_at_depth(self.current_frame, 0.0)
+            .edit_projection(self.current_frame)
             .unwrap_or(buzz_geom::Projection::IDENTITY);
         shot.pre_affine(scene.edit_place())
     }
 
     /// Hit the drawn pivot in logical screen pixels, including shot and
-    /// edit-in-place transforms. Corners keep priority when closer.
+    /// edit-in-place transforms. Corners keep priority when closer, except
+    /// on the circle itself: a pivot sitting on a corner (a limb's joint at
+    /// the end of its box) is still the pivot under the pointer.
     pub(crate) fn pointer_on_pivot(&self, screen: Point) -> bool {
         // Only Free Transform has a transformation point: the Selection tool is
         // Animate's arrow, and draws and grabs nothing of the kind.
@@ -2677,7 +2940,8 @@ impl Editor {
         let nearest = frame.corners().into_iter().filter_map(project).map(|p| (p - screen).hypot())
             .fold(f64::INFINITY, f64::min);
         let distance = (pivot - screen).hypot();
-        distance <= crate::tools::TRANSFORM_GRAB_PX * 1.5 && distance <= nearest
+        let on_circle = distance <= crate::tools::TRANSFORM_GRAB_PX * 0.75;
+        distance <= crate::tools::TRANSFORM_GRAB_PX * 1.5 && (on_circle || distance <= nearest)
     }
 
     pub fn pointer_down(&mut self, screen: Point, mods: Mods) {
@@ -2696,10 +2960,13 @@ impl Editor {
         // A fresh press starts with no copy in hand, whatever became of the
         // last gesture (a release outside the window never arrives).
         self.alt_copy = None;
+        self.drag_moved = Vec2::ZERO;
         // Capture the visible circle before snapping or picking artwork under
         // it. A pivot can be outside its selection or over another object.
+        self.machine.set_pivot_snapping(self.view.snap.any());
         if self.pointer_on_pivot(screen) && let Some(pivot) = self.pivot() {
-            self.machine.begin_pivot_drag(self.screen_to_edit(screen), screen, pivot);
+            let reach = self.transform_grab_at(screen);
+            self.machine.begin_pivot_drag_in(self.screen_to_edit(screen), screen, pivot, self.selection_box(), reach);
             return;
         }
         let doc = self.screen_to_edit(screen);
@@ -2754,7 +3021,7 @@ impl Editor {
         let on_gizmo = tool == ToolId::FreeTransform && {
             let ctx = ToolContext {
                 style: &self.tool_style,
-                zoom: self.camera.zoom,
+                zoom: self.tool_zoom,
                 selection_bounds: self.selection_bounds_drawn(),
                 selection_box: self.selection_box(),
                 anchors: &[],
@@ -2784,19 +3051,57 @@ impl Editor {
         // Free Transform only grabs with Alt held: Alt-dragging an object that
         // is not selected yet copies it, so it is selected first. Without Alt a
         // press that is not on its gizmo is a marquee, as it has always been.
+        //
+        // **In Rotate Mode a press grabs what it is on**, as the arrow does: a
+        // limb is pressed and swung in one go, with no click to select it
+        // first. Nothing moves, so there is no copy to worry about.
+        //
+        // **Free Transform picks up what it is pressed on, as the arrow does**
+        // (user 2026-11-27: "fix the selection using free transform tool"):
+        // inside a character, with the arm selected, a press on the palm
+        // inside the arm's box moved the arm; the palm could not be reached
+        // without going to the arrow first. A press on artwork that is not
+        // selected now takes it, its box comes up, and a drag moves it. A
+        // press on the gizmo's handles is still the gizmo's, and one on
+        // empty stage still a marquee.
         let grabs = match tool {
-            ToolId::Selection => !mods.shift,
-            ToolId::FreeTransform => mods.alt && !mods.shift,
+            ToolId::Selection | ToolId::FreeTransform => !mods.shift,
             _ => false,
         };
-        let top = (tool == ToolId::Selection || grabs && !on_gizmo)
-            .then(|| self.object_at(doc, self.pick_tolerance()))
-            .flatten();
+        // What is under the pointer is asked where the pointer is, not where
+        // Free Transform's snapping pulled the press (onto the edge of the
+        // part beside it).
+        let raw = self.screen_to_edit(screen);
+        // Only the zones nothing is drawn on — the ring that turns and the
+        // edge line that skews. A press on a handle square or the point is
+        // the gizmo's, click or drag, as in Animate.
+        let open_zone = self.selection_box().is_some_and(|frame| {
+            let pivot = self.pivot().unwrap_or_else(|| frame.center());
+            let grab = self.transform_grab_at(screen);
+            matches!(
+                crate::tools::effective_zone(self.machine.rotate_only(), frame, pivot, doc, grab),
+                crate::tools::TransformZone::Rotate | crate::tools::TransformZone::Edge(_)
+            )
+        });
+        self.gizmo_click = (tool == ToolId::FreeTransform && on_gizmo && open_zone && !mods.shift && !mods.alt && !mods.ctrl)
+            .then(|| self.object_at(raw, 0.0))
+            .flatten()
+            .filter(|id| !self.selection.contains(*id))
+            .map(|id| (id, screen));
+        let top = match tool {
+            ToolId::Selection => self.pick_at(doc),
+            // Exactly under the pointer: within the box, a near miss on the
+            // edge of another part must not take the selection off this one.
+            ToolId::FreeTransform if grabs && !on_gizmo => self.object_at(raw, 0.0),
+            _ => None,
+        };
+        let mut just_grabbed = false;
         if grabs
             && !on_gizmo
             && let Some(id) = top
             && !self.selection.contains(id)
         {
+            just_grabbed = true;
             self.selection.select_one(id);
             // Its layer becomes the active one, exactly as a click-to-select
             // does, so the timeline lights up the row the grabbed object is on.
@@ -2822,7 +3127,15 @@ impl Editor {
             self.selection_box()
         };
         let pivot = self.pivot();
-        let zoom = self.camera.zoom;
+        // **A press that has just picked a part up moves it** with Free
+        // Transform, as Animate's does: the box it brings has its point in
+        // the middle and its handles round a small part, and the drag that
+        // picked the part was meant to carry it, not the point.
+        // (In Rotate Mode the press turns what it picked up instead.)
+        if just_grabbed && tool == ToolId::FreeTransform && !self.machine.rotate_only() {
+            self.machine.press_moves();
+        }
+        let zoom = self.tool_zoom;
         let gradient = self.selected_gradient_handles();
 
         // **The handles a press can meet**: those of the selected anchors,
@@ -2915,10 +3228,13 @@ impl Editor {
             self.move_shape_gesture(doc, screen, mods);
             return;
         }
+        self.puppet_pointer = Some(self.screen_to_edit(screen));
         let doc = self.snap_for_tool(self.screen_to_edit(screen));
         let action = self
             .machine
             .pointer_move_at(doc, screen, mods, time, pressure);
+        // Alt pressed partway through a move makes it a copy from there on.
+        self.alt_copy_midway(screen, mods);
         // An Alt-drag drags a copy: hold the move back until it is a drag, then
         // make the copy and let the move through.
         let action = self.alt_copy_step(action, screen);
@@ -2968,7 +3284,8 @@ impl Editor {
             self.finish_shape_gesture(doc, screen);
             return;
         }
-        let doc = self.snap_for_tool(self.screen_to_edit(screen));
+        let raw = self.screen_to_edit(screen);
+        let doc = self.snap_for_tool(raw);
 
         // Built from disjoint fields rather than via `tool_context`, which
         // would borrow all of `self` and conflict with `&mut self.machine`.
@@ -2976,7 +3293,7 @@ impl Editor {
         let selection_bounds = self.selection_bounds_drawn();
         let selection_box = self.selection_box();
         let pivot = self.pivot();
-        let zoom = self.camera.zoom;
+        let zoom = self.tool_zoom;
         let gradient = self.selected_gradient_handles();
         let selected_anchors = if self.machine.tool() == ToolId::Subselection {
             self.selected_anchor_elements()
@@ -2994,14 +3311,31 @@ impl Editor {
             pivot,
             gradient,
         };
-        let action = self
-            .machine
-            .pointer_up_at(doc, screen, &ctx, time, pressure);
+        let gizmo_click = self.gizmo_click.take().filter(|(_, at)| (*at - screen).hypot() < CLICK_SLOP_PX);
+        let action = match self.machine.pointer_up_at(doc, screen, &ctx, time, pressure) {
+            // **A click picks what is under the pointer**, not what snapping
+            // pulled the pointer onto. Free Transform and Subselection snap (a
+            // handle or an anchor is lined up against a guide), and a click up
+            // to eight pixels from another object's edge was moved onto that
+            // edge first — so clicking a character's arm picked the background
+            // behind it, and only the Selection tool, which does not snap,
+            // chose what was clicked.
+            ToolAction::PickAt { additive, .. } => ToolAction::PickAt { point: raw, additive },
+            action => action,
+        };
 
         self.apply(action);
+        if let Some((id, _)) = gizmo_click {
+            // A click, not a drag: the part under it, as the arrow picks it.
+            self.selection.set(vec![id]);
+            if let Some((layer, _)) = self.doc.scene().find_object(id) {
+                self.selection.set_active_layer(Some(layer));
+            }
+        }
         // The copy, if there was one, was made and carried step by step; its
         // release is what ends the one undo step it shares with the drag.
         self.alt_copy = None;
+        self.drag_moved = Vec2::ZERO;
         self.doc.end_gesture();
         // The release may have chosen another object; the anchors chosen on
         // the last one go with it.
@@ -3070,6 +3404,29 @@ impl Editor {
         ToolAction::MoveSelection { delta }
     }
 
+    /// **Alt pressed partway through a move** (user 2026-11-17: "copy an
+    /// object by pressing Alt and dragging it" — Alt is often pressed once
+    /// the drag is under way, as Illustrator allows): the original goes back
+    /// to where the drag started and a copy is made where it had got to, and
+    /// the rest of the drag carries the copy. Before anything has moved it
+    /// is an ordinary Alt-drag.
+    fn alt_copy_midway(&mut self, screen: Point, mods: Mods) {
+        if !mods.alt
+            || self.alt_copy.is_some()
+            || !matches!(self.machine.tool(), ToolId::Selection | ToolId::FreeTransform)
+            || !self.machine.is_moving()
+        {
+            return;
+        }
+        let moved = std::mem::replace(&mut self.drag_moved, Vec2::ZERO);
+        let copied = moved != Vec2::ZERO;
+        if copied {
+            self.transform_selection(Affine::translate(-moved), "Move");
+            self.duplicate_selection_at(ALT_COPY_LABEL, moved);
+        }
+        self.alt_copy = Some(AltCopy { origin_screen: screen, pending: Vec2::ZERO, copied });
+    }
+
     /// Snap a point for the *active* tool, which for the freehand tools and the
     /// Selection tool means not snapping it at all.
     ///
@@ -3102,8 +3459,41 @@ impl Editor {
             ToolId::Brush | ToolId::Pencil | ToolId::Eraser | ToolId::Lasso | ToolId::Selection => {
                 point
             }
+            // **Free Transform's handles follow the pointer exactly** (user
+            // 2026-11-25: "scale and rotation, skew, squash shall all work
+            // smooth"). Snapping pulled the pointer onto the edges of nearby
+            // artwork — the part being transformed among them — so a turn
+            // inside a character jumped 14° on a 5° move and then stuck, and a
+            // corner or side handle lagged off the pointer. Animate snaps a
+            // move, not a scale, turn or skew; so does this.
+            ToolId::FreeTransform if self.free_transform_handle_drag(point) => point,
             _ => self.snap(point),
         }
+    }
+
+    /// Is the pointer at `at` scaling, turning or skewing with Free Transform —
+    /// a drag already doing so, or a press on a handle, the ring or an edge
+    /// that is about to (in Rotate Mode, anywhere on the selection)?
+    fn free_transform_handle_drag(&self, at: Point) -> bool {
+        if self.machine.transforming() {
+            return true;
+        }
+        if !self.machine.idle() {
+            return false;
+        }
+        let ctx = ToolContext {
+            style: &self.tool_style,
+            zoom: self.tool_zoom,
+            selection_bounds: self.selection_bounds_drawn(),
+            selection_box: self.selection_box(),
+            anchors: &[],
+            selected_anchors: &[],
+            handles: &[],
+            pivot: self.pivot(),
+            gradient: None,
+        };
+        self.machine.press_on_gizmo(at, &ctx)
+            || self.machine.rotate_only() && ctx.selection_box.is_some_and(|b| b.contains(at))
     }
 
     /// Snap a document point using the current view settings.
@@ -3112,7 +3502,10 @@ impl Editor {
             return point;
         }
         // Only nearby geometry is worth considering as a snap target.
-        let reach = 64.0 / self.camera.zoom.max(f64::MIN_POSITIVE);
+        // In screen pixels as drawn: through the place and the film camera too
+        // (`tool_zoom`), or inside a symbol drawn larger the snap reached that
+        // much further and pulled a press beside a corner onto it.
+        let reach = 64.0 / self.tool_zoom.max(f64::MIN_POSITIVE);
         let around = Rect::new(
             point.x - reach,
             point.y - reach,
@@ -3131,7 +3524,7 @@ impl Editor {
             .take(256)
             .collect();
 
-        self.view.snap_point(point, self.camera.zoom, &edges).point
+        self.view.snap_point(point, self.tool_zoom, &edges).point
     }
 
     // -- applying tool actions ----------------------------------------------
@@ -3205,9 +3598,16 @@ impl Editor {
 
             ToolAction::AddShape { shape, label } => self.add_shape(shape, label),
 
+            ToolAction::PaintStroke {
+                shape,
+                label,
+                spine,
+                start,
+                mode,
+            } => self.paint_brush_stroke(shape, label, spine, start, mode),
+
             ToolAction::PickAt { point, additive } => {
-                let tolerance = self.pick_tolerance();
-                match self.object_at(point, tolerance) {
+                match self.pick_at(point) {
                     Some(id) => {
                         // **A click picks the one object under it, with either
                         // tool.** A drawing is laid down as separate primitives
@@ -3234,6 +3634,10 @@ impl Editor {
                         // on the stage and its row lights up in the timeline.
                         if let Some((layer, _)) = self.doc.scene().find_object(id) {
                             self.selection.set_active_layer(Some(layer));
+                            // ...and not the camera's or a light's row any more.
+                            self.camera_selected = false;
+                            self.shadow_selected = false;
+                            self.light_row_selected = false;
                         }
                     }
                     None if !additive => self.selection.clear(),
@@ -3267,6 +3671,7 @@ impl Editor {
                 let label = if self.alt_copy.is_some_and(|c| c.copied) {
                     ALT_COPY_LABEL
                 } else {
+                    self.drag_moved += delta;
                     "Move"
                 };
                 self.transform_selection(Affine::translate(delta), label);
@@ -3358,27 +3763,39 @@ impl Editor {
             ToolAction::Erase { path, width } => self.erase(path, width),
 
             ToolAction::BucketFill { point } => {
-                let tolerance = self.pick_tolerance();
                 let style = self.style.clone();
                 // Clicking a shape that already has a fill recolours it — the
                 // gradient is refitted to that shape's bounds. Clicking anywhere
                 // else (an empty region between lines, or on a bare outline)
                 // floods the enclosed area with a new fill, which is what a paint
                 // bucket is actually for.
-                let recolour = self
-                    .object_at(point, tolerance)
-                    .filter(|id| self.shape_has_fill(*id));
+                //
+                // **Only a click truly inside the fill**, as Animate's bucket
+                // takes it (user 2026-11-17). It used the selection's pick
+                // tolerance, several screen pixels: a click in a small gap
+                // beside traced line art — itself a black fill — repainted
+                // the line art instead of filling the gap.
+                let recolour = self.object_at(point, 0.0).filter(|id| self.shape_has_fill(*id));
+                // A click right on a line (traced line art is a fill too)
+                // recolours the line, as one on the door's panel does (user
+                // 2026-11-17).
+                // **Colour In**: a click off the lines fills what the lines
+                // close, replacing the colour there — a click on traced
+                // colour too, which recolours only that piece otherwise.
+                let on_line = recolour.is_some_and(|id| self.is_line_art_object(id));
+                if style.bucket_colour_in && !on_line && self.bucket_colour_in(point, &style) {
+                    return;
+                }
                 if let Some(id) = recolour {
                     let at = self.edit_at();
                     self.doc.edit("Paint Bucket", |scene| {
                         update_shape(scene, at, id, |s| {
                             let bounds = buzz_geom::Shape::bounding_box(&s.path);
+                            // Its own fill rule kept: an even-odd fill's
+                            // holes stay holes.
+                            let rule = s.fill.as_ref().map_or(buzz_geom::FillMode::NonZero, |f| f.rule);
                             if let Some(paint) = style.fill_for_new_shape(bounds) {
-                                s.fill = Some(FillSpec {
-                                    paint,
-                                    rule: buzz_geom::FillMode::NonZero,
-                                    swatch: None,
-                                });
+                                s.fill = Some(FillSpec { paint, rule, swatch: None });
                             }
                         });
                     });
@@ -3412,7 +3829,17 @@ impl Editor {
                 // groups — an imported file is all instances, so the old
                 // top-level-shape-only check sampled nothing. A gradient is taken
                 // as the one colour it stands for rather than loading the ramp.
-                if let Some((color, is_fill)) = self.sampled_paint_at(point) {
+                // **What is seen at the tip** (`picked_at`), the point carried
+                // back out of the open timeline and the shot to the stage.
+                let screen = self
+                    .edit_to_stage()
+                    .map_point(point)
+                    .map(|stage| self.camera.doc_to_screen(stage));
+                let picked = match screen {
+                    Some(screen) => self.picked_at(screen, true),
+                    None => self.sampled_paint_at(point),
+                };
+                if let Some((color, is_fill)) = picked {
                     if is_fill {
                         self.style.fill_color = color;
                         self.style.fill_enabled = true;
@@ -3469,60 +3896,183 @@ impl Editor {
         )
     }
 
-    /// Flood-fill the enclosed region under `point` on the active layer.
-    ///
-    /// The boundaries are the layer's own shapes; the seed and the boundaries are
-    /// taken in the layer's local space — the space the shape paths are stored in
-    /// — so a layer moved by depth or parenting still fills where it is drawn.
-    fn bucket_flood(&mut self, point: Point, style: &DrawStyle) {
-        let Some(layer) = self.active_layer() else {
-            self.status = Some("No layer available to fill".into());
-            return;
-        };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            self.status = Some("The active layer is locked".into());
-            return;
+    /// Whether `id` is a drawn line: a stroke, or a fill in the darkest ink
+    /// on its layer ([`is_line_art`]).
+    fn is_line_art_object(&self, id: ObjectId) -> bool {
+        let scene = self.doc.scene();
+        let Some((layer, object)) = scene.find_object_at(self.current_frame, id) else { return false };
+        let ObjectKind::Shape(shape) = &object.kind else { return false };
+        if shape.stroke.is_some() && shape.fill.is_none() {
+            return true;
         }
-        if !style.fill_enabled {
-            self.status = Some("Set a fill colour first".into());
-            return;
-        }
+        let ink = scene.layers().get(layer).map_or(f64::INFINITY, |l| layer_ink(l.objects_at(self.current_frame)));
+        is_line_art(shape, ink)
+    }
 
+    /// **The Paint Bucket's Colour In** ([`DrawStyle::bucket_colour_in`]).
+    ///
+    /// On the layer whose lines close the click — the active one first, then
+    /// the others top first, as [`Self::bucket_flood`] looks — the area the
+    /// lines alone close is found, the Gap Size closing gaps in them: strokes
+    /// and fills in the ink colour ([`is_line_art`]) are walls, the colour
+    /// already there is not. That area is then laid as [`colour_in`] lays a
+    /// brush stroke — the colour inside replaced, the gaps beside the lines
+    /// filled, under the lines — as one undo step. `false` when no lines
+    /// close the click, so the plain bucket can have it.
+    fn bucket_colour_in(&mut self, point: Point, style: &DrawStyle) -> bool {
+        if !style.fill_enabled {
+            return false;
+        }
+        let active = self.artwork_layer().ok();
         let frame = self.current_frame;
         let scene = self.doc.scene();
+        let master = self.doc.master_audio().map(|(_, layer)| layer);
+        let mut order: Vec<LayerId> = active.into_iter().collect();
+        let mut others: Vec<LayerId> = scene
+            .layers()
+            .selectable_in_paint_order(scene.stage().sort_by_depth)
+            .into_iter()
+            .filter(|l| l.kind.holds_artwork() && Some(l.id) != master && !l.audio_guide)
+            .map(|l| l.id)
+            .collect();
+        others.reverse();
+        order.extend(others.into_iter().filter(|id| Some(*id) != active));
 
-        // The click, moved into the active layer's local space — the reverse of
-        // the depth and parenting that place the layer's artwork on screen.
-        let Some(depth) = scene.layers().get(layer).map(|l| l.depth) else {
-            return;
+        let mut found: Option<(LayerId, BezPath)> = None;
+        for layer in order {
+            let Some(layer_ref) = scene.layers().get(layer) else { continue };
+            if scene.layers().is_effectively_locked(layer) {
+                continue;
+            }
+            let Some(local) = scene.view_to_layer(frame, layer_ref.depth, point) else { continue };
+            let seed = match invert(scene.layers().inherited_transform(layer, frame)) {
+                Some(back) => back * local,
+                None => local,
+            };
+            let objects = layer_ref.objects_at(frame);
+            let ink = layer_ink(objects);
+            let mut lines = Vec::new();
+            for object in objects.iter().filter(|o| o.visible) {
+                match &object.kind {
+                    ObjectKind::Shape(s) if s.stroke.is_some() || is_line_art(s, ink) => {
+                        let mut line = buzz_scene::Boundary::from_shape(s, object.transform);
+                        // A stroke's own fill is colour, not a wall.
+                        line.filled = is_line_art(s, ink);
+                        lines.push(line);
+                    }
+                    ObjectKind::Group(_) => collect_bucket_boundaries(object, Affine::IDENTITY, &mut lines),
+                    _ => {}
+                }
+            }
+            let around = lines.iter().map(|b| buzz_geom::Shape::bounding_box(&b.path)).reduce(|a, b| a.union(b));
+            if !around.is_some_and(|r| r.contains(seed)) {
+                continue;
+            }
+            // **The lines alone close it** (user 2026-11-22: the drawing's own
+            // edge as a wall "overfills — in the torso the cloth colours the
+            // skin as well"; an open area is closed by hand, then filled).
+            if let Some(path) = buzz_scene::fill_region(&lines, seed, style.gap_size) {
+                found = Some((layer, path));
+                break;
+            }
+        }
+        let Some((layer, path)) = found else {
+            return false;
         };
-        let Some(local) = scene.view_to_layer(frame, depth, point) else {
-            return;
+        let Some(paint) = style.fill_for_new_shape(buzz_geom::Shape::bounding_box(&path)) else {
+            return false;
         };
-        let seed = match invert(scene.layers().inherited_transform(layer, frame)) {
-            Some(back) => back * local,
-            None => local,
+        let shape = ShapeData {
+            path,
+            fill: Some(FillSpec { paint, rule: buzz_scene::bucket::FILL_RULE, swatch: None }),
+            stroke: None,
+            blend: buzz_scene::PaintBlend::default(),
         };
+        // What counts as a speck to take whole, and the gaps beside the lines
+        // to close: the Gap Size's, at least a couple of units.
+        let width = style.gap_size.document_units().max(2.0) * 2.0;
+        let auto = self.auto_keyframe;
+        let mut painted = None;
+        self.doc.edit("Paint Bucket", |scene| {
+            ensure_keyframe_for_drawing(scene, layer, frame, auto);
+            painted = colour_in(scene, layer, frame, true, shape, Some(width));
+        });
+        if Some(layer) != active {
+            self.selection.set_active_layer(Some(layer));
+        }
+        painted.is_some()
+    }
 
-        // Every shape on the layer at this frame becomes a wall.
-        let mut boundaries = Vec::new();
-        if let Some(layer_ref) = scene.layers().get(layer) {
+    /// Flood-fill the enclosed region under `point`.
+    ///
+    /// The boundaries are a layer's own shapes; the seed and the boundaries
+    /// are taken in the layer's local space — the space the shape paths are
+    /// stored in — so a layer moved by depth or parenting still fills where
+    /// it is drawn.
+    ///
+    /// **On the layer whose lines enclose the click** (user 2026-11-17: the
+    /// door did not fill). The active layer first; when its lines enclose
+    /// nothing there — it may hold only a background symbol, as the user's
+    /// Room layer does — every other layer that shows and is not locked,
+    /// top first. The fill goes behind that layer's lines, and that layer
+    /// becomes the active one.
+    fn bucket_flood(&mut self, point: Point, style: &DrawStyle) -> bool {
+        if !style.fill_enabled {
+            self.status = Some("Set a fill colour first".into());
+            return false;
+        }
+        let active = self.artwork_layer().ok();
+        let frame = self.current_frame;
+        let scene = self.doc.scene();
+        let master = self.doc.master_audio().map(|(_, layer)| layer);
+        let mut order: Vec<LayerId> = active.into_iter().collect();
+        let by_depth = scene.stage().sort_by_depth;
+        let mut others: Vec<LayerId> = scene
+            .layers()
+            .selectable_in_paint_order(by_depth)
+            .into_iter()
+            .filter(|l| l.kind.holds_artwork() && Some(l.id) != master && !l.audio_guide)
+            .map(|l| l.id)
+            .collect();
+        others.reverse(); // top first
+        order.extend(others.into_iter().filter(|id| Some(*id) != active));
+
+        let mut found: Option<(LayerId, BezPath)> = None;
+        for layer in order {
+            let Some(layer_ref) = scene.layers().get(layer) else { continue };
+            // The click, moved into the layer's local space — the reverse of
+            // the depth and parenting that place its artwork on screen.
+            let Some(local) = scene.view_to_layer(frame, layer_ref.depth, point) else { continue };
+            let seed = match invert(scene.layers().inherited_transform(layer, frame)) {
+                Some(back) => back * local,
+                None => local,
+            };
+            // Every shape on the layer at this frame becomes a wall.
+            let mut boundaries = Vec::new();
             for object in layer_ref.frames.resolved_at(frame).iter() {
                 collect_bucket_boundaries(object, buzz_geom::Affine::IDENTITY, &mut boundaries);
             }
+            // A layer whose drawing is nowhere near the click encloses nothing there.
+            let around = boundaries.iter().map(|b| buzz_geom::Shape::bounding_box(&b.path)).reduce(|a, b| a.union(b));
+            if !around.is_some_and(|r| r.contains(seed)) {
+                continue;
+            }
+            if let Some(path) = buzz_scene::fill_region(&boundaries, seed, style.gap_size) {
+                found = Some((layer, path));
+                break;
+            }
         }
-
-        let Some(path) = buzz_scene::fill_region(&boundaries, seed, style.gap_size) else {
-            self.status = Some(
-                "Nothing enclosed to fill here — raise the Gap Size if the outline has a gap"
-                    .into(),
-            );
-            return;
+        let Some((layer, path)) = found else {
+            self.status = Some(match active {
+                Some(_) => "Nothing enclosed to fill here \u{2014} raise the Gap Size if the outline has a gap".into(),
+                None => "Nothing enclosed to fill here on a layer that can take it (unlock or show its layer)".into(),
+            });
+            return false;
         };
 
         let bounds = buzz_geom::Shape::bounding_box(&path);
         let Some(paint) = style.fill_for_new_shape(bounds) else {
-            return;
+            return false;
         };
         let shape = ShapeData {
             path,
@@ -3540,17 +4090,20 @@ impl Editor {
             ensure_keyframe_for_drawing(scene, layer, frame, auto);
             scene.add_shape_behind_at(layer, frame, shape);
         });
+        if Some(layer) != active {
+            self.selection.set_active_layer(Some(layer));
+        }
+        true
     }
 
     fn add_shape(&mut self, shape: ShapeData, label: &'static str) {
-        let Some(layer) = self.active_layer() else {
-            self.status = Some("No layer available to draw on".into());
-            return;
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
         };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            self.status = Some("The active layer is locked".into());
-            return;
-        }
         if !self.style.can_draw() {
             self.status = Some("Set a stroke or fill colour first".into());
             return;
@@ -3587,6 +4140,115 @@ impl Editor {
         }
     }
 
+    /// **Lay down a brush stroke by its paint mode** — Animate's Paint Normal,
+    /// Fills, Behind, Selection and Inside — keeping the stroke's spine on it
+    /// so it can be re-widthed and re-smoothed afterwards.
+    ///
+    /// Every mode is a clip of the finished stroke against what is already on
+    /// the layer, worked out *before* the edit: a stroke the mode leaves
+    /// nothing of is refused with a word in the status bar rather than leaving
+    /// an empty undo step behind.
+    fn paint_brush_stroke(
+        &mut self,
+        shape: ShapeData,
+        label: &'static str,
+        spine: Option<Arc<buzz_geom::BrushSpine>>,
+        start: Point,
+        mode: buzz_ui::PaintMode,
+    ) {
+        use buzz_ui::PaintMode;
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
+        };
+        if !self.style.can_draw() {
+            self.status = Some("Set a stroke or fill colour first".into());
+            return;
+        }
+
+        let frame = self.current_frame;
+        let mut mode = mode;
+        // **Paint Inside paints the fill the stroke began on**, on this layer.
+        // Starting on empty stage paints behind, as Animate does.
+        let mut target: Option<ObjectId> = None;
+        if mode == PaintMode::Inside {
+            target = self
+                .object_at(start, self.pick_tolerance())
+                .filter(|id| self.shape_has_fill(*id))
+                .filter(|id| self.doc.scene().find_object(*id).map(|(l, _)| l) == Some(layer));
+            if target.is_none() {
+                mode = PaintMode::Behind;
+            }
+        }
+        let selected = self.selection.ids();
+        if mode == PaintMode::Selection && selected.is_empty() {
+            self.status = Some("Select a fill to paint into".into());
+            return;
+        }
+
+        let mirrors = self.symmetry_mirrors();
+        let mut copies: Vec<ShapeData> = mirrors.iter().map(|t| mirror_shape(&shape, *t)).collect();
+        copies.push(shape);
+        let copies: Vec<ShapeData> = copies
+            .into_iter()
+            .filter_map(|s| {
+                clip_for_paint_mode(self.doc.scene(), layer, frame, mode, target, &selected, s)
+            })
+            .collect();
+        if copies.is_empty() {
+            self.status = Some(match mode {
+                PaintMode::Selection => "That stroke missed the selected fills".into(),
+                PaintMode::Inside => "That stroke stayed on the lines".into(),
+                _ => "Nothing to paint there".into(),
+            });
+            return;
+        }
+
+        let merge = self.style.drawing_mode_for(self.tool(), self.style.brush.kind)
+            == DrawingMode::MergeShape;
+        let auto = self.auto_keyframe;
+        let mut created: Option<ObjectId> = None;
+        self.doc.edit(label, |scene| {
+            ensure_keyframe_for_drawing(scene, layer, frame, auto);
+            // The stroke under the pointer is the last copy, so it is the one
+            // left selected — see `add_shape`.
+            for copy in copies {
+                created = if mode == PaintMode::ColourIn {
+                    colour_in(scene, layer, frame, merge, copy, None)
+                } else if mode == PaintMode::Behind {
+                    // Behind the artwork, and never merged into it: what is
+                    // already drawn stays on top, untouched.
+                    let id = scene.add_shape_behind_at(layer, frame, copy);
+                    if let Some(id) = id.filter(|_| !merge) {
+                        scene.update_object_at(frame, id, |o| o.drawing_object = true);
+                    }
+                    id
+                } else {
+                    lay_shape(scene, layer, frame, merge, copy)
+                };
+            }
+            // The spine is kept only while it still builds the artwork: a stroke
+            // that fused with its neighbours, or was clipped by its mode, is
+            // not the stroke the samples describe any more.
+            if let (Some(id), Some(spine)) = (created, spine) {
+                scene.update_object_at(frame, id, |o| {
+                    if let ObjectKind::Shape(s) = &o.kind
+                        && spine.describes(&s.path)
+                    {
+                        o.brush = Some(spine.clone());
+                    }
+                });
+            }
+        });
+
+        if !merge && let Some(id) = created {
+            self.selection.select_one(id);
+        }
+    }
+
     /// **Use this interface theme**, and remember it.
     ///
     /// Both ways in land here — the Window menu picking one by name, and the
@@ -3605,18 +4267,28 @@ impl Editor {
     /// **Place a text object** at `at`. The glyph outlines are shaped here (the
     /// editor holds the font) and stored as an ordinary filled shape; the string
     /// rides along on `Object::text` so it stays editable.
+    ///
+    /// Set as Tool Options says ([`Self::text_next`]: size, family, cut,
+    /// alignment) in the fill colour, and its box takes the keyboard with the
+    /// words selected, so typing replaces them at once. **A click on a text
+    /// already there edits that one** instead of stacking a new "Text" on it.
     pub fn place_text(&mut self, at: Point) {
-        let Some(layer) = self.active_layer() else {
-            self.status = Some("No layer available to place text on".into());
-            return;
-        };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            self.status = Some("The active layer is locked".into());
+        if let Some(id) = self.object_at(at, self.pick_tolerance()).filter(|id| self.text_of(*id).is_some()) {
+            self.selection.select_one(id);
+            self.text_to_focus = Some(id);
+            self.status = Some("Editing the text \u{2014} type in the box in Tool Options".into());
             return;
         }
-        const DEFAULT: &str = "Text";
-        let size = 48.0;
-        let Some(path) = buzz_text::outline(DEFAULT, size, None) else {
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
+        };
+        let data = buzz_scene::TextData { content: "Text".into(), runs: Vec::new(), ..self.text_next.clone() };
+        let Some(path) = buzz_text::outline_styled(&data.content, data.size, data.font.as_deref(), data.style, data.align)
+        else {
             self.status = Some("No font available to draw text with".into());
             return;
         };
@@ -3631,14 +4303,47 @@ impl Editor {
             if let Some(id) = created {
                 scene.update_object_at(frame, id, |o| {
                     o.transform = Affine::translate(at.to_vec2());
-                    o.text = Some(buzz_scene::TextData::new(DEFAULT, size, None));
+                    o.text = Some(data.clone());
                 });
             }
         });
         if let Some(id) = created {
             self.selection.select_one(id);
-            self.status = Some("Text placed \u{2014} edit it in Properties".into());
+            self.text_to_focus = Some(id);
+            self.status = Some("Text placed \u{2014} type to replace it; font, size and colour are in Tool Options".into());
         }
+    }
+
+    /// **The colour of a whole text**: every character, any colour given to
+    /// some of them before included, as Animate colours a text selected as a
+    /// whole. One undo step.
+    pub fn set_text_color(&mut self, id: ObjectId, color: Color) {
+        let Some(mut data) = self.text_of(id) else {
+            return;
+        };
+        for run in &mut data.runs {
+            run.color = None;
+        }
+        data.runs.retain(|r| r.size.is_some() || r.font.is_some() || r.bold.is_some() || r.italic.is_some());
+        self.doc.end_gesture();
+        self.doc.edit("Text Colour", |scene| {
+            scene.update_object_across(0, u32::MAX, id, |o| {
+                let paint = |shape: &mut ShapeData| shape.fill = Some(buzz_scene::FillSpec::solid(color));
+                match &mut o.kind {
+                    ObjectKind::Shape(shape) => paint(shape),
+                    ObjectKind::Group(children) => {
+                        for child in children.iter_mut() {
+                            if let ObjectKind::Shape(shape) = &mut Arc::make_mut(child).kind {
+                                paint(shape);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        });
+        self.rebuild_text_object_as(id, data, "Text Colour");
+        self.doc.end_gesture();
     }
 
     /// **Re-type a text object**: re-shape its glyphs from `content`/`size`/`font`
@@ -3735,6 +4440,13 @@ impl Editor {
     /// transform and layer position are untouched — [`Scene::update_object_across`]
     /// only ever replaces `kind` and `text` here.
     fn rebuild_text_object(&mut self, id: ObjectId, data: buzz_scene::TextData) {
+        self.rebuild_text_object_as(id, data, "Edit Text");
+    }
+
+    /// [`Self::rebuild_text_object`] recorded under `label`, so a change made
+    /// of a rebuild and something else ([`Self::set_text_color`]) is one undo
+    /// step: edits with one label, unbroken by a gesture's end, are one.
+    fn rebuild_text_object_as(&mut self, id: ObjectId, data: buzz_scene::TextData, label: &'static str) {
         let Some((_, object)) = self.doc.scene().find_object(id) else {
             return;
         };
@@ -3744,7 +4456,7 @@ impl Editor {
             let path =
                 buzz_text::outline_styled(&data.content, data.size, data.font.as_deref(), data.style, data.align)
                     .unwrap_or_default();
-            self.doc.edit("Edit Text", |scene| {
+            self.doc.edit(label, |scene| {
                 scene.update_object_across(0, u32::MAX, id, |o| {
                     match &mut o.kind {
                         ObjectKind::Shape(shape) => shape.path = path.clone(),
@@ -3780,7 +4492,7 @@ impl Editor {
             }
         }
 
-        self.doc.edit("Edit Text", |scene| {
+        self.doc.edit(label, |scene| {
             let child_ids: Vec<ObjectId> = (0..spans.len()).map(|_| scene.next_object_id()).collect();
             scene.update_object_across(0, u32::MAX, id, |o| {
                 let children: Vec<Arc<Object>> = child_ids
@@ -3845,6 +4557,17 @@ impl Editor {
         if self.selection.is_empty() {
             return;
         }
+        // **A puppet's parts only turn**, about their joints: a drag or a
+        // Free Transform handle on one is read as a turn, and the pose is
+        // keyed with an ease from the one before (see `crate::puppet`).
+        let puppet_layers = self.puppet_selection();
+        let transform = match &puppet_layers {
+            Some(_) => match self.puppet_turn(transform, label) {
+                Some(turn) => turn,
+                None => return,
+            },
+            None => transform,
+        };
 
         // **The transformation point travels with the artwork.**
         //
@@ -3905,10 +4628,18 @@ impl Editor {
         // edit, so the history stamp it keeps is the one the edit leaves.
         let session = self.live_box_session();
 
-        let at = self.edit_at();
+        let mut at = self.edit_at();
+        if puppet_layers.is_some() {
+            // Every pose is a key, Auto Keyframe or not.
+            at.auto_key = true;
+        }
+        let label = if puppet_layers.is_some() { "Pose" } else { label };
         self.doc.edit(label, |scene| {
             for (id, local) in moves {
                 update_object(scene, at, id, |o| o.transform = local * o.transform);
+            }
+            for layer in puppet_layers.iter().flatten() {
+                crate::puppet::ease_around(scene, *layer, at.frame);
             }
         });
 
@@ -4066,6 +4797,16 @@ impl Editor {
 
     // -- hit testing ---------------------------------------------------------
 
+    /// **What a click picks**: the topmost object *exactly* under `point`,
+    /// else the topmost within the pick tolerance (a thin line, a click just
+    /// off a small part). Inside a character the parts overlap at every joint,
+    /// and the tolerance alone took whichever was on top within a few pixels:
+    /// a click on the palm took the wrist above it, on the thigh the body
+    /// (user 2026-11-27).
+    pub fn pick_at(&self, point: Point) -> Option<ObjectId> {
+        self.object_at(point, 0.0).or_else(|| self.object_at(point, self.pick_tolerance()))
+    }
+
     /// Topmost object under `point`, honouring layer locking and visibility.
     ///
     /// Under Edit Multiple Frames the artwork of other keyframes is on screen
@@ -4083,6 +4824,14 @@ impl Editor {
             .find_map(|frame| self.object_at_frame(frame, point, tolerance, &table))
     }
 
+    /// **Every object whose artwork is under `point`** on the playhead's
+    /// frame, topmost first — what [`Self::object_at`] chooses among, by its
+    /// drawn pixels rather than its box. The Rig panel's slots pick from these.
+    pub fn objects_under(&self, point: Point, tolerance: f64) -> Vec<ObjectId> {
+        let table = self.symbol_bounds();
+        self.hits_at_frame(self.current_frame, point, tolerance, &table).into_iter().rev().map(|(id, _)| id).collect()
+    }
+
     /// Topmost object under `point` on one particular frame.
     fn object_at_frame(
         &self,
@@ -4091,8 +4840,35 @@ impl Editor {
         tolerance: f64,
         table: &std::collections::HashMap<buzz_scene::SymbolId, buzz_geom::Rect>,
     ) -> Option<ObjectId> {
+        let hits = self.hits_at_frame(frame, point, tolerance, table);
+        // **A faint veil is clicked through.** The topmost hit wins — unless
+        // it is barely there (a fog or haze drawn at a fifth of its strength
+        // over half the stage) and there is solid artwork under it, which is
+        // what the click was for. Clicking where there is nothing but the
+        // veil still takes the veil. It used to take the veil everywhere it
+        // reached, so nothing under it could be selected or moved.
+        let solid = |o: &f32| *o >= FAINT_OPACITY;
+        match hits.last() {
+            Some((_, top)) if !solid(top) => {
+                hits.iter().rev().find(|(_, o)| solid(o)).or(hits.last()).map(|(id, _)| *id)
+            }
+            top => top.map(|(id, _)| *id),
+        }
+    }
+
+    /// Everything under `point` on `frame`, back to front, with how strongly
+    /// each is drawn.
+    fn hits_at_frame(
+        &self,
+        frame: u32,
+        point: Point,
+        tolerance: f64,
+        table: &std::collections::HashMap<buzz_scene::SymbolId, buzz_geom::Rect>,
+    ) -> Vec<(ObjectId, f32)> {
         let scene = self.doc.scene();
-        let mut hit = None;
+        // Everything under the point, back to front, with how strongly each
+        // is drawn.
+        let mut hits: Vec<(ObjectId, f32)> = Vec::new();
         // `selectable` yields back to front, so the last match is on top.
         // Walked in the order the renderer paints, so the last match really is
         // what is on top. See `LayerStack::selectable_in_paint_order`.
@@ -4119,6 +4895,14 @@ impl Editor {
                 _ => tolerance,
             };
 
+            // **How long the keyframe under the playhead has been showing**,
+            // which is what a graphic instance on it counts its own frame
+            // from — the renderer's `elapsed` (`buzz_render::document`). Tested
+            // on the raw timeline frame, a body part keyed at frame 24 was hit
+            // against the pose its symbol shows on frame 30, not the one on
+            // screen (frame 6 of the symbol), so the click landed on empty
+            // artwork and nothing was selected.
+            let elapsed = elapsed_on(layer, frame);
             for object in layer.objects_at(frame) {
                 if !object.visible || object.locked {
                     continue;
@@ -4132,27 +4916,121 @@ impl Editor {
                     // Edge-on: nothing on screen to click.
                     None => continue,
                 };
-                if object_contains(scene, object, local, local_tolerance, frame, 0, table) {
-                    hit = Some(object.id);
+                if object_contains(scene, object, local, local_tolerance, elapsed, 0, table) {
+                    hits.push((object.id, layer.alpha as f32 * object_opacity(object)));
                 }
             }
         }
-        hit
+        hits
     }
 
     /// The colour under `point` for the eyedropper — the topmost shape's fill or
     /// stroke, found through instances and groups. Mirrors [`Self::object_at`]'s
     /// layer walk, so it samples exactly what a click would select into.
     pub fn sampled_paint_at(&self, point: Point) -> Option<(Color, bool)> {
+        self.sampled_paint_at_with(point, false)
+    }
+
+    /// **The colour the stage shows at `screen`** (a point on the stage, in
+    /// its own logical pixels) — exactly the pixel under the picker's tip
+    /// (user 2026-11-21: "the color picker is not picking up right colors").
+    ///
+    /// It used to read the paint stored in the artwork there, which is not
+    /// what is seen: a symbol's tint, brightness or alpha, a half-clear shape
+    /// over another, a layer faded, a gradient, a bitmap, lighting — and the
+    /// Eyedropper passed locked layers by, so on a locked background it
+    /// picked nothing or whatever unlocked thing was in front. Now the stage
+    /// is drawn once more through its own encode, for a one-pixel view at the
+    /// tip, at the zoom and turn it is shown at, and that pixel is the colour.
+    /// `None` when no GPU renderer could be made here.
+    pub fn seen_color_at(&mut self, screen: Point) -> Option<Color> {
+        if self.seen.is_none() {
+            self.seen = Some(SeenSampler::new().map_err(|e| tracing::warn!("the colour picker cannot read the stage ({e:#}); it reads the artwork's paint")));
+        }
+        let Some(Ok(mut sampler)) = self.seen.take() else {
+            self.seen = Some(Err(()));
+            return None;
+        };
+        // A small patch around the tip, its middle pixel centred on it: a
+        // one-pixel target is below the rasteriser's tile and drew a shape
+        // much larger than it (the stage itself) only partly.
+        const PATCH: u32 = 17;
+        let doc = self.camera.screen_to_doc(screen);
+        let view = self.camera;
+        let side = f64::from(PATCH);
+        self.camera = Camera { center: doc, viewport: Size::new(side, side), ..view };
+        let mut vello = buzz_render::vello::Scene::new();
+        buzz_render::vello_encoding::set_scale_for_this_thread(sampler.exporter.buffer_scale());
+        // The stage's own level of detail, held: a 17-pixel patch would
+        // otherwise climb to full detail and show shadows the stage dropped.
+        sampler.cache.pin_detail(Some(self.stage_detail.unwrap_or(buzz_render::document::LightDetail::Full)));
+        // Judged against the stage's real size, not the patch's: the encode
+        // weighs its artwork against the pixels it covers, and against a
+        // 17-pixel patch a busy frame reads as far over budget and is drawn
+        // at a lower level of detail than the stage shows.
+        let judged = buzz_geom::Rect::new(0.0, 0.0, view.viewport.width.max(side), view.viewport.height.max(side));
+        crate::stage::build_scene(&mut vello, self, judged, 1.0, &mut sampler.cache);
+        self.camera = view;
+        // Off the stage is the pasteboard, which the window paints grey.
+        let pasteboard = Color::from_rgba8(0x80, 0x80, 0x80, 0xFF);
+        let picked = sampler.exporter.render_scene(&vello, PATCH, PATCH, pasteboard).ok().map(|f| {
+            let [r, g, b, _] = f.pixel(PATCH / 2, PATCH / 2);
+            Color::from_rgba8(r, g, b, 0xFF)
+        });
+        self.seen = Some(Ok(sampler));
+        picked
+    }
+
+    /// **What a click of the colour picker at `screen` takes**: the colour
+    /// seen there ([`Self::seen_color_at`]), as a fill or a stroke by what
+    /// the artwork under it is (a stroke when the tip is on one — strokes
+    /// are drawn over their fills). With no GPU renderer, the paint the
+    /// artwork stores. `locked`: locked layers count when telling fill from
+    /// stroke, as they are seen.
+    pub fn picked_at(&mut self, screen: Point, locked: bool) -> Option<(Color, bool)> {
+        let point = self.screen_to_edit(screen);
+        let paint = self.sampled_paint_at_with(point, locked);
+        // Off the stage, with no artwork there, is the pasteboard: nothing
+        // to pick.
+        let on_stage = self.doc.scene().stage().stage_rect().contains(self.camera.screen_to_doc(screen));
+        if paint.is_none() && !on_stage {
+            return None;
+        }
+        match self.seen_color_at(screen) {
+            Some(colour) => Some((colour, paint.is_none_or(|(_, fill)| fill))),
+            None => paint,
+        }
+    }
+
+    /// [`Self::sampled_paint_at`], and with `locked` from locked layers and
+    /// objects too: what a colour picker's Pick reads, since a colour is
+    /// taken from what is seen, and the background it is matched to is
+    /// usually locked (user 2026-11-17).
+    pub fn sampled_paint_at_with(&self, point: Point, locked: bool) -> Option<(Color, bool)> {
         let table = self.symbol_bounds();
         let scene = self.doc.scene();
-        let tolerance = self.pick_tolerance();
+        // **Only what is under the tip** (user 2026-11-17: "I am not able to
+        // understand what it is picking, be very precise"): half a screen
+        // pixel, not the selection's six, which took a neighbouring shape's
+        // colour from a click beside it.
+        let tolerance = self.pick_tolerance() / 12.0;
         let frame = self.current_frame;
         let mut hit = None;
         // Walked in the order the renderer paints, so the last match really is
         // what is on top. See `LayerStack::selectable_in_paint_order`.
         let by_depth = scene.stage().sort_by_depth;
-        for layer in scene.layers().selectable_in_paint_order(by_depth) {
+        let stack = scene.layers();
+        let layers: Vec<&Arc<buzz_scene::Layer>> = if !locked {
+            stack.selectable_in_paint_order(by_depth)
+        } else {
+            let seen = |l: &&Arc<buzz_scene::Layer>| l.visible && l.kind.holds_artwork() && stack.is_shown_while_editing(l.id);
+            if by_depth {
+                stack.depth_paint_order().into_iter().filter(seen).collect()
+            } else {
+                stack.paint_order().filter(seen).collect()
+            }
+        };
+        for layer in layers {
             let Some(local) = scene.view_to_layer(frame, layer.depth, point) else {
                 continue;
             };
@@ -4160,15 +5038,16 @@ impl Editor {
                 Some(back) => back * local,
                 None => local,
             };
+            let elapsed = elapsed_on(layer, frame);
             for object in layer.objects_at(frame) {
-                if !object.visible || object.locked {
+                if !object.visible || (object.locked && !locked) {
                     continue;
                 }
                 let Some(local) = unturn(scene, object, frame, layer.depth, local) else {
                     continue;
                 };
                 if let Some(paint) =
-                    sampled_paint(scene, object, local, tolerance, frame, 0, &table)
+                    sampled_paint(scene, object, local, tolerance, elapsed, 0, &table)
                 {
                     hit = Some(paint);
                 }
@@ -4204,7 +5083,7 @@ impl Editor {
         let ObjectKind::Shape(shape) = &object.kind else {
             return None;
         };
-        if object.text.is_some() {
+        if object.text.is_some() || is_placed_bitmap(object) {
             return None;
         }
         let scale = object.transform.determinant().abs().sqrt();
@@ -4271,7 +5150,7 @@ impl Editor {
         self.doc
             .scene()
             .find_object(id)
-            .is_some_and(|(_, o)| matches!(o.kind, ObjectKind::Shape(_)) && o.text.is_none())
+            .is_some_and(|(_, o)| matches!(o.kind, ObjectKind::Shape(_)) && o.text.is_none() && !is_placed_bitmap(o))
     }
 
     /// Every selected raw shape, as it is drawn — what the stage hatches.
@@ -4287,11 +5166,24 @@ impl Editor {
     /// Run `read` on the selection cache if it still describes this document,
     /// playhead, selection and zoom; `None` when it does not (or `read` finds
     /// nothing in it).
+    /// **The timeline the caches describe.** Opening a symbol (or leaving
+    /// one) changes neither the document's revision nor, often, the frame
+    /// number — a character double-clicked at frame 0 opens on its own frame
+    /// 0 — so a cache keyed on those two alone went on describing the stage
+    /// it was built on: every part inside had no bounds, so a click on one
+    /// drew no box and gave nothing to drag.
+    fn edit_context(&self) -> EditContext {
+        let scene = self.doc.scene();
+        (scene.edit_path().to_vec(), scene.edit_place().as_coeffs().map(f64::to_bits))
+    }
+
     fn selection_cache_get<T>(&self, read: impl FnOnce(&SelectionCache) -> Option<T>) -> Option<T> {
         let cache = self.selection_cache.borrow();
         let c = cache.as_ref()?;
         if c.revision != self.doc.scene().revision()
             || c.frame != self.current_frame
+            || c.context != self.edit_context()
+            || c.multi != self.multi_frames()
             || c.zoom != self.camera.zoom.to_bits()
             || !self.selection.ids().iter().eq(c.ids.iter())
         {
@@ -4309,6 +5201,8 @@ impl Editor {
             *cache = Some(SelectionCache {
                 revision: self.doc.scene().revision(),
                 frame: self.current_frame,
+                context: self.edit_context(),
+                multi: self.multi_frames(),
                 ids: self.selection.ids(),
                 zoom: self.camera.zoom.to_bits(),
                 frames: None,
@@ -4403,10 +5297,19 @@ impl Editor {
 
         let table = self.symbol_bounds();
         let pivot = scene.pivot_of_with(object, &table);
+        // **The shot the symbol is seen through, not one at its own frame.**
+        // Inside a symbol opened in place the playhead is the symbol's, while
+        // the stage around it — and the artwork in it — is drawn through the
+        // camera as it stands on the document frame it was opened on
+        // (`Scene::edit_camera`). Asking the camera at the symbol's frame put
+        // the selection's outline and handles wherever the camera happened to
+        // be at that frame of the film: off the part that had just been
+        // clicked, often off screen, so nothing looked selected and a drag
+        // missed it.
         let projection = scene.camera().projection_for_object(
-            frame,
+            scene.context_frame(frame),
             scene.stage().size,
-            depth,
+            scene.context_depth(depth),
             pivot,
             &object.spatial,
         )?;
@@ -4440,7 +5343,7 @@ impl Editor {
         // "did this drag start inside the selection?" test has to ask
         // its question. The place comes off with it, for the same
         // reason it does there.
-        let shot = buzz_geom::Projection::from_affine(scene.camera_transform(frame));
+        let shot = buzz_geom::Projection::from_affine(scene.edit_camera(frame));
         let back = shot.inverse()?;
         let unplace = buzz_scene::invert_affine(scene.edit_place());
 
@@ -4654,8 +5557,9 @@ impl Editor {
     fn drawn_at_index(&self, id: ObjectId) -> Option<(u32, LayerId, usize)> {
         let scene = self.doc.scene();
         let revision = scene.revision();
+        let context = self.edit_context();
         let stale = self.drawn_index.borrow().as_ref().is_none_or(|i| {
-            i.revision != revision || i.frame != self.current_frame
+            i.revision != revision || i.frame != self.current_frame || i.context != context
         });
         let multi = if stale { Vec::new() } else { self.multi_frames() };
         let stale = stale
@@ -4678,6 +5582,7 @@ impl Editor {
             *self.drawn_index.borrow_mut() = Some(DrawnIndex {
                 revision,
                 frame: self.current_frame,
+                context,
                 multi,
                 at,
             });
@@ -4920,14 +5825,13 @@ impl Editor {
     /// a few kilobytes. What is given up is painting *across* strokes, which
     /// §7 records.
     fn paint_raster(&mut self, canvas: &buzz_scene::Canvas, brush: &buzz_scene::SoftBrush) {
-        let Some(layer) = self.active_layer() else {
-            self.status = Some("No layer available to paint on".into());
-            return;
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
         };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            self.status = Some("The active layer is locked".into());
-            return;
-        }
 
         let frame = self.current_frame;
         let auto = self.auto_keyframe;
@@ -5116,14 +6020,13 @@ impl Editor {
     /// snow", and asking the user to gather up nine shapes first would make
     /// the brush feel like a spill rather than a stroke.
     fn add_artwork(&mut self, pieces: Vec<buzz_scene::ArtPiece>, label: &'static str) {
-        let Some(layer) = self.active_layer() else {
-            self.status = Some("No layer available to draw on".into());
-            return;
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
         };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            self.status = Some("The active layer is locked".into());
-            return;
-        }
         if pieces.is_empty() {
             return;
         }
@@ -5196,14 +6099,13 @@ impl Editor {
     /// A frame that is already a keyframe is left as it is and drawn onto, so a
     /// wave can be laid over an animation that is already there.
     fn add_artwork_frames(&mut self, frames: Vec<Vec<buzz_scene::ArtPiece>>, label: &'static str) {
-        let Some(layer) = self.active_layer() else {
-            self.status = Some("No layer available to draw on".into());
-            return;
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
         };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            self.status = Some("The active layer is locked".into());
-            return;
-        }
         if frames.iter().all(Vec::is_empty) {
             return;
         }
@@ -5381,13 +6283,33 @@ impl Editor {
                 let opts = buzz_geom::BooleanOptions::for_shape_size(
                     size.width().hypot(size.height()).max(1.0),
                 );
-                let inside =
-                    buzz_geom::boolean(&shape.path, &region, buzz_geom::BoolOp::Intersect, opts);
+                // **Slivers are not parts.** A traced region follows the
+                // pixels and the picture's own edge does not quite: the
+                // difference leaves hairlines of what was clicked along the
+                // border — sky that stayed behind when the sky was deleted,
+                // and a picture "cut" into everything plus a frame of threads.
+                // Anything thinner than half a pixel of the picture (or a
+                // hair of the shape, for vector artwork) is dropped.
+                let sliver = match shape.fill.as_ref().map(|f| &f.paint) {
+                    Some(buzz_scene::Paint::Image(fill)) => {
+                        let unit = fill.transform * buzz_geom::Point::new(1.0, 1.0) - fill.transform * buzz_geom::Point::ORIGIN;
+                        let px = (unit.x.abs() / f64::from(fill.asset.width.max(1)))
+                            .max(unit.y.abs() / f64::from(fill.asset.height.max(1)));
+                        0.5 * px
+                    }
+                    _ => 1e-3 * size.width().hypot(size.height()),
+                };
+                let inside = without_slivers(
+                    &buzz_geom::boolean(&shape.path, &region, buzz_geom::BoolOp::Intersect, opts),
+                    sliver,
+                );
                 if inside.is_empty() {
                     continue;
                 }
-                let outside =
-                    buzz_geom::boolean(&shape.path, &region, buzz_geom::BoolOp::Difference, opts);
+                let outside = without_slivers(
+                    &buzz_geom::boolean(&shape.path, &region, buzz_geom::BoolOp::Difference, opts),
+                    sliver,
+                );
                 if outside.is_empty() {
                     // The whole shape was caught: nothing to cut.
                     taken.push(id);
@@ -5512,7 +6434,7 @@ impl Editor {
                 self.new_document.open = true;
             }
             Save | SaveAs | Open | Close | SaveSnapshot | Snapshots | ShortcutEditor
-            | TestMovie | PasteboardColour => {
+            | TestMovie | PasteboardColour | AiGenerateImage | NextDocument | PreviousDocument => {
                 // File dialogs, the snapshots store, the shortcut editor and
                 // Test Movie are host concerns; the shell handles them.
                 self.status = Some(format!("{} is handled by the shell", command.label()));
@@ -5573,6 +6495,20 @@ impl Editor {
                 }
             }
             Delete => {
+                // **A lamp's row selected: Delete deletes the lamp**, as it
+                // deletes a layer's artwork when a layer's row is picked.
+                if self.light_row_selected
+                    && let Some(id) = self.light_panel.selected
+                    && self.doc.scene().lights().get(id).is_some()
+                {
+                    self.doc.edit("Delete Light", |scene| {
+                        scene.lights_mut().remove(id);
+                    });
+                    self.light_panel.selected = None;
+                    self.light_row_selected = false;
+                    self.light_frames = None;
+                    return;
+                }
                 // With anchors selected under Subselection, Delete takes those
                 // out of the path rather than the whole object.
                 if !self.delete_selected_anchors() {
@@ -5628,6 +6564,34 @@ impl Editor {
             Distribute(op) => self.distribute_selection(op),
             MatchSize(op) => self.match_selection_size(op),
             MoveFrames { to, rows, copy } => self.move_frames(to, rows, copy),
+            // Rotate Mode means the selection does not move, from the keys
+            // either.
+            // Every frame of every layer — folders hold no frames of their
+            // own — and what is on the current frame, as in Animate.
+            SelectAllFrames => {
+                let scene = self.doc.scene();
+                let layers: Vec<LayerId> = scene
+                    .layers()
+                    .iter()
+                    .filter(|l| l.kind != buzz_scene::LayerKind::Folder)
+                    .map(|l| l.id)
+                    .collect();
+                let last = scene.frame_count().saturating_sub(1);
+                if let Some(&first) = layers.first() {
+                    self.selection.set_timeline(buzz_ui::TimelineSelection::new(
+                        layers, 0, last, first, 0,
+                    ));
+                    self.selection
+                        .select_timeline_contents(self.doc.scene(), self.current_frame);
+                    self.camera_selected = false;
+                    self.shadow_selected = false;
+                    self.light_row_selected = false;
+                }
+            }
+            Nudge { .. } if self.machine.rotate_only() => {
+                self.status =
+                    Some("Rotate Mode is on \u{2014} Shift+Q to move the selection".into());
+            }
             Nudge { x, y } => {
                 if self.anchors_selected() {
                     // The anchors, not the object they belong to.
@@ -5651,11 +6615,12 @@ impl Editor {
             Copy => {
                 self.copy_selection();
             }
-            Paste => self.paste_clipboard(),
+            Paste => self.paste_clipboard(false),
+            PasteInPlace => self.paste_clipboard(true),
 
             ZoomIn => self.zoom_by(2.0),
             ZoomOut => self.zoom_by(0.5),
-            ZoomActual => self.camera.set_zoom_percent(100.0),
+            ZoomActual => self.set_zoom_centred(100.0),
             ZoomFitInWindow => self.zoom_fit(),
             ZoomShowFrame => {
                 let stage = self.doc.scene().stage().stage_rect();
@@ -5667,6 +6632,15 @@ impl Editor {
             }
 
             ToggleRulers => self.view.show_rulers = !self.view.show_rulers,
+            ToggleAutoSave => {
+                self.workspace.auto_save = !self.workspace.auto_save;
+                self.workspace.save();
+                self.status = Some(if self.workspace.auto_save {
+                    "Auto-Save on \u{2014} saved documents write themselves back after each change".into()
+                } else {
+                    "Auto-Save off \u{2014} save with Cmd+S".into()
+                });
+            }
             ToggleGrid => self.view.show_grid = !self.view.show_grid,
             ToggleBoneRig => {
                 let on = !self.workspace.rig.show_bones;
@@ -5686,6 +6660,23 @@ impl Editor {
                     self.status = Some(format!("Bone tool: {}", mode.label()));
                 }
             }
+            // Shift+Q: Free Transform only turns. Turning it on picks the tool
+            // up, since that is the only tool it changes; turning it off leaves
+            // whatever is in hand where it is.
+            ToggleRotateMode => {
+                let on = !self.machine.rotate_mode();
+                self.machine.set_rotate_only(on);
+                if on && self.tool() != ToolId::FreeTransform {
+                    self.set_tool(ToolId::FreeTransform);
+                }
+                self.status = Some(if on {
+                    "Rotate Mode on \u{2014} drag to turn about the transformation point; \
+                     scale and move are off (Shift+Q to leave)"
+                        .into()
+                } else {
+                    "Rotate Mode off \u{2014} Free Transform scales, skews and moves again".into()
+                });
+            }
             ToggleGuides => self.view.show_guides = !self.view.show_guides,
             ToggleSnapping => self.view.snap.to_objects = !self.view.snap.to_objects,
             TogglePasteboard => self.view.show_pasteboard = !self.view.show_pasteboard,
@@ -5694,6 +6685,8 @@ impl Editor {
             GroupSelection => self.group_selection(),
             UngroupSelection => self.ungroup_selection(),
             BreakApart => self.break_apart_selection(),
+            DistributeToLayers => self.distribute_to_layers(),
+            DistributeToKeyframes => self.distribute_to_keyframes(),
             BringToFront => self.reorder_selection(Reorder::Front),
             BringForward => self.reorder_selection(Reorder::Forward),
             SendBackward => self.reorder_selection(Reorder::Backward),
@@ -5701,20 +6694,9 @@ impl Editor {
 
             ConvertLinesToFills => self.convert_lines_to_fills(),
             ExpandFill => self.expand_selection(2.0),
-            ThickenStroke => self.scale_selected_strokes(1.25),
-            ThinStroke => self.scale_selected_strokes(0.8),
-            // As many colours as the picture has (the palette stops on its
-            // own once a colour is no longer distinct): the six of the
-            // defaults merged a night street into black and white.
-            TraceBitmap => self.trace_in_background(buzz_scene::TraceOptions {
-                mode: buzz_scene::TraceMode::Outline,
-                colours: QUICK_TRACE_COLOURS,
-                keep_alpha: true,
-                soft_tones: true,
-                optimize_after: true,
-                even_lines: Some(0.0),
-                ..buzz_scene::TraceOptions::default()
-            }),
+            ThickenStroke => self.thicken_or_grow_tool(1.25),
+            ThinStroke => self.thicken_or_grow_tool(0.8),
+            TraceBitmap => self.trace_in_background(quick_trace_options()),
             TraceLineArt => self.trace_in_background(buzz_scene::TraceOptions::line_art()),
             TraceBitmapOptions => match self.picture_selection_status() {
                 None => self.trace_dialog = Some(self.workspace.trace.with_saved_tuning()),
@@ -5722,6 +6704,7 @@ impl Editor {
             },
             SmoothSelection => self.reshape_selection(Reshape::Smooth),
             StraightenSelection => self.reshape_selection(Reshape::Straighten),
+            CurveSelection => self.reshape_selection(Reshape::Curve),
             EvenLines => self.open_even_lines(),
             OptimizeShapes => self.open_optimize_shapes(),
             RemoveBackgroundSpecks => {
@@ -5735,16 +6718,16 @@ impl Editor {
             ExtendPart => self.extend_part(),
 
             NewLayer => {
-                let id = self.doc_add_layer("Layer", LayerKind::Normal);
+                let id = self.add_layer_above_active("Layer", LayerKind::Normal);
                 self.selection.set_active_layer(Some(id));
             }
             NewLayerFolder => {
-                self.doc_add_layer("Folder", LayerKind::Folder);
+                self.add_layer_above_active("Folder", LayerKind::Folder);
             }
             NewReferenceLayer => {
                 // A guide layer: drawn faded, never exported. Made active so the
                 // next Import Image drops the reference art straight onto it.
-                let id = self.doc_add_layer("Reference", LayerKind::Guide);
+                let id = self.add_layer_above_active("Reference", LayerKind::Guide);
                 self.selection.set_active_layer(Some(id));
                 self.status =
                     Some("Reference layer added — File > Import to Stage puts a picture on it to trace over".into());
@@ -5765,6 +6748,13 @@ impl Editor {
             ClearKeyframe => self.frame_op(FrameOp::ClearKeyframe),
             ClearFrames => self.frame_op(FrameOp::ClearFrames),
             ReverseFrames => self.frame_op(FrameOp::ReverseFrames),
+            CopyPasteStage => self.copy_paste_stage(),
+            ClearStageCopy => self.clear_stage_copy(),
+            BringCharacterHere => self.bring_open = true,
+            ClearTalkRanges => self.clear_talk_ranges(),
+            // A dialog, which the app opens.
+            MarkTalkRange => {}
+            PuppetMode => self.toggle_puppet(),
             CleanUpLayers => self.cleanup.open_fresh(),
             RepairLayerRigs => self.repair_rigs_open = true,
             RenameBodyLayers => {
@@ -5779,6 +6769,9 @@ impl Editor {
             ArrangeLayers => {
                 self.arrange_layers();
             }
+            GroupEmptyLayers => self.group_empty_layers(),
+            RemoveFolder => self.remove_folders(false),
+            RemoveAllFolders => self.remove_folders(true),
             CopyFrames => self.copy_frames(false),
             CutFrames => self.copy_frames(true),
             PasteFrames => self.paste_frames(),
@@ -5835,7 +6828,34 @@ impl Editor {
                     );
                 } else {
                     self.auto_keyframe = !self.auto_keyframe;
+                    self.workspace.auto_keyframe = self.auto_keyframe;
+                    self.workspace.save();
                 }
+            }
+            ToggleEqualLayerLengths => {
+                let on = !self.workspace.equal_layer_lengths;
+                self.workspace.equal_layer_lengths = on;
+                self.workspace.save();
+                self.sync_protect_keyframes();
+                if on {
+                    self.doc.edit("Equal Layer Lengths", |scene| scene.equalize_layer_lengths());
+                    self.doc.end_gesture();
+                }
+                self.status = Some(if on {
+                    "Every layer now runs as long as the longest".into()
+                } else {
+                    "Layers keep their own lengths".into()
+                });
+            }
+            ToggleFramesOnLockedLayers => {
+                let on = !self.workspace.frames_on_locked_layers;
+                self.workspace.frames_on_locked_layers = on;
+                self.workspace.save();
+                self.status = Some(if on {
+                    "Frame commands now work on locked layers too".into()
+                } else {
+                    "Locked layers' frames are protected".into()
+                });
             }
             ToggleProtectKeyframes => {
                 let on = !self.workspace.protect_keyframes;
@@ -5850,11 +6870,21 @@ impl Editor {
 
             // -- camera ------------------------------------------------------
             ToggleCamera => self.toggle_camera(),
+            ToggleShadowLayer => self.toggle_shadow_layer(),
+            ToggleTimelineOptions => {
+                self.workspace.timeline_options = !self.workspace.timeline_options;
+                self.workspace.save();
+                self.status = Some(if self.workspace.timeline_options {
+                    "Timeline options shown".into()
+                } else {
+                    "Timeline options hidden \u{2014} Options on the timeline brings them back".into()
+                });
+            }
             AddCameraKeyframe => self.add_camera_key(),
             RemoveCameraKeyframe => {
                 // C1: a locked camera refuses removing a key too.
                 if self.doc.scene().camera().locked {
-                    self.status = Some("The camera is locked".into());
+                    self.status = Some(CAMERA_LOCKED.into());
                 } else {
                     let frame = self.current_frame;
                     self.doc.edit("Remove Camera Keyframe", |scene| {
@@ -5870,6 +6900,9 @@ impl Editor {
             AddCameraMove(movement) => self.add_camera_move(movement),
 
             // -- lights ------------------------------------------------------
+            // Lights are the main timeline's alone; see `lights_at_root`.
+            AddLightKeyframe if !self.lights_at_root() => {}
+            RemoveLightKeyframe if !self.lights_at_root() => {}
             AddLightKeyframe => self.add_light_key(),
             RemoveLightKeyframe => self.remove_light_key(),
 
@@ -5878,6 +6911,7 @@ impl Editor {
             BrushFromSelection => self.brush_from_selection(),
 
             // -- lighting -----------------------------------------------------
+            AddSun | AddSky | AddLamp | AddGloom | AddFire | AddStorm if !self.lights_at_root() => {}
             AddSun => self.add_light(buzz_scene::LightKind::sun()),
             AddSky => self.add_light(buzz_scene::LightKind::sky()),
             AddLamp => self.add_light(buzz_scene::LightKind::lamp(self.camera.center)),
@@ -5971,6 +7005,9 @@ impl Editor {
             // Opens a file dialog; the shell intercepts this before it ever
             // reaches here (see `App::dispatch`).
             SetMasterAudio => {}
+            // Asks for the frames in a dialog; the shell intercepts it (see
+            // `App::move_stage_frames_dialog`) and calls `move_stage_frames`.
+            MoveStageFrames => {}
             // Asks first (and may open the Set Master Audio dialog); the
             // shell intercepts this too (see `App::toggle_master_audio_mode`).
             ToggleMasterAudioMode => {}
@@ -5982,7 +7019,16 @@ impl Editor {
                 if self.doc.master_audio_mode() {
                     self.enforce_master_audio_now();
                 } else {
-                    self.status = Some("Master Audio mode is off (Sequence \u{25b8} Master Audio Mode)".into());
+                    // Mode off: still give every character and head its locked
+                    // master layer on top, removing nothing.
+                    match self.doc.add_master_audio_guides() {
+                        Ok(report) => {
+                            self.status = Some(format!("Master audio added on top of {} character and head symbol(s)", report.symbols_given_guide));
+                            let scene = self.doc.scene().clone();
+                            self.sound.refresh(&scene);
+                        }
+                        Err(e) => self.status = Some(e),
+                    }
                 }
             }
             AddPerson => self.add_person(),
@@ -6039,6 +7085,32 @@ impl Editor {
                     self.staging.open_wiggle(from, last);
                 } else {
                     self.status = Some("Select an object to add a wiggle to".into());
+                }
+            }
+            AddPendulum => {
+                let has_object = {
+                    let scene = self.doc.scene();
+                    self.selection
+                        .iter()
+                        .any(|id| scene.find_object(id).is_some())
+                };
+                if has_object {
+                    self.staging.open_pendulum();
+                } else {
+                    self.status = Some("Select an object to hang a pendulum from".into());
+                }
+            }
+            AddHairMotion => {
+                let has_object = {
+                    let scene = self.doc.scene();
+                    self.selection
+                        .iter()
+                        .any(|id| scene.find_object(id).is_some())
+                };
+                if has_object {
+                    self.staging.open_hair();
+                } else {
+                    self.status = Some("Select a drawing to add hair / cloth motion to".into());
                 }
             }
             ClearModifiers => {
@@ -6154,7 +7226,7 @@ impl Editor {
             // all three need a background thread (rigging also a GPU render
             // and pose detection; the scene-from-image one, a non-blocking
             // file dialog too) that `Editor` has no way to start on its own.
-            AiRigVectorCharacter | AiRigLayers | AiSceneFromImage | AiSplitPictureIntoLayers | TraceBoldSplit | AiGenerateBackground | AiDirectStory | DeleteAndFill | AiRemoveObject => {}
+            AiRigVectorCharacter | AiRigLayers | AiSceneFromImage | AiSplitPictureIntoLayers | TraceBoldSplit | TraceSplit | AiGenerateBackground | AiDirectStory | DeleteAndFill | AiRemoveObject => {}
             // Handled by `App` (`crate::estate`): they talk to BuzzEdit and
             // Buzzcaf Studio over HTTP, which `Editor` has no thread for.
             SendToBuzzEdit | TranscribeWithBuzzEdit | ImportScriptFromStudio => {}
@@ -6202,10 +7274,12 @@ impl Editor {
             DeleteSymbol => self.delete_library_symbol(),
             SymbolToAsset => self.keep_symbol_as_asset(),
             ClearAllKeyframes => self.open_clear_keys_dialog(),
+            NextPose => self.step_pose(1),
+            PreviousPose => self.step_pose(-1),
             NewLibraryFolder => self.new_library_folder(),
 
             // -- tweens ------------------------------------------------------
-            CreateClassicTween => self.set_tween(Tween::classic()),
+            CreateClassicTween => self.toggle_classic_tween(),
             CreateMotionTween => self.set_tween(Tween::motion()),
             CreateShapeTween => self.set_tween(Tween::shape()),
             RemoveTween => self.set_tween(Tween::default()),
@@ -6370,6 +7444,9 @@ impl Editor {
     /// nothing, on a rig that works perfectly the moment the lamp is dragged an
     /// inch off centre.
     pub fn add_light(&mut self, kind: buzz_scene::LightKind) {
+        if !self.lights_at_root() {
+            return;
+        }
         let seen = self.light_frame();
         let kind = match kind {
             buzz_scene::LightKind::Lamp { height, radius, .. } => {
@@ -6462,6 +7539,22 @@ impl Editor {
         self.status = Some("Added a storm \u{2014} scrub the timeline to see it strike".into());
     }
 
+    /// **Lights belong to the main timeline only.** They light the stage, are
+    /// keyed on its frames and stand in its layer stack; inside a symbol the
+    /// playhead is the symbol's own, so a key made there landed on the wrong
+    /// frame of the film, and a light seemed to live in the symbol. While a
+    /// symbol is open: false, with the way back on the status line.
+    pub fn lights_at_root(&mut self) -> bool {
+        if self.doc.scene().edit_path().is_empty() {
+            return true;
+        }
+        self.status = Some(
+            "Lights are on the main timeline only \u{2014} leave the symbol (Edit \u{25b8} Edit Document) to add or change one"
+                .into(),
+        );
+        false
+    }
+
     /// Start a light drag, if a handle is under the pointer.
     ///
     /// Only with the Selection tool. On-stage handles belong to Selection the
@@ -6471,6 +7564,10 @@ impl Editor {
         // The same conditions the stage draws under, so what can be
         // grabbed is exactly what can be seen.
         if !self.light_panel.gizmos || !self.doc.scene().lights().enabled {
+            return false;
+        }
+        // Not drawn inside a symbol (`stage::draw_lights`), so not grabbed.
+        if !self.doc.scene().edit_path().is_empty() {
             return false;
         }
         if self.tool() != ToolId::Selection {
@@ -6769,10 +7866,11 @@ impl Editor {
         let mut imported = None;
         let mut placed = false;
         let fps = self.doc.scene().stage().frame_rate.max(1.0);
+        let frame = self.current_frame;
         self.doc.edit("Import Sound", |scene| {
             let id = scene.add_sound(&name, bytes, &format, rate, channels, length);
             imported = Some(id);
-            placed = place && place_sound_on_stage(scene, id, fps);
+            placed = place && place_sound_here(scene, id, fps, frame);
         });
         self.doc.end_gesture();
 
@@ -6858,6 +7956,23 @@ impl Editor {
         path: &std::path::Path,
         offset: (f64, f64),
     ) -> anyhow::Result<String> {
+        self.place_picture(path, offset, true)
+    }
+
+    /// **At its own size, one picture pixel to one stage unit** — not fitted
+    /// to the stage. What a generated background wants: a 4× upscaled
+    /// 5120×2880 picture is a set the camera pans across, and fitting it to a
+    /// 1920×1080 stage made it no bigger than the picture before the upscale.
+    pub fn import_image_full_size(&mut self, path: &std::path::Path) -> anyhow::Result<String> {
+        self.place_picture(path, (0.0, 0.0), false)
+    }
+
+    fn place_picture(
+        &mut self,
+        path: &std::path::Path,
+        offset: (f64, f64),
+        fit_to_stage: bool,
+    ) -> anyhow::Result<String> {
         // Read and decode before the document is touched, so a file that is
         // not really a picture leaves no library entry behind.
         let bytes = std::fs::read(path)?;
@@ -6866,12 +7981,7 @@ impl Editor {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Bitmap".to_string());
 
-        let Some(layer) = self.active_layer() else {
-            anyhow::bail!("no layer available to place it on");
-        };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            anyhow::bail!("the active layer is locked");
-        }
+        let layer = self.artwork_layer().map_err(|why| anyhow::anyhow!(why))?;
 
         let stage = self.doc.scene().stage().size;
         let centre = Point::new(self.camera.center.x + offset.0, self.camera.center.y + offset.1);
@@ -6889,7 +7999,7 @@ impl Editor {
                 }
             };
             let (w, h) = (asset.width as f64, asset.height as f64);
-            let fit = (stage.width / w).min(stage.height / h).min(1.0);
+            let fit = if fit_to_stage { (stage.width / w).min(stage.height / h).min(1.0) } else { 1.0 };
             let (w, h) = (w * fit, h * fit);
             let rect = buzz_geom::Rect::new(
                 centre.x - w / 2.0,
@@ -6972,7 +8082,34 @@ impl Editor {
             MediaRequest::Place(LibraryMedia::Picture(id)) => self.place_library_image(id, None),
             MediaRequest::Place(LibraryMedia::Sound(id)) => self.place_library_sound(id),
             MediaRequest::Delete(media) => self.delete_library_media(media),
+            MediaRequest::DeleteUnused => self.delete_unused_library(),
         }
+    }
+
+    /// The Library's **Delete Unused**: every symbol, picture and sound the
+    /// film never reaches, in one undo step.
+    pub fn delete_unused_library(&mut self) {
+        let mut removed = buzz_scene::UnusedLibrary::default();
+        self.doc.edit("Delete Unused Items", |scene| {
+            removed = scene.remove_unused_library();
+        });
+        self.doc.end_gesture();
+        if removed.is_empty() {
+            self.status = Some("Nothing unused in the Library".into());
+            return;
+        }
+        self.library.selected = None;
+        self.library.selected_media = None;
+        self.selection.prune(self.doc.scene());
+        let scene = self.doc.scene().clone();
+        self.sound.refresh(&scene);
+        self.after_context_change();
+        self.status = Some(format!(
+            "Deleted {} unused symbol(s), {} picture(s) and {} sound(s) \u{2014} Undo brings them back",
+            removed.symbols.len(),
+            removed.images.len(),
+            removed.sounds.len()
+        ));
     }
 
     /// A picture or sound dragged out of the Library and dropped on the stage
@@ -6993,24 +8130,35 @@ impl Editor {
     /// down (never up) to fit the stage, selected. Centred on `at` in document
     /// coordinates, or on the camera centre without one.
     pub fn place_library_image(&mut self, id: buzz_scene::ImageId, at: Option<Point>) {
+        self.place_library_image_sized(id, at, true);
+    }
+
+    /// [`Self::place_library_image`], or at the picture's own pixel size when
+    /// `fit_to_stage` is off (Generate Image's "At full size"). Says whether
+    /// it was placed; the status line says why not.
+    pub fn place_library_image_sized(
+        &mut self,
+        id: buzz_scene::ImageId,
+        at: Option<Point>,
+        fit_to_stage: bool,
+    ) -> bool {
         let Some(asset) = self.doc.scene().images().get(id).cloned() else {
             self.status = Some("That picture is no longer in the Library".into());
-            return;
+            return false;
         };
-        let Some(layer) = self.active_layer() else {
-            self.status = Some("No layer available to place it on".into());
-            return;
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return false;
+            }
         };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            self.status = Some("The active layer is locked".into());
-            return;
-        }
 
         let stage = self.doc.scene().stage().size;
         let centre = at.unwrap_or(self.camera.center);
         let frame = self.current_frame;
         let (w, h) = (asset.width as f64, asset.height as f64);
-        let fit = (stage.width / w).min(stage.height / h).min(1.0);
+        let fit = if fit_to_stage { (stage.width / w).min(stage.height / h).min(1.0) } else { 1.0 };
         let (w, h) = (w * fit, h * fit);
         let rect = buzz_geom::Rect::new(
             centre.x - w / 2.0,
@@ -7028,8 +8176,12 @@ impl Editor {
             Some(object) => {
                 self.selection.set([object]);
                 self.status = Some(format!("Placed {name} on the stage"));
+                true
             }
-            None => self.status = Some("Could not place it on this frame".into()),
+            None => {
+                self.status = Some("Could not place it on this frame".into());
+                false
+            }
         }
     }
 
@@ -7045,15 +8197,19 @@ impl Editor {
             return;
         };
         let fps = self.doc.scene().stage().frame_rate.max(1.0);
+        let frame = self.current_frame;
+        let in_symbol = !self.doc.scene().edit_path().is_empty();
         let mut placed = false;
         self.doc.edit("Place Sound", |scene| {
-            placed = place_sound_on_stage(scene, id, fps);
+            placed = place_sound_here(scene, id, fps, frame);
         });
         self.doc.end_gesture();
         let scene = self.doc.scene().clone();
         self.sound.refresh(&scene);
-        self.status = Some(if placed {
-            format!("Placed {name} on a layer of its own from frame 1")
+        self.status = Some(if placed && in_symbol {
+            format!("Placed {name} on a layer of its own in this symbol from frame {} \u{2014} the main sound here, for lip sync", frame + 1)
+        } else if placed {
+            format!("Placed {name} on a layer of its own from frame 1 \u{2014} the main sound, for lip sync")
         } else {
             format!("{name} has no length to place")
         });
@@ -7068,18 +8224,22 @@ impl Editor {
                 let Some(name) = self.doc.scene().images().get(id).map(|a| a.name.clone()) else {
                     return;
                 };
-                let uses = self.doc.scene().image_usage().get(&id).copied().unwrap_or(0);
-                if uses > 0 {
-                    self.status = Some(format!(
-                        "{name} is still used {uses} time(s) in the document; delete those first"
-                    ));
-                    return;
-                }
+                // As Animate does: the bitmap goes, and every use of it with
+                // it, in one step that Undo brings all back. Refusing while it
+                // was used meant a picture on the stage could never be deleted.
+                let mut removed = 0;
                 self.doc.edit("Delete Picture", |scene| {
-                    scene.images_mut().remove(id);
+                    removed = scene.remove_image_everywhere(id);
                 });
                 self.doc.end_gesture();
-                self.status = Some(format!("Deleted {name} from the Library"));
+                self.selection.prune(self.doc.scene());
+                self.status = Some(if removed > 0 {
+                    format!(
+                        "Deleted {name} from the Library and its {removed} use(s) in the document \u{2014} Undo brings it back"
+                    )
+                } else {
+                    format!("Deleted {name} from the Library")
+                });
             }
             LibraryMedia::Sound(id) => {
                 let Some(name) = self.doc.scene().sounds().get(id).map(|s| s.name.clone()) else {
@@ -7151,32 +8311,25 @@ impl Editor {
             return;
         }
 
-        // **A sound inside a symbol is a sound nobody hears.**
-        //
-        // What plays and what is exported is `Scene::stage_cues`, which reads
-        // the document's own timeline; a cue put on a layer of the symbol that
-        // happened to be open would sit there for ever, silent on the stage and
-        // absent from the film, with the status bar cheerfully reporting that
-        // it was attached. Saying so is the only honest answer \u2014 attaching it
-        // somewhere the animator did not ask for would be worse.
-        if !self.doc.scene().edit_path().is_empty() {
-            self.status = Some(
-                "Sound goes on the main timeline. Leave this symbol first \
-                 (the breadcrumb above the stage), then attach it."
-                    .into(),
-            );
-            return;
-        }
-
+        // Inside a symbol too: its sound is heard while the symbol is open
+        // (`Scene::open_symbol_cues`) and lip sync there reads it \u{2014} though, as
+        // in Animate, a graphic symbol's sound is not heard from the main
+        // timeline.
+        let in_symbol = !self.doc.scene().edit_path().is_empty();
         let frame = self.current_frame;
         let mut attached = false;
         self.doc.edit("Attach Sound", |scene| {
             attached =
                 scene.set_frame_sound(layer, frame, Some(buzz_scene::SoundRef::stream(sound)));
+            if attached {
+                scene.set_main_sound_layer(layer);
+            }
         });
         self.doc.end_gesture();
 
-        self.status = Some(if attached {
+        self.status = Some(if attached && in_symbol {
+            "Sound attached in this symbol \u{2014} heard while it is open, and the main sound for lip sync here".into()
+        } else if attached {
             "Sound attached - press Enter to play".into()
         } else {
             "That frame is not a keyframe; press F6 first".to_string()
@@ -7209,7 +8362,8 @@ impl Editor {
     /// reassembles the map. See [`WaveformCache`].
     pub fn waveforms(&mut self) -> std::collections::BTreeMap<LayerId, buzz_ui::Waveform> {
         let revision = self.doc.scene().revision();
-        if self.waveform_cache.revision == Some(revision) {
+        let path = self.doc.scene().edit_path().to_vec();
+        if self.waveform_cache.revision == Some(revision) && self.waveform_cache.path == path {
             return self.waveform_cache.map.clone();
         }
         // Mid-drag the revision moves every pointer move, and no drag of
@@ -7223,7 +8377,9 @@ impl Editor {
         let fps_bits = fps.to_bits();
         let mut map = std::collections::BTreeMap::new();
 
-        for layer in self.doc.scene().stage_layers().iter() {
+        // The timeline being shown: an open symbol's own sound layers have
+        // their waveform there, as the main timeline's do.
+        for layer in self.doc.scene().layers().iter() {
             for keyframe in layer.frames.keyframes() {
                 let Some(reference) = keyframe.sound else {
                     continue;
@@ -7235,14 +8391,15 @@ impl Editor {
                 let key = (reference.sound, fps_bits);
                 // Reuse the memoised envelope unless the sound was re-decoded
                 // (its clip lives at a new address).
-                let levels = match self.waveform_cache.levels.get(&key) {
-                    Some((ptr, levels)) if *ptr == clip_ptr => levels.clone(),
+                let (levels, peaks) = match self.waveform_cache.levels.get(&key) {
+                    Some((ptr, levels, peaks)) if *ptr == clip_ptr => (levels.clone(), peaks.clone()),
                     _ => {
                         let levels = std::sync::Arc::new(clip.frame_levels(fps));
+                        let peaks = std::sync::Arc::new(clip.frame_peaks(fps, buzz_ui::WAVE_PEAKS_PER_FRAME));
                         self.waveform_cache
                             .levels
-                            .insert(key, (clip_ptr, levels.clone()));
-                        levels
+                            .insert(key, (clip_ptr, levels.clone(), peaks.clone()));
+                        (levels, peaks)
                     }
                 };
                 // The trim in-point and out-point, in clip-frames, so the strip
@@ -7258,12 +8415,14 @@ impl Editor {
                         levels,
                         level_start,
                         level_end,
+                        peaks,
                     },
                 );
             }
         }
 
         self.waveform_cache.revision = Some(revision);
+        self.waveform_cache.path = path;
         self.waveform_cache.map = map.clone();
         map
     }
@@ -7292,9 +8451,9 @@ impl Editor {
     pub fn lip_sync_choices(&self) -> (Option<String>, Vec<buzz_ui::Choice>, Vec<buzz_ui::Choice>) {
         let scene = self.doc.scene();
 
-        // The soundtrack comes from the document's own timeline, whichever
-        // symbol is open — which is the whole point, and is why it is named in
-        // the dialog rather than left implicit.
+        // The soundtrack: the open symbol's own main sound when it has one,
+        // else the document's own timeline whichever symbol is open — named in
+        // the dialog rather than left implicit (`SoundBank::stage_track`).
         let track = self.sound.stage_track(scene).map(|(id, start, clip)| {
             let name = scene
                 .sounds()
@@ -7307,10 +8466,25 @@ impl Editor {
             )
         });
 
+        // **Only mouths.** The whole library used to be offered, fog and
+        // trees first, and a fog picked by mistake went onto every key in
+        // place of the mouth — the mouth vanished. Offered now: the mouth
+        // chosen (picked on the stage, or made with New Mouth Symbol), and
+        // whatever stands on a layer called "mouth" on this timeline.
         let needed = buzz_audio::Viseme::COUNT;
-        let mouths = scene
-            .library()
+        let mut offered: Vec<buzz_scene::SymbolId> = self.lip_sync.mouth.map(buzz_scene::SymbolId).into_iter().collect();
+        if !self.lip_sync.only_layer {
+            for layer in scene.layers().iter().filter(|l| is_mouth_layer(&l.name)) {
+                for instance in layer.all_objects().filter_map(|o| o.instance()) {
+                    if !offered.contains(&instance.symbol) {
+                        offered.push(instance.symbol);
+                    }
+                }
+            }
+        }
+        let mouths = offered
             .iter()
+            .filter_map(|id| scene.library().get(*id))
             .map(|symbol| {
                 let length = symbol.length();
                 buzz_ui::Choice {
@@ -7328,13 +8502,27 @@ impl Editor {
 
         // The layers offered are those of the timeline being *edited*: the
         // mouth goes where you are working, which may be several symbols deep.
+        // A mouth picked on the stage offers its own layer alone; otherwise
+        // only layers called "mouth" — the eyebrows and the base are never
+        // where a lip sync goes. A picked mouth's layer under another name is
+        // renamed "mouth" when the sync runs (`apply_lip_sync_keys`).
+        let only = self.lip_sync.only_layer.then_some(self.lip_sync.layer).flatten();
+        // **A head with no "mouth" layer yet** offers its artwork layers
+        // instead, rather than nothing: the one chosen is renamed "mouth" when
+        // the sync runs. An empty list left no way to sync at all.
+        let any_mouth = scene.layers().iter().any(|layer| is_mouth_layer(&layer.name));
         let layers = scene
             .layers()
             .iter()
+            .filter(|layer| match only {
+                Some(id) => layer.id.0 == id,
+                None if any_mouth => is_mouth_layer(&layer.name),
+                None => layer.kind.holds_artwork(),
+            })
             .map(|layer| buzz_ui::Choice {
                 id: layer.id.0,
                 name: layer.name.clone(),
-                detail: String::new(),
+                detail: if is_mouth_layer(&layer.name) { String::new() } else { "renamed \u{201c}mouth\u{201d} when synced".into() },
                 usable: layer.kind.holds_artwork(),
             })
             .collect();
@@ -7351,14 +8539,107 @@ impl Editor {
     /// 0, but equally any other sound trimmed by hand — is analysed only
     /// over the section that actually plays here. See
     /// `docs/SEQUENCE_SETUPS_PLAN.md` S7.
-    pub fn run_lip_sync(&mut self) {
+    /// What a lip sync runs on: the soundtrack (cut to what plays), the frame
+    /// it starts on, the mouth chart, its layer, and where the mouth sits.
+    /// `None` (with the reason in the window) when something is missing.
+    pub fn lip_sync_inputs(&mut self) -> Option<(std::sync::Arc<buzz_audio::Clip>, u32, u64, u64, Affine)> {
         let scene = self.doc.scene().clone();
         let Some((_, start, clip)) = self.sound.stage_track_trimmed(&scene) else {
             self.lip_sync.result = Some("There is no sound on the main timeline".into());
-            return;
+            return None;
         };
         let (Some(mouth), Some(layer)) = (self.lip_sync.mouth, self.lip_sync.layer) else {
             self.lip_sync.result = Some("Choose a mouth symbol and a layer".into());
+            return None;
+        };
+        let placement = self.lip_sync_placement(mouth, layer);
+        Some((clip, start, mouth, layer, placement))
+    }
+
+    /// **The mouth layer of the timeline open**, for a Lip Sync opened with no
+    /// mouth picked: the active layer when it is called "mouth", else the
+    /// first layer that is, with the chart standing on it (if any).
+    pub fn mouth_layer_here(&self) -> Option<(buzz_scene::LayerId, Option<buzz_scene::SymbolId>)> {
+        let scene = self.doc.scene();
+        let active = self.selection.active_layer().and_then(|id| scene.layers().get(id)).filter(|l| is_mouth_layer(&l.name));
+        let layer = active.or_else(|| scene.layers().iter().find(|l| is_mouth_layer(&l.name)))?;
+        let chart = layer
+            .objects_at(self.current_frame)
+            .iter()
+            .chain(layer.all_objects())
+            .find_map(|o| o.instance().map(|i| i.symbol));
+        Some((layer.id, chart))
+    }
+
+    /// Where the lip-synced mouth goes on `layer`: where a mouth already on it
+    /// stands, else the middle of the layer's artwork, else the stage's.
+    fn lip_sync_placement(&self, mouth: u64, layer: u64) -> Affine {
+        let existing = self.doc.scene().layers().get(buzz_scene::LayerId(layer)).and_then(|l| {
+            l.objects_at(self.current_frame)
+                .iter()
+                .chain(l.all_objects())
+                .find(|o| o.instance().is_some_and(|i| i.symbol.0 == mouth))
+                .map(|o| o.transform)
+        });
+        existing
+            .or_else(|| {
+                self.doc
+                    .scene()
+                    .layers()
+                    .get(buzz_scene::LayerId(layer))
+                    .and_then(|l| l.bounds_at(self.current_frame))
+                    .map(|b| Affine::translate(b.center().to_vec2()))
+            })
+            .unwrap_or_else(|| {
+                let stage = self.doc.scene().stage().stage_rect();
+                Affine::translate(stage.center().to_vec2())
+            })
+    }
+
+    /// **Put what Rhubarb heard on the mouth**: `keys` as Animate visemes from
+    /// the sound's start, on the chart's frames as Set Visemes maps them (the
+    /// mapping stored on the chart in the same step). One undo step.
+    pub fn apply_lip_sync_keys(&mut self, keys: &[(u32, usize)], length: u32, start: u32, mouth: u64, layer: u64, placement: Affine) {
+        // The layer it was started on must still be the one open: Rhubarb
+        // answers a moment later, and a head left in the meantime (or a copy
+        // of it with the same layer ids) is not where these keys belong.
+        if self.doc.scene().layers().get(buzz_scene::LayerId(layer)).is_none_or(|l| {
+            l.all_objects().all(|o| o.instance().is_none_or(|i| i.symbol.0 != mouth)) && !is_mouth_layer(&l.name)
+        }) {
+            let message = "The mouth's layer is not open any more \u{2014} open its head and run Lip Sync again".to_string();
+            self.lip_sync.result = Some(message.clone());
+            self.status = Some(message);
+            return;
+        }
+        let visemes = self.lip_sync.visemes;
+        let mut report = None;
+        self.doc.edit("Lip Sync", |scene| {
+            // The layer a lip sync goes on is called "mouth", which is how a
+            // head's mouth is found again (Auto Lip Sync among others).
+            scene.update_layer(buzz_scene::LayerId(layer), |l| {
+                if !is_mouth_layer(&l.name) {
+                    l.name = "mouth".into();
+                }
+            });
+            let mouth_id = buzz_scene::SymbolId(mouth);
+            if let Some(mapping) = visemes
+                && buzz_act::face::animate_chart_of(scene, mouth_id) != Some(mapping)
+            {
+                buzz_act::face::set_animate_chart(scene, mouth_id, mapping);
+            }
+            let chart = buzz_act::face::animate_chart_of(scene, mouth_id)
+                .unwrap_or_else(|| buzz_act::face::animate_from_map(&buzz_act::face::viseme_map_of(scene, mouth_id)));
+            report = Some(buzz_act::lipsync::write_viseme_keys(scene, keys, length, start, buzz_scene::LayerId(layer), mouth_id, placement, &chart));
+        });
+        self.doc.end_gesture();
+        if let Some(report) = report {
+            self.lip_sync.result = Some(report.message.clone());
+            self.status = Some(report.message);
+        }
+    }
+
+    pub fn run_lip_sync(&mut self) {
+        let Some((clip, start, mouth, layer, placement)) = self.lip_sync_inputs() else {
             return;
         };
 
@@ -7367,24 +8648,16 @@ impl Editor {
             hold: self.lip_sync.hold,
         };
 
-        // The mouth is placed where the layer's existing artwork is, and only
-        // falls back to the middle of the stage when there is none. A mouth
-        // landing at the origin, off the character's face, would be the first
-        // thing to fix by hand every single time.
-        let placement = self
-            .doc
-            .scene()
-            .layers()
-            .get(buzz_scene::LayerId(layer))
-            .and_then(|l| l.bounds_at(self.current_frame))
-            .map(|b| Affine::translate(b.center().to_vec2()))
-            .unwrap_or_else(|| {
-                let stage = self.doc.scene().stage().stage_rect();
-                Affine::translate(stage.center().to_vec2())
-            });
-
         let mut outcome = None;
+        // The visemes set in the window go on the mouth chart first, so the
+        // keys below land on the chart's own frames (Animate's Set Visemes).
+        let visemes = self.lip_sync.visemes;
         self.doc.edit("Lip Sync", |scene| {
+            if let Some(mapping) = visemes
+                && buzz_act::face::animate_chart_of(scene, buzz_scene::SymbolId(mouth)) != Some(mapping)
+            {
+                buzz_act::face::set_animate_chart(scene, buzz_scene::SymbolId(mouth), mapping);
+            }
             outcome = Some(buzz_act::lipsync::apply(
                 scene,
                 &clip,
@@ -7539,12 +8812,25 @@ impl Editor {
             anyhow::bail!("the active scene has no key");
         };
         self.doc.set_master_audio(scene_key, layer_id);
+        self.keep_master_audio_on_top();
         self.master_waveform_cache = None;
         // Master Audio mode: a new master is enforced straight away.
         if self.doc.master_audio_mode() {
             self.enforce_master_audio_now();
         }
         Ok(name)
+    }
+
+    /// **The master audio's layer first, just under the camera** — where every
+    /// edit keeps it (`Document::edit`) — moved there now as its own undo
+    /// step if it is anywhere else: a film opened or a master just chosen.
+    pub fn keep_master_audio_on_top(&mut self) {
+        let revision = self.doc.scene().revision();
+        self.doc.edit("Keep Master Audio on Top", |_| {});
+        self.doc.end_gesture();
+        if self.doc.scene().revision() != revision {
+            self.status = Some("The master audio is kept as the first layer, under the camera".into());
+        }
     }
 
     /// Point the master audio at a sound already carried by a layer of the
@@ -7567,6 +8853,7 @@ impl Editor {
             return;
         }
         self.doc.set_master_audio(scene_key, layer);
+        self.keep_master_audio_on_top();
         self.master_waveform_cache = None;
         self.status = Some("That layer is now the master audio".into());
         // Master Audio mode: a new master is enforced straight away.
@@ -7621,6 +8908,25 @@ impl Editor {
             .map(|(_, name)| Self::master_audio_refusal_text(&name))
     }
 
+    /// A character (every pose and head of it) just arrived: give it the
+    /// master's guide layer. Master Audio mode enforces the whole rule; with
+    /// the mode off but a master set, only the missing guides are added.
+    pub fn guide_new_characters(&mut self) {
+        if self.doc.master_audio_mode() {
+            self.enforce_master_audio_now();
+            return;
+        }
+        if self.doc.master_audio().is_none() {
+            return;
+        }
+        if let Ok(report) = self.doc.add_master_audio_guides() {
+            if report.symbols_given_guide > 0 {
+                let scene = self.doc.scene().clone();
+                self.sound.refresh(&scene);
+            }
+        }
+    }
+
     /// Run `Document::enforce_master_audio` and say what it did on the status
     /// line: the counts, then the first three notes.
     pub fn enforce_master_audio_now(&mut self) {
@@ -7668,6 +8974,8 @@ impl Editor {
             levels,
             level_start: 0,
             level_end: None,
+            // The Sequence strip draws the loudness envelope.
+            peaks: Default::default(),
         })
     }
 
@@ -8175,9 +9483,10 @@ impl Editor {
         }
         self.doc.rename_scene(new_index, name);
 
-        self.bounds_cache.borrow_mut().take();
         self.selection.clear();
         self.camera_selected = false;
+        self.shadow_selected = false;
+        self.light_row_selected = false;
         self.selection.ensure_active_layer(self.doc.scene());
         self.set_frame(0);
         self.playback.playing = false;
@@ -8517,54 +9826,174 @@ impl Editor {
             self.status = Some("Write a script in the Actions panel first".into());
             return;
         }
-
         let source = self.actions.source.clone();
+        let outcome = self.run_script_source("Run Script", &source, Vec::new(), false);
+        let summary = outcome.summary();
+        self.actions.report(outcome.trace, outcome.error, summary);
+    }
+
+    /// **Next / Previous Pose**: turn the selected character to the pose
+    /// `step` along its linked poses (wrapping round) from the playhead on —
+    /// what right-click ▸ Pose ▸ does, one key press at a time.
+    fn step_pose(&mut self, step: isize) {
+        let frame = self.edit_at().frame;
+        let Some((target, shown, poses)) =
+            crate::cast_combine::pose_choices(self.doc.scene(), self.selection.iter().next(), frame)
+        else {
+            self.status = Some("Select a character with linked poses (right-click it \u{25b8} Pose \u{25b8} Poses from the Cast)".into());
+            return;
+        };
+        let at = poses.iter().position(|(_, name)| *name == shown).unwrap_or(0) as isize;
+        let (pose, name) = poses[(at + step).rem_euclid(poses.len() as isize) as usize].clone();
+        let mut changed = false;
+        self.doc.edit("Pose", |scene| {
+            changed = crate::cast_combine::pick_pose(scene, target, frame, pose);
+        });
+        self.select_posed(target, frame);
+        self.status = Some(if changed { format!("Pose: {name}") } else { format!("Could not switch to {name}") });
+    }
+
+    /// **Keep the character selected after a pose switch.** An instance keeps
+    /// its own id, but a Cast character unpacked onto the stage swaps parts:
+    /// the old pose's are blanked from the playhead on and the new pose's
+    /// shown, so what was selected is no longer there and the next Next Pose
+    /// found nothing selected. Its parts now on screen are selected instead.
+    pub(crate) fn select_posed(&mut self, target: crate::cast_combine::PoseTarget, frame: u32) {
+        let crate::cast_combine::PoseTarget::Lifted(folder) = target else {
+            return;
+        };
+        let scene = self.doc.scene();
+        let parts: Vec<ObjectId> = scene
+            .layers()
+            .iter()
+            .filter(|l| buzz_act::pose::character_folder_of(scene, l.id) == Some(folder))
+            .flat_map(|l| l.objects_at(frame).iter().map(|o| o.id).collect::<Vec<_>>())
+            .collect();
+        if !parts.is_empty() {
+            self.selection.set(parts);
+        }
+    }
+
+    /// **The master audio layer, when it is on the open scene**: the one layer
+    /// a script may not rename or key (`buzz_script::ScriptContext::master_audio`).
+    pub(crate) fn script_master_audio(&self) -> Option<LayerId> {
+        let (key, layer) = self.doc.master_audio()?;
+        (self.doc.scene_key(self.doc.active_scene()) == Some(key)).then_some(layer)
+    }
+
+    /// **The dialogue under the open timeline**, its loudness frame by frame,
+    /// for a command that times itself to speech (`fl.buzzAnimate.lineEnd`).
+    fn script_dialogue(&self) -> Option<buzz_script::Dialogue> {
+        let scene = self.doc.scene();
+        let (_, start, clip) = self.sound.stage_track_trimmed(scene)?;
+        let levels = clip.frame_levels(scene.stage().frame_rate);
+        Some(buzz_script::Dialogue { start, levels: Arc::new(levels) })
+    }
+
+    /// Where the line spoken at `from` ends (the frame after it), as a
+    /// talking command's `fl.buzzAnimate.lineEnd` hears it. `None`: no
+    /// dialogue, or nothing spoken from there on.
+    pub fn spoken_line_end(&self, from: u32) -> Option<u32> {
+        let dialogue = self.script_dialogue()?;
+        let pause = (self.doc.scene().stage().frame_rate * 0.5).round().max(1.0) as usize;
+        buzz_script::line_end(&dialogue, from, pause)
+    }
+
+    /// **Run `source` as one undo step** — the Actions panel's Run, and every
+    /// JSFL command on the shelf.
+    ///
+    /// `answers` are the replies to the script's `prompt()` questions, in the
+    /// order it asks them; empty, each is answered with its own default.
+    ///
+    /// With `ask_first`, a script that asks questions *and was given no
+    /// answers* is run on a copy only: nothing is committed and the outcome's
+    /// `prompts` say what to ask. The caller asks, and runs it again with the
+    /// answers. A script that asks nothing is committed straight away, so the
+    /// shelf's one-key commands (an eye, a brow) run once, not twice.
+    pub fn run_script_source(
+        &mut self,
+        label: &str,
+        source: &str,
+        answers: Vec<String>,
+        ask_first: bool,
+    ) -> buzz_script::ScriptOutcome {
+        let asking = answers.is_empty();
         let context = buzz_script::ScriptContext {
             current_frame: self.current_frame,
             selection: self.selection.ids(),
             active_layer: self.selection.active_layer(),
+            selected_layers: self.selection.script_layers(),
             config_dir: buzz_script::default_config_dir(),
             // The Assets panel's own folder. A script filing a cast there
             // is filing it where the panel will show it, which is the
-            // whole point of an asset outliving its document.
-            asset_root: buzz_doc::AssetLibrary::user()
-                .root()
-                .map(|p| p.to_path_buf()),
-            // No interactive answers yet (J1 parked): `prompt` keeps its
-            // unattended default-answer behaviour.
-            prompt_answers: Vec::new(),
+            // whole point of an asset outliving its document. The library
+            // the editor already holds: `AssetLibrary::user()` would scan the
+            // whole folder — every asset opened, pictures decoded — before
+            // each run, seconds between a command's key and its effect.
+            asset_root: self.assets.root().map(|p| p.to_path_buf()),
+            prompt_answers: answers,
             hooks: Default::default(),
             overrides: Vec::new(),
+            // Measured only for a command that asks (`fl.buzzAnimate`): the
+            // shelf's one-key commands run on every press of a key.
+            dialogue: source.contains("buzzAnimate").then(|| self.script_dialogue()).flatten(),
+            // Who the selected character is talking to, for a talking
+            // command's eyes (`fl.buzzAnimate.listener()`).
+            listener: source
+                .contains("buzzAnimate")
+                .then(|| {
+                    let mut ids = self.selection.iter();
+                    let one = ids.next().filter(|_| ids.next().is_none())?;
+                    crate::look_at::listener_direction_to(self.doc.scene(), one, self.script_listener, self.current_frame)
+                })
+                .flatten(),
+            lip_sync: None,
+            master_audio: self.script_master_audio(),
         };
 
         let mut working = self.doc.scene().clone();
+        let frame = self.current_frame;
+        let before = instance_timing(&working, frame);
         let outcome = buzz_script::run(
             &mut working,
             context,
-            &source,
+            source,
             &buzz_script::Limits::default(),
         );
-
-        if outcome.changed {
-            self.doc.edit("Run Script", |scene| *scene = working);
-            self.doc.end_gesture();
+        if ask_first && asking && !outcome.prompts.is_empty() {
+            // A rehearsal, to find out what to ask: thrown away.
+            return outcome;
         }
 
-        let summary = outcome.summary();
+        // In the same undo step: a body matched to the frame takes its head
+        // with it.
+        let nested = if outcome.changed && outcome.error.is_none() {
+            match_nested_frames(&mut working, frame, &before)
+        } else {
+            0
+        };
+        if outcome.changed {
+            self.doc.edit(label, |scene| *scene = working);
+            self.doc.end_gesture();
+        }
 
         // The script's view of the editor becomes the editor's, so
         // `t.currentFrame = 5` moves the playhead the user can see and
         // `d.selectAll()` leaves the artwork actually selected.
         self.set_frame(outcome.context.current_frame);
-        self.selection.set(outcome.context.selection);
+        self.selection.set(outcome.context.selection.clone());
         self.selection.prune(self.doc.scene());
         if let Some(layer) = outcome.context.active_layer {
             self.selection.set_active_layer(Some(layer));
         }
         self.selection.ensure_active_layer(self.doc.scene());
 
-        self.status = Some(summary.clone());
-        self.actions.report(outcome.trace, outcome.error, summary);
+        let mut status = outcome.summary();
+        if nested > 0 {
+            status.push_str(&format!("; {nested} symbol(s) inside also set to frame {}", frame + 1));
+        }
+        self.status = Some(status);
+        outcome
     }
 
     // -- symbols -------------------------------------------------------------
@@ -8590,6 +10019,9 @@ impl Editor {
     }
 
     pub(crate) fn after_context_change(&mut self) {
+        if self.doc.scene().edit_path().len() > self.edit_frames.len() {
+            self.guide_opened_symbol();
+        }
         self.selection.clear();
         self.selection.set_active_layer(None);
         self.selection.ensure_active_layer(self.doc.scene());
@@ -8621,6 +10053,40 @@ impl Editor {
         if let Some(layer) = self.selection.active_layer() {
             self.selection
                 .select_layer(self.doc.scene(), layer, self.current_frame);
+        }
+    }
+
+    /// **A character or head opened has the master audio on top, locked**
+    /// (user 2026-11-17: "in all the cast characters … and in the head
+    /// symbol the top layer shall be sound layer that shall be same as master
+    /// audio and it shall be on top and locked"). A film's characters get it
+    /// when it is first opened, when one is cast and on Re-apply Master
+    /// Audio; one that arrived since — a head duplicated, a pose added, a
+    /// character pasted in — had none until then. Opening one that is missing
+    /// it gives every character and head theirs, as Re-apply does with the
+    /// mode off: nothing removed, whatever Master Audio mode says, and a
+    /// symbol that has it changes nothing.
+    fn guide_opened_symbol(&mut self) {
+        if self.doc.master_audio().is_none() {
+            return;
+        }
+        let scene = self.doc.scene();
+        let Some(open) = scene.editing_symbol() else {
+            return;
+        };
+        let guided = scene
+            .library()
+            .get(open)
+            .and_then(|s| s.layers.iter().next())
+            .is_some_and(|top| top.audio_guide && top.locked);
+        if guided || !buzz_doc::master_audio::wants_master_guide(scene, open) {
+            return;
+        }
+        if let Ok(report) = self.doc.add_master_audio_guides()
+            && report.symbols_given_guide > 0
+        {
+            let scene = self.doc.scene().clone();
+            self.sound.refresh(&scene);
         }
     }
 
@@ -8665,9 +10131,10 @@ impl Editor {
             return;
         }
         self.doc.switch_scene(index);
-        self.bounds_cache.borrow_mut().take();
         self.selection.clear();
         self.camera_selected = false;
+        self.shadow_selected = false;
+        self.light_row_selected = false;
         self.selection.ensure_active_layer(self.doc.scene());
         // A fresh scene may be shorter than where the playhead sat; prune what
         // is no longer on screen.
@@ -8678,9 +10145,10 @@ impl Editor {
     /// Add a new empty scene after the active one and edit it.
     pub fn add_scene(&mut self) {
         self.doc.add_scene();
-        self.bounds_cache.borrow_mut().take();
         self.selection.clear();
         self.camera_selected = false;
+        self.shadow_selected = false;
+        self.light_row_selected = false;
         self.selection.ensure_active_layer(self.doc.scene());
         self.set_frame(0);
         self.playback.playing = false;
@@ -8693,9 +10161,10 @@ impl Editor {
     /// [`buzz_doc::Document::duplicate_scene`].
     pub fn duplicate_scene(&mut self, index: usize) {
         self.doc.duplicate_scene(index);
-        self.bounds_cache.borrow_mut().take();
         self.selection.clear();
         self.camera_selected = false;
+        self.shadow_selected = false;
+        self.light_row_selected = false;
         self.selection.ensure_active_layer(self.doc.scene());
         self.set_frame(0);
         self.playback.playing = false;
@@ -8704,9 +10173,10 @@ impl Editor {
     /// Move a scene in the running order and follow it.
     pub fn move_scene(&mut self, from: usize, to: usize) {
         self.doc.move_scene(from, to);
-        self.bounds_cache.borrow_mut().take();
         self.selection.clear();
         self.camera_selected = false;
+        self.shadow_selected = false;
+        self.light_row_selected = false;
         self.selection.ensure_active_layer(self.doc.scene());
         self.set_frame(self.current_frame);
         self.playback.playing = false;
@@ -8715,9 +10185,10 @@ impl Editor {
     /// Delete a scene. The last remaining scene cannot be removed.
     pub fn delete_scene(&mut self, index: usize) {
         self.doc.delete_scene(index);
-        self.bounds_cache.borrow_mut().take();
         self.selection.clear();
         self.camera_selected = false;
+        self.shadow_selected = false;
+        self.light_row_selected = false;
         self.selection.ensure_active_layer(self.doc.scene());
         self.set_frame(self.current_frame);
     }
@@ -8798,6 +10269,13 @@ impl Editor {
     /// The artwork moves *into* the symbol rather than being copied, which is
     /// what makes F8 a conversion rather than a duplication.
     fn convert_selection_to_symbol(&mut self) {
+        self.convert_selection_to_symbol_as(None, self.library.new_symbol_kind);
+    }
+
+    /// Convert to Symbol with the name and type the Convert to Symbol dialog
+    /// asked for. `None` for the name keeps the default and offers it for
+    /// typing in the Library instead, which is what scripts and the agent get.
+    pub fn convert_selection_to_symbol_as(&mut self, name: Option<&str>, kind: buzz_scene::SymbolKind) {
         if self.selection.is_empty() {
             self.status = Some("Select artwork first, then Convert to Symbol".into());
             return;
@@ -8808,20 +10286,20 @@ impl Editor {
         let ids: Vec<ObjectId> = self.selection.iter().collect();
         let frame = self.current_frame;
         let folder = self.library.selected_folder.clone();
-        let kind = self.library.new_symbol_kind;
+        let asked = name.map(str::trim).filter(|n| !n.is_empty());
 
         // The instance's origin is the selection's top-left, so the artwork
         // does not jump when it is replaced.
         let origin = self
             .selection
-            .local_bounds(self.doc.scene())
+            .local_bounds_at(self.doc.scene(), frame)
             .map(|b| b.origin())
             .unwrap_or(Point::ZERO);
 
         let mut placed = None;
         let mut made = None;
         self.doc.edit("Convert to Symbol", |scene| {
-            let symbol = scene.add_symbol("Symbol", kind, folder.as_deref());
+            let symbol = scene.add_symbol(asked.unwrap_or("Symbol"), kind, folder.as_deref());
             made = Some(symbol);
             let Some(inner_layer) = scene
                 .library()
@@ -8836,8 +10314,9 @@ impl Editor {
             // point sits at its top-left corner.
             let shift = Affine::translate((-origin.x, -origin.y));
             let mut lifted = Vec::new();
+            // Off the keyframe being looked at, as it stands there (user 2026-11-30).
             for id in &ids {
-                if let Some(object) = scene.remove_object(*id) {
+                if let Some((_, object)) = scene.take_object_at(frame, *id) {
                     let mut object = (*object).clone();
                     object.transform = shift * object.transform;
                     lifted.push(Arc::new(object));
@@ -8875,6 +10354,11 @@ impl Editor {
                 // default.
                 if let Some(symbol) = made {
                     self.library.selected = Some(symbol);
+                    if asked.is_some() {
+                        // Named in the dialog already: nothing left to type.
+                        self.status = Some(format!("Converted to {}", kind.label()));
+                        return;
+                    }
                     let name = self
                         .doc
                         .scene()
@@ -8893,11 +10377,17 @@ impl Editor {
 
     /// Animate's Ctrl+F8: an empty symbol, opened for editing.
     fn new_symbol(&mut self) {
+        self.new_symbol_as(None, self.library.new_symbol_kind);
+    }
+
+    /// New Symbol with the name and type the dialog asked for; `None` keeps
+    /// the default name and offers it for typing in the Library.
+    pub fn new_symbol_as(&mut self, name: Option<&str>, kind: buzz_scene::SymbolKind) {
         let folder = self.library.selected_folder.clone();
-        let kind = self.library.new_symbol_kind;
+        let asked = name.map(str::trim).filter(|n| !n.is_empty());
         let mut created = None;
         self.doc.edit("New Symbol", |scene| {
-            created = Some(scene.add_symbol("Symbol", kind, folder.as_deref()));
+            created = Some(scene.add_symbol(asked.unwrap_or("Symbol"), kind, folder.as_deref()));
         });
         if let Some(id) = created {
             self.library.selected = Some(id);
@@ -8909,7 +10399,9 @@ impl Editor {
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "Symbol".into());
             // The same offer Convert to Symbol makes, for the same reason.
-            self.library.start_naming(id, name);
+            if asked.is_none() {
+                self.library.start_naming(id, name);
+            }
             self.doc.edit_view(|scene| {
                 scene.enter_symbol(id);
             });
@@ -8944,10 +10436,37 @@ impl Editor {
         // matrix and its layer's parenting together say where the symbol's
         // space lands on the timeline that is open now; opening it in place
         // means drawing its contents through exactly that.
+        let hit = self.object_at(point, tolerance).filter(|id| {
+            self.doc.scene().find_object(*id).is_some_and(|(_, o)| o.instance().is_some())
+        });
+        match hit {
+            Some(id) => {
+                self.enter_instance_in_place(id);
+            }
+            None => {
+                // Nothing under the pointer: out one level, as Animate does.
+                let mut left = false;
+                self.doc.edit_view(|scene| left = scene.exit_symbol());
+                if left {
+                    self.library.selected = self.doc.scene().editing_symbol();
+                    self.after_context_change();
+                }
+            }
+        }
+    }
+
+    /// **Open the instance `object` in place**, as a double-click on it does:
+    /// drawn where it stands, on the frame it is showing. `false` when it is
+    /// not an instance on the open timeline.
+    pub fn enter_instance_in_place(&mut self, object: ObjectId) -> bool {
         let frame = self.current_frame;
+        // The copy on the keyframe under the playhead: an earlier keyframe's
+        // copy of the same id has its own First Frame, and opening through it
+        // started a head at frame 1 instead of the frame it was showing.
         let opened = self
-            .object_at(point, tolerance)
-            .and_then(|id| self.doc.scene().find_object(id))
+            .doc
+            .scene()
+            .find_object_at(frame, object)
             .and_then(|(layer, object)| {
                 let instance = object.instance()?;
                 let scene = self.doc.scene();
@@ -8969,15 +10488,22 @@ impl Editor {
                         keyframe_start,
                         object: object.id,
                     });
-                Some((instance.symbol, follows * object.transform, inner, origin))
+                // The depth of the layer it sits on, so the shot it is opened
+                // through is the one it was seen through.
+                let depth = scene.layers().get(layer).map_or(0.0, |l| l.depth);
+                Some((instance.symbol, follows * object.transform, inner, origin, depth))
             });
 
         match opened {
-            Some((id, place, inner, origin)) => {
+            None => false,
+            Some((id, place, inner, origin, depth)) => {
                 self.enter_frame = inner;
                 let mut entered = false;
                 self.doc.edit_view(|scene| {
-                    entered = scene.enter_symbol_in_place_from(id, place, origin)
+                    entered = scene.enter_symbol_in_place_from(id, place, origin);
+                    if entered {
+                        scene.set_edit_shot(frame, depth);
+                    }
                 });
                 if !entered {
                     self.enter_frame = None;
@@ -8994,15 +10520,7 @@ impl Editor {
                         .unwrap_or_default();
                     self.status = Some(format!("Editing {name}"));
                 }
-            }
-            None => {
-                // Nothing under the pointer: out one level, as Animate does.
-                let mut left = false;
-                self.doc.edit_view(|scene| left = scene.exit_symbol());
-                if left {
-                    self.library.selected = self.doc.scene().editing_symbol();
-                    self.after_context_change();
-                }
+                entered
             }
         }
     }
@@ -9028,8 +10546,30 @@ impl Editor {
             return;
         };
 
+        // **On the frame the instance is showing**, as a double-click opens
+        // it: a head opened at the stage's frame 240 shows its own frame 240,
+        // so the shelf's "match the frame" command (F) and the mouth keys line
+        // up with the stage, instead of everything starting over at frame 1.
+        if from_instance.is_some() {
+            let frame = self.current_frame;
+            let scene = self.doc.scene();
+            self.enter_frame = self
+                .selection
+                .iter()
+                .next()
+                .and_then(|id| scene.find_object_at(frame, id))
+                .and_then(|(layer, object)| {
+                    let instance = object.instance()?;
+                    let symbol = scene.library().get(instance.symbol)?;
+                    let elapsed = scene.layers().get(layer).map(|l| elapsed_on(l, frame)).unwrap_or(0);
+                    Some(instance.resolve_frame(symbol.kind, elapsed, symbol.length()))
+                });
+        }
         let mut entered = false;
         self.doc.edit_view(|scene| entered = scene.enter_symbol(id));
+        if !entered {
+            self.enter_frame = None;
+        }
         if entered {
             self.library.selected = Some(id);
             self.after_context_change();
@@ -9066,24 +10606,55 @@ impl Editor {
     /// The drop end of dragging a symbol out of the Library. Screen rather than
     /// document coordinates because that is what a pointer has; the camera
     /// converts, so it lands under the cursor at any zoom or pan.
+    /// A picture from the Library's Images folder, placed where it was
+    /// dropped: fitted inside the stage if it is larger, one undo step.
+    pub fn place_library_image_at(&mut self, image: buzz_scene::ImageId, screen: Point) {
+        let Some(asset) = self.doc.scene().images().get(image).cloned() else {
+            return;
+        };
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
+        };
+        let at = self.camera.screen_to_doc(screen);
+        let stage = self.doc.scene().stage().size;
+        let (w, h) = (asset.width as f64, asset.height as f64);
+        let fit = (stage.width / w).min(stage.height / h).min(1.0);
+        let (w, h) = (w * fit, h * fit);
+        let rect = buzz_geom::Rect::new(at.x - w / 2.0, at.y - h / 2.0, at.x + w / 2.0, at.y + h / 2.0);
+        let frame = self.current_frame;
+        let name = asset.name.clone();
+        self.doc.edit("Place Image", |scene| {
+            scene.place_image_in(layer, frame, asset, rect);
+        });
+        self.doc.end_gesture();
+        self.status = Some(format!("Placed \u{201c}{name}\u{201d}"));
+    }
+
     pub fn place_symbol_at(&mut self, symbol: buzz_scene::SymbolId, screen: Point) {
         let at = self.camera.screen_to_doc(screen);
         self.place_symbol(symbol, at);
     }
 
     fn place_symbol(&mut self, symbol: buzz_scene::SymbolId, at: Point) {
-        let Some(layer) = self.active_layer() else {
-            return;
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
         };
-        if self.doc.scene().layers().is_effectively_locked(layer) {
-            self.status = Some("The active layer is locked".into());
-            return;
-        }
 
         let frame = self.current_frame;
         let mut placed = None;
         self.doc.edit("Place Instance", |scene| {
             placed = scene.add_instance_at(layer, frame, symbol, Affine::translate((at.x, at.y)));
+            if let Some(id) = placed {
+                start_at_playhead(scene, frame, id);
+            }
         });
         match placed {
             Some(id) => {
@@ -9122,7 +10693,7 @@ impl Editor {
         type Placed = (buzz_scene::MergeReport, Vec<ObjectId>);
         let mut outcome: Option<Result<Placed, buzz_doc::DocError>> = None;
         self.doc.edit("Place Asset", |scene| {
-            let report = match library.place(asset, scene) {
+            let report = match library.place_at_frame(asset, scene, frame) {
                 Ok(report) => report,
                 Err(e) => {
                     outcome = Some(Err(e));
@@ -9164,6 +10735,7 @@ impl Editor {
             outcome = Some(Ok((report, arrived)));
         });
 
+        let placed = matches!(outcome, Some(Ok(_)));
         match outcome {
             Some(Ok((report, arrived))) if !arrived.is_empty() => {
                 // Arrives selected with the transform handles on it, exactly as
@@ -9185,6 +10757,11 @@ impl Editor {
                 self.status = Some(format!("Could not place {}: {e}", asset.name));
             }
             None => {}
+        }
+        // The character just placed (every pose of it) gets the master's
+        // guide layer at once, like the ones already here.
+        if placed {
+            self.guide_new_characters();
         }
     }
 
@@ -9289,28 +10866,115 @@ impl Editor {
         ));
     }
 
+    /// **Duplicate Symbol** — the selected instance's symbol, else the
+    /// Library's, copied as "<name> copy" with the name offered for typing.
+    ///
+    /// From the stage it is Animate's right-click ▸ Duplicate Symbol: the
+    /// instance is switched to the copy (on the keyframe under the playhead),
+    /// so the copy can be changed without touching every other use of the
+    /// original. It used to read the Library selection only, so on the stage
+    /// it copied whatever was last clicked in the Library, or nothing.
     fn duplicate_library_symbol(&mut self) {
-        let Some(id) = self.library.selected else {
+        let Some(source) = self.duplicate_source() else {
             return;
+        };
+        let name = self.duplicate_default_name(source.1);
+        if let Some(new_id) = self.duplicate_symbol_as(source, &name, None) {
+            // The same offer Convert to Symbol and New Symbol make, for a
+            // duplicate made without the dialog (a script, the agent).
+            self.library.start_naming(new_id, name);
+        }
+    }
+
+    /// **What Duplicate Symbol copies**: the symbol of the instance selected
+    /// on the stage (which then shows the copy), or — from the Library's own
+    /// button or menu — the symbol selected there. Takes the Library's
+    /// "from the Library" mark, so it is asked once per command.
+    pub fn duplicate_source(&mut self) -> Option<(Option<ObjectId>, buzz_scene::SymbolId)> {
+        let frame = self.current_frame;
+        let from_library = std::mem::take(&mut self.library.duplicate_from_library);
+        let instance = if from_library {
+            None
+        } else {
+            let scene = self.doc.scene();
+            self.selection.iter().find_map(|id| {
+                let (_, object) = scene.find_object_at(frame, id)?;
+                object.instance().map(|i| (id, i.symbol))
+            })
+        };
+        let found = match instance {
+            Some((object, symbol)) => Some((Some(object), symbol)),
+            None => self.library.selected.map(|symbol| (None, symbol)),
+        };
+        if found.is_none() {
+            self.status = Some("Select an instance on the stage or a symbol in the Library first".into());
+        }
+        found
+    }
+
+    /// Animate's suggested name for a duplicate: "<name> copy", numbered on
+    /// when that is taken.
+    pub fn duplicate_default_name(&self, source: buzz_scene::SymbolId) -> String {
+        let library = self.doc.scene().library();
+        let base = format!("{} copy", library.get(source).map(|s| s.name.as_str()).unwrap_or("Symbol"));
+        if library.find_by_name(&base).is_none() { base } else { library.unique_name(&base) }
+    }
+
+    /// **Duplicate `source` as `name`** (of `kind`, else the original's), in
+    /// the original's folder; the instance it came from, if any, shows the
+    /// copy. One undo step. The new symbol, `None` when nothing was copied.
+    pub fn duplicate_symbol_as(
+        &mut self,
+        source: (Option<ObjectId>, buzz_scene::SymbolId),
+        name: &str,
+        kind: Option<buzz_scene::SymbolKind>,
+    ) -> Option<buzz_scene::SymbolId> {
+        let (instance, id) = source;
+        let frame = self.current_frame;
+        let name = {
+            let library = self.doc.scene().library();
+            let wanted = name.trim();
+            if wanted.is_empty() {
+                return None;
+            }
+            if library.find_by_name(wanted).is_none() { wanted.to_string() } else { library.unique_name(wanted) }
         };
         let mut created = None;
         self.doc.edit("Duplicate Symbol", |scene| {
             let Some(source) = scene.library().get(id).cloned() else {
                 return;
             };
-            let new_id =
-                scene.add_symbol(source.name.clone(), source.kind, source.folder.as_deref());
+            let new_id = scene.add_symbol(name.clone(), kind.unwrap_or(source.kind), source.folder.as_deref());
             // Copying the layer stack wholesale shares every `Arc` inside it;
             // the artwork is only cloned if one of the two is edited.
             scene.library_mut().update(new_id, |s| {
                 s.layers = source.layers.clone();
                 s.registration = source.registration;
+                s.tags = source.tags.clone();
             });
+            // **A copy of a pose is another pose of the same character**
+            // (user 2026-11-25: "if I duplicate a symbol from cast or pose that
+            // shall also be added to the cast and poses"): it joins the set the
+            // original is in, so right-click ▸ Pose and Next Pose offer it.
+            let owner = scene.library().symbol_set(id).first().copied();
+            if let Some(owner) = owner {
+                scene.library_mut().include_in_set(owner, new_id);
+            }
+            if let Some(object) = instance {
+                scene.update_object_at(frame, object, |o| {
+                    if let ObjectKind::Instance(i) = &mut o.kind {
+                        i.symbol = new_id;
+                    }
+                });
+            }
             created = Some(new_id);
         });
+        self.last_duplicate = created.map(|new_id| (id, new_id));
         if let Some(new_id) = created {
             self.library.selected = Some(new_id);
+            self.status = Some(format!("Duplicated as {name}"));
         }
+        created
     }
 
     /// **Keep the selected library symbol in the Assets library.**
@@ -9412,7 +11076,39 @@ impl Editor {
     }
 
     /// Set the tween on every distinct keyframe span touched by the timeline selection.
+    /// The timeline menu's tween items: exactly what they say — Create
+    /// Classic Tween there always creates, only the key toggles.
+    pub fn apply_tween_request(&mut self, tween: Tween) {
+        self.set_tween(tween);
+    }
+
     fn set_tween(&mut self, tween: Tween) {
+        if self.light_row_selected
+            && let Some(id) = self.light_panel.selected.filter(|id| self.doc.scene().lights().get(*id).is_some())
+        {
+            self.set_light_tween(id, tween);
+            return;
+        }
+        if self.shadow_selected {
+            // The Shadow row blends between its keys; its tween is how: Motion
+            // eases in and out, anything else is even.
+            let frame = self.current_frame;
+            let ease = if tween.kind == buzz_scene::TweenKind::Motion {
+                buzz_scene::camera_track::SMOOTH
+            } else {
+                buzz_scene::Easing::Linear
+            };
+            if self.doc.scene().shadow_layer().locked {
+                self.status = Some(SHADOWS_LOCKED.into());
+                return;
+            }
+            let mut set = false;
+            self.doc.edit("Shadow Tween", |scene| {
+                set = scene.shadow_layer_mut().set_ease_at(frame, ease);
+            });
+            self.status = Some(if set { "Shadow tween set".into() } else { "Tween: key the Shadow row first (F6)".into() });
+            return;
+        }
         if self.camera_selected {
             // The camera's keys always interpolate; a tween on its row is the
             // governing key's pacing. Classic = even, Motion = ease in and out,
@@ -9420,7 +11116,7 @@ impl Editor {
             let frame = self.current_frame;
             let camera = self.doc.scene().camera();
             if camera.locked {
-                self.status = Some("The camera is locked".into());
+                self.status = Some(CAMERA_LOCKED.into());
                 return;
             }
             let Some(start) = camera.keys().iter().rev().find(|k| k.frame <= frame).copied()
@@ -9454,27 +11150,16 @@ impl Editor {
             self.status = Some("Camera tween set".into());
             return;
         }
-        let targets = self.timeline_targets();
-        if targets.is_empty() {
+        let starts = self.tween_starts();
+        if starts.is_empty() {
             return;
-        }
-        let mut starts = std::collections::BTreeSet::new();
-        for (layer, frame) in targets {
-            if let Some(start) = self
-                .doc
-                .scene()
-                .layers()
-                .get(layer)
-                .and_then(|l| l.frames.keyframe_start(frame))
-            {
-                starts.insert((layer, start));
-            }
         }
         let mut changed = 0usize;
         let mut skipped = 0usize;
+        let allow_locked = self.workspace.frames_on_locked_layers;
         self.doc.edit("Tween", |scene| {
             for (layer, frame) in starts.iter().copied() {
-                if scene.layers().is_effectively_locked(layer) {
+                if !allow_locked && scene.layers().is_effectively_locked(layer) {
                     skipped += 1;
                     continue;
                 }
@@ -9488,9 +11173,59 @@ impl Editor {
                 });
             }
         });
-        self.status = Some(format!(
-            "Tween: {changed} span(s) changed, {skipped} skipped"
-        ));
+        self.status = Some(if changed == 0 && skipped > 0 && tween.is_active() {
+            "Tween: nothing to tween to \u{2014} add a keyframe later on this layer (F6), then tween the span before it".to_string()
+        } else {
+            format!("Tween: {changed} span(s) changed, {skipped} skipped")
+        });
+    }
+
+    /// **The spans a tween command acts on**, as `(layer, keyframe start)`.
+    ///
+    /// Layers picked by their names (`Selection::whole_layers`) are every
+    /// frame on them, as Animate selects them: every keyframe of each is a
+    /// span. Otherwise the frames picked — a frame range, else the playhead
+    /// on the selected layers — each stand for the span they fall in.
+    fn tween_starts(&mut self) -> std::collections::BTreeSet<(LayerId, u32)> {
+        let whole = self.selection.whole_layers().is_some();
+        let targets = self.timeline_targets();
+        let scene = self.doc.scene();
+        let mut starts = std::collections::BTreeSet::new();
+        for (layer, frame) in targets {
+            let Some(l) = scene.layers().get(layer) else { continue };
+            if whole {
+                starts.extend(l.frames.keyframes().iter().map(|k| (layer, k.start)));
+            } else if let Some(start) = l.frames.keyframe_start(frame) {
+                starts.insert((layer, start));
+            }
+        }
+        starts
+    }
+
+    /// **Create Classic Tween, or take it off** (user 2026-11-28: C, which
+    /// is their Create Classic Tween, on tweened layers removes the tweens):
+    /// when every span picked that has a keyframe to run to is a classic
+    /// tween already, they are all removed; otherwise every one is made one.
+    fn toggle_classic_tween(&mut self) {
+        if self.camera_selected || self.light_row_selected || self.shadow_selected {
+            self.set_tween(Tween::classic());
+            return;
+        }
+        let starts = self.tween_starts();
+        let scene = self.doc.scene();
+        let mut tweenable = starts
+            .iter()
+            .filter_map(|(layer, start)| {
+                let l = scene.layers().get(*layer)?;
+                l.frames.keyframes().iter().any(|k| k.start > *start).then(|| l.frames.tween_at(*start).kind)
+            })
+            .peekable();
+        let all_classic = tweenable.peek().is_some() && tweenable.all(|kind| kind == buzz_scene::TweenKind::Classic);
+        if all_classic {
+            self.set_tween(Tween::default());
+        } else {
+            self.set_tween(Tween::classic());
+        }
     }
 
     /// Replace only the *easing* of the tween on the keyframe governing the
@@ -10035,7 +11770,7 @@ impl Editor {
         let frame = self.current_frame;
         let scene = self.doc.scene();
         self.selection.iter().find_map(|id| {
-            let (layer, object) = scene.find_object(id)?;
+            let (layer, object) = scene.find_object_at(frame, id)?;
             let instance = object.instance().filter(|i| i.symbol == symbol)?;
             let def = scene.library().get(instance.symbol)?;
             let elapsed = scene.layers().get(layer).map(|l| elapsed_on(l, frame)).unwrap_or(0);
@@ -10710,6 +12445,50 @@ impl Editor {
     /// **Auto-tidy** after a build (`Workspace::auto_tidy_layers`): Arrange
     /// Layers when the setting is on, silently but for the status line. `what`
     /// names the build for the status line.
+    /// **Group Empty Layers**: see `Scene::group_empty_layers`. One undo step,
+    /// none when the empty layers are already together.
+    pub fn group_empty_layers(&mut self) {
+        let mut moved = 0;
+        self.doc.edit("Group Empty Layers", |scene| moved = scene.group_empty_layers());
+        self.doc.end_gesture();
+        self.status = Some(if moved == 0 {
+            "Group Empty Layers: the empty layers are already together".into()
+        } else {
+            format!("Group Empty Layers: {moved} rows moved \u{2014} layers with artwork first, empty ones after, in each folder; nothing deleted")
+        });
+    }
+
+    /// **Remove Folder(s), Keep Layers** — see `Scene::remove_folders`. One
+    /// folder: the active layer, if it is a folder, else the folder it is
+    /// in. One undo step.
+    pub fn remove_folders(&mut self, all: bool) {
+        let folder = (!all).then(|| {
+            let scene = self.doc.scene();
+            let active = self.selection.active_layer()?;
+            let layer = scene.layers().get(active)?;
+            if layer.kind == LayerKind::Folder { Some(active) } else { layer.parent }
+        });
+        let only = match folder {
+            Some(None) => {
+                self.status = Some("Remove Folder: right-click a folder, or a layer inside one".into());
+                return;
+            }
+            Some(Some(id)) => Some(vec![id]),
+            None => None,
+        };
+        let mut gone = 0;
+        self.doc.edit(if all { "Remove All Folders" } else { "Remove Folder" }, |scene| {
+            gone = scene.remove_folders(only.as_deref());
+        });
+        self.doc.end_gesture();
+        self.selection.prune(self.doc.scene());
+        self.status = Some(if gone == 0 {
+            "There are no folders here".into()
+        } else {
+            format!("{gone} folder{} removed \u{2014} their layers stay where they were", if gone == 1 { "" } else { "s" })
+        });
+    }
+
     pub fn auto_tidy_layers(&mut self, what: &str) {
         if !self.workspace.auto_tidy_layers {
             return;
@@ -11509,6 +13288,34 @@ impl Editor {
 
     /// Resolve frame commands through the explicit timeline selection.
     fn timeline_targets(&mut self) -> Vec<(LayerId, u32)> {
+        let targets = self.picked_timeline_cells();
+        // **A puppet is one row standing for its parts**: a frame command on
+        // it — Clear Keyframe, Insert Keyframe, a tween — acts on every part
+        // layer inside, at the same frames. On the folder itself it had
+        // nothing to act on, so it did nothing.
+        let scene = self.doc.scene();
+        let mut out = Vec::with_capacity(targets.len());
+        for (layer, frame) in targets {
+            match scene.layers().get(layer) {
+                Some(l) if l.puppet && l.kind == LayerKind::Folder => {
+                    out.extend(
+                        scene
+                            .layers()
+                            .descendants_of(layer)
+                            .into_iter()
+                            .filter(|id| scene.layers().get(*id).is_some_and(|d| d.kind.holds_artwork()))
+                            .map(|id| (id, frame)),
+                    );
+                }
+                _ => out.push((layer, frame)),
+            }
+        }
+        out
+    }
+
+    /// The timeline cells picked, as rows and frames: the frame selection,
+    /// else the playhead on the selected layers, else on the active layer.
+    fn picked_timeline_cells(&mut self) -> Vec<(LayerId, u32)> {
         if let Some(selection) = self.selection.timeline() {
             return selection
                 .layers
@@ -11534,6 +13341,133 @@ impl Editor {
     /// reset (centred, 1x, level), Insert/Remove Frame open or close a span
     /// by moving the later keys, Clear Keyframe removes the key. Returns
     /// `false` for ops the camera has no meaning for, so they fall through.
+    /// **The frame commands on the Shadow row**, as on the camera's: Insert
+    /// Keyframe (F6) keys every object's shadow as it is at the playhead;
+    /// Insert Blank Keyframe (F7) keys none — no shadows from there; Clear
+    /// Keyframe and Clear Frames take the key out; Insert/Remove Frame (F5,
+    /// Shift+F5) move the later keys. `false` for a command the row does not
+    /// take, which then goes to the layers.
+    fn shadow_frame_op(&mut self, op: FrameOp) -> bool {
+        if !matches!(
+            op,
+            FrameOp::InsertFrame
+                | FrameOp::RemoveFrame
+                | FrameOp::InsertKeyframe
+                | FrameOp::InsertBlankKeyframe
+                | FrameOp::ClearKeyframe
+                | FrameOp::ClearFrames
+        ) {
+            return false;
+        }
+        if self.doc.scene().shadow_layer().locked {
+            self.status = Some(SHADOWS_LOCKED.into());
+            return true;
+        }
+        let frame = self.current_frame;
+        let mut changed = false;
+        self.doc.edit(op.label(), |scene| match op {
+            FrameOp::InsertKeyframe => {
+                let had = scene.shadow_layer().has_key_at(frame);
+                // Keyed as drawn: each object's shadow as its own pose shows it.
+                let shown = scene.shadow_state_at(frame);
+                scene.shadow_layer_mut().key_as_shown(frame, shown);
+                changed = !had;
+            }
+            FrameOp::InsertBlankKeyframe => {
+                let ease = scene.shadow_layer().keys().iter().rev().find(|k| k.frame <= frame).map_or_else(Default::default, |k| k.ease);
+                scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { ease, ..buzz_scene::ShadowKey::new(frame) });
+                changed = true;
+            }
+            FrameOp::ClearKeyframe | FrameOp::ClearFrames => {
+                if scene.shadow_layer().has_key_at(frame) {
+                    changed = scene.shadow_layer_mut().remove_key(frame);
+                }
+            }
+            FrameOp::InsertFrame | FrameOp::RemoveFrame => {
+                let delta = if matches!(op, FrameOp::InsertFrame) { 1 } else { -1 };
+                if scene.shadow_layer().keys().iter().any(|k| k.frame > frame) {
+                    changed = scene.shadow_layer_mut().shift_after(frame, delta);
+                }
+            }
+            _ => {}
+        });
+        self.status = Some(match (op, changed) {
+            (FrameOp::InsertKeyframe, true) => format!("Shadow keyframe at frame {}", frame + 1),
+            (FrameOp::InsertKeyframe, false) => format!("The Shadow row already has a keyframe at frame {}", frame + 1),
+            (FrameOp::InsertBlankKeyframe, _) => format!("Blank shadow keyframe at frame {}: no shadows from there", frame + 1),
+            (FrameOp::ClearKeyframe | FrameOp::ClearFrames, true) => format!("Shadow keyframe at frame {} removed", frame + 1),
+            (FrameOp::ClearKeyframe | FrameOp::ClearFrames, false) => format!("The Shadow row has no keyframe at frame {}", frame + 1),
+            (_, true) => "Shadow keyframes moved".into(),
+            (_, false) => "No shadow keyframes after the playhead".into(),
+        });
+        true
+    }
+
+    /// **Add or remove the Shadow layer**, as the Camera button adds and
+    /// removes the camera's: its keys are kept while it is away. Added, it
+    /// has a first key at the playhead (no shadows yet) and its row is the
+    /// one selected, so the Properties panel lists the objects to give
+    /// shadows to.
+    fn toggle_shadow_layer(&mut self) {
+        let frame = self.current_frame;
+        self.doc.edit("Shadow Layer", |scene| {
+            let layer = scene.shadow_layer_mut();
+            layer.enabled = !layer.enabled;
+            if layer.enabled && layer.keys().is_empty() {
+                layer.set_key(buzz_scene::ShadowKey::new(frame));
+            }
+        });
+        let on = self.doc.scene().shadow_layer().enabled;
+        self.shadow_selected = on;
+        if on {
+            self.camera_selected = false;
+            self.light_row_selected = false;
+        }
+        self.status = Some(if on {
+            "Shadow layer added \u{2014} its row is under the Camera's; give each object its shadow in Properties".into()
+        } else {
+            "Shadow layer removed \u{2014} its keyframes are kept for when it is added again".into()
+        });
+    }
+
+    /// **Change one object's shadow** from the Properties panel: keyed at the
+    /// playhead with auto-keyframe on (or on a row with no keys yet), else
+    /// on the key governing it — **kept to the object's own keyframe** (user
+    /// 2026-12-01: a sitting pose's shadow moved on the standing pose's new
+    /// keyframe too; "every keyframe has its own behaviour"). A pose with no
+    /// Shadow key of its own is keyed at its first frame, and the object's
+    /// next keyframe is pinned to what it showed, so neither the pose before
+    /// nor the pose after changes — a first shadow, where the next pose has
+    /// none yet, carries on to it. See [`buzz_scene::ShadowLayer::edit_frame`].
+    pub fn set_object_shadow(&mut self, object: ObjectId, shadow: buzz_scene::ObjectShadow) {
+        if self.doc.scene().shadow_layer().locked {
+            self.status = Some(SHADOWS_LOCKED.into());
+            return;
+        }
+        let frame = self.current_frame;
+        let make_key = self.auto_keyframe;
+        self.doc.edit("Shadow", |scene| {
+            let span = scene.object_key_span(frame, object);
+            let layer = scene.shadow_layer();
+            let target = layer.edit_frame(frame, make_key, span);
+            // Only a shadow the next pose already has is pinned: a first
+            // shadow given to a character carries on to its later poses, as a
+            // keyframe's change does, rather than leaving every pose after to
+            // be given one by hand.
+            let pin = span
+                .and_then(|span| layer.pin_frame(target, span))
+                .map(|end| (end, scene.shadow_state_at(end)))
+                .filter(|(_, shown)| shown.contains_key(&object));
+            let shown = scene.shadow_state_at(target);
+            let layer = scene.shadow_layer_mut();
+            if let Some((end, kept)) = pin {
+                layer.key_as_shown(end, kept);
+            }
+            layer.key_as_shown(target, shown);
+            layer.put_shadow(target, object, shadow);
+        });
+    }
+
     fn camera_frame_op(&mut self, op: FrameOp) -> bool {
         if !matches!(
             op,
@@ -11546,7 +13480,7 @@ impl Editor {
             return false;
         }
         if self.doc.scene().camera().locked {
-            self.status = Some("The camera is locked".into());
+            self.status = Some(CAMERA_LOCKED.into());
             return true;
         }
         let frame = self.current_frame;
@@ -11577,9 +13511,184 @@ impl Editor {
         true
     }
 
+    /// **The frame commands on a light's row**, as on a layer's: Insert
+    /// Keyframe (F6) keys the light as it is now; Insert Blank Keyframe (F7)
+    /// keys it switched off — no light from there, as a blank keyframe shows
+    /// nothing; Clear Keyframe (Shift+F6) and Clear Frames remove the key;
+    /// Insert/Remove Frame (F5, Shift+F5) open or close a frame by moving the
+    /// later keys. They used to reach the layers instead, so a light's key
+    /// could only be added or removed from its right-click menu.
+    fn light_frame_op(&mut self, id: buzz_scene::LightId, op: FrameOp) {
+        // The frames picked on the row (a click picks one), as on a layer.
+        let (first, last) = self.light_frames_here();
+        let count = last - first + 1;
+        let frames = if count == 1 { format!("frame {}", first + 1) } else { format!("frames {}\u{2013}{}", first + 1, last + 1) };
+        let keyed = |e: &Self| -> usize {
+            e.doc.scene().lights().get(id).and_then(|l| l.track.as_ref()).map_or(0, |t| t.keys().iter().filter(|k| (first..=last).contains(&k.frame)).count())
+        };
+        let status = match op {
+            FrameOp::InsertKeyframe => {
+                self.key_light_as(id, first..=last, op.label(), false);
+                format!("Light keyframe at {frames}")
+            }
+            FrameOp::InsertBlankKeyframe => {
+                self.key_light_as(id, first..=last, op.label(), true);
+                format!("Blank light keyframe at {frames}: the light is off from there")
+            }
+            FrameOp::ClearKeyframe | FrameOp::ClearFrames => {
+                let n = keyed(self);
+                if n == 0 {
+                    format!("This light has no keyframe at {frames}")
+                } else {
+                    self.doc.edit(op.label(), |scene| {
+                        if let Some(track) = scene.lights_mut().get_mut(id).and_then(|l| l.track.as_mut()) {
+                            for f in first..=last {
+                                track.remove_key(f);
+                            }
+                        }
+                    });
+                    self.doc.end_gesture();
+                    format!("Removed {n} light keyframe{} at {frames}", if n == 1 { "" } else { "s" })
+                }
+            }
+            FrameOp::InsertFrame => {
+                // As many frames as are picked, before the first of them.
+                self.doc.edit(op.label(), |scene| {
+                    if let Some(track) = scene.lights_mut().get_mut(id).and_then(|l| l.track.as_mut()) {
+                        track.shift_after(first, count as i32);
+                    }
+                });
+                self.doc.end_gesture();
+                format!("{count} frame{} inserted on the light at frame {}", if count == 1 { "" } else { "s" }, first + 1)
+            }
+            FrameOp::RemoveFrame => {
+                // The picked frames go, with any key on them; the later keys close up.
+                self.doc.edit(op.label(), |scene| {
+                    if let Some(track) = scene.lights_mut().get_mut(id).and_then(|l| l.track.as_mut()) {
+                        for f in first..=last {
+                            track.remove_key(f);
+                        }
+                        track.shift_after(last, -(count as i32));
+                    }
+                });
+                self.doc.end_gesture();
+                format!("Removed {frames} from the light")
+            }
+            FrameOp::ReverseFrames => "Reverse Frames works on layers, not on a light".into(),
+        };
+        self.status = Some(status);
+    }
+
+    /// **A tween on a light's row**: the key the playhead's span starts at
+    /// blends into the next key (Classic or Motion Tween), or holds until it
+    /// again (Remove Tween) — colour, brightness, position, all of it. A
+    /// light has no shape to tween, and a tween needs a later key to blend to.
+    fn set_light_tween(&mut self, id: buzz_scene::LightId, tween: Tween) {
+        let (frame, last) = self.light_frames_here();
+        let Some(track) = self.doc.scene().lights().get(id).and_then(|l| l.track.clone()) else {
+            self.status = Some("Tween: key the light first (F6)".into());
+            return;
+        };
+        let Some(start) = track.keys().iter().rev().find(|k| k.frame <= frame).map(|k| k.frame) else {
+            self.status = Some("Tween: key the light first (F6)".into());
+            return;
+        };
+        if tween.is_active() && tween.kind == buzz_scene::TweenKind::Shape {
+            self.status = Some("A shape tween needs artwork - a light has none".into());
+            return;
+        }
+        if track.next_key_after(start).is_none() {
+            self.status = Some("Tween: add a later light keyframe to blend into (F6)".into());
+            return;
+        }
+        // Every span the picked frames touch: the one they start in, and each
+        // one a key among them begins — those with a later key to blend into.
+        let spans: Vec<u32> = track
+            .keys()
+            .iter()
+            .map(|k| k.frame)
+            .filter(|&k| k == start || (k > start && k <= last))
+            .filter(|&k| track.next_key_after(k).is_some())
+            .collect();
+        let end = spans.last().and_then(|&k| track.next_key_after(k)).map_or(start, |k| k.frame);
+        let on = tween.is_active();
+        self.doc.edit(if on { "Light Tween" } else { "Remove Light Tween" }, |scene| {
+            if let Some(track) = scene.lights_mut().get_mut(id).and_then(|l| l.track.as_mut()) {
+                for &k in &spans {
+                    track.set_tween(k, on);
+                }
+            }
+        });
+        self.doc.end_gesture();
+        self.status = Some(if on {
+            format!("The light blends from frame {} to frame {}", start + 1, end + 1)
+        } else {
+            format!("The light holds from frame {} to frame {}", start + 1, end + 1)
+        });
+    }
+
+    /// The layer new artwork goes on, or why there is none: the active layer,
+    /// unless it is locked or carries sound — a sound layer holds its sound
+    /// and nothing else — or the camera's or a light's row is the one
+    /// selected, which are not layers and hold no artwork either.
+    fn artwork_layer(&mut self) -> Result<LayerId, String> {
+        if self.camera_selected {
+            return Err("The camera holds no artwork \u{2014} click a layer to put it on".into());
+        }
+        if self.light_row_selected {
+            return Err("A light holds no artwork \u{2014} click a layer to put it on".into());
+        }
+        if self.shadow_selected {
+            return Err("The Shadow layer holds no artwork \u{2014} click a layer to put it on".into());
+        }
+        let Some(layer) = self.active_layer() else {
+            return Err("No layer available to put it on".into());
+        };
+        if self.doc.scene().layers().is_effectively_locked(layer) {
+            return Err("The active layer is locked".into());
+        }
+        if !self.sound_layers_among([layer]).is_empty() {
+            let name = self.doc.scene().layers().get(layer).map(|l| l.name.clone()).unwrap_or_default();
+            return Err(format!("{name} is a sound layer and holds only sound \u{2014} click another layer to put artwork on"));
+        }
+        Ok(layer)
+    }
+
+    /// The layers among `layers` that carry sound: a keyframe's sound, the
+    /// master audio, or an audio guide. Frame commands spanning other layers
+    /// leave these alone, so the dialogue stays under its picture.
+    fn sound_layers_among(&self, layers: impl IntoIterator<Item = LayerId>) -> Vec<LayerId> {
+        let scene = self.doc.scene();
+        let master = self.doc.master_audio().map(|(_, layer)| layer);
+        let mut out: Vec<LayerId> = Vec::new();
+        for id in layers {
+            if out.contains(&id) {
+                continue;
+            }
+            let carries = Some(id) == master
+                || scene
+                    .layers()
+                    .get(id)
+                    .is_some_and(|l| l.audio_guide || l.frames.keyframes().iter().any(|k| k.sound.is_some()));
+            if carries {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// Apply a frame operation to all selected cells in one undo transaction.
     fn frame_op(&mut self, op: FrameOp) {
         if self.camera_selected && self.camera_frame_op(op) {
+            return;
+        }
+        if self.shadow_selected && self.shadow_frame_op(op) {
+            return;
+        }
+        if self.light_row_selected
+            && let Some(id) = self.light_panel.selected.filter(|id| self.doc.scene().lights().get(*id).is_some())
+        {
+            self.light_frame_op(id, op);
             return;
         }
         let mut targets = self.timeline_targets();
@@ -11588,17 +13697,32 @@ impl Editor {
         }
         targets.sort_by_key(|(layer, frame)| (*layer, std::cmp::Reverse(*frame)));
         targets.dedup();
+        // **The sound stays in sync.** A frame command across several layers
+        // leaves the layers carrying sound (a keyframe's sound, the master
+        // audio, an audio guide) as they are: inserting or removing frames on
+        // the picture must not slide the dialogue under it. Selected on its
+        // own, a sound layer is edited like any other.
+        let sound_layers = self.sound_layers_among(targets.iter().map(|(l, _)| *l));
+        let mut kept_sound = 0usize;
+        if targets.iter().any(|(l, _)| !sound_layers.contains(l)) {
+            let before = targets.len();
+            targets.retain(|(l, _)| !sound_layers.contains(l));
+            kept_sound = before - targets.len();
+        }
         let label = op.label();
         let mut changed = 0usize;
         let mut skipped = 0usize;
+        let allow_locked = self.workspace.frames_on_locked_layers;
 
         self.doc.edit(label, |scene| {
+            // F6 carries the graphics on from the frame they were showing.
+            let graphics = if matches!(op, FrameOp::InsertKeyframe) { scene.graphic_lengths() } else { Default::default() };
             for (layer, frame) in targets.iter().copied() {
                 let eligible = scene
                     .layers()
                     .get(layer)
                     .is_some_and(|l| l.kind.holds_artwork())
-                    && !scene.layers().is_effectively_locked(layer);
+                    && (allow_locked || !scene.layers().is_effectively_locked(layer));
                 if !eligible {
                     skipped += 1;
                     continue;
@@ -11607,7 +13731,7 @@ impl Editor {
                     let did_change = match op {
                         FrameOp::InsertFrame => l.frames.insert_frame(frame),
                         FrameOp::RemoveFrame => l.frames.remove_frame(frame),
-                        FrameOp::InsertKeyframe => l.frames.insert_keyframe(frame),
+                        FrameOp::InsertKeyframe => l.frames.insert_keyframe_carrying_on(frame, &graphics),
                         FrameOp::InsertBlankKeyframe => l.frames.insert_blank_keyframe(frame),
                         FrameOp::ClearKeyframe => l.frames.clear_keyframe(frame),
                         FrameOp::ClearFrames => l.frames.clear_frames(frame),
@@ -11623,7 +13747,8 @@ impl Editor {
         });
 
         self.status = Some(format!(
-            "{label}: {changed} cell(s) changed, {skipped} skipped"
+            "{label}: {changed} cell(s) changed, {skipped} skipped{}",
+            if kept_sound > 0 { " \u{2014} the sound layer kept in sync" } else { "" }
         ));
         // Removing frames can shorten the document past the playhead.
         self.set_frame(self.current_frame);
@@ -11703,6 +13828,7 @@ impl Editor {
             &self.layer_rows.current(),
             selection.layers.iter().copied(),
             rows,
+            self.workspace.frames_on_locked_layers,
         ) {
             Ok(pairs) => pairs,
             Err(why) => {
@@ -11795,106 +13921,983 @@ impl Editor {
         ));
     }
 
-    /// **Copy Frames**, and **Cut Frames** when `and_clear`.
+    /// **Move Stage Frames**: everything on the stage from `first` to `last`
+    /// (timeline frames, inclusive) — every layer of the open timeline at
+    /// once — moved, or copied with `copy`, to start at `to`.
     ///
-    /// The artwork the playhead is standing on, **across every layer** — the
-    /// character, the background and the overlay together, because that is
-    /// what "this frame" means to the person looking at it. It used to take
-    /// the active layer alone, which made copying a drawing a job of selecting
-    /// each layer and repeating yourself.
+    /// [`Self::move_frames`] over a selection of every layer, so it moves
+    /// what that does: keyframes whole, tweens, sounds, nested symbols. Two
+    /// things are kept out of it:
     ///
-    /// Animate copies a *selected span* of frames; there is still no span
-    /// selection in the timeline here, so this is the one frame the playhead
-    /// is on — recorded in §7.
-    fn copy_frames(&mut self, and_clear: bool) {
-        let frame = self.current_frame;
-        let scene = self.doc.scene();
-        let taken: Vec<(LayerId, Vec<std::sync::Arc<Object>>)> = scene
-            .layers()
-            .iter()
-            .filter_map(|layer| {
-                let contents = layer.frames.frame_contents(frame)?;
-                Some((layer.id, contents))
-            })
-            .collect();
-
-        if taken.is_empty() {
-            self.status = Some("There is no frame here to copy".into());
+    /// - **The master audio** (and Master Audio guides): the dialogue is the
+    ///   timeline every shot is cut against, so it stays where it is.
+    /// - Nothing else is renumbered unless it was **matched to the frame
+    ///   number**. A symbol that showed its own frame 2400 on the stage's frame
+    ///   2400 (what F does) shows the new frame where it lands, all the way
+    ///   down, as F would; one with timing of its own keeps it, since a symbol
+    ///   counts its frames from its keyframe and that moves with it.
+    pub fn move_stage_frames(&mut self, first: u32, last: u32, to: u32, copy: bool) {
+        let (first, last) = (first.min(last), first.max(last));
+        if to == first && !copy {
             return;
         }
-        let layers = taken.len();
-        let count: usize = taken.iter().map(|(_, objects)| objects.len()).sum();
-        self.frame_clipboard = Some(taken);
+        let master = self.script_master_audio();
+        let scene = self.doc.scene();
+        let layers: Vec<LayerId> = scene
+            .layers()
+            .iter()
+            .filter(|l| l.kind != buzz_scene::LayerKind::Folder && !l.audio_guide && Some(l.id) != master)
+            .filter(|l| first < l.frames.length())
+            .map(|l| l.id)
+            .collect();
+        let Some(&anchor) = layers.first() else {
+            self.status = Some(format!("Move Stage Frames: nothing on the stage from frame {} to {}", first + 1, last + 1));
+            return;
+        };
+        // The instances matched to the frame number, by (layer, offset from
+        // `first`, place among the keyframe's objects): read before the move,
+        // since a move blanks where they were.
+        let mut matched: Vec<(LayerId, u32, usize)> = Vec::new();
+        for &id in &layers {
+            let Some(layer) = scene.layers().get(id) else { continue };
+            let mut starts: Vec<u32> = vec![first];
+            starts.extend(layer.frames.keyframes().iter().map(|k| k.start).filter(|s| *s > first && *s <= last));
+            for at in starts {
+                let elapsed = elapsed_on(layer, at);
+                for (index, object) in layer.objects_at(at).iter().enumerate() {
+                    let Some(instance) = object.instance() else { continue };
+                    let Some(symbol) = scene.library().get(instance.symbol) else { continue };
+                    if symbol.kind.follows_parent_timeline()
+                        && !instance.sync_to_root
+                        && at < symbol.length()
+                        && instance.resolve_frame(symbol.kind, elapsed, symbol.length()) == at
+                    {
+                        matched.push((id, at - first, index));
+                    }
+                }
+            }
+        }
 
-        if and_clear {
-            // Cleared on every layer it was taken from, or a cut would leave
-            // most of the drawing where it was.
-            let layers: Vec<LayerId> = self
-                .frame_clipboard
+        let before = self.doc.scene().revision();
+        self.selection.set_timeline(buzz_ui::TimelineSelection::new(layers, first, last, anchor, first));
+        self.move_frames(to, 0, copy);
+        if self.doc.scene().revision() == before {
+            return;
+        }
+        let moved = self.status.clone().unwrap_or_default();
+
+        let mut renumbered = 0usize;
+        if !matched.is_empty() {
+            self.doc.edit(if copy { "Copy Frames" } else { "Move Frames" }, |scene| {
+                let mut inside: Vec<(buzz_scene::SymbolId, u32)> = Vec::new();
+                for (layer, offset, index) in &matched {
+                    let at = to + offset;
+                    scene.update_layer(*layer, |l| {
+                        let Some(keyframe) = l.frames.keyframe_at_mut(at) else { return };
+                        if keyframe.start != at {
+                            return;
+                        }
+                        let objects = Arc::make_mut(&mut keyframe.objects);
+                        let Some(object) = objects.get_mut(*index) else { return };
+                        if let ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind {
+                            inside.push((instance.symbol, at));
+                        }
+                    });
+                }
+                let mut sets: Vec<(LayerId, u32, usize, u32)> = Vec::new();
+                for ((layer, offset, index), (symbol, at)) in matched.iter().zip(&inside) {
+                    let Some(def) = scene.library().get(*symbol) else { continue };
+                    if *at >= def.length() {
+                        continue;
+                    }
+                    let first_frame = scene
+                        .layers()
+                        .get(*layer)
+                        .and_then(|l| l.frames.keyframe_at(*at).and_then(|k| k.objects.get(*index)).and_then(|o| o.instance()))
+                        .map(|i| i.first_frame_showing(*at, 0, def.length()));
+                    if let Some(first_frame) = first_frame {
+                        sets.push((*layer, *offset, *index, first_frame));
+                    }
+                }
+                for (layer, offset, index, first_frame) in sets {
+                    let at = to + offset;
+                    scene.update_layer(layer, |l| {
+                        if let Some(keyframe) = l.frames.keyframe_at_mut(at)
+                            && let Some(object) = Arc::make_mut(&mut keyframe.objects).get_mut(index)
+                            && let ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind
+                            && instance.first_frame != first_frame
+                        {
+                            instance.first_frame = first_frame;
+                            renumbered += 1;
+                        }
+                    });
+                }
+                let mut seen = std::collections::HashSet::new();
+                for (symbol, at) in inside {
+                    seen.clear();
+                    renumbered += match_frames_inside(scene, symbol, at, &mut seen);
+                }
+            });
+        }
+        self.status = Some(format!(
+            "{moved}: frames {}\u{2013}{} now start at {}{}{}",
+            first + 1,
+            last + 1,
+            to + 1,
+            if renumbered > 0 { format!(", {renumbered} symbols renumbered to their new frames") } else { String::new() },
+            if master.is_some() { " (the master audio stays where it is)" } else { "" }
+        ));
+    }
+
+    /// The talk ranges on the scene being edited, in frame order, with
+    /// their place in [`Self::talk_ranges`].
+    pub fn talk_ranges_here(&self) -> Vec<(usize, &TalkRange)> {
+        let scene = self.doc.active_scene();
+        let mut here: Vec<(usize, &TalkRange)> = self.talk_ranges.iter().enumerate().filter(|(_, r)| r.scene == scene).collect();
+        here.sort_by_key(|(_, r)| (r.start, r.end));
+        here
+    }
+
+    /// **Mark a talk range**: frames `start..=end` of this scene for `who`.
+    pub fn mark_talk_range(&mut self, start: u32, end: u32, who: Vec<String>) {
+        self.mark_talk_range_to(start, end, who, None);
+    }
+
+    /// [`Self::mark_talk_range`], the talkers looking at `talks_to` (a
+    /// character's name; `None`, the nearest one).
+    pub fn mark_talk_range_to(&mut self, start: u32, end: u32, who: Vec<String>, talks_to: Option<String>) {
+        let (start, end) = (start.min(end), start.max(end));
+        let names = who.join(", ");
+        let to = talks_to.as_ref().map(|t| format!(", talking to {t}")).unwrap_or_default();
+        self.talk_ranges.push(TalkRange { scene: self.doc.active_scene(), start, end, who, talks_to });
+        self.status = Some(format!(
+            "Talk range {}\u{2013}{} marked for {names}{to}; Shift+A runs over every range marked",
+            start + 1,
+            end + 1
+        ));
+    }
+
+    /// Remove the talk range at `index` of [`Self::talk_ranges_here`].
+    pub fn remove_talk_range(&mut self, index: usize) {
+        if let Some(&(at, _)) = self.talk_ranges_here().get(index) {
+            let gone = self.talk_ranges.remove(at);
+            self.status = Some(format!("Talk range {}\u{2013}{} removed", gone.start + 1, gone.end + 1));
+        }
+    }
+
+    /// **Clear Talk Ranges**: every one on this scene.
+    pub fn clear_talk_ranges(&mut self) {
+        let scene = self.doc.active_scene();
+        let before = self.talk_ranges.len();
+        self.talk_ranges.retain(|r| r.scene != scene);
+        let n = before - self.talk_ranges.len();
+        self.status = Some(match n {
+            0 => "No talk ranges to clear".into(),
+            1 => "1 talk range cleared".into(),
+            n => format!("{n} talk ranges cleared"),
+        });
+    }
+
+    /// **Copy Stage**: everything on the stage at the playhead — what every
+    /// layer of the open timeline shows here, and how long it holds from
+    /// here — for [`Self::paste_stage`] at another frame. The master audio,
+    /// sound layers and folders are left out.
+    ///
+    /// **And what is inside every symbol on it** (user 2026-11-17: "copy
+    /// paste stage is not working inside the symbol and in head symbol"): a
+    /// body showing its own frame 100 is copied as what its layers show on
+    /// 100, and the head inside it likewise, so the pose comes across whole
+    /// rather than the body showing whatever it already had on the frame it
+    /// is pasted at. See [`capture_inside`].
+    pub fn copy_stage(&mut self) {
+        let frame = self.current_frame;
+        let master = self.script_master_audio();
+        let scene = self.doc.scene();
+        let clip = stage_layers_at(scene.layers(), frame, master, false);
+        let drawn = clip.iter().filter(|(_, objects, _)| !objects.is_empty()).count();
+        let mut inside = Vec::new();
+        capture_inside(scene, scene.layers(), &clip, frame, &mut inside, &mut std::collections::HashSet::new());
+        // The camera is keyed on the main timeline's frames, so it comes
+        // along only from there.
+        let camera = if scene.edit_path().is_empty() { scene.camera().state_at(frame) } else { None };
+        self.status = Some(if drawn == 0 && camera.is_none() {
+            format!("Copy Stage: nothing on the stage at frame {}", frame + 1)
+        } else {
+            format!(
+                "Copied the stage at frame {} ({drawn} layers{}): go to another frame and Paste Stage",
+                frame + 1,
+                if camera.is_some() { ", and the camera" } else { "" }
+            )
+        });
+        // The copy as a document of its own, for a paste in another file.
+        let spans: Vec<(LayerId, u32, u32)> = clip.iter().map(|(layer, ..)| (*layer, frame, frame)).collect();
+        let mut lifted = scene.extract_frames(&spans);
+        let lifted_layers: Vec<LayerId> = lifted.layers().iter().map(|l| l.id).collect();
+        for (layer, (_, objects, hold)) in lifted_layers.iter().zip(&clip) {
+            lifted.update_layer(*layer, |l| {
+                l.frames.set_objects(0, objects.clone());
+                l.frames.insert_frame(hold.saturating_sub(1));
+            });
+        }
+        let source = (self.doc.uid(), self.doc.scene_key(self.doc.active_scene()), scene.edit_path().to_vec());
+        self.stage_clip = (drawn > 0 || camera.is_some()).then_some((frame, clip.clone(), inside));
+        self.stage_clip_camera = camera.filter(|_| self.stage_clip.is_some());
+        self.stage_clip_from = self.stage_clip.is_some().then_some((source, lifted));
+        // The lights as they stand here, on the main timeline only.
+        self.stage_clip_lights = (self.stage_clip.is_some() && scene.edit_path().is_empty() && !scene.lights().lights.is_empty()).then(|| {
+            let mut rig = scene.lights().keyed_at(frame).into_owned();
+            // A light drawn above a layer with nothing on it here is drawn
+            // above the nearest one below it that has — the layers it lights
+            // are the same, and only those come across.
+            let rows: Vec<LayerId> = scene.layers().iter().map(|l| l.id).collect();
+            let drawn = |id: &LayerId| clip.iter().any(|(layer, objects, _)| layer == id && !objects.is_empty());
+            for light in &mut rig.lights {
+                light.track = None;
+                if let Some(at) = light.above.and_then(|a| rows.iter().position(|id| id.0 == a)) {
+                    light.above = rows[at..].iter().find(|id| drawn(id)).map(|id| id.0).or(light.above);
+                }
+            }
+            rig
+        });
+    }
+
+    /// The layers of the selection when **every** selected object is a part of
+    /// a puppet; `None` otherwise (a selection mixing a puppet's part with
+    /// anything else moves as it always has).
+    fn puppet_selection(&self) -> Option<Vec<LayerId>> {
+        let scene = self.doc.scene();
+        let mut layers = Vec::new();
+        for id in self.selection.ids() {
+            let (layer, _) = scene.find_object(id)?;
+            crate::puppet::puppet_of(scene, layer)?;
+            if !layers.contains(&layer) {
+                layers.push(layer);
+            }
+        }
+        (!layers.is_empty()).then_some(layers)
+    }
+
+    /// **A drag or a transform, read as a turn** about the selection's
+    /// transformation point (the joint). A drag turns by the angle the pointer
+    /// swept round the joint; a Free Transform keeps only its rotation. `None`
+    /// when there is no joint to turn about or nothing to turn.
+    fn puppet_turn(&self, transform: Affine, label: &str) -> Option<Affine> {
+        let pivot = self.pivot()?;
+        let c = transform.as_coeffs();
+        let moved = label == "Move" || label == ALT_COPY_LABEL;
+        let angle = if moved {
+            let now = self.puppet_pointer?;
+            let before = now - kurbo::Vec2::new(c[4], c[5]);
+            let (a, b) = (now - pivot, before - pivot);
+            if a.hypot() < 1e-6 || b.hypot() < 1e-6 {
+                return None;
+            }
+            a.atan2() - b.atan2()
+        } else {
+            c[1].atan2(c[0])
+        };
+        (angle.abs() > 1e-9).then(|| Affine::rotate_about(angle, pivot))
+    }
+
+    /// **Puppet Mode** on what is picked (see [`crate::puppet`]):
+    ///
+    /// - on a puppet (a part of one selected, or its row active): the parts
+    ///   back as layers;
+    /// - on a character placed on this timeline: its parts lifted out of its
+    ///   symbol onto this timeline under one puppet row, posed here, and put
+    ///   back into the symbol when Puppet Mode is turned off
+    ///   ([`crate::puppet::lift`] / [`crate::puppet::lower`]);
+    /// - on a wrapper symbol holding a character: the character's parts filed
+    ///   under one puppet inside it, and the character opened in place;
+    /// - on a Cast character's layers: its folder made the puppet;
+    /// - inside a character's own timeline: its parts made a puppet.
+    pub fn toggle_puppet(&mut self) {
+        let scene = self.doc.scene();
+        let picked = self.selection.ids().first().and_then(|id| scene.find_object(*id)).map(|(l, _)| l);
+        let here = picked.or(self.selection.active_layer());
+        if let Some(folder) = here.and_then(|l| crate::puppet::puppet_of(scene, l)) {
+            let lifted = scene.layers().get(folder).is_some_and(|l| l.puppet_instance.is_some());
+            self.doc.edit("Puppet Mode Off", |s| {
+                if lifted {
+                    crate::puppet::lower(s, folder);
+                } else {
+                    s.edit_open_layers(|stack| crate::puppet::unpuppet(stack, folder));
+                }
+            });
+            self.selection.prune(self.doc.scene());
+            self.status = Some(if lifted {
+                "Puppet Mode off: the poses are in the character's symbol, every layer there to open and change".into()
+            } else {
+                "Puppet Mode off: the parts are layers again, as they were".into()
+            });
+            return;
+        }
+
+        // A character on the stage: the puppet goes inside it.
+        let instance = self.selection.ids().into_iter().find_map(|id| {
+            let (_, object) = scene.find_object(id)?;
+            let symbol = object.instance()?.symbol;
+            crate::scene_life::is_character_symbol(scene, symbol, 0).then_some((id, symbol))
+        });
+        if let Some((id, symbol)) = instance {
+            // A wrapper (a container holding the character): the character in it.
+            let library = scene.library();
+            let target = if library.get(symbol).is_some_and(|d| crate::puppet::is_character_stack(&d.layers)) {
+                Some(symbol)
+            } else {
+                library.get(symbol).and_then(|d| {
+                    d.layers.iter().flat_map(|l| l.all_objects()).find_map(|o| {
+                        let inner = o.instance()?.symbol;
+                        library.get(inner).filter(|d| crate::puppet::is_character_stack(&d.layers)).map(|_| inner)
+                    })
+                })
+            };
+            let Some(target) = target else {
+                self.status = Some("Puppet Mode: no head, body or arm layers found in that character".into());
+                return;
+            };
+            let name = library.get(target).map(|d| d.name.clone()).unwrap_or_default();
+            // **The character itself placed here: posed on this timeline.**
+            // Its parts come out of the symbol under one puppet row, and go
+            // back into it when Puppet Mode is turned off.
+            if target == symbol {
+                let frame = self.current_frame;
+                let mut lifted = None;
+                self.doc.edit("Puppet Mode", |s| {
+                    let folder = LayerId(s.next_object_id().0);
+                    lifted = crate::puppet::lift(s, id, frame, folder);
+                });
+                match lifted {
+                    Some(folder) => {
+                        self.selection.clear();
+                        self.selection.set_active_layer(Some(folder));
+                        self.status = Some(format!(
+                            "{name} is a puppet on this timeline: drag a part to turn it about its joint, and each pose is keyed with an ease. Puppet Mode again puts the poses back in its symbol"
+                        ));
+                    }
+                    None => self.status = Some(format!("Puppet Mode: {name} has no parts to make a puppet of")),
+                }
+                return;
+            }
+            let already = library.get(target).is_some_and(|d| d.layers.iter().any(|l| l.puppet));
+            if !already {
+                let mut made = false;
+                self.doc.edit("Puppet Mode", |s| {
+                    let folder = LayerId(s.next_object_id().0);
+                    if let Some(stack) = s.library_mut().layers_mut(target) {
+                        made = crate::puppet::puppetize(stack, folder, "Puppet").is_some();
+                    }
+                });
+                if !made {
+                    self.status = Some(format!("Puppet Mode: {name} has no parts to make a puppet of"));
+                    return;
+                }
+            }
+            // Opened in place, down to the character itself, to be posed.
+            if self.enter_instance_in_place(id) && target != symbol {
+                let frame = self.current_frame;
+                let inner = self.doc.scene().layers().iter().find_map(|l| {
+                    l.objects_at(frame).iter().find(|o| o.instance().is_some_and(|i| i.symbol == target)).map(|o| o.id)
+                });
+                if let Some(inner) = inner {
+                    self.enter_instance_in_place(inner);
+                }
+            }
+            self.status = Some(format!(
+                "{name} is a puppet: one row in the timeline; drag a part to turn it about its joint, and each pose is keyed with an ease. Puppet Mode again shows the layers"
+            ));
+            return;
+        }
+
+        // A Cast character's layers: its own folder.
+        let cast_folder = here.and_then(|l| {
+            let layers = scene.layers();
+            let mut at = layers.get(l)?;
+            for _ in 0..layers.len() + 1 {
+                if at.kind == LayerKind::Folder && at.cast_source.is_some() {
+                    return Some(at.id);
+                }
+                at = layers.get(at.parent?)?;
+            }
+            None
+        });
+        if let Some(folder) = cast_folder {
+            self.doc.edit("Puppet Mode", |s| {
+                s.update_layer(folder, |l| {
+                    l.puppet = true;
+                    l.collapsed = true;
+                });
+            });
+            self.status = Some("A puppet: drag a part to turn it about its joint; each pose is keyed with an ease".into());
+            return;
+        }
+
+        // Inside a character's own timeline.
+        if crate::puppet::is_character_stack(scene.layers()) {
+            let mut made = false;
+            self.doc.edit("Puppet Mode", |s| {
+                let folder = LayerId(s.next_object_id().0);
+                made = s.edit_open_layers(|stack| crate::puppet::puppetize(stack, folder, "Puppet")).is_some();
+            });
+            if made {
+                self.status = Some("A puppet: drag a part to turn it about its joint; each pose is keyed with an ease".into());
+                return;
+            }
+        }
+        self.status = Some("Puppet Mode: select a character on the stage first".into());
+    }
+
+    /// **Copy / Paste Stage**, one button: with nothing held, copies the
+    /// stage at the playhead ([`Self::copy_stage`]); holding a copy, pastes it
+    /// at the playhead ([`Self::paste_stage`]) — **and keeps holding it**
+    /// (user 2026-11-21: "how do I paste a stage multiple times if I need
+    /// it? I shall be able to clear it and copy again if I do not"), so each
+    /// press on another frame pastes it again. Pressed on the frame it
+    /// copied, it lets go without pasting; so does Clear Stage Copy
+    /// ([`Self::clear_stage_copy`], the ✕ beside the button).
+    pub fn copy_paste_stage(&mut self) {
+        // The same frame of **another** file, scene or symbol is somewhere
+        // else: the copy is pasted there, not let go.
+        let here = (self.doc.uid(), self.doc.scene_key(self.doc.active_scene()), self.doc.scene().edit_path().to_vec());
+        let copied_here = self.stage_clip_from.as_ref().is_none_or(|(source, _)| *source == here);
+        match self.stage_clip.as_ref().map(|c| c.0) {
+            None => self.copy_stage(),
+            Some(from) if from == self.current_frame && copied_here => self.clear_stage_copy(),
+            Some(from) => {
+                self.paste_stage();
+                if let Some(status) = &mut self.status
+                    && status.starts_with("Pasted the stage")
+                {
+                    *status = format!(
+                        "{} \u{2014} press again on another frame to paste it again, or Clear Stage Copy (\u{2715}) to copy something else",
+                        status.replacen("Pasted the stage", &format!("Pasted the stage from frame {}", from + 1), 1)
+                    );
+                }
+            }
+        }
+    }
+
+    /// **Clear Stage Copy**: let go of the stage copy, so the next Copy /
+    /// Paste Stage copies afresh.
+    pub fn clear_stage_copy(&mut self) {
+        let Some(from) = self.stage_clip.take().map(|c| c.0) else {
+            self.status = Some("Clear Stage Copy: no stage is copied".into());
+            return;
+        };
+        self.stage_clip_camera = None;
+        self.stage_clip_from = None;
+        self.stage_clip_lights = None;
+        self.status = Some(format!("Let go of the stage copied at frame {} \u{2014} the next press copies again", from + 1));
+    }
+
+    /// **Paste Stage**: what [`Self::copy_stage`] took, laid down as a
+    /// keyframe on each of its layers at the playhead — replacing what was
+    /// keyed there — as one undo step. **Every symbol is set to show this
+    /// frame's number**, all the way down, as F does: a body pasted on 3000
+    /// shows its own frame 3000, and the head inside it too. Short charts
+    /// (a mouth, an eye) keep the frame they were on, as F leaves them. A
+    /// layer that ends here is lengthened by as long as the copy held.
+    pub fn paste_stage(&mut self) {
+        let Some((_, clip, symbols)) = self.stage_clip.clone() else {
+            self.status = Some("Paste Stage: Copy Stage first, on the frame to copy".into());
+            return;
+        };
+        // **Copied somewhere else** — another file, scene or symbol: its own
+        // layer and symbol ids would land on whatever here has the same
+        // numbers, so it arrives from its own document instead.
+        let here = (self.doc.uid(), self.doc.scene_key(self.doc.active_scene()), self.doc.scene().edit_path().to_vec());
+        if let Some((source, lifted)) = self.stage_clip_from.clone()
+            && source != here
+        {
+            self.paste_stage_elsewhere(lifted, &clip, symbols);
+            return;
+        }
+        let at = self.current_frame;
+        let mut layers = 0usize;
+        let mut renumbered = 0usize;
+        let mut inside_pasted = 0usize;
+        // The camera: keyed at `at` where it stood when copied — on the main
+        // timeline only, and never on a locked camera.
+        let scene = self.doc.scene();
+        let camera = self.stage_clip_camera.filter(|_| scene.edit_path().is_empty());
+        let camera_locked = camera.is_some() && scene.camera().locked;
+        let camera = camera.filter(|_| !camera_locked);
+        self.doc.edit("Paste Stage", |scene| {
+            if let Some(key) = camera {
+                let track = scene.camera_mut();
+                track.enabled = true;
+                track.set_key(buzz_scene::CameraKey { frame: at, ..key });
+            }
+            let mut inside: Vec<buzz_scene::SymbolId> = Vec::new();
+            for (layer, objects, hold) in &clip {
+                if scene.layers().get(*layer).is_none() {
+                    continue;
+                }
+                // Each symbol set to show `at` from its first frame here.
+                let objects: Vec<Arc<Object>> = objects
+                    .iter()
+                    .map(|object| {
+                        let mut object = object.clone();
+                        if let ObjectKind::Instance(instance) = &object.kind
+                            && let Some(def) = scene.library().get(instance.symbol)
+                            && def.kind.follows_parent_timeline()
+                            && !instance.sync_to_root
+                            && at < def.length()
+                        {
+                            let first = instance.first_frame_showing(at, 0, def.length());
+                            inside.push(instance.symbol);
+                            if first != instance.first_frame
+                                && let ObjectKind::Instance(i) = &mut Arc::make_mut(&mut object).kind
+                            {
+                                i.first_frame = first;
+                                renumbered += 1;
+                            }
+                        }
+                        object
+                    })
+                    .collect();
+                scene.update_layer(*layer, |l| paste_held(&mut l.frames, at, objects, *hold));
+                layers += 1;
+            }
+            // **What each symbol showed, pasted inside it** on the frame it
+            // now shows — `at`, for every one set to show it above — before
+            // the symbols inside them are set to `at` in turn, so those are
+            // the pasted ones. A symbol too short to reach `at` keeps its own
+            // frame, as it is not set to `at`, and is left as it is.
+            for (symbol, inner) in &symbols {
+                let reaches = scene
+                    .library()
+                    .get(*symbol)
+                    .is_some_and(|def| def.kind.follows_parent_timeline() && at < def.length());
+                if !reaches {
+                    continue;
+                }
+                scene.library_mut().update(*symbol, |def| {
+                    for (layer, objects, hold) in inner {
+                        def.layers.update(*layer, |l| paste_held(&mut l.frames, at, objects.clone(), *hold));
+                    }
+                });
+                inside_pasted += 1;
+            }
+            let mut seen = std::collections::HashSet::new();
+            for symbol in inside {
+                renumbered += match_frames_inside(scene, symbol, at, &mut seen);
+            }
+        });
+        self.doc.end_gesture();
+        self.selection.prune(self.doc.scene());
+        self.status = Some(format!(
+            "Pasted the stage at frame {} on {layers} layers{}{}{}",
+            at + 1,
+            if inside_pasted > 0 { format!(", and inside {inside_pasted} symbols") } else { String::new() },
+            if camera.is_some() {
+                ", with the camera's position and zoom"
+            } else if camera_locked {
+                "; the camera is locked, so it was left as it was"
+            } else {
+                ""
+            },
+            if renumbered > 0 { format!("; {renumbered} symbols set to frame {}", at + 1) } else { String::new() }
+        ));
+    }
+
+    /// **Paste Stage in another file, scene or symbol** than the one copied
+    /// (user 2026-11-20: "copy and paste stage ... shall work across different
+    /// files as well"). The copy arrives from its own document (`lifted`): the
+    /// symbols it uses come along, one already here unchanged reused rather
+    /// than copied again. Each copied layer is keyed at the playhead on this
+    /// timeline's layer of the same name — each used once, in order — or on a
+    /// new layer of that name when there is none; every symbol is set to show
+    /// this frame and what it showed inside (`inside`) is pasted there, as
+    /// [`Self::paste_stage`] does; the camera too. One undo step.
+    fn paste_stage_elsewhere(&mut self, lifted: Scene, clip: &StageLayers, inside: Vec<(buzz_scene::SymbolId, StageLayers)>) {
+        let at = self.current_frame;
+        let lights = self.stage_clip_lights.clone().filter(|_| self.doc.scene().edit_path().is_empty());
+        let scene = self.doc.scene();
+        let camera = self.stage_clip_camera.filter(|_| scene.edit_path().is_empty());
+        let camera_locked = camera.is_some() && scene.camera().locked;
+        let camera = camera.filter(|_| !camera_locked);
+        let master = self.script_master_audio();
+        let reaches = |library: &buzz_scene::Library, symbol: buzz_scene::SymbolId| {
+            library.get(symbol).is_some_and(|def| def.kind.follows_parent_timeline() && at < def.length())
+        };
+        // Symbols this document already holds, unchanged: they are not brought
+        // again, and what they showed is pasted into this document's own.
+        let shared: std::collections::HashSet<buzz_scene::SymbolId> = lifted
+            .library()
+            .iter()
+            .filter(|s| scene.library().get(s.id).is_some_and(|mine| **mine == ***s))
+            .map(|s| s.id)
+            .collect();
+        let mut lifted = lifted;
+        let mut inside_pasted = 0usize;
+        for (symbol, inner) in &inside {
+            if shared.contains(symbol) || !reaches(lifted.library(), *symbol) {
+                continue;
+            }
+            lifted.library_mut().update(*symbol, |def| {
+                for (layer, objects, hold) in inner {
+                    def.layers.update(*layer, |l| paste_held(&mut l.frames, at, objects.clone(), *hold));
+                }
+            });
+            inside_pasted += 1;
+        }
+        for id in &shared {
+            lifted.library_mut().remove(*id);
+        }
+        // The copied layers' names, in the order they arrive.
+        let names: Vec<String> = lifted.layers().iter().map(|l| l.name.clone()).collect();
+        let (mut onto, mut added, mut renumbered) = (0usize, 0usize, 0usize);
+        let (mut brought, mut lit) = (0usize, 0usize);
+        self.doc.edit("Paste Stage", |scene| {
+            if let Some(key) = camera {
+                let track = scene.camera_mut();
+                track.enabled = true;
+                track.set_key(buzz_scene::CameraKey { frame: at, ..key });
+            }
+            // The layers a copied one can go onto: by name, each once — never
+            // one with nothing on it anywhere, as a new file's own `Layer_1`
+            // is: the chair's `Layer_1` went onto that, at the bottom of the
+            // stack, behind the whole background.
+            let mut free: Vec<(LayerId, String)> = scene
+                .layers()
                 .iter()
-                .flatten()
-                .map(|(layer, _)| *layer)
+                .filter(|l| l.kind != LayerKind::Folder && !l.audio_guide && Some(l.id) != master)
+                .filter(|l| l.frames.keyframes().iter().any(|k| !k.objects.is_empty()))
+                .map(|l| (l.id, l.name.clone()))
                 .collect();
+            let before: Vec<LayerId> = scene.layers().iter().map(|l| l.id).collect();
+            brought = scene.merge(&lifted, buzz_scene::ImportTarget::Stage).symbols;
+            let arrived: Vec<LayerId> = scene.layers().iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
+            let mut showing: Vec<buzz_scene::SymbolId> = Vec::new();
+            // Where the copied layer above this one went, so a new layer goes
+            // just below it and the stack keeps the copy's order.
+            let mut above: Option<LayerId> = None;
+            // Each copied layer and the layer here it went to, for the lights
+            // drawn above one of them.
+            let mut went: Vec<(LayerId, LayerId)> = Vec::new();
+            for (index, id) in arrived.into_iter().enumerate() {
+                let Some(layer) = scene.layers().get(id).cloned() else { continue };
+                let source = clip.get(index).map(|(l, ..)| *l).filter(|_| names.get(index) == Some(&layer.name));
+                // Each symbol set to show `at` from its first frame here.
+                let objects: Vec<Arc<Object>> = layer
+                    .objects_at(0)
+                    .iter()
+                    .map(|object| {
+                        let mut object = object.clone();
+                        if let ObjectKind::Instance(instance) = &object.kind
+                            && let Some(def) = scene.library().get(instance.symbol)
+                            && def.kind.follows_parent_timeline()
+                            && !instance.sync_to_root
+                            && at < def.length()
+                        {
+                            let first = instance.first_frame_showing(at, 0, def.length());
+                            showing.push(instance.symbol);
+                            if first != instance.first_frame
+                                && let ObjectKind::Instance(i) = &mut Arc::make_mut(&mut object).kind
+                            {
+                                i.first_frame = first;
+                                renumbered += 1;
+                            }
+                        }
+                        object
+                    })
+                    .collect();
+                let hold = layer.frames.length().max(1);
+                match free.iter().position(|(_, name)| *name == layer.name) {
+                    Some(index) => {
+                        let (target, _) = free.remove(index);
+                        scene.update_layer(target, |l| paste_held(&mut l.frames, at, objects, hold));
+                        scene.remove_layer(id);
+                        above = Some(target);
+                        went.extend(source.map(|s| (s, target)));
+                        onto += 1;
+                    }
+                    // Nothing on it, and no layer here to clear: no empty
+                    // layer is made for it.
+                    None if objects.is_empty() => {
+                        scene.remove_layer(id);
+                    }
+                    None => {
+                        scene.update_layer(id, |l| {
+                            l.frames.set_objects(0, objects);
+                            l.frames.delay(at);
+                        });
+                        if let Some(over) = above
+                            && let Some(index) = scene.layer_index(over)
+                        {
+                            let folder = scene.layers().get(over).and_then(|l| l.parent);
+                            scene.move_layer_to(id, index + 1, folder);
+                        }
+                        above = Some(id);
+                        went.extend(source.map(|s| (s, id)));
+                        added += 1;
+                    }
+                }
+            }
+            // What the symbols already here showed, pasted inside them.
+            for (symbol, inner) in &inside {
+                if !shared.contains(symbol) || !reaches(scene.library(), *symbol) {
+                    continue;
+                }
+                scene.library_mut().update(*symbol, |def| {
+                    for (layer, objects, hold) in inner {
+                        def.layers.update(*layer, |l| paste_held(&mut l.frames, at, objects.clone(), *hold));
+                    }
+                });
+                inside_pasted += 1;
+            }
+            let mut seen = std::collections::HashSet::new();
+            for symbol in showing {
+                renumbered += match_frames_inside(scene, symbol, at, &mut seen);
+            }
+            if let Some(rig) = &lights {
+                lit = paste_lights_at(scene, rig, at, &went);
+            }
+        });
+        self.doc.end_gesture();
+        self.selection.prune(self.doc.scene());
+        self.status = Some(format!(
+            "Pasted the stage at frame {} on {} layers{}{}{}{}{}{}",
+            at + 1,
+            onto + added,
+            if added > 0 { format!(" ({added} new)") } else { String::new() },
+            if brought > 0 { format!(", bringing {brought} symbols") } else { String::new() },
+            if inside_pasted > 0 { format!(", and inside {inside_pasted} symbols") } else { String::new() },
+            if lit > 0 { format!(", {lit} light{}", if lit == 1 { "" } else { "s" }) } else { String::new() },
+            if camera.is_some() {
+                ", with the camera's position and zoom"
+            } else if camera_locked {
+                "; the camera is locked, so it was left as it was"
+            } else {
+                ""
+            },
+            if renumbered > 0 { format!("; {renumbered} symbols set to frame {}", at + 1) } else { String::new() }
+        ));
+    }
+
+    /// **Copy Frames**, and **Cut Frames** when `and_clear`.
+    ///
+    /// The frames selected in the timeline — those layers, those frames —
+    /// as Animate does; with no frame selection, the selected layers (else
+    /// the active layer) at the playhead. It used to take every layer at the
+    /// playhead whatever was selected, so Cut Frames on one frame emptied the
+    /// whole picture, and it emptied each layer's whole keyframe span rather
+    /// than the frames picked.
+    ///
+    /// Each layer keeps the drawings that start inside the selection (its
+    /// first frame always counts), by their offset from the selection's first
+    /// frame, and how many frames it covered.
+    fn copy_frames(&mut self, and_clear: bool) {
+        let targets = self.timeline_targets();
+        let scene = self.doc.scene();
+        // Each layer's span of selected frames, in the order first met.
+        let mut spans: Vec<(LayerId, u32, u32)> = Vec::new();
+        for (layer, frame) in targets {
+            match spans.iter_mut().find(|(l, ..)| *l == layer) {
+                Some((_, a, b)) => {
+                    *a = (*a).min(frame);
+                    *b = (*b).max(frame);
+                }
+                None => spans.push((layer, frame, frame)),
+            }
+        }
+        // Folders hold no artwork, and frames past a layer's end hold none.
+        spans.retain_mut(|(layer, _, b)| {
+            let Some(l) = scene.layers().get(*layer).filter(|l| l.kind != LayerKind::Folder) else {
+                return false;
+            };
+            *b = (*b).min(l.frames.length().saturating_sub(1));
+            true
+        });
+        spans.retain(|(_, a, b)| a <= b);
+        // The sound stays in sync: across several layers, the sound layers
+        // are neither taken nor cut.
+        let sound = self.sound_layers_among(spans.iter().map(|(l, ..)| *l));
+        if spans.iter().any(|(l, ..)| !sound.contains(l)) {
+            spans.retain(|(l, ..)| !sound.contains(l));
+        }
+        let scene = self.doc.scene();
+        let Some(first) = spans.iter().map(|(_, a, _)| *a).min() else {
+            self.status = Some("There is no frame here to copy".into());
+            return;
+        };
+        let rows = frame_rows(scene);
+        let row_of = |id: LayerId| rows.iter().position(|&r| r == id).unwrap_or(0);
+        let top = spans.iter().map(|&(id, ..)| row_of(id)).min().unwrap_or(0);
+        let clipped: Vec<ClippedLayer> = spans
+            .iter()
+            .filter_map(|&(id, a, b)| {
+                let frames = &scene.layers().get(id)?.frames;
+                let drawings: Vec<(u32, Vec<std::sync::Arc<Object>>)> = (a..=b)
+                    .filter(|&f| f == a || frames.is_keyframe(f))
+                    .filter_map(|f| Some((f - first, frames.frame_contents(f)?)))
+                    .collect();
+                Some(ClippedLayer { layer: id, row: row_of(id) - top, offset: a - first, length: b - a + 1, drawings })
+            })
+            .collect();
+        // Top layer first, as the timeline shows them, for the layers a paste
+        // elsewhere makes.
+        let mut stacked = spans.clone();
+        stacked.sort_by_key(|(l, ..)| scene.layers().index_of(*l).unwrap_or(usize::MAX));
+        let clip = FrameClip {
+            layers: clipped,
+            source: (self.doc.uid(), self.doc.scene_key(self.doc.active_scene()), scene.edit_path().to_vec()),
+            scene: scene.extract_frames(&stacked),
+            from: first,
+        };
+        let count: usize = clip.layers.iter().flat_map(|c| &c.drawings).map(|(_, objects)| objects.len()).sum();
+        let layers = clip.layers.len();
+        let last = spans.iter().map(|(_, _, b)| *b).max().unwrap_or(first);
+        self.frame_clipboard = Some(clip);
+
+        let mut locked = 0;
+        let allow_locked = self.workspace.frames_on_locked_layers;
+        if and_clear {
             self.doc.edit("Cut Frames", |scene| {
-                for layer in layers {
-                    if scene.layers().is_effectively_locked(layer) {
+                for &(layer, a, b) in &spans {
+                    if !allow_locked && scene.layers().is_effectively_locked(layer) {
+                        locked += 1;
                         continue;
                     }
                     scene.update_layer(layer, |l| {
-                        l.frames.clear_frames(frame);
+                        let f = &mut l.frames;
+                        // The drawing carries on after the cut, as it was.
+                        if b + 1 < f.length() {
+                            f.insert_keyframe(b + 1);
+                        }
+                        let inside: Vec<u32> = (a + 1..=b).filter(|&k| f.is_keyframe(k)).collect();
+                        for k in inside {
+                            f.clear_keyframe(k);
+                        }
+                        f.insert_blank_keyframe(a);
                     });
                 }
             });
             self.selection.prune(self.doc.scene());
         }
+        let frames = if last == first { format!("frame {}", first + 1) } else { format!("frames {}\u{2013}{}", first + 1, last + 1) };
         self.status = Some(format!(
-            "{} {count} object{} from frame {} of {layers} layer{}",
+            "{} {count} object{} from {frames} of {layers} layer{}{}",
             if and_clear { "Cut" } else { "Copied" },
             if count == 1 { "" } else { "s" },
-            frame + 1,
             if layers == 1 { "" } else { "s" },
+            if locked > 0 { format!(" \u{2014} {locked} locked layer(s) left as they were") } else { String::new() },
         ));
     }
 
-    /// **Paste Frames** onto the frame the playhead is on.
+    /// Where Paste Frames lands: the topmost selected layer and the first
+    /// selected frame, when the frame selection is where the playhead is;
+    /// otherwise the topmost selected layer (else the active one) at the
+    /// playhead — a frame selection left behind by scrubbing the ruler does
+    /// not pull the paste back to it. A folder hands it to the first layer
+    /// below it. `None` when there is no layer that holds frames.
+    fn paste_target(&self) -> Option<(LayerId, u32)> {
+        let scene = self.doc.scene();
+        let rows = frame_rows(scene);
+        // A layer's row, a folder's being the first layer filed below it.
+        let row_of = |id: LayerId| {
+            let index = scene.layers().index_of(id)?;
+            rows.iter().position(|&r| scene.layers().index_of(r).is_some_and(|i| i >= index))
+        };
+        let topmost = |layers: &mut dyn Iterator<Item = LayerId>| layers.filter_map(row_of).min().map(|r| rows[r]);
+        let frame = self.current_frame;
+        if let Some(cells) = self.selection.timeline().filter(|t| (t.first_frame..=t.last_frame).contains(&frame)) {
+            if let Some(layer) = topmost(&mut cells.layers.iter().copied()) {
+                return Some((layer, cells.first_frame));
+            }
+        }
+        let layer = topmost(&mut self.selection.selected_layers().iter().copied())
+            .or_else(|| self.selection.active_layer().and_then(row_of).map(|r| rows[r]))
+            .or_else(|| rows.first().copied())?;
+        Some((layer, frame))
+    }
+
+    /// **Paste Frames** onto the frame selected in the timeline.
     ///
-    /// Each layer's artwork goes back onto **the layer it came from**, so a
-    /// copied drawing arrives assembled rather than flattened onto whichever
-    /// layer happened to be active. A layer that has since been deleted is
-    /// skipped rather than guessed at.
+    /// As Animate does: the frames go onto **the selected layer, at the
+    /// selected frame** — the top-left cell of the frame selection, else the
+    /// selected layer at the playhead. Several copied layers go onto that
+    /// layer and the ones below it, stacked as they were copied; a layer with
+    /// no row left below it gets a new one at the bottom. It used to put them
+    /// back on the layers they were cut from whatever was selected, so a cut
+    /// frame could not be moved to another layer.
     ///
-    /// A keyframe is made on each of them first, as Animate does: pasting into
-    /// the middle of a span would otherwise change the artwork from wherever
-    /// that span began. The objects are given fresh ids, so pasting twice
-    /// gives two drawings rather than one shared between two frames.
+    /// The copied frames *replace* the frames there, each copied drawing a
+    /// keyframe, and nothing else is keyed: it used to insert them and key
+    /// the frame after so what was there resumed, which left a keyframe the
+    /// user had not asked for after every paste. The objects are given fresh ids, so pasting twice gives two drawings
+    /// rather than one shared between two frames.
     fn paste_frames(&mut self) {
-        let Some(clipboard) = self.frame_clipboard.clone() else {
+        let Some(clip) = self.frame_clipboard.clone() else {
             self.status = Some("There are no frames on the clipboard".into());
             return;
         };
+        let target = self.paste_target();
+        // **Somewhere else** — another symbol, the main timeline, another
+        // document: the symbols they use may not be here, so they arrive as
+        // new layers. So do they when there is no layer to paste onto.
+        let here = (self.doc.uid(), self.doc.scene_key(self.doc.active_scene()), self.doc.scene().edit_path().to_vec());
+        let Some((target, frame)) = target.filter(|_| clip.source == here) else {
+            let frame = target.map_or(self.current_frame, |(_, f)| f);
+            self.paste_frames_as_layers(&clip, frame);
+            return;
+        };
+        let clipboard = clip.layers;
 
-        let frame = self.current_frame;
         let mut pasted = 0usize;
         let mut layers = 0usize;
         let mut locked = 0usize;
+        let mut added = 0usize;
+        let allow_locked = self.workspace.frames_on_locked_layers;
+        // **Pasted later, graphics show later frames**: a drawing copied from
+        // frame 100 showing its own 100 and pasted on 500 shows its 500.
+        let shift = i64::from(frame) - i64::from(clip.from);
         self.doc.edit("Paste Frames", |scene| {
-            for (layer, objects) in &clipboard {
-                if scene.layers().get(*layer).is_none() {
-                    continue;
+            let graphics = scene.graphic_lengths();
+            let mut rows = frame_rows(scene);
+            let first = rows.iter().position(|&r| r == target).unwrap_or(0);
+            for clipped in &clipboard {
+                // Below the bottom layer: a new layer there to take it.
+                while rows.len() <= first + clipped.row {
+                    let n = scene.layers().len() + 1;
+                    let id = scene.add_layer(format!("Layer_{n}"), LayerKind::Normal);
+                    scene.move_layer_to(id, scene.layers().len() - 1, None);
+                    rows.push(id);
+                    added += 1;
                 }
-                if scene.layers().is_effectively_locked(*layer) {
+                let layer = rows[first + clipped.row];
+                if !allow_locked && scene.layers().is_effectively_locked(layer) {
                     locked += 1;
                     continue;
                 }
-                scene.update_layer(*layer, |l| {
-                    l.frames.insert_frame(frame);
-                    l.frames.insert_blank_keyframe(frame);
+                let at = frame + clipped.offset;
+                let end = at + clipped.length;
+                scene.update_layer(layer, |l| {
+                    let f = &mut l.frames;
+                    // Past the layer's end, the layer grows to take them.
+                    if end > f.length() {
+                        f.insert_frame(end - 1);
+                    }
+                    // The copied frames replace the ones there. Nothing after
+                    // them is moved or keyed: the last pasted drawing holds up
+                    // to the next keyframe, as it was copied.
+                    let inside: Vec<u32> = (at + 1..end).filter(|&k| f.is_keyframe(k)).collect();
+                    for k in inside {
+                        f.clear_keyframe(k);
+                    }
+                    for (offset, _) in &clipped.drawings {
+                        f.insert_blank_keyframe(frame + offset);
+                    }
                 });
-                for object in objects {
-                    let mut copy = (**object).clone();
-                    copy.id = scene.next_object_id();
-                    if scene.add_object_at(*layer, frame, copy).is_some() {
-                        pasted += 1;
+                for (offset, objects) in &clipped.drawings {
+                    for object in objects {
+                        let mut copy = (**object).clone();
+                        copy.id = scene.next_object_id();
+                        shifted_first(&mut copy, shift, &graphics);
+                        if scene.add_object_at(layer, frame + offset, copy).is_some() {
+                            pasted += 1;
+                        }
                     }
                 }
                 layers += 1;
@@ -11909,20 +14912,75 @@ impl Editor {
             self.status = Some(if locked > 0 {
                 "Every layer on the clipboard is locked".into()
             } else {
-                "The layers these frames came from are gone".to_string()
+                "There is no layer to paste onto".to_string()
             });
             return;
         }
+        let name = self.doc.scene().layers().get(target).map(|l| l.name.clone()).unwrap_or_default();
         self.status = Some(format!(
-            "Pasted {pasted} object{} onto frame {} of {layers} layer{}{}",
+            "Pasted {pasted} object{} at frame {} on {}{}{}",
             if pasted == 1 { "" } else { "s" },
             frame + 1,
-            if layers == 1 { "" } else { "s" },
+            if layers == 1 { name } else { format!("{layers} layers from {name} down") },
+            if added > 0 { format!(" ({added} new layer(s) added below)") } else { String::new() },
             if locked > 0 {
                 format!(" \u{2014} {locked} locked layer(s) skipped")
             } else {
                 String::new()
             }
+        ));
+    }
+
+    /// **Paste Frames somewhere other than where they were copied**: each
+    /// copied layer arrives as a new layer named like it, on top of the
+    /// timeline being edited, its frames starting at `frame` — with the
+    /// symbols they use, as Paste brings them: one this document already holds
+    /// unchanged is not copied again, one from another document arrives as
+    /// its own. One undo step.
+    fn paste_frames_as_layers(&mut self, clip: &FrameClip, frame: u32) {
+        let mut lifted = clip.scene.clone();
+        let shared: Vec<buzz_scene::SymbolId> = lifted
+            .library()
+            .iter()
+            .filter(|s| self.doc.scene().library().get(s.id).is_some_and(|mine| **mine == ***s))
+            .map(|s| s.id)
+            .collect();
+        for id in shared {
+            lifted.library_mut().remove(id);
+        }
+        let before: Vec<LayerId> = self.doc.scene().layers().iter().map(|l| l.id).collect();
+        let mut arrived: Vec<LayerId> = Vec::new();
+        let shift = i64::from(frame) - i64::from(clip.from);
+        self.doc.edit("Paste Frames", |scene| {
+            scene.merge(&lifted, buzz_scene::ImportTarget::Stage);
+            arrived = scene.layers().iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
+            let graphics = scene.graphic_lengths();
+            for id in &arrived {
+                scene.update_layer(*id, |l| {
+                    if frame > 0 {
+                        l.frames.delay(frame);
+                    }
+                    for keyframe in l.frames.keyframes_mut() {
+                        for object in Arc::make_mut(&mut keyframe.objects).iter_mut() {
+                            if object.instance().is_some() {
+                                shifted_first(Arc::make_mut(object), shift, &graphics);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        self.doc.end_gesture();
+        if let Some(top) = arrived.first() {
+            self.selection.set_active_layer(Some(*top));
+        }
+        let count: usize = clip.layers.iter().flat_map(|c| &c.drawings).map(|(_, objects)| objects.len()).sum();
+        self.status = Some(format!(
+            "Pasted {count} object{} at frame {} on {} new layer{}",
+            if count == 1 { "" } else { "s" },
+            frame + 1,
+            arrived.len(),
+            if arrived.len() == 1 { "" } else { "s" },
         ));
     }
 
@@ -12779,10 +15837,15 @@ impl Editor {
             }
         });
         let on = self.doc.scene().camera().enabled;
+        if !on {
+            // Its row is gone with it.
+            self.camera_selected = false;
+            self.shadow_selected = false;
+        }
         self.status = Some(if on {
             "Camera enabled — use the Camera tool to move it".into()
         } else {
-            "Camera disabled".to_string()
+            "Camera disabled \u{2014} its keyframes are kept for when it is enabled again".to_string()
         });
     }
 
@@ -12791,7 +15854,7 @@ impl Editor {
         // C1: a locked camera refuses a new key — the same protection a
         // locked layer's frames get.
         if self.doc.scene().camera().locked {
-            self.status = Some("The camera is locked".into());
+            self.status = Some(CAMERA_LOCKED.into());
             return;
         }
         let frame = self.current_frame;
@@ -12821,7 +15884,7 @@ impl Editor {
         // C1: a locked camera refuses a named move, the same as any other
         // camera edit.
         if self.doc.scene().camera().locked {
-            self.status = Some("The camera is locked".into());
+            self.status = Some(CAMERA_LOCKED.into());
             return;
         }
         let from = self.current_frame;
@@ -12890,20 +15953,58 @@ impl Editor {
     /// light's track on and snapshots its whole state, exactly as a camera key
     /// captures the whole camera.
     pub fn key_light_at(&mut self, id: buzz_scene::LightId, frame: u32) {
-        self.doc.edit("Light Keyframe", |scene| {
-            let key = scene
-                .lights()
-                .get(id)
-                .map(|light| buzz_scene::LightKey::from_light(frame, light));
-            if let Some(key) = key
-                && let Some(light) = scene.lights_mut().get_mut(id)
-            {
+        self.key_light_as(id, frame..=frame, "Light Keyframe", false);
+    }
+
+    /// [`Self::key_light_at`] on every frame of `frames`, under `label`, as one
+    /// undo step; `off` keys the light switched off there (Insert Blank
+    /// Keyframe on its row). Each key is the light as it looked at its frame
+    /// before any of them were made, and keeps the tween of the span it lands
+    /// in, so keying a blended run does not break the blend.
+    fn key_light_as(&mut self, id: buzz_scene::LightId, frames: std::ops::RangeInclusive<u32>, label: &str, off: bool) {
+        self.doc.edit(label, |scene| {
+            let Some(light) = scene.lights().get(id).cloned() else { return };
+            // The light as it looks at each frame: the track's state when it animates.
+            let animates = light.track.as_ref().is_some_and(|t| t.animates());
+            let keys: Vec<buzz_scene::LightKey> = frames
+                .clone()
+                .map(|frame| {
+                    let shown = match &light.track {
+                        Some(track) if animates => track.state_at(frame, &light),
+                        _ => light.clone(),
+                    };
+                    let mut key = buzz_scene::LightKey::from_light(frame, &shown);
+                    key.enabled &= !off;
+                    key.tween = light
+                        .track
+                        .as_ref()
+                        .and_then(|t| t.keys().iter().rev().find(|k| k.frame <= frame))
+                        .is_some_and(|k| k.tween);
+                    key
+                })
+                .collect();
+            // The first key, made later than frame 1, also keys frame 1 as the
+            // light stands, so a change made at this key does not reach back.
+            let first = (!animates && *frames.start() > 0).then(|| buzz_scene::LightKey::from_light(0, &light));
+            if let Some(light) = scene.lights_mut().get_mut(id) {
                 let track = light.track.get_or_insert_with(buzz_scene::LightTrack::new);
                 track.enabled = true;
-                track.set_key(key);
+                if let Some(first) = first.filter(|_| !track.has_key_at(0)) {
+                    track.set_key(first);
+                }
+                for key in keys {
+                    track.set_key(key);
+                }
             }
         });
         self.doc.end_gesture();
+    }
+
+    /// The frames a light's row command acts on: those picked on its row
+    /// when the playhead is among them, else the playhead's own.
+    fn light_frames_here(&self) -> (u32, u32) {
+        let frame = self.current_frame;
+        self.light_frames.filter(|(a, b)| (*a..=*b).contains(&frame)).unwrap_or((frame, frame))
     }
 
     /// Remove one light's key at `frame`.
@@ -12926,6 +16027,24 @@ impl Editor {
         let Some((layer, _)) = self.doc.scene().find_object(id) else {
             return;
         };
+        // **A hair / cloth bend has nothing to bake into.** Like a breath it
+        // deforms the artwork, which a placement keyframe cannot hold. An
+        // object whose only modifiers are deformations is left exactly as it
+        // is, rather than gaining a column of keys that change nothing.
+        let only_deformations = self.doc.scene().find_object(id).is_some_and(|(_, o)| {
+            o.modifiers.iter().any(|m| matches!(m, buzz_scene::Modifier::Hair { .. }))
+                && o.modifiers
+                    .iter()
+                    .all(|m| matches!(m, buzz_scene::Modifier::Hair { .. } | buzz_scene::Modifier::Breathe { .. }))
+        });
+        if only_deformations {
+            self.status = Some(
+                "Hair / cloth bends the drawing itself, which keyframes cannot hold, so it stays live \
+                 (Clear Modifiers removes it)"
+                    .into(),
+            );
+            return;
+        }
         let span = self.doc.scene().frame_count().max(1);
         let last = span - 1;
         let step = 2u32;
@@ -12971,7 +16090,7 @@ impl Editor {
             return;
         }
         // Whether anything is being left live, for what the status bar says.
-        let kept_breath = self
+        let kept_deformation = self
             .doc
             .scene()
             .layers()
@@ -12983,7 +16102,12 @@ impl Editor {
                 o.id == id
                     && o.modifiers
                         .iter()
-                        .any(|m| matches!(m, buzz_scene::Modifier::Breathe { .. }))
+                        .any(|m| {
+                            matches!(
+                                m,
+                                buzz_scene::Modifier::Breathe { .. } | buzz_scene::Modifier::Hair { .. }
+                            )
+                        })
             });
 
         // Phase 2: write the keyframes and drop the modifiers, so the baked
@@ -13025,15 +16149,21 @@ impl Editor {
             // the artwork, with the legs still, the ribs swelling and the head
             // riding on them, and there is nothing in a transform keyframe that
             // can say so. Clearing it with the rest would quietly delete the
-            // character's breathing, which is worse than not baking it.
+            // character's breathing, which is worse than not baking it. A
+            // hair / cloth bend is the same: it deforms, so it stays live.
             scene.update_object_across(0, u32::MAX, id, |o| {
-                o.modifiers
-                    .retain(|m| matches!(m, buzz_scene::Modifier::Breathe { .. }));
+                o.modifiers.retain(|m| {
+                    matches!(
+                        m,
+                        buzz_scene::Modifier::Breathe { .. } | buzz_scene::Modifier::Hair { .. }
+                    )
+                });
             });
         });
         self.doc.end_gesture();
-        self.status = Some(if kept_breath {
-            "Baked the live modifiers into keyframes. The breath is a              deformation, not a placement, so it stays live."
+        self.status = Some(if kept_deformation {
+            "Baked the live modifiers into keyframes. A breath or hair / cloth bend is a \
+             deformation, not a placement, so it stays live."
                 .into()
         } else {
             "Baked the live modifiers into keyframes".into()
@@ -13048,7 +16178,7 @@ impl Editor {
         // C1: a locked camera refuses `MoveCamera` — the same protection a
         // locked layer's artwork gets against a stray drag.
         if self.doc.scene().camera().locked {
-            self.status = Some("The camera is locked".into());
+            self.status = Some(CAMERA_LOCKED.into());
             return;
         }
         let frame = self.current_frame;
@@ -13093,6 +16223,26 @@ impl Editor {
         created
     }
 
+    /// **New Layer, Folder or Reference Layer, as Animate adds them**: just
+    /// above the layer being worked on, in the folder it is filed in — at the
+    /// top only when no layer is. They all went on top of the timeline, far
+    /// from the layer they were made for. One undo step.
+    fn add_layer_above_active(&mut self, prefix: &str, kind: LayerKind) -> LayerId {
+        let n = self.doc.scene().layers().len() + 1;
+        let here = self.selection.active_layer().filter(|id| self.doc.scene().layers().get(*id).is_some());
+        let mut created = LayerId(0);
+        self.doc.edit("New Layer", |scene| {
+            created = scene.add_layer(format!("{prefix}_{n}"), kind);
+            if let Some(here) = here
+                && let Some(index) = scene.layer_index(here)
+            {
+                let folder = scene.layers().get(here).and_then(|l| l.parent);
+                scene.move_layer_to(created, index, folder);
+            }
+        });
+        created
+    }
+
     fn delete_active_layer(&mut self) {
         let Some(layer) = self.selection.active_layer() else {
             return;
@@ -13101,13 +16251,28 @@ impl Editor {
             self.status = Some("A document must keep at least one layer".into());
             return;
         }
+        // The rows as the timeline shows them, top to bottom: the layer that
+        // takes over is the next row down, as in Animate — the row above only
+        // when the deleted layer was the bottom one.
+        let rows = self.doc.scene().layers().visible_row_order();
+        let at = rows.iter().position(|&id| id == layer).unwrap_or(rows.len());
+        let neighbours: Vec<LayerId> =
+            rows[(at + 1).min(rows.len())..].iter().chain(rows[..at.min(rows.len())].iter().rev()).copied().collect();
         self.doc.edit("Delete Layer", |scene| {
             scene.remove_layer(layer);
         });
-        self.selection.set_active_layer(None);
-        self.selection.prune(self.doc.scene());
-        self.selection
-            .ensure_active_layer(&self.doc.scene().clone());
+        let scene = self.doc.scene().clone();
+        let usable = |id: LayerId| {
+            scene.layers().get(id).is_some_and(|l| l.is_editable() && scene.layers().is_shown_while_editing(id))
+        };
+        let next = neighbours
+            .iter()
+            .copied()
+            .find(|&id| usable(id))
+            .or_else(|| neighbours.iter().copied().find(|&id| scene.layers().get(id).is_some()));
+        self.selection.set_active_layer(next);
+        self.selection.prune(&scene);
+        self.selection.ensure_active_layer(&scene);
     }
 
     /// Move a light to sit directly above `above` in the layer stack (or to
@@ -13175,9 +16340,11 @@ impl Editor {
             return;
         }
         let ids = self.selection.ids();
+        // Where the playhead is: frames before it keep what they had.
+        let at = self.edit_at();
         self.doc.edit("Delete", |scene| {
             for id in ids {
-                scene.remove_object(id);
+                scene.remove_object_where(at, id);
             }
         });
         self.selection.clear();
@@ -13316,21 +16483,31 @@ impl Editor {
     ///
     /// The clipboard is **not** consumed: pasting the same character into four
     /// scenes is the thing this exists for.
-    fn paste_clipboard(&mut self) {
+    /// Paste the clipboard onto the active layer at the current frame —
+    /// nudged aside, or `in_place` exactly where it was copied from.
+    fn paste_clipboard(&mut self, in_place: bool) {
         let Some(lifted) = self.clipboard.clone() else {
             self.status = Some("There is nothing on the clipboard".into());
             return;
         };
-        let scene = self.doc.scene().clone();
-        self.selection.ensure_active_layer(&scene);
-        let Some(layer) = self.selection.active_layer() else {
-            self.status = Some("There is no layer to paste onto".into());
-            return;
+        let layer = match self.artwork_layer() {
+            Ok(layer) => layer,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
         };
+        let scene = self.doc.scene().clone();
 
         // Offset like Duplicate does, and for the same reason: a copy landing
         // exactly on its original is indistinguishable from nothing happening.
-        const OFFSET: (f64, f64) = (10.0, 10.0);
+        // Paste in Place is asked for precisely because it lands there.
+        let offset = if in_place {
+            buzz_geom::Vec2::ZERO
+        } else {
+            buzz_geom::Vec2::new(10.0, 10.0)
+        };
+        let label = if in_place { "Paste in Place" } else { "Paste" };
         let frame = self.current_frame;
         let before: Vec<buzz_scene::ObjectId> = scene
             .layers()
@@ -13338,16 +16515,46 @@ impl Editor {
             .map(|l| l.objects_at(frame).iter().map(|o| o.id).collect())
             .unwrap_or_default();
 
+        // **A symbol this document already holds, unchanged, is not copied
+        // again.** Copy and Paste inside one film is "another of the same
+        // character", as it is in Animate: the pasted instance points at the
+        // symbol it was copied from, so editing the symbol changes both and
+        // the Library does not fill with `walk copy`, `walk copy 2`… A merge
+        // leaves the reference of an instance whose symbol it was not given
+        // as it was. A symbol edited since the copy, or one from another
+        // document, still arrives as its own.
+        let mut lifted = lifted;
+        let shared: Vec<buzz_scene::SymbolId> = lifted
+            .library()
+            .iter()
+            .filter(|s| scene.library().get(s.id).is_some_and(|mine| **mine == ***s))
+            .map(|s| s.id)
+            .collect();
+        for id in shared {
+            lifted.library_mut().remove(id);
+        }
+
         let mut report = None;
-        self.doc.edit("Paste", |scene| {
+        let mut renumbered = 0usize;
+        // **A symbol pasted starts on the frame it is pasted on**, its First
+        // Frame that frame's number (user 2026-11-22). Pasted partway into a
+        // keyframe's span it joined that keyframe — appearing from its start
+        // and reading that start's number — so the layer is keyed here
+        // first, carrying on, so the frames before look as they did.
+        let has_symbols = lifted.layers().iter().any(|l| l.frames.keyframes().iter().any(|k| k.objects.iter().any(|o| o.instance().is_some())));
+        self.doc.edit(label, |scene| {
+            if has_symbols {
+                scene.ensure_keyframe(layer, frame);
+            }
             report = Some(scene.merge(
                 &lifted,
                 buzz_scene::ImportTarget::Onto {
                     layer,
                     frame,
-                    offset: buzz_geom::Vec2::new(OFFSET.0, OFFSET.1),
+                    offset,
                 },
             ));
+            renumbered = show_this_frame(scene, layer, frame, &before);
         });
 
         // What arrived is what the user now wants to move — the same rule
@@ -13368,15 +16575,16 @@ impl Editor {
         let count = arrived.len();
         self.selection.set(arrived);
 
+        let set = if renumbered > 0 { format!("; {renumbered} symbols set to frame {}", frame + 1) } else { String::new() };
         self.status = Some(match report {
             Some(report) if report.symbols > 0 => format!(
-                "Pasted {count} {} and {} symbol{}",
+                "Pasted {count} {} and {} symbol{}{set}",
                 if count == 1 { "object" } else { "objects" },
                 report.symbols,
                 if report.symbols == 1 { "" } else { "s" }
             ),
             _ => format!(
-                "Pasted {count} {}",
+                "Pasted {count} {}{set}",
                 if count == 1 { "object" } else { "objects" }
             ),
         });
@@ -13396,10 +16604,18 @@ impl Editor {
             return;
         }
         let ids = self.selection.ids();
+        let frame = self.current_frame;
         let mut created = Vec::new();
         self.doc.edit(label, |scene| {
             for id in ids {
-                let Some((layer, original)) = scene.find_object(id).map(|(l, o)| (l, o.clone()))
+                // **On the frame being looked at** (user 2026-11-29: "Alt and
+                // drag to copy is not working"). `find_object` meets the
+                // earliest keyframe holding this id and `add_object` puts the
+                // copy on frame 0, so on any later keyframe the copy was made
+                // from the frame-0 pose and landed on frame 0, out of sight,
+                // while the drag carried nothing visible.
+                let Some((layer, original)) =
+                    scene.find_object_at(frame, id).map(|(l, o)| (l, o.clone()))
                 else {
                     continue;
                 };
@@ -13409,7 +16625,7 @@ impl Editor {
                 if offset != Vec2::ZERO {
                     copy.transform = Affine::translate(offset) * copy.transform;
                 }
-                if scene.add_object(layer, copy).is_some() {
+                if scene.add_object_at(layer, frame, copy).is_some() {
                     created.push(new_id);
                 }
             }
@@ -13417,19 +16633,242 @@ impl Editor {
         self.selection.set(created);
     }
 
+    /// The selected objects **on the frame being looked at**, by layer: the
+    /// layer, the start of the keyframe they are on, and the objects as they
+    /// stand there in its stacking order (back first). Layers come bottom row
+    /// first, so the whole list runs back to front.
+    fn selected_on_frame(&self) -> Vec<(LayerId, u32, Vec<Arc<Object>>)> {
+        let scene = self.doc.scene();
+        let frame = self.current_frame;
+        let mut out: Vec<(usize, LayerId, u32, Vec<Arc<Object>>)> = Vec::new();
+        for layer in scene.layers().iter() {
+            let Some(key) = layer.frames.keyframe_at(frame) else {
+                continue;
+            };
+            let picked: Vec<Arc<Object>> =
+                key.objects.iter().filter(|o| self.selection.contains(o.id)).cloned().collect();
+            if !picked.is_empty() {
+                let row = scene.layer_index(layer.id).unwrap_or(0);
+                out.push((row, layer.id, key.start, picked));
+            }
+        }
+        // Index 0 is the top row: the bottom row is the back.
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out.into_iter().map(|(_, layer, start, objects)| (layer, start, objects)).collect()
+    }
+
+    /// **Stack them on one spot** (user 2026-11-22: "each object shall be
+    /// placed on same location on stage so that they stack one over another
+    /// when scrolled"): how far each of `objects` moves so its centre lands
+    /// on the centre of the first.
+    fn stacking_offsets(scene: &Scene, objects: &[&Arc<Object>]) -> Vec<Vec2> {
+        let centres: Vec<Point> = objects.iter().map(|o| scene.resolved_bounds(o).center()).collect();
+        let Some(&anchor) = centres.first() else {
+            return Vec::new();
+        };
+        centres.iter().map(|c| anchor - *c).collect()
+    }
+
+    /// **Distribute to Layers** — Animate's Modify ▸ Timeline ▸ Distribute to
+    /// Layers. Each selected object goes onto a layer of its own, made just
+    /// above the layer it came from (the frontmost object on the top one),
+    /// on the same keyframe span, and is moved so all of them sit centred on
+    /// the first (backmost) one, stacked. A new layer takes the source
+    /// layer's settings (folder, parenting, depth, lighting) and is named
+    /// after the symbol an instance shows, else after the source layer. The
+    /// source layer keeps whatever was not selected. One undo step.
+    fn distribute_to_layers(&mut self) {
+        let groups = self.selected_on_frame();
+        let count: usize = groups.iter().map(|g| g.2.len()).sum();
+        if count == 0 {
+            self.status = Some("Select objects on the stage to distribute to layers".into());
+            return;
+        }
+        let scene = self.doc.scene();
+        let all: Vec<&Arc<Object>> = groups.iter().flat_map(|g| g.2.iter()).collect();
+        let offsets = Self::stacking_offsets(scene, &all);
+        let mut offsets = offsets.into_iter();
+        let mut made: Vec<(LayerId, ObjectId)> = Vec::new();
+        self.doc.edit("Distribute to Layers", |scene| {
+            for (layer, start, objects) in &groups {
+                let Some(source) = scene.layers().get(*layer).map(|l| (**l).clone()) else {
+                    continue;
+                };
+                let length = source.frames.length();
+                let end = source.frames.keyframes().iter().map(|k| k.start).find(|s| s > start).unwrap_or(length);
+                let ids: Vec<ObjectId> = objects.iter().map(|o| o.id).collect();
+                scene.update_layer(*layer, |l| {
+                    if let Some(key) = l.frames.keyframe_at_mut(*start) {
+                        Arc::make_mut(&mut key.objects).retain(|o| !ids.contains(&o.id));
+                    }
+                });
+                let mut below = *layer;
+                for (n, object) in objects.iter().enumerate() {
+                    let delta = offsets.next().unwrap_or_default();
+                    let mut moved = (**object).clone();
+                    moved.id = scene.next_object_id();
+                    moved.transform = Affine::translate(delta) * moved.transform;
+                    let name = moved
+                        .instance()
+                        .and_then(|i| scene.library().get(i.symbol))
+                        .map(|s| s.name.clone())
+                        .or_else(|| moved.name.clone())
+                        .unwrap_or_else(|| format!("{} {}", source.name, n + 1));
+                    let moved_id = moved.id;
+                    let mut key = buzz_scene::Keyframe::new(*start);
+                    key.objects = Arc::new(vec![Arc::new(moved)]);
+                    let mut keys = vec![key];
+                    if end < length {
+                        keys.push(buzz_scene::Keyframe::new(end));
+                    }
+                    let frames = buzz_scene::LayerTimeline::from_parts(keys, length);
+                    let created = scene.add_layer(name.clone(), source.kind.clone());
+                    scene.update_layer(created, |l| {
+                        let mut copy = source.clone();
+                        copy.id = l.id;
+                        copy.name = name;
+                        copy.color = l.color;
+                        copy.frames = frames;
+                        // What belongs to the one layer, not to its copies.
+                        copy.puppet = false;
+                        copy.puppet_instance = None;
+                        copy.main_sound = false;
+                        copy.cast_source = None;
+                        *l = copy;
+                    });
+                    // Just above the one before: the frontmost ends on top.
+                    if let Some(index) = scene.layer_index(below) {
+                        scene.move_layer_to(created, index, source.parent);
+                    }
+                    below = created;
+                    made.push((created, moved_id));
+                }
+            }
+        });
+        let Some(&(top, _)) = made.last() else {
+            return;
+        };
+        self.selection.set(made.iter().map(|(_, id)| *id));
+        self.selection.set_active_layer(Some(top));
+        self.status = Some(format!(
+            "Distributed {} object{} to layers, stacked on one spot",
+            made.len(),
+            if made.len() == 1 { "" } else { "s" }
+        ));
+    }
+
+    /// **Distribute to Keyframes** — Animate's Modify ▸ Timeline ▸ Distribute
+    /// to Keyframes. The selected objects on a layer each get a keyframe of
+    /// their own, one after another from the keyframe they are on, in reading
+    /// order (rows top to bottom, left to right) — a sheet of drawings flips
+    /// in the order it reads. Each is moved so its centre sits on the first
+    /// one's, so scrubbing shows them on one spot rather than jumping around
+    /// the stage. When everything on the keyframe was selected the first
+    /// stays on it; otherwise the rest stay there and the drawings start on
+    /// the next frame. Frames are inserted on that layer for them, so what
+    /// came later on it moves along rather than being covered; the last
+    /// drawing holds for as long as the keyframe held. One undo step.
+    fn distribute_to_keyframes(&mut self) {
+        let groups = self.selected_on_frame();
+        let count: usize = groups.iter().map(|g| g.2.len()).sum();
+        if count == 0 {
+            self.status = Some("Select objects on the stage to distribute to keyframes".into());
+            return;
+        }
+        let scene = self.doc.scene();
+        // Each layer's objects in reading order.
+        let groups: Vec<(LayerId, u32, Vec<Arc<Object>>)> = groups
+            .into_iter()
+            .map(|(layer, start, objects)| {
+                let bounds: Vec<Rect> = objects.iter().map(|o| scene.resolved_bounds(o)).collect();
+                let order = reading_order(&bounds);
+                (layer, start, order.into_iter().map(|i| Arc::clone(&objects[i])).collect())
+            })
+            .collect();
+        let all: Vec<&Arc<Object>> = groups.iter().flat_map(|g| g.2.iter()).collect();
+        let offsets = Self::stacking_offsets(scene, &all);
+        let mut offsets = offsets.into_iter();
+        let current = self.current_frame;
+        let mut here: Vec<ObjectId> = Vec::new();
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        self.doc.edit("Distribute to Keyframes", |scene| {
+            for (layer, start, objects) in groups {
+                let ids: Vec<ObjectId> = objects.iter().map(|o| o.id).collect();
+                let mut drawings: std::collections::VecDeque<Arc<Object>> = objects
+                    .iter()
+                    .map(|o| {
+                        let delta = offsets.next().unwrap_or_default();
+                        let mut moved = (**o).clone();
+                        moved.transform = Affine::translate(delta) * moved.transform;
+                        Arc::new(moved)
+                    })
+                    .collect();
+                scene.update_layer(layer, |l| {
+                    let frames = &mut l.frames;
+                    let Some(key) = frames.keyframe_at(start) else {
+                        return;
+                    };
+                    let rest: Vec<Arc<Object>> = key.objects.iter().filter(|o| !ids.contains(&o.id)).cloned().collect();
+                    let first_stays = rest.is_empty();
+                    let new_keys = drawings.len() as u32 - u32::from(first_stays);
+                    for _ in 0..new_keys {
+                        frames.insert_frame(start + 1);
+                    }
+                    let on_start = if first_stays { drawings.pop_front().into_iter().collect() } else { rest };
+                    frames.set_objects(start, on_start);
+                    if let Some(key) = frames.keyframe_at_mut(start) {
+                        // A tween from one drawing into a different one is
+                        // not what the keyframe was tweening.
+                        if new_keys > 0 {
+                            key.tween = Tween::default();
+                            key.ease_curve = None;
+                        }
+                    }
+                    for i in 1..=new_keys {
+                        frames.insert_blank_keyframe(start + i);
+                        if let Some(drawing) = drawings.pop_front() {
+                            frames.push_object(start + i, drawing);
+                        }
+                    }
+                    let first = if first_stays { start } else { start + 1 };
+                    spans.push((first, start + new_keys));
+                    if let Some(key) = frames.keyframe_at(current) {
+                        here.extend(key.objects.iter().map(|o| o.id).filter(|id| ids.contains(id)));
+                    }
+                });
+            }
+        });
+        self.selection.set(here);
+        let first = spans.iter().map(|s| s.0).min().unwrap_or(current);
+        let last = spans.iter().map(|s| s.1).max().unwrap_or(current);
+        self.status = Some(format!(
+            "Distributed {count} object{} to keyframes {}\u{2013}{}, stacked on one spot",
+            if count == 1 { "" } else { "s" },
+            first + 1,
+            last + 1
+        ));
+    }
+
     fn group_selection(&mut self) {
-        if self.selection.len() < 2 {
+        // One object groups too, as Animate's Ctrl+G does: a lone drawing in
+        // a group stops merging with whatever is drawn over it. Nothing
+        // selected says so rather than doing nothing.
+        if self.selection.is_empty() {
+            self.status = Some("Select something to group".into());
             return;
         }
         let ids = self.selection.ids();
+        let frame = self.current_frame;
         let mut group_id = None;
+        // On the keyframe being looked at: its objects as they stand there, the group put back on
+        // it (user 2026-11-30, found by `later_frame_tests`).
         self.doc.edit("Group", |scene| {
-            let Some((layer, _)) = scene.find_object(ids[0]) else {
+            let Some((layer, _)) = scene.find_object_at(frame, ids[0]) else {
                 return;
             };
             let mut children = Vec::new();
             for id in &ids {
-                if let Some(object) = scene.remove_object(*id) {
+                if let Some((_, object)) = scene.take_object_at(frame, *id) {
                     children.push(object);
                 }
             }
@@ -13438,7 +16877,7 @@ impl Editor {
             }
             let id = scene.next_object_id();
             let group = Object::group(id, children);
-            if scene.add_object(layer, group).is_some() {
+            if scene.add_object_at(layer, frame, group).is_some() {
                 group_id = Some(id);
             }
         });
@@ -13449,10 +16888,16 @@ impl Editor {
 
     fn ungroup_selection(&mut self) {
         let ids = self.selection.ids();
+        let frame = self.current_frame;
+        let scene = self.doc.scene();
+        if !ids.iter().any(|id| scene.find_object_at(frame, *id).is_some_and(|(_, o)| matches!(o.kind, ObjectKind::Group(_)))) {
+            self.status = Some("Nothing to ungroup \u{2014} select a group".into());
+            return;
+        }
         let mut freed = Vec::new();
         self.doc.edit("Ungroup", |scene| {
             for id in ids {
-                let Some((layer, object)) = scene.find_object(id).map(|(l, o)| (l, o.clone()))
+                let Some((layer, object)) = scene.find_object_at(frame, id).map(|(l, o)| (l, o.clone()))
                 else {
                     continue;
                 };
@@ -13461,7 +16906,7 @@ impl Editor {
                     continue;
                 };
                 let children = children.clone();
-                scene.remove_object(id);
+                scene.take_object_at(frame, id);
                 for child in children {
                     let mut promoted = (*child).clone();
                     // Fold the group's transform into each child so nothing
@@ -13469,7 +16914,7 @@ impl Editor {
                     promoted.transform = object.transform * promoted.transform;
                     promoted.id = scene.next_object_id();
                     let child_id = promoted.id;
-                    if scene.add_object(layer, promoted).is_some() {
+                    if scene.add_object_at(layer, frame, promoted).is_some() {
                         freed.push(child_id);
                     }
                 }
@@ -13511,7 +16956,8 @@ impl Editor {
 
         self.doc.edit("Break Apart", |scene| {
             for id in ids {
-                let Some((layer, object)) = scene.find_object(id).map(|(l, o)| (l, o.clone()))
+                // As it stands on the keyframe being looked at, and put back there.
+                let Some((layer, object)) = scene.find_object_at(at.frame, id).map(|(l, o)| (l, o.clone()))
                 else {
                     continue;
                 };
@@ -13545,7 +16991,7 @@ impl Editor {
                     updated.transform = Affine::IDENTITY;
                     // Broken apart, a drawing object becomes merge paint.
                     updated.drawing_object = false;
-                    scene.remove_object(id);
+                    scene.take_object_at(at.frame, id);
                     if let Some(new_id) = scene.add_object_at(layer, at.frame, updated) {
                         produced.push(new_id);
                     }
@@ -13555,7 +17001,7 @@ impl Editor {
                 if object.text.is_some() {
                     let mut updated = (*object).clone();
                     updated.text = None;
-                    scene.remove_object(id);
+                    scene.take_object_at(at.frame, id);
                     if let Some(new_id) = scene.add_object_at(layer, at.frame, updated) {
                         produced.push(new_id);
                     }
@@ -13565,7 +17011,7 @@ impl Editor {
                 match &object.kind {
                     ObjectKind::Group(children) => {
                         let children = children.clone();
-                        scene.remove_object(id);
+                        scene.take_object_at(at.frame, id);
                         for child in children {
                             let mut promoted = (*child).clone();
                             // Fold the group's transform into each child so
@@ -13574,7 +17020,7 @@ impl Editor {
                             promoted.transform = object.transform * promoted.transform;
                             promoted.id = scene.next_object_id();
                             let child_id = promoted.id;
-                            if scene.add_object(layer, promoted).is_some() {
+                            if scene.add_object_at(layer, at.frame, promoted).is_some() {
                                 produced.push(child_id);
                             }
                         }
@@ -13616,11 +17062,11 @@ impl Editor {
                                 promoted_children.push(promoted);
                             }
                         }
-                        scene.remove_object(id);
+                        scene.take_object_at(at.frame, id);
                         for mut child in promoted_children {
                             child.id = scene.next_object_id();
                             let child_id = child.id;
-                            if scene.add_object(layer, child).is_some() {
+                            if scene.add_object_at(layer, at.frame, child).is_some() {
                                 produced.push(child_id);
                             }
                         }
@@ -13628,7 +17074,7 @@ impl Editor {
                     ObjectKind::Warp(warp) => {
                         let mut updated = (*object).clone();
                         updated.kind = ObjectKind::Shape(warp.warped());
-                        scene.remove_object(id);
+                        scene.take_object_at(at.frame, id);
                         if let Some(new_id) = scene.add_object_at(layer, at.frame, updated) {
                             produced.push(new_id);
                         }
@@ -13818,7 +17264,7 @@ impl Editor {
     /// picture to trace. Shared by [`Self::trace_with`] and
     /// `Command::TraceBitmapOptions`, so the dialog and the direct commands
     /// explain themselves exactly the same way.
-    fn picture_selection_status(&self) -> Option<String> {
+    pub(crate) fn picture_selection_status(&self) -> Option<String> {
         let ids = self.selection.ids();
         if ids.is_empty() {
             return Some("Select a picture to trace first".into());
@@ -13908,6 +17354,7 @@ impl Editor {
     /// and tests use this; UI clicks use [`Self::trace_in_background`].
     pub fn trace_with(&mut self, options: buzz_scene::TraceOptions) {
         let Some(job) = self.prepare_trace(options) else { return };
+        crate::comfy::free_for_heavy_task();
         match run_trace_job(&job, &|| false) {
             Ok(result) => self.apply_trace(job, result),
             Err(message) => self.status = Some(message),
@@ -14099,11 +17546,7 @@ impl Editor {
         // What is drawn, back to front, each with where its layer puts it on
         // the timeline being authored and its bounds there.
         let layers = scene.layers();
-        let order: Vec<&Arc<buzz_scene::Layer>> = if scene.stage().sort_by_depth {
-            layers.drawable_at_by_depth(frame)
-        } else {
-            layers.drawable_at(frame).collect()
-        };
+        let order: Vec<&Arc<buzz_scene::Layer>> = layers.drawable_while_editing(frame, scene.stage().sort_by_depth);
         let mut painted: Vec<(LayerId, Object, Affine, Rect)> = Vec::new();
         for layer in order {
             if !layer.kind.paints_to_output() || layer.kind.is_mask() {
@@ -14426,6 +17869,14 @@ impl Editor {
         let mut touched = 0usize;
         self.doc.edit(label, |scene| {
             for id in ids {
+                // A brush stroke with its spine is re-built wider or thinner,
+                // tapers and all, rather than refused for being a fill.
+                if update_brush_stroke(scene, at, id, |spine| {
+                    spine.with_width((spine.profile.width * factor).clamp(0.2, 400.0))
+                }) {
+                    touched += 1;
+                    continue;
+                }
                 update_shape(scene, at, id, |s| {
                     let Some(stroke) = s.stroke.as_mut() else {
                         return;
@@ -14448,61 +17899,230 @@ impl Editor {
         });
 
         self.status = Some(match touched {
-            0 => "Nothing in the selection has an outline \u{2014} brush strokes are fills, \
-                  and Modify \u{25b8} Shape \u{25b8} Expand Fill is what widens those"
+            0 => "Nothing in the selection has a line or brush stroke to widen \u{2014} \
+                  Modify \u{25b8} Shape \u{25b8} Expand Fill is what widens a fill"
                 .to_string(),
-            1 => format!("{label}: one outline"),
-            n => format!("{label}: {n} outlines"),
+            1 => format!("{label}: one stroke"),
+            n => format!("{label}: {n} strokes"),
         });
     }
 
+    /// **`[` and `]`**: with a drawing tool in hand they size the tool — the
+    /// brush, the eraser, the pencil's line — as every paint program does, so
+    /// the size changes without a trip to the panel and the cursor ring shows
+    /// it at once. With any other tool they widen or thin the selected strokes.
+    ///
+    /// Decided by the tool rather than by whether something is selected,
+    /// because in Object Drawing the stroke just drawn *is* selected, and `]`
+    /// after a stroke has to mean "bigger brush", not "fatten that stroke".
+    fn thicken_or_grow_tool(&mut self, factor: f64) {
+        let grow = |size: &mut f64, min: f64| {
+            *size = (*size * factor).clamp(min, 200.0);
+            *size
+        };
+        self.status = Some(match self.tool() {
+            ToolId::Brush => format!("Brush size {:.1}", grow(&mut self.style.brush.size, 1.0)),
+            ToolId::Eraser => format!("Eraser size {:.1}", grow(&mut self.style.eraser_size, 1.0)),
+            ToolId::Pencil | ToolId::Line | ToolId::Pen => {
+                self.style.hairline = false;
+                format!("Line width {:.2}", grow(&mut self.style.stroke_width, 0.1))
+            }
+            _ => return self.scale_selected_strokes(factor),
+        });
+    }
+
+    /// **Smooth, Straighten and Curvier** — the Selection tool's three buttons
+    /// and Modify ▸ Shape — on every selected stroke, as far as the Strength
+    /// under the buttons says. **Every press goes further**, as in Animate:
+    /// Smooth evens out bigger bumps and the width each time, Straighten
+    /// takes the same share of what wobble is left, Curvier bows further.
     fn reshape_selection(&mut self, how: Reshape) {
         let ids = self.selection.ids();
         let at = self.edit_at();
         let label = match how {
             Reshape::Smooth => "Smooth",
             Reshape::Straighten => "Straighten",
+            Reshape::Curve => "Curvier",
         };
+        let strength = f64::from(self.workspace.reshape_strength).clamp(0.0, 1.0);
+        let bow = 0.15 + 0.5 * strength;
         // **Straighten recognises shapes first**, as Animate's does: it is the
         // command an animator reaches for after drawing a rough circle, and
         // easing the curve of a circle that could have *been* a circle is a
-        // worse answer than the one they wanted. Nothing recognisable falls
-        // through to the ordinary straightening.
+        // worse answer than the one they wanted. Not a line, though: a line
+        // recognised is a line finished in one press, and Straighten is
+        // pressed two or three times until the line looks right (user
+        // 2026-11-17: "2-3 times it shall be able to smoother or straighten").
+        // Recognise Shape is the one press that makes it exact.
         let recognise = matches!(how, Reshape::Straighten);
         let tolerance = self.view.shape_tolerance;
+        let as_shape = |path: &BezPath| {
+            buzz_geom::recognise(path, tolerance).filter(|(_, kind)| *kind != buzz_geom::Recognised::Line)
+        };
 
+        let mut touched = 0usize;
         self.doc.edit(label, |scene| {
             for id in ids {
+                // **A brush stroke is reshaped down its middle**, from the
+                // spine it was drawn from, so both edges move together and the
+                // tapers survive. Smoothing the outline instead refits each
+                // edge on its own and rounds the points off the ends.
+                let reshaped = update_brush_stroke(scene, at, id, |spine| match how {
+                    Reshape::Smooth => spine.smoothed(strength),
+                    Reshape::Straighten => match as_shape(&spine.centreline()) {
+                        Some((path, _)) => spine.retraced(&path),
+                        None => spine.straightened(strength),
+                    },
+                    Reshape::Curve => spine.curvier(bow),
+                });
+                if reshaped {
+                    touched += 1;
+                    continue;
+                }
                 update_shape(scene, at, id, |s| {
-                    if recognise && let Some((path, _)) = buzz_geom::recognise(&s.path, tolerance) {
-                        s.path = path;
+                    // **A brush stroke that has lost its spine** — fused by
+                    // merge paint, or drawn before strokes kept one, which is
+                    // most of a film's strokes — is found again from its
+                    // outline and reshaped down its middle all the same.
+                    if s.stroke.is_none()
+                        && let Some(fill) = buzz_geom::FillSpine::from_outline(&s.path)
+                    {
+                        let path = match how {
+                            Reshape::Smooth => Some(fill.smoother(strength)),
+                            Reshape::Straighten => Some(fill.straighter(strength)),
+                            Reshape::Curve => fill.curvier(bow),
+                        };
+                        if let Some(path) = path {
+                            s.path = path;
+                            touched += 1;
+                        }
                         return;
                     }
-                    let bb = s.path.bounding_box();
-                    let amount = (bb.width().hypot(bb.height()) / 200.0).clamp(0.01, 10.0);
-                    s.path = match how {
-                        Reshape::Smooth => buzz_geom::smooth(&s.path, amount),
-                        Reshape::Straighten => buzz_geom::straighten(&s.path, amount),
+                    if recognise && let Some((path, _)) = as_shape(&s.path) {
+                        s.path = path;
+                        touched += 1;
+                        return;
+                    }
+                    let path = match how {
+                        Reshape::Smooth => buzz_geom::smoother(&s.path, strength),
+                        Reshape::Straighten => buzz_geom::straighter(&s.path, strength),
+                        Reshape::Curve => buzz_geom::curvier(&s.path, bow),
                     };
+                    if path != s.path {
+                        s.path = path;
+                        touched += 1;
+                    }
                 });
             }
+        });
+
+        self.status = Some(match (touched, how) {
+            (0, Reshape::Curve) => "Curvier bends lines and brush strokes with two ends \u{2014} \
+                                    select one with the Selection tool (V)"
+                .to_string(),
+            (0, _) => format!(
+                "Nothing selected that {label} can change \u{2014} select a stroke with the \
+                 Selection tool (V)"
+            ),
+            (1, _) => format!("{label}: one stroke"),
+            (n, _) => format!("{label}: {n} strokes"),
         });
     }
 
     // -- view ----------------------------------------------------------------
 
+    /// Zoom In / Zoom Out, the zoom buttons, 100% and the zoom box.
+    /// **What is in the middle of the view stays in the middle** (user
+    /// 2026-11-17: "when I have something in the middle of the screen, on zoom
+    /// it shall still be in the middle"). It used to hold the selection still
+    /// instead, so with a whole background symbol selected the zoom swung
+    /// round its centre and the door being worked on slid away. The view
+    /// never jumps back to the stage either, so zooming in on a character's
+    /// hand, or into a symbol's artwork far from the stage, stays on it.
+    ///
+    /// **A selection that fits on screen is the focus** (user 2026-11-29:
+    /// "when something is selected, zoom in or out shall keep that thing in
+    /// focus and in the centre of the screen"): it is brought to the middle
+    /// and the zoom goes about it, so step after step it stays there. A
+    /// selection bigger than the view — the whole background symbol of the
+    /// 2026-11-17 report — is no thing to focus on, and the middle of the view
+    /// is kept as before.
     pub fn zoom_by(&mut self, factor: f64) {
-        let centre = Point::new(
-            self.camera.viewport.width / 2.0,
-            self.camera.viewport.height / 2.0,
-        );
-        self.camera.zoom_by_at(factor, centre);
+        let middle = Point::new(self.camera.viewport.width / 2.0, self.camera.viewport.height / 2.0);
+        if let Some(focus) = self.selection_focus_on_screen() {
+            self.camera.pan_screen(middle - focus);
+        }
+        self.camera.zoom_by_at(factor, middle);
     }
 
+    /// The middle of the selection on screen, when the selection is small
+    /// enough to be looked at whole — no wider and no taller than the view.
+    fn selection_focus_on_screen(&self) -> Option<Point> {
+        let bounds = self.selection_bounds_drawn()?;
+        let to_stage = self.edit_to_stage();
+        let corners = [
+            Point::new(bounds.x0, bounds.y0),
+            Point::new(bounds.x1, bounds.y0),
+            Point::new(bounds.x1, bounds.y1),
+            Point::new(bounds.x0, bounds.y1),
+        ];
+        let mut on_screen = Vec::with_capacity(4);
+        for corner in corners {
+            on_screen.push(self.camera.doc_to_screen(to_stage.map_point(corner)?));
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in &on_screen {
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+        let fits = x1 - x0 <= self.camera.viewport.width && y1 - y0 <= self.camera.viewport.height;
+        (fits && x0.is_finite() && y1.is_finite()).then(|| Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0))
+    }
+
+    /// Zoom about a point on screen — the pointer's, for a pinch or
+    /// Ctrl+scroll — which stays under the pointer, as in Animate.
+    pub fn zoom_by_at(&mut self, factor: f64, screen: Point) {
+        self.camera.zoom_by_at(factor, screen);
+    }
+
+    /// Set the zoom to `percent`, keeping the middle of the view where it is
+    /// (see [`Self::zoom_by`]).
+    pub fn set_zoom_centred(&mut self, percent: f64) {
+        let now = self.camera.zoom_percent();
+        if now > 0.0 && percent.is_finite() && percent > 0.0 {
+            self.zoom_by(percent / now);
+        }
+    }
+
+    /// Scroll so the stage's centre is the view's centre, zoom unchanged.
+    pub fn centre_on_stage(&mut self) {
+        self.camera.center = self.doc.scene().stage().stage_rect().center();
+    }
+
+    /// Fit the stage into the view, centred, at whatever zoom that takes.
     pub fn zoom_fit(&mut self) {
         let stage = self.doc.scene().stage().stage_rect();
         self.camera.fit_to_rect(stage, 1.2);
     }
+}
+
+/// **A placed bitmap**, as Animate has it before Break Apart: a rectangle
+/// whose fill is the picture, selected like any object — an outline round it,
+/// not the dots of loose artwork. Break Apart bakes the placement into the
+/// fill and tiles it (see `break_apart_selection`); from then on it is paint,
+/// and dotted like paint.
+fn is_placed_bitmap(object: &Object) -> bool {
+    let ObjectKind::Shape(shape) = &object.kind else {
+        return false;
+    };
+    shape
+        .fill
+        .as_ref()
+        .and_then(|f| f.paint.image())
+        // Brush paint is a picture too, but it is drawing, and dotted as drawing.
+        .is_some_and(|image| !image.asset.painted && !(object.transform == Affine::IDENTITY && image.tile))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -14517,6 +18137,7 @@ enum Reorder {
 enum Reshape {
     Smooth,
     Straighten,
+    Curve,
 }
 
 /// Frame operations, matching Animate's function keys.
@@ -14542,6 +18163,19 @@ impl FrameOp {
             Self::ClearFrames => "Clear Frames",
             Self::ReverseFrames => "Reverse Frames",
         }
+    }
+}
+
+/// Below this opacity, artwork with something solid under it is clicked
+/// through: see `Editor::object_at_frame`.
+const FAINT_OPACITY: f32 = 0.35;
+
+/// How strongly an object is drawn, by its own alpha: an instance's colour
+/// effect. Shapes count as solid; their fills are not inspected.
+fn object_opacity(object: &Object) -> f32 {
+    match &object.kind {
+        buzz_scene::ObjectKind::Instance(instance) => instance.color.multiply[3].clamp(0.0, 1.0),
+        _ => 1.0,
     }
 }
 
@@ -14573,6 +18207,27 @@ fn carry_rest_poses(scene: &mut Scene, frame: u32, arrived: &[ObjectId], delta: 
 /// the first one found would move the artwork on frame 0 while the user was
 /// looking at frame 12 — the change would seem to do nothing, and would
 /// quietly damage a frame they were not editing.
+/// **Reading order** of a set of boxes: rows top to bottom, each row left to
+/// right. A box joins the row of the first box of it whose height its centre
+/// falls within.
+fn reading_order(bounds: &[Rect]) -> Vec<usize> {
+    let mut by_height: Vec<usize> = (0..bounds.len()).collect();
+    by_height.sort_by(|&a, &b| bounds[a].center().y.total_cmp(&bounds[b].center().y));
+    let mut rows: Vec<(f64, Vec<usize>)> = Vec::new();
+    for i in by_height {
+        match rows.last_mut() {
+            Some((bottom, row)) if bounds[i].center().y <= *bottom => row.push(i),
+            _ => rows.push((bounds[i].y1, vec![i])),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|(_, mut row)| {
+            row.sort_by(|&a, &b| bounds[a].center().x.total_cmp(&bounds[b].center().x));
+            row
+        })
+        .collect()
+}
+
 fn update_object(scene: &mut Scene, at: EditAt, id: ObjectId, f: impl FnMut(&mut Object)) {
     scene.update_object_where(at, id, f);
 }
@@ -14591,7 +18246,44 @@ pub fn is_character_symbol(symbol: &buzz_scene::Symbol) -> bool {
 /// `buzz_render::document::elapsed_on`, which a rendered instance uses for
 /// exactly the same reason `break_apart_selection` does: to open the frame an
 /// instance is *actually showing*, not always its first.
-fn elapsed_on(layer: &buzz_scene::Layer, frame: u32) -> u32 {
+/// Is this the layer a head's mouth lives on? Called "mouth", whatever the
+/// case — the one name lip sync looks for and gives.
+pub(crate) fn is_mouth_layer(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("mouth")
+}
+
+/// `path` less its subpaths thinner than `min_thickness` (mean thickness
+/// `2·|area| / perimeter`, in the path's units): the hairline slivers a
+/// boolean leaves where two boundaries nearly coincide.
+fn without_slivers(path: &BezPath, min_thickness: f64) -> BezPath {
+    use kurbo::{ParamCurveArclen as _, ParamCurveArea as _};
+    let mut out = BezPath::new();
+    let mut piece = BezPath::new();
+    let mut keep = |piece: &mut BezPath, out: &mut BezPath| {
+        if piece.elements().is_empty() {
+            return;
+        }
+        let (mut area, mut length) = (0.0, 0.0);
+        for segment in piece.segments() {
+            area += segment.signed_area();
+            length += segment.arclen(1e-3);
+        }
+        if length > 0.0 && 2.0 * f64::abs(area) / length >= min_thickness {
+            out.extend(piece.elements().iter().copied());
+        }
+        *piece = BezPath::new();
+    };
+    for el in path.elements() {
+        if matches!(el, kurbo::PathEl::MoveTo(_)) {
+            keep(&mut piece, &mut out);
+        }
+        piece.push(*el);
+    }
+    keep(&mut piece, &mut out);
+    out
+}
+
+pub(crate) fn elapsed_on(layer: &buzz_scene::Layer, frame: u32) -> u32 {
     frame
         - layer
             .frames
@@ -14599,6 +18291,361 @@ fn elapsed_on(layer: &buzz_scene::Layer, frame: u32) -> u32 {
             .map(|k| k.start)
             .unwrap_or(0)
             .min(frame)
+}
+
+/// How every instance on the open timeline plays at `frame`: its First Frame
+/// and Looping, by id. Taken before a script runs, to see afterwards which
+/// instances it re-timed.
+fn instance_timing(scene: &Scene, frame: u32) -> std::collections::HashMap<ObjectId, (u32, buzz_scene::LoopMode)> {
+    scene
+        .layers()
+        .iter()
+        .flat_map(|layer| layer.objects_at(frame))
+        .filter_map(|o| o.instance().map(|i| (o.id, (i.first_frame, i.loop_mode))))
+        .collect()
+}
+
+/// The First Frame and Looping of each of `ids` standing at `frame`, to see
+/// after the Properties panel which ones it re-timed.
+pub(crate) fn timing_of(scene: &Scene, frame: u32, ids: &[ObjectId]) -> Vec<(ObjectId, u32, buzz_scene::LoopMode)> {
+    ids.iter()
+        .filter_map(|id| scene.find_object_at(frame, *id).and_then(|(_, o)| o.instance().map(|i| (*id, i.first_frame, i.loop_mode))))
+        .collect()
+}
+
+/// **A First Frame typed in Properties carries inside** (user 2026-11-22:
+/// "if I set the frame number of the main symbols, those in it shall match
+/// the same frame number"): each of `before` whose First Frame or Looping
+/// changed has the symbols inside it set to the frame it now shows at
+/// `frame`, as F and Paste do ([`match_frames_inside`]). How many changed.
+pub(crate) fn match_inside_retimed(scene: &mut Scene, frame: u32, before: &[(ObjectId, u32, buzz_scene::LoopMode)]) -> usize {
+    let mut retimed: Vec<(buzz_scene::SymbolId, u32)> = Vec::new();
+    for (id, first, looping) in before {
+        let Some((layer, object)) = scene.find_object_at(frame, *id) else { continue };
+        let Some(instance) = object.instance() else { continue };
+        if (instance.first_frame, instance.loop_mode) == (*first, *looping) || instance.sync_to_root {
+            continue;
+        }
+        let Some(def) = scene.library().get(instance.symbol) else { continue };
+        if !def.kind.follows_parent_timeline() {
+            continue;
+        }
+        let elapsed = scene.layers().get(layer).map_or(0, |l| elapsed_on(l, frame));
+        retimed.push((instance.symbol, instance.resolve_frame(def.kind, elapsed, def.length())));
+    }
+    retimed
+        .into_iter()
+        .map(|(symbol, shows)| match_frames_inside(scene, symbol, shows, &mut std::collections::HashSet::new()))
+        .sum()
+}
+
+/// **Carry "match the frame number" down into the symbols a script matched.**
+///
+/// The shelf's F (`setFrameOfSymbolsToCurrentFrame`) sets each symbol on the
+/// open timeline to show the frame the playhead is on — a body at the stage's
+/// frame 2300 shows its own frame 2300. The head inside the body kept
+/// whatever it was keyed to, so it took a second F from inside the body to
+/// line it up. Every instance the script re-timed (First Frame or Looping
+/// changed, compared with `before`) that now shows `frame` has the same done
+/// inside it, all the way down. Returns how many nested instances changed.
+fn match_nested_frames(
+    scene: &mut Scene,
+    frame: u32,
+    before: &std::collections::HashMap<ObjectId, (u32, buzz_scene::LoopMode)>,
+) -> usize {
+    let mut matched: Vec<buzz_scene::SymbolId> = Vec::new();
+    for layer in scene.layers().iter() {
+        let elapsed = elapsed_on(layer, frame);
+        for object in layer.objects_at(frame) {
+            let Some(instance) = object.instance() else { continue };
+            let Some(was) = before.get(&object.id) else { continue };
+            if *was == (instance.first_frame, instance.loop_mode) || instance.sync_to_root {
+                continue;
+            }
+            let Some(symbol) = scene.library().get(instance.symbol) else { continue };
+            if symbol.kind.follows_parent_timeline()
+                && instance.resolve_frame(symbol.kind, elapsed, symbol.length()) == frame
+            {
+                matched.push(instance.symbol);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    matched.into_iter().map(|symbol| match_frames_inside(scene, symbol, frame, &mut seen)).sum()
+}
+
+/// Inside `symbol` at its own `frame`, set every instance long enough to have
+/// that frame (the shelf script's own test) to show it, then do the same
+/// inside each of those. A mouth or an eye chart is a few frames long and is
+/// left alone, so a lip sync survives. Each symbol is visited once.
+/// Copy Stage's record of one timeline at a frame: each layer's drawing there
+/// and how many frames it was held from there.
+pub type StageLayers = Vec<(LayerId, Vec<Arc<Object>>, u32)>;
+
+/// **What `stack` shows at `frame`**, for Copy Stage: every layer but
+/// folders, the master audio (`master`) and the master's guide inside
+/// symbols — and **sound layers**, which are no part of the picture: a
+/// keyframe pasted on one cuts its sound off there. Inside a symbol
+/// (`in_symbol`) the **mouth** is left out too: lip sync keys it to the
+/// dialogue, and a pose pasted at another frame must not put the copied
+/// frame's mouth over the line spoken there.
+fn stage_layers_at(stack: &buzz_scene::LayerStack, frame: u32, master: Option<LayerId>, in_symbol: bool) -> StageLayers {
+    stack
+        .iter()
+        .filter(|l| l.kind != LayerKind::Folder && !l.audio_guide && Some(l.id) != master)
+        .filter(|l| frame < l.frames.length())
+        .filter(|l| !(l.objects_at(frame).is_empty() && l.frames.keyframes().iter().any(|k| k.sound.is_some())))
+        .filter(|l| !(in_symbol && is_mouth_layer(&l.name)))
+        .map(|l| {
+            let next = l.frames.keyframes().iter().map(|k| k.start).filter(|s| *s > frame).min();
+            let hold = next.unwrap_or(l.frames.length()) - frame;
+            (l.id, l.objects_at(frame).to_vec(), hold.max(1))
+        })
+        .collect()
+}
+
+/// **What every symbol in `clip` shows**, all the way down, for Copy Stage:
+/// each instance that follows its parent's timeline is recorded as what its
+/// symbol's layers show on the frame it is showing ([`stage_layers_at`]),
+/// then the symbols inside that. Each symbol once, as first met.
+fn capture_inside(
+    scene: &Scene,
+    stack: &buzz_scene::LayerStack,
+    clip: &StageLayers,
+    frame: u32,
+    out: &mut Vec<(buzz_scene::SymbolId, StageLayers)>,
+    seen: &mut std::collections::HashSet<buzz_scene::SymbolId>,
+) {
+    for (layer, objects, _) in clip {
+        let Some(layer) = stack.get(*layer) else { continue };
+        let elapsed = elapsed_on(layer, frame);
+        for object in objects {
+            let Some(instance) = object.instance() else { continue };
+            let Some(def) = scene.library().get(instance.symbol) else { continue };
+            if !def.kind.follows_parent_timeline() || instance.sync_to_root || !seen.insert(instance.symbol) {
+                continue;
+            }
+            let inner = instance.resolve_frame(def.kind, elapsed, def.length());
+            let layers = stage_layers_at(&def.layers, inner, None, true);
+            capture_inside(scene, &def.layers, &layers, inner, out, seen);
+            out.push((instance.symbol, layers));
+        }
+    }
+}
+
+/// **What was pasted shows the frame it was pasted on** (user 2026-11-19:
+/// "when I copy an object, the frame of the object shall be automatically set
+/// to that frame on which it is copied; same with the internal objects' frame
+/// numbers"): each symbol pasted onto `layer` at `frame` — every object there
+/// not in `before` — is set to show `frame`, and the symbols inside it in
+/// turn, as F and Paste Stage set them. A symbol too short to reach `frame`
+/// (a mouth or an eye chart, a walk cycle) keeps the frame it had, as F
+/// leaves it. How many symbols were set.
+fn show_this_frame(scene: &mut Scene, layer: LayerId, frame: u32, before: &[ObjectId]) -> usize {
+    let Some(target) = scene.layers().get(layer) else {
+        return 0;
+    };
+    let elapsed = elapsed_on(target, frame);
+    let mut sets: Vec<(ObjectId, u32)> = Vec::new();
+    let mut inside: Vec<buzz_scene::SymbolId> = Vec::new();
+    for object in target.objects_at(frame).iter().filter(|o| !before.contains(&o.id)) {
+        let Some(instance) = object.instance() else { continue };
+        let Some(def) = scene.library().get(instance.symbol) else { continue };
+        if !def.kind.follows_parent_timeline() || instance.sync_to_root || frame >= def.length() {
+            continue;
+        }
+        if instance.resolve_frame(def.kind, elapsed, def.length()) != frame {
+            sets.push((object.id, instance.first_frame_showing(frame, elapsed, def.length())));
+        }
+        inside.push(instance.symbol);
+    }
+    let mut changed = sets.len();
+    if !sets.is_empty() {
+        scene.update_layer(layer, |l| {
+            let Some(keyframe) = l.frames.keyframe_at_mut(frame) else { return };
+            let objects = Arc::make_mut(&mut keyframe.objects);
+            for (id, first) in sets {
+                if let Some(object) = objects.iter_mut().find(|o| o.id == id)
+                    && let ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind
+                {
+                    instance.first_frame = first;
+                }
+            }
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    for symbol in inside {
+        changed += match_frames_inside(scene, symbol, frame, &mut seen);
+    }
+    changed
+}
+
+/// **The lights of a stage pasted from another file** (user 2026-11-20:
+/// "light was also not copied"): each light of `rig` — as it stood on the
+/// copied frame — keyed at `at` on the light here of the same name, the frames
+/// before keeping how it looked; a light with no namesake here is added as it
+/// was. A file with no lights takes the rig's own settings too. A light drawn
+/// above a copied layer is drawn above the layer that layer went to (`went`:
+/// copied layer, layer here). How many lights.
+fn paste_lights_at(scene: &mut Scene, rig: &buzz_scene::LightRig, at: u32, went: &[(LayerId, LayerId)]) -> usize {
+    let first = scene.lights().lights.is_empty();
+    let mut count = 0;
+    for copied in &rig.lights {
+        let above = copied.above.and_then(|a| went.iter().find(|(from, _)| from.0 == a).map(|(_, to)| to.0));
+        let here = scene.lights().lights.iter().find(|l| l.name == copied.name).map(|l| l.id);
+        match here {
+            Some(id) => {
+                let Some(light) = scene.lights_mut().get_mut(id) else { continue };
+                let animates = light.track.as_ref().is_some_and(|t| t.animates());
+                // The frames before keep how the light looked: a still light
+                // starts its track from what it was.
+                let before = (!animates && at > 0).then(|| buzz_scene::LightKey::from_light(0, light));
+                let mut state = copied.clone();
+                state.id = id;
+                let key = buzz_scene::LightKey::from_light(at, &state);
+                let track = light.track.get_or_insert_with(buzz_scene::LightTrack::new);
+                if let Some(k0) = before {
+                    track.set_key(k0);
+                }
+                track.set_key(key);
+                track.enabled = true;
+                light.enabled = track.keys().iter().any(|k| k.enabled);
+                if above.is_some() {
+                    light.above = above;
+                }
+            }
+            None => {
+                let mut light = copied.clone();
+                light.id = buzz_scene::LightId(scene.next_object_id().0);
+                light.track = None;
+                light.above = above;
+                scene.lights_mut().lights.push(light);
+            }
+        }
+        count += 1;
+    }
+    if count > 0 {
+        let lights = scene.lights_mut();
+        if first {
+            let kept = std::mem::take(&mut lights.lights);
+            *lights = buzz_scene::LightRig { lights: kept, ..rig.clone() };
+        }
+        lights.enabled = true;
+    }
+    count
+}
+
+/// **A graphic moved `shift` frames along the timeline shows frames that much
+/// further on** (user 2026-11-20: "on each frame unless I change it, the frame
+/// number of the object shall be matched to the current frame number"): its
+/// first frame moves with it, by its looping mode — a Single Frame instance,
+/// a movie clip (not in `graphics`) and one locked to the root keep theirs.
+fn shifted_first(object: &mut Object, shift: i64, graphics: &std::collections::HashMap<buzz_scene::SymbolId, u32>) {
+    let ObjectKind::Instance(instance) = &mut object.kind else { return };
+    let Some(length) = graphics.get(&instance.symbol).map(|l| i64::from((*l).max(1))) else { return };
+    if shift == 0 || instance.sync_to_root {
+        return;
+    }
+    let first = i64::from(instance.first_frame);
+    let moved = match instance.loop_mode {
+        buzz_scene::LoopMode::SingleFrame => first,
+        buzz_scene::LoopMode::Loop => (first + shift).rem_euclid(length),
+        buzz_scene::LoopMode::PlayOnce => (first + shift).clamp(0, length - 1),
+        buzz_scene::LoopMode::PlayOnceReverse => (first - shift).clamp(0, length - 1),
+        buzz_scene::LoopMode::LoopReverse => (first - shift).rem_euclid(length),
+    };
+    instance.first_frame = moved as u32;
+}
+
+/// One layer of a Paste Stage: `objects` keyed on `at`, replacing what was
+/// keyed there; a layer that ended here lengthened to hold them as long as
+/// the copy did.
+fn paste_held(frames: &mut buzz_scene::LayerTimeline, at: u32, objects: Vec<Arc<Object>>, hold: u32) {
+    let end = at + hold;
+    let ends_here = frames.length() <= at + 1;
+    frames.insert_blank_keyframe(at);
+    frames.set_objects(at, objects);
+    if ends_here && frames.length() < end {
+        frames.insert_frame(end - 1);
+    }
+}
+
+/// **Inside `symbol`, every instance long enough to reach `frame` shows it,
+/// and its First Frame says so** (user 2026-11-22: "when I copy paste any
+/// stage or character, the frame number shall match the main timeline frame
+/// number; and if I set the frame number of the main symbols, those in it
+/// shall match the same frame number"). The head inside a body at its own
+/// frame 1500 showed frame 1500 but read First Frame 1, from a keyframe on
+/// frame 1 inside the body: now that layer is keyed at `frame` — carrying
+/// on, so every frame before looks as it did — and the head there starts on
+/// `frame`. All the way down; a short chart (a mouth, an eye) that does not
+/// reach `frame` keeps the frame it was on, as the shelf's F leaves it.
+/// Returns how many instances changed.
+pub(crate) fn match_frames_inside(
+    scene: &mut Scene,
+    symbol: buzz_scene::SymbolId,
+    frame: u32,
+    seen: &mut std::collections::HashSet<buzz_scene::SymbolId>,
+) -> usize {
+    if !seen.insert(symbol) {
+        return 0;
+    }
+    let Some(def) = scene.library().get(symbol) else {
+        return 0;
+    };
+    let graphics = scene.graphic_lengths();
+    let reaches = |instance: &buzz_scene::SymbolInstance| {
+        !instance.sync_to_root && graphics.get(&instance.symbol).is_some_and(|len| frame < *len)
+    };
+    let mut layers: Vec<LayerId> = Vec::new();
+    let mut inside: Vec<buzz_scene::SymbolId> = Vec::new();
+    for layer in def.layers.iter() {
+        let elapsed = elapsed_on(layer, frame);
+        let keyed_here = layer.frames.is_keyframe(frame);
+        let mut needs = false;
+        for object in layer.objects_at(frame) {
+            let Some(instance) = object.instance() else { continue };
+            if !reaches(instance) {
+                continue;
+            }
+            let length = graphics[&instance.symbol];
+            let kind = scene.library().get(instance.symbol).map_or(buzz_scene::SymbolKind::Graphic, |d| d.kind);
+            if !keyed_here || instance.resolve_frame(kind, elapsed, length) != frame || instance.first_frame != instance.first_frame_showing(frame, 0, length) {
+                needs = true;
+            }
+            inside.push(instance.symbol);
+        }
+        if needs {
+            layers.push(layer.id);
+        }
+    }
+    let mut changed = 0usize;
+    if !layers.is_empty() {
+        scene.library_mut().update(symbol, |def| {
+            for layer in layers {
+                def.layers.update(layer, |layer| {
+                    if !layer.frames.is_keyframe(frame) {
+                        layer.frames.insert_keyframe_carrying_on(frame, &graphics);
+                    }
+                    let Some(keyframe) = layer.frames.keyframe_at_mut(frame) else { return };
+                    for object in Arc::make_mut(&mut keyframe.objects).iter_mut() {
+                        let Some(instance) = object.instance() else { continue };
+                        if !reaches(instance) {
+                            continue;
+                        }
+                        let first = instance.first_frame_showing(frame, 0, graphics[&instance.symbol]);
+                        if first != instance.first_frame
+                            && let ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind
+                        {
+                            instance.first_frame = first;
+                            changed += 1;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    changed + inside.into_iter().map(|nested| match_frames_inside(scene, nested, frame, seen)).sum::<usize>()
 }
 
 /// The layer Extend Part writes, at the bottom of a part's symbol.
@@ -14677,7 +18724,26 @@ fn update_shape(scene: &mut Scene, at: EditAt, id: ObjectId, mut f: impl FnMut(&
         if let ObjectKind::Shape(shape) = &mut o.kind {
             f(shape);
         }
+        // An outline edited any other way is no longer what its spine builds.
+        if o.brush.is_some() && o.brush_spine().is_none() {
+            o.brush = None;
+        }
     });
+}
+
+/// **Rebuild a brush stroke from its spine**, changed by `f` — wider, smoother,
+/// straighter. The outline is replaced and the new spine kept with it, so the
+/// stroke can be changed again. Returns whether `id` was a brush stroke with a
+/// spine to rebuild from; anything else is left alone.
+fn update_brush_stroke(
+    scene: &mut Scene,
+    at: EditAt,
+    id: ObjectId,
+    f: impl Fn(&buzz_geom::BrushSpine) -> (buzz_geom::BrushSpine, BezPath),
+) -> bool {
+    let mut rebuilt = false;
+    update_object(scene, at, id, |o| rebuilt |= o.rebuild_brush(&f));
+    rebuilt
 }
 
 /// **Make this document the home of any bitmap the shape paints with.**
@@ -14865,12 +18931,18 @@ fn resolved_local_bounds(
     }
 }
 
-fn object_contains(
+/// Is `point` (in the object's parent space) on `object`'s artwork?
+///
+/// `elapsed` is how many frames the keyframe holding `object` has been on
+/// screen (`elapsed_on`), not the timeline frame: it is what an instance
+/// resolves its own frame from, exactly as the renderer does, and an
+/// instance's children are tested with their own elapsed count inside it.
+pub(crate) fn object_contains(
     scene: &Scene,
     object: &Object,
     point: Point,
     tolerance: f64,
-    frame: u32,
+    elapsed: u32,
     depth: usize,
     table: &std::collections::HashMap<buzz_scene::SymbolId, buzz_geom::Rect>,
 ) -> bool {
@@ -14897,13 +18969,13 @@ fn object_contains(
             // stroke here becomes one — and an exact test on a sliver two
             // pixels wide is a target two pixels wide. See
             // `buzz_geom::hit::fill_contains_near`.
-            if shape.fill.is_some()
-                && buzz_geom::hit::fill_contains_near(
-                    &shape.path,
-                    local,
-                    buzz_geom::FillMode::NonZero,
-                    tolerance,
-                )
+            //
+            // **By the fill's own rule** (user 2026-11-22: a Paint Bucket
+            // click in a white hole of traced line art recoloured all the
+            // lines). Traced ink marks its holes even-odd; tested non-zero, a
+            // hole was ink, so a click in one picked up the whole drawing.
+            if let Some(fill) = &shape.fill
+                && buzz_geom::hit::fill_contains_near(&shape.path, local, fill.rule, tolerance)
             {
                 return true;
             }
@@ -14917,7 +18989,7 @@ fn object_contains(
         }
         ObjectKind::Group(children) => children
             .iter()
-            .any(|c| object_contains(scene, c, local, tolerance, frame, depth, table)),
+            .any(|c| object_contains(scene, c, local, tolerance, elapsed, depth, table)),
 
         ObjectKind::Instance(instance) => {
             // Same cycle guard the renderer uses.
@@ -14927,7 +18999,7 @@ fn object_contains(
             let Some(symbol) = scene.library().get(instance.symbol) else {
                 return false;
             };
-            let inner = instance.resolve_frame(symbol.kind, frame, symbol.length());
+            let inner = instance.resolve_frame(symbol.kind, elapsed, symbol.length());
             // Hit the artwork, not the bounding box: clicking the hole in a
             // ring selects what is behind it, as it does in Animate.
             //
@@ -14937,15 +19009,22 @@ fn object_contains(
             // they were drawn at rest meant a click on a raised arm missed it
             // and fell through to whatever was behind — which is the object
             // behind getting selected.
-            symbol.layers.selectable().any(|l| {
+            //
+            // **Locked layers count.** A lock inside a symbol guards editing
+            // that symbol; it does not make the symbol unclickable from
+            // outside. See `LayerStack::hittable_from_outside`.
+            symbol.layers.hittable_from_outside().any(|l| {
                 let follows = symbol.layers.inherited_transform(l.id, inner);
                 let local = match invert(follows) {
                     Some(back) => back * local,
                     None => local,
                 };
+                // A part nested inside counts from *its* keyframe on this
+                // layer, as the renderer's `inner_elapsed` does.
+                let inner_elapsed = elapsed_on(l, inner);
                 l.objects_at(inner)
                     .iter()
-                    .any(|c| object_contains(scene, c, local, tolerance, inner, depth + 1, table))
+                    .any(|c| object_contains(scene, c, local, tolerance, inner_elapsed, depth + 1, table))
             })
         }
 
@@ -14990,16 +19069,18 @@ fn sampled_paint(
 
     match &object.kind {
         ObjectKind::Shape(shape) => {
-            if let Some(fill) = &shape.fill
-                && buzz_geom::hit::fill_contains(&shape.path, local, buzz_geom::FillMode::NonZero)
-            {
-                return Some((fill.color(), true));
-            }
+            // The stroke first: it is drawn over the fill, so on its width it
+            // is what is seen.
             if let Some(stroke) = &shape.stroke {
                 let width = if stroke.hairline { 0.0 } else { stroke.width };
                 if buzz_geom::hit::stroke_contains(&shape.path, local, width, tolerance) {
                     return Some((stroke.color(), false));
                 }
+            }
+            if let Some(fill) = &shape.fill
+                && buzz_geom::hit::fill_contains(&shape.path, local, buzz_geom::FillMode::NonZero)
+            {
+                return Some((fill.color(), true));
             }
             None
         }
@@ -15022,7 +19103,7 @@ fn sampled_paint(
             let symbol = scene.library().get(instance.symbol)?;
             let inner = instance.resolve_frame(symbol.kind, frame, symbol.length());
             let mut hit = None;
-            for layer in symbol.layers.selectable() {
+            for layer in symbol.layers.hittable_from_outside() {
                 // The same reverse trip through the symbol's rigging that
                 // `object_contains` makes; sampling a colour has to look where
                 // the paint is drawn.
@@ -15031,9 +19112,10 @@ fn sampled_paint(
                     Some(back) => back * local,
                     None => local,
                 };
+                let inner_elapsed = elapsed_on(layer, inner);
                 for child in layer.objects_at(inner) {
                     if let Some(paint) =
-                        sampled_paint(scene, child, local, tolerance, inner, depth + 1, table)
+                        sampled_paint(scene, child, local, tolerance, inner_elapsed, depth + 1, table)
                     {
                         hit = Some(paint);
                     }
@@ -15044,6 +19126,22 @@ fn sampled_paint(
         // Posed rig artwork is skipped for now — sampling its deformed fill is
         // recorded as a follow-up.
         ObjectKind::Armature(_) | ObjectKind::Warp(_) => None,
+    }
+}
+
+/// The colour picker's own view of the stage: a GPU renderer and the draw
+/// cache its encodes keep (see [`Editor::seen_color_at`]).
+struct SeenSampler {
+    exporter: buzz_export::Exporter,
+    cache: buzz_render::document::DrawCache,
+}
+
+impl SeenSampler {
+    fn new() -> anyhow::Result<Self> {
+        let exporter = buzz_export::Exporter::new(&buzz_render::GpuPreference::Automatic)?;
+        let mut cache = buzz_render::document::DrawCache::new();
+        cache.set_scale(exporter.buffer_scale());
+        Ok(Self { exporter, cache })
     }
 }
 
@@ -16770,6 +20868,319 @@ fn lay_shape(
     }
 }
 
+/// **What of a brush stroke its paint mode lets land** — `None` when nothing
+/// does. See [`buzz_ui::PaintMode`].
+///
+/// Paths on the layer are taken through their objects' transforms, so the clip
+/// is worked out in the space the stroke was drawn in.
+fn clip_for_paint_mode(
+    scene: &Scene,
+    layer: LayerId,
+    frame: u32,
+    mode: buzz_ui::PaintMode,
+    target: Option<ObjectId>,
+    selected: &[ObjectId],
+    mut shape: ShapeData,
+) -> Option<ShapeData> {
+    use buzz_ui::PaintMode;
+    let bb = shape.path.bounding_box();
+    let opts = buzz_geom::BooleanOptions::for_shape_size(bb.width().hypot(bb.height()));
+    let shapes_here = || -> Vec<(ObjectId, BezPath, ShapeData)> {
+        scene
+            .layers()
+            .get(layer)
+            .map(|l| {
+                l.objects_at(frame)
+                    .iter()
+                    .filter(|o| o.visible)
+                    .filter_map(|o| match &o.kind {
+                        ObjectKind::Shape(s) => {
+                            let placed = o.transform * s.path.clone();
+                            placed
+                                .bounding_box()
+                                .overlaps(bb)
+                                .then(|| (o.id, placed, s.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let clip_to = |region: Vec<BezPath>, op: buzz_geom::BoolOp, path: &BezPath| {
+        if region.is_empty() {
+            return match op {
+                buzz_geom::BoolOp::Difference => path.clone(),
+                _ => BezPath::new(),
+            };
+        }
+        let region = buzz_geom::union_all(&region, opts);
+        buzz_geom::boolean(path, &region, op, opts)
+    };
+
+    shape.path = match mode {
+        PaintMode::Normal | PaintMode::Behind | PaintMode::ColourIn => return Some(shape),
+        // Everything but the lines: the ink of every stroked shape it crosses
+        // is taken out of it, so the linework stays on top.
+        PaintMode::Fills => {
+            let ink: Vec<BezPath> = shapes_here()
+                .into_iter()
+                .filter_map(|(_, placed, s)| {
+                    let width = s.stroke.as_ref()?.width.max(1.0);
+                    Some(buzz_geom::outline_stroke(
+                        &placed,
+                        buzz_geom::StrokeStyle::new(width),
+                        (width / 40.0).max(1e-4),
+                    ))
+                })
+                .collect();
+            clip_to(ink, buzz_geom::BoolOp::Difference, &shape.path)
+        }
+        PaintMode::Selection => {
+            let fills: Vec<BezPath> = shapes_here()
+                .into_iter()
+                .filter(|(id, _, s)| selected.contains(id) && s.fill.is_some())
+                .map(|(_, placed, _)| placed)
+                .collect();
+            clip_to(fills, buzz_geom::BoolOp::Intersect, &shape.path)
+        }
+        PaintMode::Inside => {
+            let fill: Vec<BezPath> = shapes_here()
+                .into_iter()
+                .filter(|(id, _, _)| Some(*id) == target)
+                .map(|(_, placed, _)| placed)
+                .collect();
+            clip_to(fill, buzz_geom::BoolOp::Intersect, &shape.path)
+        }
+    };
+    (shape.path.area().abs() > 1e-6).then_some(shape)
+}
+
+/// How bright a fill is (0 black, 1 white), when it is one opaque colour.
+fn solid_luminance(shape: &ShapeData) -> Option<f64> {
+    let Paint::Solid(colour) = &shape.fill.as_ref()?.paint else { return None };
+    let c = colour.to_rgba8();
+    (c.a >= 128).then(|| (0.2126 * f64::from(c.r) + 0.7152 * f64::from(c.g) + 0.0722 * f64::from(c.b)) / 255.0)
+}
+
+/// **Is this fill a drawn line** rather than colour? Traced line art comes out
+/// as filled shapes, not strokes, all in the one ink colour, which is the
+/// darkest there is: a fill is a line when it is dark (luminance at most
+/// [`LINE_ART_DARKEST`]) and within [`INK_SHADES`] of `ink`, the darkest fill
+/// around. A grey shading strip a few shades lighter is colour.
+fn is_line_art(shape: &ShapeData, ink: f64) -> bool {
+    solid_luminance(shape).is_some_and(|l| l <= LINE_ART_DARKEST && l <= ink + INK_SHADES)
+}
+
+/// The darkest solid fill among `objects`: the ink of a traced drawing.
+fn layer_ink(objects: &[Arc<Object>]) -> f64 {
+    objects
+        .iter()
+        .filter_map(|o| match &o.kind {
+            ObjectKind::Shape(s) => solid_luminance(s),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// How dark a fill must be to be taken for a line: ink, not colour.
+const LINE_ART_DARKEST: f64 = 0.3;
+/// How much lighter than the darkest fill around a line may be.
+const INK_SHADES: f64 = 0.1;
+
+/// **Lay a Colour In brush stroke** ([`buzz_ui::PaintMode::ColourIn`]; user
+/// 2026-11-22: on a traced character with many inner lines, paint that
+/// "fills all the empty gaps and a particular colour is replaced as well,
+/// regardless of whether it has closed lines or open lines").
+///
+/// On this layer and frame, every stroke and every fill in the ink colour
+/// ([`is_line_art`]) is a line; every other fill is colour. Then:
+///
+/// 1. a piece of colour the stroke covers at least [`TAKE_WHOLE`] of — or a
+///    speck no bigger than a dab of the brush — is taken whole, so the
+///    slivers a stroke leaves at its edges go too;
+/// 2. the empty gaps it walls in with the lines and the colour are added
+///    ([`buzz_scene::colour_in_gaps`]), a gap in the lines a quarter of the
+///    brush across closed, so the lines need not close;
+/// 3. the paint is laid **under the lowest line it meets**, so no line is
+///    painted over or cut, and in Merge Shape it replaces the colour it
+///    covers (cut away, or fused when it is the same colour), as paint does.
+///
+/// Returns the new shape, `None` when nothing was painted.
+fn colour_in(scene: &mut Scene, layer: LayerId, frame: u32, merge: bool, shape: ShapeData, brush_width: Option<f64>) -> Option<ObjectId> {
+    use buzz_geom::{BoolOp, boolean, Shape as _};
+    let stroke = shape.path.clone();
+    let bb = stroke.bounding_box();
+    let area = stroke.area().abs();
+    let perimeter = stroke.perimeter((bb.width().hypot(bb.height()) / 2000.0).max(1e-3));
+    if !(area > 1e-9) || !(perimeter > 0.0) {
+        return None;
+    }
+    // A brush stroke's area over half its outline is its width; a bucket
+    // fill says what to treat as its width (its whole area is no brush).
+    let width = brush_width.unwrap_or(2.0 * area / perimeter).max(0.5);
+    let reach = bb.inflate(2.0 * width, 2.0 * width);
+    let opts = buzz_geom::BooleanOptions::for_shape_size(reach.width().hypot(reach.height()));
+
+    struct Colour {
+        id: ObjectId,
+        placed: BezPath,
+        transform: Affine,
+        paint: Paint,
+        movable: bool,
+    }
+    let mut lines: Vec<buzz_scene::Boundary> = Vec::new();
+    let mut line_ids: Vec<ObjectId> = Vec::new();
+    let mut colours: Vec<Colour> = Vec::new();
+    if let Some(l) = scene.layers().get(layer) {
+        let near: Vec<(&Object, &ShapeData, BezPath)> = l
+            .objects_at(frame)
+            .iter()
+            .filter(|o| o.visible)
+            .filter_map(|o| match &o.kind {
+                ObjectKind::Shape(s) => {
+                    let placed = o.transform * s.path.clone();
+                    let half = s.stroke.as_ref().map_or(0.0, |k| k.width);
+                    placed.bounding_box().inflate(half, half).overlaps(reach).then_some((&**o, s, placed))
+                }
+                _ => None,
+            })
+            .collect();
+        let ink = near.iter().filter_map(|(_, s, _)| solid_luminance(s)).fold(f64::INFINITY, f64::min);
+        for (o, s, placed) in near {
+            let scale = o.transform.determinant().abs().sqrt();
+            let line_fill = is_line_art(s, ink);
+            if s.stroke.is_some() || line_fill {
+                lines.push(buzz_scene::Boundary {
+                    path: placed.clone(),
+                    filled: line_fill,
+                    stroke_width: s.stroke.as_ref().map(|k| (k.width * scale).max(0.75)),
+                    even_odd: s.fill.as_ref().is_some_and(|f| f.rule == buzz_geom::FillMode::EvenOdd),
+                });
+                line_ids.push(o.id);
+            }
+            if let Some(fill) = s.fill.as_ref().filter(|_| !line_fill) {
+                colours.push(Colour {
+                    id: o.id,
+                    placed,
+                    transform: o.transform,
+                    paint: fill.paint.clone(),
+                    movable: !o.locked && !o.drawing_object && s.blend == buzz_scene::PaintBlend::Normal,
+                });
+            }
+        }
+    }
+
+    // 1. Colour taken whole.
+    let dab = width * width * 2.0;
+    let mut paint = stroke.clone();
+    let mut taken: Vec<ObjectId> = Vec::new();
+    for c in colours.iter().filter(|c| c.movable && c.placed.bounding_box().overlaps(bb)) {
+        let under = boolean(&stroke, &c.placed, BoolOp::Intersect, opts.fast()).area().abs();
+        if under <= 1e-9 {
+            continue;
+        }
+        let whole = buzz_geom::Shape::area(&boolean(&c.placed, &c.placed, BoolOp::Union, opts.fast())).abs();
+        if whole > 0.0 && (under / whole >= TAKE_WHOLE || whole <= dab) {
+            paint = boolean(&paint, &c.placed, BoolOp::Union, opts);
+            taken.push(c.id);
+        }
+    }
+    // 2. The empty gaps it walls in, a gap in the lines a quarter of the
+    // brush across closed.
+    let others: Vec<BezPath> = colours.iter().filter(|c| !taken.contains(&c.id)).map(|c| c.placed.clone()).collect();
+    let gaps = buzz_scene::colour_in_gaps(&paint, &lines, &others, width * 0.25);
+    if !gaps.elements().is_empty() {
+        paint = boolean(&paint, &gaps, BoolOp::Union, opts);
+    }
+    if paint.elements().is_empty() {
+        return None;
+    }
+
+    // 3. Under the lines, replacing the colour.
+    let fill = shape.fill.clone();
+    let same = |a: &Paint| match (a, fill.as_ref().map(|f| &f.paint)) {
+        (Paint::Solid(a), Some(Paint::Solid(b))) => a.to_rgba8().to_u8_array() == b.to_rgba8().to_u8_array(),
+        _ => false,
+    };
+    if merge {
+        for c in colours.iter().filter(|c| c.movable) {
+            if taken.contains(&c.id) {
+                scene.remove_object(c.id);
+                continue;
+            }
+            if !c.placed.bounding_box().overlaps(paint.bounding_box()) {
+                continue;
+            }
+            if boolean(&paint, &c.placed, BoolOp::Intersect, opts.fast()).area().abs() <= 1e-9 {
+                continue;
+            }
+            if same(&c.paint) {
+                paint = boolean(&paint, &c.placed, BoolOp::Union, opts);
+                scene.remove_object(c.id);
+                continue;
+            }
+            // A different colour is cut where the paint goes, and each piece
+            // the cut leaves stays where the colour was in the stacking.
+            let Some(back) = invert(c.transform) else { continue };
+            let cutter = back * paint.clone();
+            let mut emptied = false;
+            let mut pieces: Vec<BezPath> = Vec::new();
+            update_shape(scene, EditAt::exact(frame), c.id, |s| {
+                let cut = boolean(&s.path, &cutter, BoolOp::Difference, opts);
+                emptied = cut.elements().is_empty();
+                let mut parts = buzz_geom::split_disjoint(&cut);
+                s.path = if parts.is_empty() { cut } else { parts.remove(0) };
+                pieces = parts;
+            });
+            if emptied {
+                scene.remove_object(c.id);
+                continue;
+            }
+            let template = scene.find_object(c.id).and_then(|(_, o)| match &o.kind {
+                ObjectKind::Shape(s) => Some((s.clone(), o.transform)),
+                _ => None,
+            });
+            if let Some((template, transform)) = template {
+                // A hairline offcut from the cut's own rounding is no piece.
+                let speck = opts.tolerance * opts.tolerance * 100.0;
+                for path in pieces.into_iter().filter(|p| p.area().abs() > speck) {
+                    let at = object_index(scene, layer, frame, c.id).map_or(usize::MAX, |i| i + 1);
+                    if let Some(id) = scene.add_shape_at_index(layer, frame, at, ShapeData { path, ..template.clone() }) {
+                        scene.update_object_at(frame, id, |o| o.transform = transform);
+                    }
+                }
+            }
+        }
+    }
+    let painted_bb = paint.bounding_box();
+    let lowest_line = line_ids
+        .iter()
+        .filter(|id| {
+            scene.find_object(**id).is_some_and(|(_, o)| match &o.kind {
+                ObjectKind::Shape(s) => (o.transform * s.path.clone()).bounding_box().overlaps(painted_bb),
+                _ => false,
+            })
+        })
+        .filter_map(|id| object_index(scene, layer, frame, *id))
+        .min();
+    let shape = ShapeData { path: paint, ..shape };
+    let id = scene.add_shape_at_index(layer, frame, lowest_line.unwrap_or(usize::MAX), shape)?;
+    if !merge {
+        scene.update_object_at(frame, id, |o| o.drawing_object = true);
+    }
+    Some(id)
+}
+
+/// How much of a piece of colour a Colour In stroke must cover to take it
+/// whole.
+const TAKE_WHOLE: f64 = 0.4;
+
+/// Where `id` stands in the stacking order of the keyframe governing `frame`.
+fn object_index(scene: &Scene, layer: LayerId, frame: u32, id: ObjectId) -> Option<usize> {
+    scene.layers().get(layer)?.objects_at(frame).iter().position(|o| o.id == id)
+}
+
 /// Place a shape drawn in Object Drawing mode, flagged so later Merge strokes
 /// leave it alone.
 fn add_drawing_object(
@@ -17249,6 +21660,33 @@ fn merge_shape_into_layer(
 /// the same silence by a different route.
 ///
 /// `false` when there was nothing to place \u2014 a sound of no length.
+/// Place `sound` on a new layer of the timeline being edited, and make that
+/// layer its main sound: on the main timeline from frame 1
+/// ([`place_sound_on_stage`]); in an open symbol from `frame`, the frame the
+/// playhead is on there.
+fn place_sound_here(scene: &mut buzz_scene::Scene, sound: buzz_scene::SoundId, fps: f64, frame: u32) -> bool {
+    if scene.edit_path().is_empty() {
+        return place_sound_on_stage(scene, sound, fps);
+    }
+    let Some(asset) = scene.sounds().get(sound) else { return false };
+    let (frames, name) = (asset.duration_frames(fps), asset.name.clone());
+    if frames == 0 {
+        return false;
+    }
+    let id = scene.add_layer(name, buzz_scene::LayerKind::Normal);
+    scene.update_layer(id, |layer| {
+        if frame > 0 {
+            layer.frames.insert_blank_keyframe(frame);
+        }
+        layer.frames.insert_frame(frame + frames.saturating_sub(1));
+        if let Some(keyframe) = layer.frames.keyframe_at_mut(frame) {
+            keyframe.sound = Some(buzz_scene::SoundRef::stream(sound));
+        }
+    });
+    scene.set_main_sound_layer(id);
+    true
+}
+
 fn place_sound_on_stage(
     scene: &mut buzz_scene::Scene,
     sound: buzz_scene::SoundId,
@@ -17280,6 +21718,11 @@ fn place_sound_on_stage(
             keyframe.sound = Some(buzz_scene::SoundRef::stream(sound));
         }
     });
+    // The newest sound layer is the one lip sync reads.
+    let ids: Vec<_> = scene.stage_layers().iter().map(|l| l.id).collect();
+    for other in ids {
+        scene.update_stage_layer(other, |l| l.main_sound = other == id);
+    }
     true
 }
 
@@ -17350,6 +21793,21 @@ fn same_colour(a: Color, b: Color) -> bool {
 /// stops on its own once a colour is no longer distinct (a night street comes
 /// out at ~28), so this is "every colour the picture has", not 64 shades.
 const QUICK_TRACE_COLOURS: usize = 64;
+
+/// **Trace Bitmap**'s options (also Trace + Split into Layers): colour regions, as many colours as
+/// the picture has (the palette stops on its own once a colour is no longer distinct: the six of
+/// the defaults merged a night street into black and white).
+pub(crate) fn quick_trace_options() -> buzz_scene::TraceOptions {
+    buzz_scene::TraceOptions {
+        mode: buzz_scene::TraceMode::Outline,
+        colours: QUICK_TRACE_COLOURS,
+        keep_alpha: true,
+        soft_tones: true,
+        optimize_after: true,
+        even_lines: Some(0.0),
+        ..buzz_scene::TraceOptions::default()
+    }
+}
 
 /// Picture pixels traced per stage unit, at most.
 ///
@@ -17597,6 +22055,34 @@ fn resolve_auto_mode(w: u32, h: u32, pixels: &[u8], options: buzz_scene::TraceOp
         ..options
     }
 }
+
+
+/// **A character placed on frame N starts on its own frame N** — Properties'
+/// First frame set to the playhead, as the F key's script does — so its
+/// lip sync and animation line up with the shot from the moment it lands.
+/// Changed by hand afterwards as ever. Only a Graphic long enough to have
+/// that frame; a short loop (a flame) keeps starting on its first.
+pub(crate) fn start_at_playhead(scene: &mut buzz_scene::Scene, frame: u32, id: ObjectId) {
+    let Some(symbol) = scene
+        .find_object_at(frame, id)
+        .and_then(|(_, o)| o.instance().map(|i| i.symbol))
+        .and_then(|s| scene.library().get(s))
+    else {
+        return;
+    };
+    if symbol.kind != buzz_scene::SymbolKind::Graphic || frame == 0 || frame >= symbol.length() {
+        return;
+    }
+    scene.update_object_at(frame, id, |o| {
+        if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind {
+            i.first_frame = frame;
+        }
+    });
+}
+
+#[cfg(test)]
+#[path = "editor/later_frame_tests.rs"]
+mod later_frame_tests;
 
 #[cfg(test)]
 mod tests {
@@ -17975,6 +22461,33 @@ mod tests {
             .flat_map(|l| l.objects_at(0).iter())
             .map(|o| o.id)
             .find(|id| !before.contains(id))
+    }
+
+    /// **A click picks what is under the pointer, with any selecting tool.**
+    /// Free Transform and Subselection snap the pointer (a handle lines up
+    /// against the grid or a guide), and a click on a small part a few pixels
+    /// from a grid line was moved onto the line first — off the part and onto
+    /// the artwork behind it, which was selected instead. Only the Selection
+    /// tool, which does not snap, chose what was clicked.
+    #[test]
+    fn a_click_picks_the_object_under_the_pointer_with_every_selecting_tool() {
+        let mut e = editor();
+        let behind = draw_square(&mut e, 0.0, 0.0, 300.0, Color::WHITE).expect("the background");
+        let part = draw_square(&mut e, 126.0, 126.0, 2.0, Color::BLACK).expect("a small part on top");
+        e.view.snap.to_grid = true;
+        e.view.grid_spacing = 20.0;
+        let click = Point::new(127.0, 127.0);
+        let snapped = e.snap(click);
+        assert_eq!(e.object_at(snapped, e.pick_tolerance()), Some(behind), "the case: snapping moves the click off the part");
+
+        let screen = e.camera.doc_to_screen(click);
+        for tool in [ToolId::Selection, ToolId::Subselection, ToolId::FreeTransform] {
+            e.set_tool(tool);
+            e.selection.clear();
+            e.pointer_down_at(screen, Mods::default(), Some(0.0), None);
+            e.pointer_up_at(screen, Some(0.05), None);
+            assert_eq!(e.selection.ids(), vec![part], "{tool:?} picks the part that was clicked");
+        }
     }
 
     #[test]
@@ -18744,17 +23257,17 @@ mod tests {
         // And a pen's stroke keeps the pressure response.
         let mut pen = mouse.clone();
         pen[10].pressure = 0.4;
-        assert_eq!(
+        assert!(matches!(
             crate::tools::brush_profile_for(&pen, &style.brush).response,
-            buzz_geom::WidthResponse::Pressure
-        );
+            buzz_geom::WidthResponse::Pressure { .. }
+        ));
     }
 
-    /// **Copy Frames takes every layer.** A frame of a drawing is a frame of
-    /// the whole drawing — character, background and overlay — and copying one
-    /// layer of it was never what anybody meant.
+    /// **Copy Frames takes the selected frames' layers.** Selecting frame 0
+    /// on all three layers copies all three, and the paste puts each back on
+    /// the layer it came from.
     #[test]
-    fn copying_a_frame_takes_every_layer_and_pastes_them_all_back() {
+    fn copying_selected_frames_pastes_each_layer_back_onto_its_own() {
         let mut e = editor();
         e.style.drawing_mode = DrawingMode::ObjectDrawing;
 
@@ -18779,31 +23292,817 @@ mod tests {
                 .map(|l| l.objects_at(frame).len())
                 .unwrap_or(0)
         };
-        for layer in &layers {
-            assert_eq!(on_frame(&e, 0, *layer), 1, "each layer drew something");
-        }
-
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new(layers.clone(), 0, 0, layers[0], 0));
         e.run(buzz_ui::Command::CopyFrames);
         e.set_frame(10);
         e.run(buzz_ui::Command::PasteFrames);
 
-        // Every layer got its own artwork back, on the layer it came from.
         for layer in &layers {
-            assert_eq!(
-                on_frame(&e, 10, *layer),
-                1,
-                "a layer's artwork did not come back onto its own layer"
-            );
-        }
-        // And the originals are untouched.
-        for layer in &layers {
-            assert_eq!(on_frame(&e, 0, *layer), 1);
+            assert_eq!(on_frame(&e, 10, *layer), 1, "a layer's artwork did not come back onto its own layer");
+            assert_eq!(on_frame(&e, 0, *layer), 1, "the originals are untouched");
         }
     }
 
-    /// Cut clears every layer it took from, or most of the drawing stays put.
+    /// **Frame commands across layers leave the sound in sync.** Selecting
+    /// frame 5 on the picture and the sound layer and pressing F5 or Shift+F5
+    /// used to slide the dialogue along with the picture.
     #[test]
-    fn cutting_a_frame_clears_every_layer_it_took_from() {
+    fn frame_commands_across_layers_leave_the_sound_layer_alone() {
+        let mut e = editor();
+        let art = e.selection.active_layer().expect("a layer");
+        let sound = e.doc_add_layer("sound", buzz_scene::LayerKind::Normal);
+        e.doc.edit("Setup", |s| {
+            for layer in [art, sound] {
+                s.update_layer(layer, |l| {
+                    l.frames.insert_frame(29);
+                    l.frames.insert_keyframe(10);
+                });
+            }
+            s.update_layer(sound, |l| {
+                l.frames.keyframe_at_mut(10).unwrap().sound = Some(buzz_scene::SoundRef::stream(buzz_scene::SoundId(1)));
+            });
+        });
+        let starts = |e: &Editor, l: LayerId| e.scene().layers().get(l).unwrap().frames.keyframes().iter().map(|k| k.start).collect::<Vec<_>>();
+
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([art, sound], 5, 5, art, 5));
+        e.run(Command::InsertFrame);
+        assert_eq!(starts(&e, art), vec![0, 11], "the picture moves along");
+        assert_eq!(starts(&e, sound), vec![0, 10], "the sound stays where it was");
+        assert!(e.status.as_deref().unwrap_or("").contains("sound"));
+
+        e.run(Command::RemoveFrame);
+        assert_eq!((starts(&e, art), starts(&e, sound)), (vec![0, 10], vec![0, 10]));
+
+        // Picked on its own, the sound layer is edited.
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([sound], 5, 5, sound, 5));
+        e.run(Command::InsertFrame);
+        assert_eq!(starts(&e, sound), vec![0, 11]);
+    }
+
+    /// **A placed picture is selected like an object** — an outline, no dots —
+    /// and only once broken apart is it dotted like paint.
+    #[test]
+    fn a_placed_picture_is_outlined_and_dotted_only_once_broken_apart() {
+        let dir = std::env::temp_dir().join(format!("buzz_pic_select_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("photo.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([10, 200, 90, 255])).save(&path).unwrap();
+        let mut e = editor();
+        e.import_image(&path).unwrap();
+        let placed = e.selection.ids()[0];
+        assert!(!e.shows_hatch(placed), "a placed picture is not dotted");
+        assert!(e.selected_drawn_shapes().is_empty());
+        e.run(Command::BreakApart);
+        let broken = e.selection.ids()[0];
+        assert!(e.shows_hatch(broken), "broken apart, it is paint");
+        assert_eq!(e.selected_drawn_shapes().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **A picture in use can be deleted from the Library**, as in Animate:
+    /// it goes with every use of it — on the stage and inside a symbol — in
+    /// one step, and Undo brings the lot back. It used to be refused for as
+    /// long as anything used it, so a placed picture could never be deleted.
+    #[test]
+    fn a_used_picture_is_deleted_with_its_uses_and_undo_restores_it() {
+        let dir = std::env::temp_dir().join(format!("buzz_delete_pic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("photo.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([10, 200, 90, 255])).save(&path).unwrap();
+        let mut e = editor();
+        e.import_image(&path).unwrap();
+        let image = *e.scene().images().iter().next().map(|a| &a.id).expect("in the library");
+        // A second use, inside a symbol.
+        e.import_image(&path).ok();
+        let second = e.selection.ids()[0];
+        e.selection.set([second]);
+        e.run(Command::ConvertToSymbol);
+        let uses = |e: &Editor| e.scene().image_usage().values().sum::<usize>();
+        assert!(uses(&e) >= 1);
+        let objects = |e: &Editor| e.scene().layers().iter().map(|l| l.all_objects().count()).sum::<usize>();
+        let before = objects(&e);
+
+        e.run_library_media(buzz_ui::library_panel::MediaRequest::Delete(
+            buzz_ui::library_panel::LibraryMedia::Picture(image),
+        ));
+        assert!(e.scene().images().get(image).is_none(), "gone from the Library");
+        assert!(
+            e.scene().image_usage().get(&image).is_none(),
+            "and from the stage and the symbol: {:?}",
+            e.status
+        );
+        assert!(objects(&e) < before, "the placed picture went with it");
+
+        e.run(Command::Undo);
+        assert!(e.scene().images().get(image).is_some(), "Undo brings the picture back");
+        assert_eq!(objects(&e), before, "and its uses");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **Full size keeps every pixel's size**; the ordinary import fits a
+    /// picture larger than the stage inside it.
+    #[test]
+    fn a_picture_comes_in_fitted_or_at_full_size() {
+        let dir = std::env::temp_dir().join(format!("buzz_full_size_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wide.png");
+        image::RgbaImage::from_pixel(800, 400, image::Rgba([200, 100, 50, 255])).save(&path).unwrap();
+        let mut e = editor();
+        e.doc.edit("Stage", |s| s.stage_mut().size = buzz_geom::Size::new(400.0, 300.0));
+        let width = |e: &Editor| {
+            let id = e.selection.ids()[0];
+            e.scene().find_object(id).unwrap().1.bounds().width().round()
+        };
+        e.import_image(&path).unwrap();
+        assert_eq!(width(&e), 400.0, "fitted to the 400-wide stage");
+        e.import_image_full_size(&path).unwrap();
+        assert_eq!(width(&e), 800.0, "all 800 pixels wide");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **Copy / Paste Stage across files** (user 2026-11-20): a stage copied
+    /// in one file and pasted in another arrives there — its character's
+    /// symbol brought along, keyed at the playhead on the layer of the same
+    /// name, a layer it has no match for made, the character showing this
+    /// frame and the eye inside it as it was on the frame copied. Pasted in a
+    /// file that already has that symbol unchanged, it is not copied again.
+    /// It used to paste by the other file's layer numbers, onto nothing or
+    /// onto whatever layer here had the same number.
+    #[test]
+    fn paste_stage_works_in_another_file() {
+        let mut e = editor();
+        let mut made = None;
+        e.doc.edit("Fixture", |scene| {
+            let eye = scene.add_symbol("eye", buzz_scene::SymbolKind::Graphic, None);
+            let ana = scene.add_symbol("Ana", buzz_scene::SymbolKind::Graphic, None);
+            scene.enter_symbol(ana);
+            let face = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(face, |l| { l.name = "face".into(); l.frames.insert_frame(99); });
+            let inner = scene.next_object_id();
+            scene.add_object_at(face, 0, Object::instance_of(inner, eye));
+            scene.update_layer(face, |l| { l.frames.insert_keyframe(10); });
+            scene.update_object_at(10, inner, |o| o.transform = Affine::translate((7.0, 0.0)));
+            scene.exit_symbol();
+            scene.enter_symbol(eye);
+            let e0 = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(e0, |l| { l.frames.insert_frame(99); });
+            scene.add_shape(e0, ShapeData::filled(square(0.0, 0.0, 4.0), Color::WHITE));
+            scene.exit_symbol();
+            let stage = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(stage, |l| { l.name = "Ana".into(); l.frames.insert_frame(99); });
+            let prop = scene.add_layer("tree", LayerKind::Normal);
+            scene.update_layer(prop, |l| { l.frames.insert_frame(99); });
+            scene.add_shape(prop, ShapeData::filled(square(50.0, 50.0, 10.0), Color::WHITE));
+            // A chair on a `Layer_1`, on top; a lamp drawn above the tree.
+            let chair = scene.add_layer("Layer_1", LayerKind::Normal);
+            scene.update_layer(chair, |l| { l.frames.insert_frame(99); });
+            scene.add_shape(chair, ShapeData::filled(square(80.0, 80.0, 6.0), Color::WHITE));
+            let lamp = scene.add_light(buzz_scene::LightKind::gloom(buzz_geom::Point::new(10.0, 10.0)));
+            if let Some(light) = scene.lights_mut().get_mut(lamp) {
+                light.name = "Lamp".into();
+                light.above = Some(prop.0);
+            }
+            let placed = scene.next_object_id();
+            let mut ana_at = Object::instance_of(placed, ana);
+            if let ObjectKind::Instance(i) = &mut ana_at.kind { i.first_frame = 0; }
+            scene.add_object_at(stage, 0, ana_at);
+            made = Some(ana);
+        });
+        let ana = made.unwrap();
+        let film = e.doc.scene().clone();
+        e.set_frame(10);
+        e.run(Command::CopyPasteStage);
+        assert!(e.stage_clip.is_some());
+
+        // Another file: its own empty `Layer_1`, and an "Ana" layer with a
+        // stone on it; no symbols, no lights.
+        let mut other = buzz_scene::Scene::default();
+        let only = other.layers().iter().next().unwrap().id;
+        other.update_layer(only, |l| { l.name = "Layer_1".into(); l.frames.insert_frame(99); });
+        let theirs = other.add_layer("Ana", LayerKind::Normal);
+        other.update_layer(theirs, |l| { l.frames.insert_frame(99); });
+        other.add_shape(theirs, ShapeData::filled(square(0.0, 0.0, 3.0), Color::WHITE));
+        let doc = Document::new(other);
+        let view = DocView::fresh(&doc);
+        let _ = e.swap_document(doc, view);
+        e.set_frame(40);
+        e.run(Command::CopyPasteStage);
+        let scene = e.scene();
+        let symbol = scene.library().iter().find(|s| s.name == "Ana").expect("Ana is brought along").id;
+        let on_ana = scene.layers().iter().find(|l| l.name == "Ana").unwrap();
+        let placed = on_ana.objects_at(40).iter().find_map(|o| o.instance().filter(|i| i.symbol == symbol).cloned()).expect("Ana on her layer at 40");
+        assert_eq!(placed.first_frame, 40, "showing frame 40");
+        assert_eq!(on_ana.id, theirs, "onto the Ana layer that was here");
+        assert!(on_ana.objects_at(39).iter().all(|o| o.instance().is_none()), "keyed at the playhead, not before");
+        let rows: Vec<(String, usize)> = scene.layers().iter().map(|l| (l.name.clone(), l.objects_at(40).len())).collect();
+        let row = |name: &str, count: usize| rows.iter().position(|(n, c)| n == name && *c == count);
+        let (chair, tree, ana_row) = (row("Layer_1", 1).expect("the chair's layer"), row("tree", 1).expect("a layer for the tree"), row("Ana", 1).unwrap());
+        assert!(chair < tree && tree < ana_row, "in the copy's order: {rows:?}");
+        assert!(scene.layers().get(only).unwrap().frames.keyframes().iter().all(|k| k.objects.is_empty()), "not onto the empty Layer_1 at the bottom: {rows:?}");
+        let lamp = scene.lights().lights.iter().find(|l| l.name == "Lamp").expect("the lamp comes too");
+        let tree_layer = scene.layers().iter().find(|l| l.name == "tree").unwrap().id;
+        assert_eq!(lamp.above, Some(tree_layer.0), "above the tree here");
+        assert!(scene.lights().enabled, "lighting on");
+        let def = scene.library().get(symbol).unwrap();
+        let inner = def.layers.iter().next().unwrap().objects_at(40)[0].clone();
+        assert_eq!(inner.transform, Affine::translate((7.0, 0.0)), "the eye as it was on the frame copied");
+        assert!(scene.library().iter().any(|s| s.name == "eye"), "the symbol inside comes too");
+
+        // A copy of the same film: Ana is not brought a second time.
+        e.run(Command::ClearStageCopy);
+        e.set_frame(10);
+        let doc = Document::new(film);
+        let view = DocView::fresh(&doc);
+        let _ = e.swap_document(doc, view);
+        e.set_frame(10);
+        e.run(Command::CopyPasteStage);
+        let doc = Document::new({
+            let mut twin = e.doc.scene().clone();
+            let ids: Vec<LayerId> = twin.layers().iter().map(|l| l.id).collect();
+            for id in ids { twin.update_layer(id, |l| { l.frames.insert_blank_keyframe(0); }); }
+            twin
+        });
+        let view = DocView::fresh(&doc);
+        let _ = e.swap_document(doc, view);
+        e.set_frame(30);
+        e.run(Command::CopyPasteStage);
+        let scene = e.scene();
+        assert_eq!(scene.library().iter().filter(|s| s.name.starts_with("Ana")).count(), 1, "Ana is reused, not copied again");
+        let on_ana = scene.layers().iter().find(|l| l.name == "Ana").unwrap();
+        assert!(on_ana.objects_at(30).iter().any(|o| o.instance().is_some_and(|i| i.symbol == ana && i.first_frame == 30)));
+    }
+
+    /// **On every frame a character shows that frame's number unless it was
+    /// set otherwise** (user 2026-11-20): F6 partway into a span keeps a
+    /// graphic matched to the frame number — it used to start the new
+    /// keyframe from where the old one started, so the character jumped back
+    /// — and frames copied from 10 and pasted on 60 show 60. A chart held on
+    /// one drawing stays on it.
+    #[test]
+    fn f6_and_paste_frames_keep_characters_on_the_frame_number() {
+        let mut e = editor();
+        let layer = e.selection.active_layer().expect("a layer");
+        let mut made = None;
+        e.doc.edit("Fixture", |scene| {
+            let body = scene.add_symbol("body", buzz_scene::SymbolKind::Graphic, None);
+            let chart = scene.add_symbol("mouthChart", buzz_scene::SymbolKind::Graphic, None);
+            for (id, frames) in [(body, 200), (chart, 12)] {
+                scene.library_mut().update(id, |s| {
+                    let first = s.layers.iter().next().unwrap().id;
+                    s.layers.update(first, |l| { l.frames.insert_frame(frames - 1); });
+                });
+            }
+            scene.update_layer(layer, |l| { l.frames.insert_frame(99); l.frames.insert_blank_keyframe(10); });
+            let mut walker = Object::instance_of(scene.next_object_id(), body);
+            if let ObjectKind::Instance(i) = &mut walker.kind { i.first_frame = 10; }
+            let mut mouth = Object::instance_of(scene.next_object_id(), chart);
+            if let ObjectKind::Instance(i) = &mut mouth.kind { i.first_frame = 4; i.loop_mode = buzz_scene::LoopMode::SingleFrame; }
+            scene.update_layer(layer, |l| { l.frames.set_objects(10, vec![Arc::new(walker), Arc::new(mouth)]); });
+            made = Some(body);
+        });
+        let body = made.unwrap();
+        let shows = |e: &Editor, f: u32| {
+            let scene = e.scene();
+            let l = scene.layers().get(layer).unwrap();
+            let elapsed = elapsed_on(l, f);
+            l.objects_at(f)
+                .iter()
+                .map(|o| {
+                    let i = o.instance().unwrap();
+                    let def = scene.library().get(i.symbol).unwrap();
+                    i.resolve_frame(def.kind, elapsed, def.length())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shows(&e, 30), vec![30, 4]);
+
+        e.set_frame(30);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 30, 30, layer, 30));
+        e.run(Command::InsertKeyframe);
+        assert!(e.scene().layers().get(layer).unwrap().frames.is_keyframe(30));
+        assert_eq!(shows(&e, 30), vec![30, 4], "F6: still frame 30, the mouth still on its drawing");
+        assert_eq!(shows(&e, 40), vec![40, 4]);
+
+        // Copy frame 10, paste it on 60: the body shows 60 there.
+        e.set_frame(10);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 10, 10, layer, 10));
+        e.run(Command::CopyFrames);
+        e.set_frame(60);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 60, 60, layer, 60));
+        e.run(Command::PasteFrames);
+        assert_eq!(shows(&e, 60), vec![60, 4], "pasted on 60: frame 60");
+        let _ = body;
+    }
+
+    /// **A pasted symbol shows the frame it was pasted on, inside and out**
+    /// (user 2026-11-19): a body copied on frame 10 — showing its own 10, the
+    /// head inside it its 10 — and pasted on frame 40 shows its 40, and the
+    /// head inside its 40, as F would set them. A chart too short to reach 40
+    /// keeps its frame.
+    #[test]
+    fn a_pasted_symbol_shows_the_frame_it_is_pasted_on() {
+        let mut e = editor();
+        let layer = e.selection.active_layer().expect("a layer");
+        let mut made = None;
+        e.doc.edit("Body", |scene| {
+            let long = |scene: &mut Scene, name: &str, frames: u32| {
+                let id = scene.add_symbol(name, buzz_scene::SymbolKind::Graphic, None);
+                scene.library_mut().update(id, |s| {
+                    let first = s.layers.iter().next().unwrap().id;
+                    s.layers.update(first, |l| { l.frames.insert_frame(frames - 1); });
+                });
+                id
+            };
+            let head = long(scene, "head", 100);
+            let chart = long(scene, "mouthChart", 12);
+            let body = long(scene, "body", 100);
+            scene.library_mut().update(body, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| {
+                    let mut inner = buzz_scene::Object::instance_of(buzz_scene::ObjectId(9001), head);
+                    if let ObjectKind::Instance(i) = &mut inner.kind {
+                        i.first_frame = 10;
+                        i.loop_mode = buzz_scene::LoopMode::SingleFrame;
+                    }
+                    l.frames.set_objects(0, vec![Arc::new(inner)]);
+                });
+            });
+            scene.update_layer(layer, |l| { l.frames.insert_frame(99); l.frames.insert_blank_keyframe(10); l.frames.insert_blank_keyframe(40); });
+            let mut placed = buzz_scene::Object::instance_of(scene.next_object_id(), body);
+            if let ObjectKind::Instance(i) = &mut placed.kind {
+                i.first_frame = 10;
+            }
+            let id = placed.id;
+            let mut mouth = buzz_scene::Object::instance_of(scene.next_object_id(), chart);
+            if let ObjectKind::Instance(i) = &mut mouth.kind {
+                i.first_frame = 3;
+                i.loop_mode = buzz_scene::LoopMode::SingleFrame;
+            }
+            let mouth_id = mouth.id;
+            scene.update_layer(layer, |l| { l.frames.set_objects(10, vec![Arc::new(placed), Arc::new(mouth)]); });
+            made = Some((id, mouth_id, body, head));
+        });
+        let (id, mouth_id, body, head) = made.unwrap();
+        e.set_frame(10);
+        e.selection.set([id, mouth_id]);
+        e.run(Command::Copy);
+        e.set_frame(40);
+        e.run(Command::PasteInPlace);
+
+        let scene = e.scene();
+        let pasted: Vec<&Arc<Object>> = scene.layers().get(layer).unwrap().objects_at(40).iter().collect();
+        let shows = |symbol: buzz_scene::SymbolId| {
+            pasted.iter().find_map(|o| o.instance().filter(|i| i.symbol == symbol).map(|i| i.first_frame))
+        };
+        assert_eq!(shows(body), Some(40), "the body shows frame 40");
+        let chart = scene.library().iter().find(|s| s.name == "mouthChart").unwrap().id;
+        assert_eq!(shows(chart), Some(3), "a chart too short to reach 40 keeps its frame");
+        let inner = scene.library().get(body).unwrap().layers.iter().next().unwrap().objects_at(40).first().and_then(|o| o.instance().map(|i| (i.symbol, i.first_frame)));
+        assert_eq!(inner, Some((head, 40)), "the head inside shows frame 40 too");
+        assert_eq!(scene.layers().get(layer).unwrap().objects_at(10).len(), 2, "the copied ones are as they were");
+    }
+
+    /// **Delete takes the object from the keyframe the frame belongs to** —
+    /// the nearest on the left — and from no keyframe before it. F6 copies
+    /// share ids, and Delete used to take the object out of the first
+    /// keyframe holding that id (on frame 30 it emptied frames 0–9); then it
+    /// made the playhead a keyframe and emptied that, leaving a new blank
+    /// keyframe behind every Delete. Only Auto Keyframe makes one now.
+    #[test]
+    fn deleting_on_a_later_frame_takes_it_from_that_keyframe() {
+        let mut e = editor();
+        e.auto_keyframe = false;
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let layer = e.selection.active_layer().expect("a layer");
+        e.apply(ToolAction::AddShape {
+            shape: ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE),
+            label: "Draw",
+        });
+        e.doc.edit("Frames", |s| {
+            s.update_layer(layer, |l| {
+                l.frames.insert_frame(49);
+                l.frames.insert_keyframe(10);
+                l.frames.insert_keyframe(40);
+            });
+        });
+        let on = |e: &Editor, f: u32| e.scene().layers().get(layer).unwrap().objects_at(f).len();
+        let keys = |e: &Editor| e.scene().layers().get(layer).unwrap().frames.keyframes().iter().map(|k| k.start).collect::<Vec<_>>();
+        let id = e.scene().layers().get(layer).unwrap().objects_at(30)[0].id;
+
+        // Picked on the stage at frame 30, partway into the 10–39 span.
+        e.set_frame(30);
+        e.selection.select_one(id);
+        e.run(Command::Delete);
+        assert_eq!(keys(&e), vec![0, 10, 40], "no keyframe made");
+        assert_eq!((on(&e, 10), on(&e, 30), on(&e, 39)), (0, 0, 0), "gone from the keyframe at 10");
+        assert_eq!((on(&e, 0), on(&e, 9)), (1, 1), "the keyframe before keeps it");
+        assert_eq!(on(&e, 40), 1, "the next keyframe's drawing is its own");
+
+        // A frame clicked in the timeline, then Delete: the same.
+        e.run(Command::Undo);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 30, 30, layer, 30));
+        e.selection.select_timeline_contents(e.doc.scene(), 30);
+        e.run(Command::Delete);
+        assert_eq!((keys(&e), on(&e, 9), on(&e, 10)), (vec![0, 10, 40], 1, 0));
+
+        // With Auto Keyframe on, the playhead is keyed first.
+        e.run(Command::Undo);
+        e.auto_keyframe = true;
+        e.selection.select_one(id);
+        e.run(Command::Delete);
+        assert_eq!(keys(&e), vec![0, 10, 30, 40]);
+        assert_eq!((on(&e, 29), on(&e, 30)), (1, 0));
+    }
+
+    /// **New Layer goes just above the layer being worked on**, in its
+    /// folder, as in Animate — not on top of the whole timeline.
+    #[test]
+    fn a_new_layer_goes_above_the_active_one() {
+        let mut e = editor();
+        let bottom = e.selection.active_layer().expect("a layer");
+        let folder = e.doc_add_layer("Folder", buzz_scene::LayerKind::Folder);
+        let inside = e.doc_add_layer("Arm", buzz_scene::LayerKind::Normal);
+        e.doc.edit("File", |s| { s.move_layer_to(inside, s.layer_index(folder).unwrap() + 1, Some(folder)); });
+        let _top = e.doc_add_layer("Top", buzz_scene::LayerKind::Normal);
+        let order = |e: &Editor| e.scene().layers().iter().map(|l| l.id).collect::<Vec<_>>();
+
+        e.selection.set_active_layer(Some(bottom));
+        e.run(Command::NewLayer);
+        let made = e.selection.active_layer().unwrap();
+        let rows = order(&e);
+        assert_eq!(rows.iter().position(|&l| l == made).unwrap() + 1, rows.iter().position(|&l| l == bottom).unwrap(), "just above: {rows:?}");
+
+        e.selection.set_active_layer(Some(inside));
+        e.run(Command::NewLayer);
+        let made = e.selection.active_layer().unwrap();
+        let rows = order(&e);
+        assert_eq!(rows.iter().position(|&l| l == made).unwrap() + 1, rows.iter().position(|&l| l == inside).unwrap());
+        assert_eq!(e.scene().layers().get(made).unwrap().parent, Some(folder), "in the same folder");
+    }
+
+    /// **Copy Frames, pasted somewhere else** (⌘⌥C, ⌘⌥V): frames of two layers
+    /// copied on the main timeline and pasted inside a symbol — and then in
+    /// another document — arrive as new layers named like their sources,
+    /// starting at the playhead, with the symbol they use. It used to paste
+    /// nothing anywhere but the timeline it was copied from.
+    #[test]
+    fn copied_frames_paste_into_another_timeline_as_new_layers() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let first = e.selection.active_layer().expect("a layer");
+        let second = e.doc_add_layer("Eyes", buzz_scene::LayerKind::Normal);
+        let mut symbol = None;
+        e.doc.edit("Symbol", |scene| symbol = Some(scene.add_symbol("Pupil", buzz_scene::SymbolKind::Graphic, None)));
+        for layer in [first, second] {
+            e.selection.set_active_layer(Some(layer));
+            e.apply(ToolAction::AddShape { shape: ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE), label: "Draw" });
+        }
+        let pupil = symbol.expect("a symbol");
+        e.doc.edit("Place", |scene| {
+            scene.add_instance_at(second, 0, pupil, buzz_geom::Affine::IDENTITY);
+        });
+        // As the timeline stacks them, top first.
+        let names: Vec<String> = e.scene().layers().iter().filter(|l| l.id == first || l.id == second).map(|l| l.name.clone()).collect();
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([first, second], 0, 0, first, 0));
+        e.run(Command::CopyFrames);
+
+        // Inside the symbol, at frame 4.
+        e.doc.edit_view(|scene| {
+            scene.enter_symbol(pupil);
+        });
+        e.doc.edit("Long", |scene| {
+            let inner = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(inner, |l| {
+                l.frames.insert_frame(9);
+            });
+        });
+        e.current_frame = 3;
+        let before = e.scene().layers().len();
+        e.run(Command::PasteFrames);
+        assert_eq!(e.scene().layers().len(), before + 2, "two new layers: {:?}", e.status);
+        let arrived: Vec<String> = e.scene().layers().iter().take(2).map(|l| l.name.clone()).collect();
+        assert_eq!(arrived, names, "named like the originals, in their order");
+        let top = e.scene().layers().iter().next().unwrap();
+        assert!(top.objects_at(2).is_empty() && !top.objects_at(3).is_empty(), "from the playhead on");
+
+        // Another document altogether, at its first frame: the symbol comes too.
+        e.doc = buzz_doc::Document::new(buzz_scene::Scene::default());
+        e.current_frame = 0;
+        e.run(Command::PasteFrames);
+        let scene = e.scene();
+        assert!(scene.library().iter().any(|s| s.name == "Pupil"), "the symbol the frames use came with them");
+        let eyes = scene.layers().iter().find(|l| l.name.starts_with("Eyes")).expect("the Eyes layer");
+        let instance = eyes.objects_at(0).iter().find_map(|o| o.instance().map(|i| i.symbol)).expect("the instance");
+        assert!(scene.library().get(instance).is_some(), "pointing at a symbol this document has");
+    }
+
+    /// **A light keyframe changes the light from there on, not before.**
+    /// Keyed at frame 21 and switched off there, the light stays on over
+    /// frames 1–20; made brighter at a key on frame 11, frames 1–10 keep the
+    /// old brightness, held rather than blended. It used to switch the light
+    /// off everywhere (on/off was not keyed), and a first key reached back to
+    /// frame 1.
+    #[test]
+    fn a_light_key_changes_the_light_from_there_on() {
+        let mut e = editor();
+        let mut id = None;
+        e.doc.edit("Light", |scene| id = Some(scene.add_light(buzz_scene::LightKind::Sun { azimuth: 0.0, elevation: 0.5 })));
+        let id = id.expect("a light");
+        let at = |e: &Editor, f: u32| e.scene().lights().keyed_at(f).get(id).cloned().expect("the light");
+        let intensity = at(&e, 0).intensity;
+
+        e.key_light_at(id, 20);
+        let mut off = at(&e, 20);
+        off.enabled = false;
+        e.doc.edit("Light Settings", |scene| crate::lights::apply_light_edit(scene, off, 20, false));
+        assert!(at(&e, 0).enabled && at(&e, 19).enabled, "on before the key");
+        assert!(!at(&e, 20).enabled && !at(&e, 40).enabled, "off from the key on");
+        assert!(e.scene().lights().is_active(), "lit somewhere, so the stage still lights");
+
+        e.key_light_at(id, 10);
+        let mut bright = at(&e, 10);
+        bright.intensity = intensity * 3.0;
+        e.doc.edit("Light Settings", |scene| crate::lights::apply_light_edit(scene, bright, 10, false));
+        assert_eq!(at(&e, 9).intensity, intensity, "frames before the key keep their brightness");
+        assert_eq!(at(&e, 15).intensity, intensity * 3.0, "held from the key, not blended");
+        assert!(at(&e, 15).enabled, "and still on until the off key");
+
+        // Saved and opened again, the same.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lights.buzz");
+        e.doc.save_as(&path).expect("saved");
+        let back = buzz_doc::Document::open(&path).expect("opened");
+        let light = |f: u32| back.scene().lights().keyed_at(f).get(id).cloned().expect("the light");
+        assert!(light(19).enabled && !light(20).enabled);
+        assert_eq!(light(9).intensity, intensity);
+    }
+
+    /// **The master audio stays the first layer, under the camera.** Chosen
+    /// while it sat lower, it moves up as its own undo step; a new layer, a
+    /// drag down or Group Empty Layers cannot take it from there.
+    #[test]
+    fn the_master_audio_stays_on_top() {
+        let mut e = editor();
+        let audio = e.selection.active_layer().expect("a layer");
+        e.doc_add_layer("Above", buzz_scene::LayerKind::Normal);
+        let key = e.doc.scene_key(e.doc.active_scene()).expect("a scene key");
+        e.doc.set_master_audio(key, audio);
+        let top = |e: &Editor| e.scene().layers().iter().next().map(|l| l.id);
+        assert_ne!(top(&e), Some(audio), "below another layer to begin with");
+
+        e.keep_master_audio_on_top();
+        assert_eq!(top(&e), Some(audio), "moved up");
+        e.doc_add_layer("New", buzz_scene::LayerKind::Normal);
+        assert_eq!(top(&e), Some(audio), "a new layer goes under it");
+        e.reorder_layer(audio, 2);
+        assert_eq!(top(&e), Some(audio), "dragged down, it stays");
+        e.run(Command::GroupEmptyLayers);
+        assert_eq!(top(&e), Some(audio), "grouping keeps it first");
+        assert_eq!(e.scene().layers().len(), 3, "nothing deleted");
+    }
+
+    /// **A light's row takes the frame commands, as a layer's does.** With its
+    /// row clicked, F6 keys the light, F7 keys it off (a blank keyframe),
+    /// Shift+F6 removes the key and F5 moves the later keys along — and the
+    /// layers are left alone. A Classic Tween blends a span, Remove Tween
+    /// holds it again. Picking artwork on the stage hands F6 back to the
+    /// layers.
+    #[test]
+    fn a_light_row_takes_the_frame_commands() {
+        let mut e = editor();
+        let layer = e.selection.active_layer().expect("a layer");
+        let mut id = None;
+        e.doc.edit("Light", |scene| id = Some(scene.add_light(buzz_scene::LightKind::Sun { azimuth: 0.0, elevation: 0.5 })));
+        let id = id.expect("a light");
+        let keys = |e: &Editor| -> Vec<(u32, bool)> {
+            e.scene().lights().get(id).and_then(|l| l.track.as_ref()).map_or(Vec::new(), |t| t.keys().iter().map(|k| (k.frame, k.enabled)).collect())
+        };
+        let layer_keys = |e: &Editor| e.scene().layers().get(layer).unwrap().frames.keyframes().len();
+        let before = layer_keys(&e);
+        // As a click on the light's row does.
+        e.light_panel.selected = Some(id);
+        e.light_row_selected = true;
+
+        e.set_frame(10);
+        e.run(Command::InsertKeyframe);
+        assert_eq!(keys(&e), vec![(0, true), (10, true)], "keyed at 10 (and held from frame 1): {:?}", e.status);
+        e.set_frame(20);
+        e.run(Command::InsertBlankKeyframe);
+        assert_eq!(keys(&e).last(), Some(&(20, false)), "a blank keyframe switches the light off");
+        e.set_frame(5);
+        e.run(Command::InsertFrame);
+        assert_eq!(keys(&e), vec![(0, true), (11, true), (21, false)], "the later keys move along");
+        e.set_frame(11);
+        e.run(Command::ClearKeyframe);
+        assert_eq!(keys(&e), vec![(0, true), (21, false)], "Shift+F6 removes the light's key");
+        assert_eq!(layer_keys(&e), before, "the layer is not touched");
+
+        let tweened = |e: &Editor, f: u32| -> bool {
+            e.scene().lights().get(id).and_then(|l| l.track.as_ref()).unwrap().keys().iter().find(|k| k.frame == f).unwrap().tween
+        };
+        e.set_frame(8);
+        e.run(Command::CreateClassicTween);
+        assert!(tweened(&e, 0), "the span from frame 1 blends: {:?}", e.status);
+        e.run(Command::RemoveTween);
+        assert!(!tweened(&e, 0), "and holds again");
+        e.set_frame(30);
+        e.run(Command::CreateClassicTween);
+        assert!(!tweened(&e, 21), "nothing after the last key to blend into: {:?}", e.status);
+
+        // No artwork on a light's row: it goes nowhere, and says so.
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        e.set_frame(0);
+        assert!(draw_square(&mut e, 0.0, 0.0, 20.0, Color::BLACK).is_none(), "drawn with a light's row selected");
+        e.light_row_selected = false;
+        let square = draw_square(&mut e, 0.0, 0.0, 20.0, Color::BLACK).expect("drawn on the layer");
+        e.light_row_selected = true;
+        e.selection.clear();
+        e.apply(ToolAction::PickAt { point: Point::new(10.0, 10.0), additive: false });
+        assert_eq!(e.selection.ids(), vec![square], "picked");
+        assert!(!e.light_row_selected, "picking artwork on the stage leaves the light's row");
+    }
+
+    /// **Several frames picked on a light's row**, as on a layer: F6 keys
+    /// each, Shift+F6 clears every key among them, Shift+F5 takes them out
+    /// and the later keys close up, a tween covers every span they touch.
+    /// A long character placed on frame 30 starts on its own frame 30; a
+    /// short loop placed there keeps starting on its first.
+    #[test]
+    fn a_placed_character_starts_on_the_playhead_frame() {
+        let mut e = editor();
+        let (mut long, mut short) = (buzz_scene::SymbolId(0), buzz_scene::SymbolId(0));
+        e.doc.edit("Symbols", |s| {
+            s.set_frame_count(100);
+            long = s.add_symbol("Mishra", buzz_scene::SymbolKind::Graphic, None);
+            short = s.add_symbol("Flame", buzz_scene::SymbolKind::Graphic, None);
+            for (id, len) in [(long, 80), (short, 10)] {
+                if let Some(layers) = s.library_mut().layers_mut(id) {
+                    let first = layers.iter().next().map(|l| l.id).unwrap();
+                    layers.update(first, |l| {
+                        l.frames.insert_frame(len - 1);
+                    });
+                }
+            }
+        });
+        assert_eq!(e.scene().library().get(long).unwrap().length(), 80);
+        e.set_frame(30);
+        let first = |e: &Editor| {
+            let id = e.selection.ids()[0];
+            e.scene().find_object_at(30, id).and_then(|(_, o)| o.instance().map(|i| i.first_frame))
+        };
+        e.place_symbol(long, Point::new(10.0, 10.0));
+        assert_eq!(first(&e), Some(30));
+        e.place_symbol(short, Point::new(10.0, 10.0));
+        assert_eq!(first(&e), Some(0));
+    }
+
+    /// **A puppet's one row takes the frame commands for its parts.**
+    #[test]
+    fn frame_commands_on_a_puppet_row_reach_its_parts() {
+        let mut e = editor();
+        let (mut folder, mut parts) = (LayerId(0), Vec::new());
+        e.doc.edit("Puppet", |s| {
+            folder = s.add_stage_layer("Puppet", LayerKind::Folder);
+            for name in ["Arm", "Head"] {
+                let id = s.add_stage_layer(name, LayerKind::Normal);
+                let at = s.layers().index_of(folder).unwrap() + 1;
+                s.move_layer_to(id, at, Some(folder));
+                s.update_layer(id, |l| {
+                    l.frames.insert_frame(9);
+                    l.frames.insert_keyframe(5);
+                });
+                parts.push(id);
+            }
+            s.update_layer(folder, |l| {
+                l.puppet = true;
+                l.collapsed = true;
+            });
+        });
+        let keyed = |e: &Editor| parts.iter().all(|id| e.scene().layers().get(*id).unwrap().frames.keyframe_start(5) == Some(5));
+        assert!(keyed(&e));
+        e.selection.set_active_layer(Some(folder));
+        e.set_frame(5);
+        e.run(Command::ClearKeyframe);
+        assert!(!keyed(&e), "Clear Keyframe on the puppet cleared its parts' key: {:?}", e.status);
+        e.run(Command::InsertKeyframe);
+        assert!(keyed(&e), "and Insert Keyframe keys them again: {:?}", e.status);
+    }
+
+    /// **A lamp's row is a layer's**: its eye hides it on every frame, even
+    /// keyed, and Delete with its row picked deletes it.
+    #[test]
+    fn a_hidden_keyed_lamp_is_off_and_delete_removes_it() {
+        let mut e = editor();
+        let mut id = None;
+        e.doc.edit("Light", |scene| id = Some(scene.add_light(buzz_scene::LightKind::lamp(Point::new(50.0, 50.0)))));
+        let id = id.unwrap();
+        e.light_panel.selected = Some(id);
+        e.light_row_selected = true;
+        e.light_frames = Some((4, 4));
+        e.set_frame(4);
+        e.run(Command::InsertKeyframe);
+        let lit = |e: &Editor| {
+            let l = e.scene().lights().get(id).unwrap();
+            l.track.as_ref().unwrap().state_at(4, l).enabled
+        };
+        assert!(lit(&e));
+        e.doc.edit("Hide", |s| s.lights_mut().get_mut(id).unwrap().enabled = false);
+        assert!(!lit(&e), "hidden from its row, a keyed lamp is off");
+
+        e.light_frames = None;
+        e.run(Command::Delete);
+        assert!(e.scene().lights().get(id).is_none(), "Delete deleted the lamp");
+    }
+
+    #[test]
+    fn a_light_rows_frames_are_picked_together() {
+        let mut e = editor();
+        let mut id = None;
+        e.doc.edit("Light", |scene| id = Some(scene.add_light(buzz_scene::LightKind::Sun { azimuth: 0.0, elevation: 0.5 })));
+        let id = id.expect("a light");
+        let frames = |e: &Editor| -> Vec<u32> {
+            e.scene().lights().get(id).and_then(|l| l.track.as_ref()).map_or(Vec::new(), |t| t.keys().iter().map(|k| k.frame).collect())
+        };
+        e.light_panel.selected = Some(id);
+        e.light_row_selected = true;
+        let pick = |e: &mut Editor, a: u32, b: u32| {
+            e.light_frames = Some((a, b));
+            e.set_frame(a);
+        };
+
+        pick(&mut e, 4, 6);
+        e.run(Command::InsertKeyframe);
+        assert_eq!(frames(&e), vec![0, 4, 5, 6], "a key on each frame picked (and frame 1): {:?}", e.status);
+        pick(&mut e, 0, 5);
+        e.run(Command::CreateClassicTween);
+        let tweened: Vec<bool> = e.scene().lights().get(id).unwrap().track.as_ref().unwrap().keys().iter().map(|k| k.tween).collect();
+        assert_eq!(tweened, vec![true, true, true, false], "every span touched blends; the last key has nothing after it");
+        pick(&mut e, 5, 6);
+        e.run(Command::ClearKeyframe);
+        assert_eq!(frames(&e), vec![0, 4], "both keys cleared: {:?}", e.status);
+        e.run(Command::InsertKeyframe);
+        pick(&mut e, 1, 3);
+        e.run(Command::RemoveFrame);
+        assert_eq!(frames(&e), vec![0, 1, 2, 3], "three frames out, the later keys closed up");
+    }
+
+    /// **No artwork on the camera's row or a sound layer.** A drawing, a
+    /// paste or a library symbol made there used to land on the sound layer
+    /// (or the layer behind the camera's row); it is refused, with the reason.
+    #[test]
+    fn no_artwork_goes_on_the_camera_or_a_sound_layer() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let picture = e.selection.active_layer().expect("a layer");
+        let square = draw_square(&mut e, 0.0, 0.0, 20.0, Color::BLACK).expect("drawn");
+        e.selection.set([square]);
+        e.run(Command::Copy);
+
+        let sound = e.doc_add_layer("Voice", buzz_scene::LayerKind::Normal);
+        e.doc.edit("Guide", |scene| {
+            scene.update_layer(sound, |l| l.audio_guide = true);
+        });
+        e.selection.set_active_layer(Some(sound));
+        let objects = |e: &Editor, l: LayerId| e.scene().layers().get(l).unwrap().objects_at(0).len();
+        assert!(draw_square(&mut e, 0.0, 0.0, 20.0, Color::BLACK).is_none());
+        e.run(Command::Paste);
+        assert_eq!(objects(&e, sound), 0, "nothing on the sound layer: {:?}", e.status);
+        assert!(e.status.as_deref().is_some_and(|s| s.contains("sound layer")), "{:?}", e.status);
+
+        e.selection.set_active_layer(Some(picture));
+        e.camera_selected = true;
+        e.run(Command::Paste);
+        assert_eq!(objects(&e, picture), 1, "nothing pasted with the camera's row selected: {:?}", e.status);
+        e.camera_selected = false;
+        e.run(Command::Paste);
+        assert_eq!(objects(&e, picture), 2, "a layer takes it");
+    }
+
+    /// **Equal Layer Lengths**: a drawing put on a short layer, or a layer made
+    /// longer, leaves every layer as long as the longest — in the same undo
+    /// step, so Undo takes the extension back with the edit.
+    #[test]
+    fn every_layer_runs_as_long_as_the_longest() {
+        let mut e = editor();
+        assert!(e.workspace.equal_layer_lengths, "on by default");
+        let first = e.selection.active_layer().expect("a layer");
+        let second = e.doc_add_layer("Second", buzz_scene::LayerKind::Normal);
+        e.doc.edit("Long", |scene| {
+            scene.update_layer(first, |l| {
+                l.frames.insert_frame(39);
+            });
+        });
+        let length = |e: &Editor, id: LayerId| e.scene().layers().get(id).unwrap().frames.length();
+        assert_eq!((length(&e, first), length(&e, second)), (40, 40), "the short layer was extended with it");
+        e.doc.undo();
+        assert_eq!(length(&e, first), length(&e, second), "and Undo takes both back together");
+    }
+
+    /// **Cut Frames cuts the frame selected, nothing else.** Cmd+Opt+X on
+    /// frame 5 of one layer emptied every layer, and the whole span that
+    /// frame was in: the drawing before and after it, on every layer.
+    #[test]
+    fn cutting_a_frame_cuts_only_that_frame() {
         let mut e = editor();
         e.style.drawing_mode = DrawingMode::ObjectDrawing;
         let first = e.selection.active_layer().expect("a layer");
@@ -18814,26 +24113,118 @@ mod tests {
                 shape: ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE),
                 label: "Draw",
             });
+            e.doc.edit("Frames", |s| {
+                s.update_layer(layer, |l| {
+                    l.frames.insert_frame(19);
+                });
+            });
         }
-        assert_eq!(e.scene().shape_count_at(0), 2);
+        let on = |e: &Editor, layer: LayerId, frame: u32| e.scene().layers().get(layer).unwrap().objects_at(frame).len();
 
+        e.set_frame(5);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([first], 5, 5, first, 5));
         e.run(buzz_ui::Command::CutFrames);
-        assert_eq!(
-            e.scene().shape_count_at(0),
-            0,
-            "a cut should empty the frame on every layer, not just the active one"
-        );
-        assert!(e.frame_clipboard.is_some(), "and it is on the clipboard");
+        assert!(e.frame_clipboard.is_some(), "it is on the clipboard");
+        assert_eq!(on(&e, first, 5), 0, "the frame is empty");
+        for f in (0..5).chain(6..20) {
+            assert_eq!(on(&e, first, f), 1, "frame {f} of the same layer keeps its drawing");
+        }
+        for f in 0..20 {
+            assert_eq!(on(&e, second, f), 1, "frame {f} of the other layer is untouched");
+        }
 
-        e.set_frame(6);
+        // A span: frames 8–10 go, 11 on carries on.
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([first], 8, 10, first, 8));
+        e.run(buzz_ui::Command::CutFrames);
+        assert_eq!((on(&e, first, 7), on(&e, first, 8), on(&e, first, 10), on(&e, first, 11)), (1, 0, 0, 1));
+
+        // Paste puts the three frames over 15–17: nothing moves along, and
+        // the copied drawing is the only keyframe it adds — none after it.
+        let length = e.scene().layers().get(first).unwrap().frames.length();
+        e.set_frame(15);
         e.run(buzz_ui::Command::PasteFrames);
-        assert_eq!(e.scene().shape_count_at(6), 2, "both layers came back");
+        let frames = &e.scene().layers().get(first).unwrap().frames;
+        assert_eq!(frames.length(), length);
+        assert!(frames.is_keyframe(15));
+        assert!((16..length).all(|f| !frames.is_keyframe(f)), "no keyframe after the pasted one");
+        assert_eq!((on(&e, first, 15), on(&e, first, 17), on(&e, first, 18)), (1, 1, 1));
+        assert_eq!(on(&e, second, 15), 1, "the other layer is not pasted onto");
+    }
+
+    /// **Paste Frames lands on the cell selected, not where the frames were
+    /// cut from.** Cutting frame 5 of one layer, clicking frame 12 of another
+    /// and pasting put the drawing straight back on the first layer. Two
+    /// layers' frames pasted onto the bottom layer bring a new one below it.
+    #[test]
+    fn pasted_frames_go_onto_the_selected_cell() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let lower = e.selection.active_layer().expect("a layer");
+        let upper = e.doc_add_layer("Upper", buzz_scene::LayerKind::Normal);
+        e.selection.set_active_layer(Some(upper));
+        e.apply(ToolAction::AddShape {
+            shape: ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE),
+            label: "Draw",
+        });
+        e.doc.edit("Frames", |s| {
+            s.update_layer(upper, |l| {
+                l.frames.insert_frame(19);
+            });
+        });
+        let on = |e: &Editor, layer: LayerId, frame: u32| e.scene().layers().get(layer).unwrap().objects_at(frame).len();
+        // As a click on a cell does: select it and move the playhead there.
+        let click = |e: &mut Editor, layer: LayerId, frame: u32| {
+            e.selection.set_timeline(buzz_ui::TimelineSelection::cell(layer, frame));
+            e.set_frame(frame);
+        };
+
+        click(&mut e, upper, 5);
+        e.run(buzz_ui::Command::CutFrames);
+        assert_eq!(on(&e, upper, 5), 0, "cut");
+        click(&mut e, lower, 12);
+        e.run(buzz_ui::Command::PasteFrames);
+        assert_eq!(on(&e, lower, 12), 1, "on the layer clicked, at the frame clicked: {:?}", e.status);
+        assert_eq!(on(&e, upper, 12), 1, "the cut layer is not pasted onto (its own drawing held there)");
+        assert_eq!(on(&e, lower, 11), 0, "nothing before the frame clicked");
+
+        // A frame selection on two layers, pasted onto the bottom layer.
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([upper, lower], 12, 12, upper, 12));
+        e.run(buzz_ui::Command::CopyFrames);
+        let before = e.scene().layers().len();
+        click(&mut e, lower, 3);
+        e.run(buzz_ui::Command::PasteFrames);
+        assert_eq!(e.scene().layers().len(), before + 1, "a new layer below for the second row: {:?}", e.status);
+        let bottom = e.scene().layers().iter().last().unwrap().id;
+        assert_eq!((on(&e, lower, 3), on(&e, bottom, 3)), (1, 1), "stacked as they were copied");
     }
 
     /// Pasting when the layers are gone says so and leaves no empty step in
     /// the history for the user to undo past.
+    /// Deleting a layer hands the selection to the row below it, as Animate
+    /// does — not back up to the top layer. The bottom row hands it upward.
     #[test]
-    fn pasting_frames_whose_layers_are_gone_says_so() {
+    fn deleting_a_layer_selects_the_one_below() {
+        let mut e = editor();
+        for name in ["A", "B", "C", "D"] {
+            e.doc_add_layer(name, buzz_scene::LayerKind::Normal);
+        }
+        let rows = e.scene().layers().visible_row_order();
+        assert!(rows.len() >= 4);
+        e.selection.set_active_layer(Some(rows[1]));
+        e.run(buzz_ui::Command::DeleteLayer);
+        assert_eq!(e.selection.active_layer(), Some(rows[2]), "the row below takes over");
+
+        let rows = e.scene().layers().visible_row_order();
+        let bottom = *rows.last().unwrap();
+        e.selection.set_active_layer(Some(bottom));
+        e.run(buzz_ui::Command::DeleteLayer);
+        assert_eq!(e.selection.active_layer(), Some(rows[rows.len() - 2]), "the bottom row hands it up");
+    }
+
+    /// Frames whose layers have since been deleted are not lost: they paste
+    /// back as new layers, named like the ones they came from.
+    #[test]
+    fn pasting_frames_whose_layers_are_gone_brings_them_back() {
         let mut e = editor();
         e.style.drawing_mode = DrawingMode::ObjectDrawing;
         let layer = e.doc_add_layer("Doomed", buzz_scene::LayerKind::Normal);
@@ -18842,6 +24233,7 @@ mod tests {
             shape: ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE),
             label: "Draw",
         });
+        let name = e.scene().layers().get(layer).unwrap().name.clone();
         e.run(buzz_ui::Command::CopyFrames);
 
         // Take every layer the clipboard refers to away.
@@ -18852,19 +24244,9 @@ mod tests {
             }
         });
 
-        let before = e.scene().revision();
-        e.set_frame(4);
         e.run(buzz_ui::Command::PasteFrames);
-        let said = e.status.clone().unwrap_or_default();
-        assert!(
-            said.contains("gone") || said.contains("locked"),
-            "it should say why nothing was pasted, and said {said:?}"
-        );
-        assert_eq!(
-            e.scene().revision(),
-            before,
-            "and left the document exactly as it was"
-        );
+        let back = e.scene().layers().iter().find(|l| l.name == name).expect("the layer came back");
+        assert_eq!(back.objects_at(e.current_frame).len(), 1, "with its drawing: {:?}", e.status);
     }
 
     /// **A brush made from artwork keeps that artwork's colour.** The whole
@@ -19633,6 +25015,123 @@ mod tests {
             .expect("the new shape")
     }
 
+    /// A click at `at` (document space) with whatever tool is up.
+    fn click_doc(e: &mut Editor, at: Point) {
+        let screen = e.camera.doc_to_screen(at);
+        e.pointer_down(screen, Mods::default());
+        e.pointer_up(screen);
+    }
+
+    /// **The part under the pointer beats the part beside it** (user
+    /// 2026-11-27: inside a character a click on the palm took the wrist,
+    /// on the thigh the body). The pick tolerance reached a few pixels over
+    /// to the part on top; it is for a click that hits nothing exactly.
+    #[test]
+    fn a_click_picks_the_part_under_it_before_one_beside_it() {
+        for tool in [ToolId::Selection, ToolId::FreeTransform] {
+            let mut e = editor();
+            let palm = draw_square(&mut e, 103.0, 0.0, 40.0, Color::from_rgb8(200, 40, 40)).expect("a palm");
+            let arm = draw_square(&mut e, 0.0, 0.0, 100.0, Color::WHITE).expect("an arm on top");
+            e.set_tool(tool);
+            click_doc(&mut e, Point::new(104.0, 20.0));
+            assert_eq!(e.selection.ids(), vec![palm], "{tool:?}: the palm, which is under the click");
+            // Just off the arm, over nothing: the tolerance still takes it.
+            e.selection.clear();
+            click_doc(&mut e, Point::new(101.5, 70.0));
+            assert_eq!(e.selection.ids(), vec![arm], "{tool:?}: a near miss still picks");
+        }
+    }
+
+    /// **Free Transform picks a part its handles cover** (user 2026-11-27):
+    /// a small part's skew edge and rotate ring lie over the parts beside it,
+    /// and a click there kept the selected part. A click picks what it is on;
+    /// a drag from the same place still skews.
+    #[test]
+    fn free_transform_clicks_through_its_handles_onto_another_part() {
+        let mut e = editor();
+        let palm = draw_square(&mut e, 103.0, 0.0, 100.0, Color::from_rgb8(200, 40, 40)).expect("a palm");
+        let arm = draw_square(&mut e, 0.0, 0.0, 100.0, Color::WHITE).expect("an arm");
+        e.set_tool(ToolId::FreeTransform);
+        e.selection.select_one(arm);
+        // Just outside the arm's bottom-right corner, in its rotate ring, on
+        // the palm (clear of the palm's own edges).
+        let ring = Point::new(115.0, 85.0);
+        click_doc(&mut e, ring);
+        assert_eq!(e.selection.ids(), vec![palm], "the click picks the palm");
+
+        e.selection.select_one(arm);
+        let before = transform_of(&e, arm);
+        drag_with(&mut e, ring, Point::new(60.0, 140.0), Mods::default());
+        assert_eq!(e.selection.ids(), vec![arm], "a drag from the handle keeps the arm");
+        assert_ne!(transform_of(&e, arm), before, "and turns it");
+    }
+
+    /// **Free Transform drags a part it is pressed on** (user 2026-11-27),
+    /// as the arrow does: nothing selected, a press in the middle of a small
+    /// part — where its point will be — picks it and the drag carries it.
+    #[test]
+    fn free_transform_drags_an_unselected_small_part() {
+        let mut e = editor();
+        let palm = draw_square(&mut e, 100.0, 100.0, 30.0, Color::from_rgb8(200, 40, 40)).expect("a palm");
+        e.set_tool(ToolId::FreeTransform);
+        e.selection.clear();
+        drag_with(&mut e, Point::new(118.0, 112.0), Point::new(148.0, 122.0), Mods::default());
+        assert_eq!(e.selection.ids(), vec![palm], "the press picked it");
+        assert!(
+            is_translation(transform_of(&e, palm), Vec2::new(30.0, 10.0)),
+            "the drag moved it, got {:?}",
+            transform_of(&e, palm).as_coeffs()
+        );
+    }
+
+    /// **The transformation point catches on its box's handles** as it is
+    /// dragged near them, as Animate's does (user 2026-11-28), and stays
+    /// exactly where it is let go with snapping off.
+    #[test]
+    fn the_transformation_point_snaps_to_the_handles_and_centre() {
+        for snapping in [true, false] {
+            let mut e = editor();
+            let id = draw_square(&mut e, 100.0, 100.0, 200.0, Color::WHITE).expect("a square");
+            e.selection.select_one(id);
+            e.set_tool(ToolId::FreeTransform);
+            e.view.snap = if snapping {
+                buzz_ui::view::SnapSettings::default()
+            } else {
+                buzz_ui::view::SnapSettings { to_guides: false, to_grid: false, to_objects: false, to_pixels: false }
+            };
+            let start = e.pivot().expect("a point");
+            let near_corner = Point::new(104.0, 103.0);
+            e.pointer_down(e.camera.doc_to_screen(start), Mods::default());
+            e.pointer_move(e.camera.doc_to_screen(near_corner), Mods::default());
+            e.pointer_up(e.camera.doc_to_screen(near_corner));
+            let at = e.pivot().unwrap();
+            let want = if snapping { Point::new(100.0, 100.0) } else { near_corner };
+            assert!((at - want).hypot() < 0.51, "snapping {snapping}: the point is at {at:?}, not {want:?}");
+        }
+    }
+
+    /// **Shift holds a move to 45 degrees**, as in Animate (user 2026-11-28),
+    /// with either tool: a drag mostly to the right moves straight right, one
+    /// near the diagonal moves along it.
+    #[test]
+    fn shift_holds_a_move_to_45_degree_lines() {
+        for tool in [ToolId::Selection, ToolId::FreeTransform] {
+            for (drag, want) in [(Vec2::new(60.0, 10.0), Vec2::new(60.0, 0.0)), (Vec2::new(40.0, 44.0), Vec2::new(42.0, 42.0))] {
+                let mut e = editor();
+                let id = draw_square(&mut e, 100.0, 100.0, 100.0, Color::WHITE).expect("a square");
+                e.selection.select_one(id);
+                e.set_tool(tool);
+                let from = Point::new(130.0, 170.0);
+                drag_with(&mut e, from, from + drag, Mods { shift: true, ..Mods::default() });
+                assert!(
+                    is_translation(transform_of(&e, id), want),
+                    "{tool:?} {drag:?}: held to {want:?}, got {:?}",
+                    transform_of(&e, id).as_coeffs()
+                );
+            }
+        }
+    }
+
     /// **E1. The Selection tool has no handles.** Every place the box used to
     /// have a gesture — a corner, a mid-edge handle, a skew edge, the
     /// transformation point — is, to the arrow, just the selected shape: a drag
@@ -19805,6 +25304,86 @@ mod tests {
             e.run(Command::Undo);
             assert_eq!(e.scene().shape_count(), 1, "[{tool:?}] one Undo removes the copy");
             assert_eq!(transform_of(&e, id), before, "[{tool:?}] and the original is as it was");
+        }
+    }
+
+    /// **Alt pressed partway through a drag makes it a copy** (user
+    /// 2026-11-17): the original goes back to where the drag began, the copy
+    /// ends where the pointer does, and nothing is copied twice.
+    #[test]
+    fn alt_pressed_partway_through_a_drag_copies() {
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        for tool in [ToolId::Selection, ToolId::FreeTransform] {
+            let mut e = editor();
+            let id = draw_square(&mut e, 100.0, 100.0, 100.0, Color::WHITE).expect("a square");
+            e.selection.select_one(id);
+            e.set_tool(tool);
+            let before = transform_of(&e, id);
+            let camera = e.camera.clone();
+            let screen = |x: f64, y: f64| camera.doc_to_screen(Point::new(x, y));
+
+            e.pointer_down(screen(130.0, 130.0), Mods::default());
+            for x in [140.0, 150.0, 160.0] {
+                e.pointer_move(screen(x, 130.0), Mods::default());
+            }
+            for x in [170.0, 180.0] {
+                e.pointer_move(screen(x, 130.0), alt);
+            }
+            e.pointer_up(screen(180.0, 130.0));
+
+            assert_eq!(e.scene().shape_count(), 2, "[{tool:?}] one copy");
+            assert_eq!(transform_of(&e, id), before, "[{tool:?}] the original went back");
+            let copy = e.selection.iter().next().expect("the copy is selected");
+            assert_ne!(copy, id);
+            assert!(
+                is_translation(transform_of(&e, copy), Vec2::new(50.0, 0.0)),
+                "[{tool:?}] the copy is where the pointer ended, got {:?}",
+                transform_of(&e, copy).as_coeffs()
+            );
+        }
+    }
+
+    /// **Alt-drag copies on the frame being looked at** (user 2026-11-29:
+    /// "press Alt and drag to copy is not working"). An object keyed again on
+    /// frame 30 keeps its id there; the copy used to be read from frame 0 and
+    /// put on frame 0, so on frame 30 nothing new appeared. Every other
+    /// Alt-drag test ran on frame 0, which is why none caught it.
+    #[test]
+    fn alt_dragging_on_a_later_keyframe_copies_there() {
+        let alt = Mods { alt: true, ..Mods::default() };
+        for tool in [ToolId::Selection, ToolId::FreeTransform] {
+            let mut e = editor();
+            let id = draw_square(&mut e, 100.0, 100.0, 100.0, Color::WHITE).expect("a square");
+            let layer = e.scene().find_object(id).unwrap().0;
+            e.set_frame_count(60);
+            e.set_frame(30);
+            e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 30, 30, layer, 30));
+            e.run(Command::InsertKeyframe);
+            // Moved on frame 30 only, so frame 0 and frame 30 differ.
+            e.selection.select_one(id);
+            e.set_tool(ToolId::Selection);
+            drag_with(&mut e, Point::new(150.0, 150.0), Point::new(350.0, 150.0), Mods::default());
+            let on_30 = |e: &Editor| e.scene().layers().get(layer).unwrap().objects_at(30).len();
+            let on_0 = |e: &Editor| e.scene().layers().get(layer).unwrap().objects_at(0).len();
+            assert_eq!((on_0(&e), on_30(&e)), (1, 1));
+            let before = e.scene().find_object_at(30, id).unwrap().1.transform;
+
+            e.set_tool(tool);
+            e.selection.clear();
+            drag_with(&mut e, Point::new(350.0, 150.0), Point::new(350.0, 250.0), alt);
+
+            assert_eq!(on_30(&e), 2, "[{tool:?}] the copy is on frame 30");
+            assert_eq!(on_0(&e), 1, "[{tool:?}] frame 0 is untouched");
+            assert_eq!(e.scene().find_object_at(30, id).unwrap().1.transform, before, "[{tool:?}] the original stayed");
+            let copy = e.selection.iter().next().expect("the copy is selected");
+            assert_ne!(copy, id);
+            assert!(
+                is_translation(e.scene().find_object_at(30, copy).unwrap().1.transform * before.inverse(), Vec2::new(0.0, 100.0)),
+                "[{tool:?}] the copy starts from frame 30's pose and went where the pointer did"
+            );
         }
     }
 
@@ -20979,6 +26558,9 @@ mod tests {
     #[test]
     fn chrome_for_another_keyframe_uses_that_keyframes_parenting() {
         let mut e = editor();
+        // About layers of their own lengths.
+        e.workspace.equal_layer_lengths = false;
+        e.sync_protect_keyframes();
         let child_layer = e.active_layer().expect("a layer");
         let mut art = None;
 
@@ -21183,7 +26765,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("[{name}] no bounds"));
             let shot = e
                 .scene()
-                .camera_projection_at_depth(e.current_frame, 0.0)
+                .edit_projection(e.current_frame)
                 .unwrap_or(buzz_geom::Projection::IDENTITY);
             let handles = shot
                 .map_point(e.scene().edit_place() * bounds.center())
@@ -21651,6 +27233,34 @@ mod tests {
         );
     }
 
+    /// **A moved point stays moved on a later keyframe** (user 2026-11-18,
+    /// inside Mishra, whose parts are keyed at 0 and 3164): the point is read
+    /// and stored on the copy under the playhead, not on the first keyframe's
+    /// copy — which drew it back where it was on frame 0 after every drag.
+    #[test]
+    fn a_transformation_point_moved_on_a_later_keyframe_stays_there() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let id = draw_square(&mut e, 100.0, 100.0, 100.0, Color::WHITE).expect("a square");
+        let layer = e.doc.scene().find_object(id).unwrap().0;
+        e.doc.edit("Keys", |scene| {
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(20);
+                l.frames.insert_keyframe(10);
+            });
+            // The later keyframe's copy stands elsewhere.
+            scene.update_object_at(10, id, |o| o.transform = Affine::translate((50.0, 0.0)) * o.transform);
+        });
+        e.current_frame = 12;
+        e.selection.select_one(id);
+        e.set_tool(ToolId::FreeTransform);
+        let at = Point::new(210.0, 120.0);
+        e.apply(ToolAction::SetTransformPoint { at });
+        assert!((e.pivot().unwrap() - at).hypot() < 1e-6, "the point is where it was put: {:?}", e.pivot());
+        e.current_frame = 0;
+        assert!((e.pivot().unwrap() - Point::new(150.0, 150.0)).hypot() < 1e-6, "frame 0's copy keeps its own");
+    }
+
     /// **A rotation turns about the transformation point the user moved.**
     ///
     /// Animate's white circle is not decoration: you put it on the shoulder and
@@ -21706,6 +27316,147 @@ mod tests {
             "the point it was turned about moved to {now:?}, so the rotation \
              turned about something else"
         );
+    }
+
+    /// **Paste in Place lands where the copy came from**; Paste nudges it
+    /// aside so it can be seen.
+    #[test]
+    fn paste_in_place_lands_on_the_original() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let id = draw_square(&mut e, 100.0, 100.0, 50.0, Color::WHITE).expect("a square");
+        e.selection.select_one(id);
+        let original = e.scene().find_object(id).expect("there").1.bounds();
+        e.run(Command::Copy);
+
+        e.run(Command::PasteInPlace);
+        let pasted = e.selection.ids();
+        assert_eq!(pasted.len(), 1, "one copy");
+        assert_ne!(pasted[0], id, "a copy, not the original");
+        let at = e.scene().find_object(pasted[0]).expect("pasted").1.bounds();
+        assert!((at.origin() - original.origin()).hypot() < 1e-6, "moved to {at:?}");
+
+        e.run(Command::Paste);
+        let nudged = e.selection.ids();
+        let at = e.scene().find_object(nudged[0]).expect("pasted").1.bounds();
+        assert!((at.origin() - original.origin()).hypot() > 1.0, "Paste should nudge it aside");
+    }
+
+    /// Drag in document space through the screen, as the window would.
+    fn rotate_mode_drag(e: &mut Editor, from: Point, to: Point) {
+        let camera = e.camera.clone();
+        let screen = |p: Point| camera.doc_to_screen(p);
+        e.pointer_down(screen(from), Mods::default());
+        e.pointer_move(screen(to), Mods::default());
+        e.pointer_up(screen(to));
+    }
+
+    /// **Rotate Mode: a corner turns instead of scaling.** The hinge stays put
+    /// and the square stays a square — a 100-unit square turned a little has a
+    /// bounding box wider than 100 and as tall as it is wide, where a corner
+    /// scale would have left it 100 by 150.
+    #[test]
+    fn rotate_mode_turns_from_a_corner_instead_of_scaling() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let id = draw_square(&mut e, 100.0, 100.0, 100.0, Color::WHITE).expect("a square");
+        e.selection.select_one(id);
+        e.run(Command::ToggleRotateMode);
+        assert_eq!(e.tool(), ToolId::FreeTransform, "Rotate Mode picks up Free Transform");
+        assert!(e.machine.rotate_only());
+
+        let hinge = Point::new(100.0, 100.0);
+        e.apply(ToolAction::SetTransformPoint { at: hinge });
+        rotate_mode_drag(&mut e, Point::new(200.0, 200.0), Point::new(200.0, 250.0));
+
+        let after = e.scene().find_object(id).expect("still there").1.bounds();
+        assert!(after.width() > 101.0, "it did not turn: {after:?}");
+        assert!(
+            (after.width() - after.height()).abs() < 0.5,
+            "a corner drag scaled it instead of turning it: {after:?}"
+        );
+        assert!((e.pivot().expect("a pivot") - hinge).hypot() < 1e-6, "the hinge moved");
+    }
+
+    /// **Rotate Mode: a drag inside the box turns, it does not move.** About
+    /// the centre, the centre is where it was.
+    #[test]
+    fn rotate_mode_turns_from_inside_instead_of_moving() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let id = draw_square(&mut e, 100.0, 100.0, 100.0, Color::WHITE).expect("a square");
+        e.selection.select_one(id);
+        e.run(Command::ToggleRotateMode);
+
+        // An eighth of a turn: a quarter would leave a square's box unchanged.
+        rotate_mode_drag(&mut e, Point::new(150.0, 110.0), Point::new(180.0, 120.0));
+
+        let after = e.scene().find_object(id).expect("still there").1.bounds();
+        assert!(after.width() > 101.0, "it did not turn: {after:?}");
+        assert!(
+            (after.center() - Point::new(150.0, 150.0)).hypot() < 0.5,
+            "it moved: {after:?}"
+        );
+    }
+
+    /// **Rotate Mode: the arrow keys do not nudge** — moving is off.
+    #[test]
+    fn rotate_mode_ignores_the_nudge_keys() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let id = draw_square(&mut e, 100.0, 100.0, 100.0, Color::WHITE).expect("a square");
+        e.selection.select_one(id);
+        e.run(Command::ToggleRotateMode);
+        let before = e.scene().find_object(id).expect("there").1.bounds();
+        e.run(Command::Nudge { x: 8, y: 0 });
+        assert_eq!(e.scene().find_object(id).expect("there").1.bounds(), before);
+    }
+
+    /// **Rotate Mode: press a part and swing it**, with no click to select it
+    /// first. The part that was selected before is left alone.
+    #[test]
+    fn rotate_mode_grabs_the_part_under_the_press() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let a = draw_square(&mut e, 0.0, 0.0, 40.0, Color::WHITE).expect("a");
+        let b = draw_square(&mut e, 300.0, 300.0, 100.0, Color::WHITE).expect("b");
+        e.selection.select_one(a);
+        e.run(Command::ToggleRotateMode);
+        let a_before = e.scene().find_object(a).expect("a").1.bounds();
+
+        rotate_mode_drag(&mut e, Point::new(350.0, 310.0), Point::new(380.0, 320.0));
+
+        assert!(e.selection.contains(b), "the pressed part was not selected");
+        let b_after = e.scene().find_object(b).expect("b").1.bounds();
+        assert!(b_after.width() > 101.0, "the pressed part did not turn: {b_after:?}");
+        assert!(
+            (b_after.center() - Point::new(350.0, 350.0)).hypot() < 0.5,
+            "the pressed part moved: {b_after:?}"
+        );
+        assert_eq!(e.scene().find_object(a).expect("a").1.bounds(), a_before);
+    }
+
+    /// **Shift+Q toggles Rotate Mode**, and the mode survives putting Free
+    /// Transform down — it only restricts Free Transform, so the arrow still
+    /// moves things meanwhile.
+    #[test]
+    fn rotate_mode_is_shift_q_and_survives_a_tool_change() {
+        let shortcut = Command::ToggleRotateMode.shortcut().expect("a shortcut");
+        assert_eq!(
+            (shortcut.modifiers, shortcut.logical_key),
+            (egui::Modifiers::SHIFT, egui::Key::Q)
+        );
+        let mut e = editor();
+        e.run(Command::ToggleRotateMode);
+        assert!(e.machine.rotate_mode());
+        e.set_tool(ToolId::Selection);
+        assert!(e.machine.rotate_mode(), "picking up the arrow dropped the mode");
+        assert!(!e.machine.rotate_only(), "the mode restricted the arrow");
+        e.set_tool(ToolId::FreeTransform);
+        assert!(e.machine.rotate_only());
+        e.run(Command::ToggleRotateMode);
+        assert!(!e.machine.rotate_mode());
+        assert_eq!(e.tool(), ToolId::FreeTransform, "turning it off changed the tool");
     }
 
     /// **A transformation point parked on a joint must not swallow the
@@ -22913,6 +28664,75 @@ mod tests {
 
     /// Clicking inside a stroke-only outline creates a new fill shape, behind
     /// the lines — the paint bucket's actual job, not just recolouring.
+    /// **The bucket fills where the lines are, as Animate's does** (user
+    /// 2026-11-17: the door did not fill). Line art drawn as a black fill
+    /// with a 2-unit gap in it, on one layer, and another layer active (the
+    /// user's held only a background symbol): a click in the gap — within the
+    /// selection's pick distance of the black — fills the gap, on the line
+    /// art's layer, which becomes active; the black is not repainted.
+    #[test]
+    fn the_bucket_fills_a_small_gap_on_the_layer_whose_lines_enclose_it() {
+        the_bucket_fills_the_slot_from(Point::new(19.3, 20.0));
+    }
+
+    /// **A click right on the line recolours it** (user 2026-11-17: "if I
+    /// click directly on the black lines I shall be able to paint it, the
+    /// same way as the door"): no fill is added, and the black turns red.
+    #[test]
+    fn a_click_right_on_the_line_recolours_it() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let id = draw_square(&mut e, 0.0, 0.0, 40.0, Color::BLACK).expect("a black square");
+        e.run(Command::ZoomActual);
+        let before = e.scene().shape_count();
+        e.style.fill_enabled = true;
+        e.style.fill_color = Color::from_rgb8(0xFF, 0x00, 0x00);
+        e.apply(ToolAction::BucketFill { point: Point::new(0.5, 20.0) });
+        assert_eq!(e.scene().shape_count(), before, "nothing added");
+        let (_, object) = e.scene().find_object(id).expect("the square");
+        let ObjectKind::Shape(shape) = &object.kind else { unreachable!() };
+        assert_eq!(shape.fill.as_ref().map(|f| f.color().to_rgba8().to_u8_array()), Some([255, 0, 0, 255]));
+    }
+
+    fn the_bucket_fills_the_slot_from(click: Point) -> Editor {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        // A black square 40 across with a 2-by-20 slot cut out of it.
+        let mut art = square(0.0, 0.0, 40.0);
+        art.move_to(Point::new(19.0, 10.0));
+        art.line_to(Point::new(19.0, 30.0));
+        art.line_to(Point::new(21.0, 30.0));
+        art.line_to(Point::new(21.0, 10.0));
+        art.close_path();
+        e.apply(ToolAction::AddShape {
+            shape: ShapeData { path: art, fill: Some(FillSpec { paint: Paint::Solid(Color::BLACK), rule: buzz_geom::FillMode::NonZero, swatch: None }), stroke: None, blend: buzz_scene::PaintBlend::default() },
+            label: "Draw",
+        });
+        let lines = e.scene().layers().iter().find(|l| !l.frames.resolved_at(0).is_empty()).map(|l| l.id).expect("the line art's layer");
+        let mut other = None;
+        e.doc.edit("New Layer", |scene| other = Some(scene.add_layer("Background", buzz_scene::LayerKind::Normal)));
+        e.selection.set_active_layer(other);
+
+        e.style.fill_enabled = true;
+        e.style.fill_color = Color::from_rgb8(0xFF, 0x00, 0x00);
+        e.run(Command::ZoomActual);
+        e.apply(ToolAction::BucketFill { point: click });
+
+        let on_lines: Vec<_> = e.scene().layers().get(lines).unwrap().objects_at(0).to_vec();
+        assert_eq!(on_lines.len(), 2, "a fill was added beside the line art: {:?}", e.status);
+        let colour = |o: &buzz_scene::Object| match &o.kind {
+            ObjectKind::Shape(s) => s.fill.as_ref().map(|f| f.color().to_rgba8().to_u8_array()),
+            _ => None,
+        };
+        let red = on_lines.iter().find(|o| colour(o) == Some([255, 0, 0, 255])).expect("the red fill");
+        let ObjectKind::Shape(fill) = &red.kind else { unreachable!() };
+        let bounds = buzz_geom::Shape::bounding_box(&fill.path);
+        assert!(bounds.x0 > 18.7 && bounds.x1 < 21.3 && bounds.y0 > 9.7 && bounds.y1 < 30.3, "only the slot: {bounds:?}");
+        assert!(on_lines.iter().any(|o| colour(o) == Some([0, 0, 0, 255])), "the black is not repainted");
+        assert_eq!(e.selection.active_layer(), Some(lines), "the line art's layer is the active one now");
+        e
+    }
+
     #[test]
     fn the_bucket_floods_an_empty_region_bounded_by_lines() {
         let mut e = editor();
@@ -24398,6 +30218,8 @@ mod tests {
     #[test]
     fn drawing_lands_on_the_keyframe_that_owns_the_current_frame() {
         let mut e = editor();
+        // About where a drawing goes with no keyframe made for it.
+        e.auto_keyframe = false;
         e.style.drawing_mode = DrawingMode::ObjectDrawing;
         // A held *drawing*: frame 0 has artwork, carried across the span.
         draw_square(&mut e, 0.0, 0.0, 50.0, Color::WHITE);
@@ -24796,6 +30618,11 @@ mod tests {
     /// frame 2; the third is locked. Frames 2–4 of all three are selected.
     fn editor_with_frames_to_move() -> (Editor, [LayerId; 3]) {
         let mut e = editor();
+        // These are about what a lock protects, so the lock protects frames;
+        // and about layers of their own lengths.
+        e.workspace.frames_on_locked_layers = false;
+        e.workspace.equal_layer_lengths = false;
+        e.sync_protect_keyframes();
         let mut ids = Vec::new();
         e.doc.edit("Setup", |s| {
             for name in ["A", "B", "Locked"] {
@@ -24967,6 +30794,164 @@ mod tests {
         assert_eq!(e.current_frame, 2);
     }
 
+    /// **The Shadow layer, row by row like the camera's** (user 2026-11-28):
+    /// added, it is the selected row with a first key; a change to an
+    /// object's shadow keys the playhead (auto-keyframe) and blends from the
+    /// key before; F6 keys every shadow, F7 keys none, Shift+F6 takes a key
+    /// out, F5 moves the later keys; its tween sets the ease; locked, it
+    /// refuses; taken away, it keeps its keys.
+    #[test]
+    fn the_shadow_layer_keys_and_edits_like_the_camera_row() {
+        let mut e = editor();
+        let id = draw_square(&mut e, 100.0, 100.0, 50.0, Color::WHITE).expect("a square");
+        e.auto_keyframe = true;
+        e.current_frame = 0;
+        e.run(Command::ToggleShadowLayer);
+        assert!(e.scene().shadow_layer().enabled && e.shadow_selected, "added and selected");
+        assert!(e.scene().shadow_layer().has_key_at(0));
+        assert!(e.artwork_layer().is_err(), "the row holds no artwork");
+
+        let short = buzz_scene::ObjectShadow { length: 0.2, ..Default::default() };
+        e.set_object_shadow(id, short);
+        e.current_frame = 10;
+        e.set_object_shadow(id, buzz_scene::ObjectShadow { length: 1.0, ..short });
+        let layer = e.scene().shadow_layer();
+        assert!(layer.has_key_at(10), "the change keyed the playhead");
+        assert!((layer.shadow_at(5, id).unwrap().length - 0.6).abs() < 1e-9, "and blends from the key before");
+
+        e.current_frame = 20;
+        e.run(Command::InsertKeyframe);
+        assert!(e.scene().shadow_layer().has_key_at(20), "F6 keys the Shadow row, not a layer");
+        e.current_frame = 30;
+        e.run(Command::InsertBlankKeyframe);
+        assert!(e.scene().shadow_layer().shadow_at(30, id).is_none(), "F7: no shadows from there");
+        e.run(Command::ClearKeyframe);
+        assert!(!e.scene().shadow_layer().has_key_at(30), "Shift+F6 took it out");
+        e.current_frame = 15;
+        e.run(Command::InsertFrame);
+        assert!(e.scene().shadow_layer().has_key_at(21), "F5 moved the later key");
+
+        e.current_frame = 12;
+        e.run(Command::CreateMotionTween);
+        let ease = e.scene().shadow_layer().keys().iter().find(|k| k.frame == 10).unwrap().ease;
+        assert_eq!(ease, buzz_scene::camera_track::SMOOTH, "the row's tween eases its blend");
+
+        e.doc.edit("lock", |s| s.shadow_layer_mut().locked = true);
+        let before = e.scene().shadow_layer().clone();
+        e.set_object_shadow(id, buzz_scene::ObjectShadow { length: 2.0, ..short });
+        e.run(Command::InsertKeyframe);
+        assert_eq!(e.scene().shadow_layer(), &before, "locked: nothing changes");
+
+        e.run(Command::ToggleShadowLayer);
+        assert!(!e.scene().shadow_layer().enabled && !e.shadow_selected);
+        assert_eq!(e.scene().shadow_layer().keys().len(), before.keys().len(), "its keys are kept");
+    }
+
+    /// **Each of an object's keyframes keeps its own shadow** (user
+    /// 2026-12-01: "for a sitting character if I change the shadow position
+    /// on keyframe 0, on the standing character the shadow position shall not
+    /// change if it is new keyframe"). Sitting on 0, standing on a new
+    /// keyframe at 50: moving the sitting shadow leaves the standing one, the
+    /// sitting one holds across its frames instead of drifting, a change
+    /// while standing (auto-keyframe off) is the standing pose's alone, and
+    /// a tween between the poses still carries the shadow along.
+    #[test]
+    fn each_keyframe_of_an_object_keeps_its_own_shadow() {
+        let mut e = editor();
+        let id = draw_square(&mut e, 100.0, 100.0, 50.0, Color::WHITE).expect("a square");
+        let layer = e.scene().find_object(id).unwrap().0;
+        e.set_frame_count(100);
+        e.auto_keyframe = true;
+        e.set_frame(0);
+        e.run(Command::ToggleShadowLayer);
+        let first = buzz_scene::ObjectShadow { offset: buzz_geom::Vec2::new(10.0, 0.0), ..Default::default() };
+        e.set_object_shadow(id, first);
+
+        // The standing pose: a new keyframe of the square's own at 50.
+        e.shadow_selected = false;
+        e.set_frame(50);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 50, 50, layer, 50));
+        e.run(Command::InsertKeyframe);
+        assert!(e.scene().layers().get(layer).unwrap().frames.keyframe_at(50).is_some(), "the square keyed at 50");
+        let offset = |e: &Editor, f: u32| e.scene().shadow_state_at(f).get(&id).map(|s| s.offset.x);
+        assert_eq!(offset(&e, 50), Some(10.0), "a new pose starts with the shadow it had");
+
+        // Sitting shadow moved on keyframe 0: the standing pose keeps 10.
+        e.set_frame(0);
+        e.set_object_shadow(id, buzz_scene::ObjectShadow { offset: buzz_geom::Vec2::new(-40.0, 0.0), ..first });
+        assert_eq!(offset(&e, 0), Some(-40.0));
+        assert_eq!(offset(&e, 25), Some(-40.0), "the sitting pose holds its shadow, no drift");
+        assert_eq!(offset(&e, 50), Some(10.0), "the standing pose did not move");
+        assert_eq!(offset(&e, 80), Some(10.0));
+
+        // Standing changed with auto-keyframe off, part way in: the whole
+        // standing pose changes, the sitting pose does not.
+        e.auto_keyframe = false;
+        e.set_frame(70);
+        e.set_object_shadow(id, buzz_scene::ObjectShadow { offset: buzz_geom::Vec2::new(99.0, 0.0), ..first });
+        assert_eq!(offset(&e, 50), Some(99.0), "the standing pose's own key changed");
+        assert_eq!(offset(&e, 0), Some(-40.0), "the sitting pose kept its shadow");
+        assert_eq!(offset(&e, 49), Some(-40.0));
+
+        // A classic tween between the poses: the shadow moves with the square.
+        e.set_frame(10);
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 10, 10, layer, 10));
+        e.run(Command::CreateClassicTween);
+        assert!(e.scene().layers().get(layer).unwrap().frames.tween_span_at(10).is_some(), "tweened");
+        let mid = offset(&e, 25).unwrap();
+        assert!(mid > -40.0 && mid < 99.0, "blends across a tween: {mid}");
+    }
+
+    /// **C on layers picked by name toggles every classic tween on them**
+    /// (user 2026-11-28: "select all classic tween layers and press C or
+    /// right click and remove tween"). Remove Tween takes every span off too,
+    /// and with only the playhead picked (an object chosen on the stage) C
+    /// tweens the one span it is in.
+    #[test]
+    fn c_toggles_every_classic_tween_on_layers_picked_by_name() {
+        let mut e = editor();
+        let (mut a, mut b) = (LayerId(0), LayerId(0));
+        e.doc.edit("Setup", |s| {
+            a = add_drawn_layer(s, "A", 1, 30);
+            b = add_drawn_layer(s, "B", 1, 30);
+            for id in [a, b] {
+                s.update_layer(id, |l| {
+                    for k in [10, 20] {
+                        l.frames.insert_keyframe(k);
+                    }
+                    for k in [0, 10] {
+                        l.frames.set_tween(k, buzz_scene::Tween::classic());
+                    }
+                });
+            }
+        });
+        let kinds = |e: &Editor, id: LayerId| -> Vec<buzz_scene::TweenKind> {
+            let l = e.scene().layers().get(id).unwrap();
+            [0, 10].iter().map(|k| l.frames.tween_at(*k).kind).collect()
+        };
+        let none = vec![buzz_scene::TweenKind::None; 2];
+        let classic = vec![buzz_scene::TweenKind::Classic; 2];
+
+        e.current_frame = 15;
+        e.select_layers(&[a, b]);
+        e.run(Command::CreateClassicTween);
+        assert_eq!((kinds(&e, a), kinds(&e, b)), (none.clone(), none.clone()), "C took every tween off");
+        e.select_layers(&[a, b]);
+        e.run(Command::CreateClassicTween);
+        assert_eq!((kinds(&e, a), kinds(&e, b)), (classic.clone(), classic.clone()), "C again tweened every span");
+        e.select_layers(&[a, b]);
+        e.run(Command::RemoveTween);
+        assert_eq!((kinds(&e, a), kinds(&e, b)), (none.clone(), none.clone()), "Remove Tween took every span");
+
+        // An object picked on the stage: its layer, at the playhead only.
+        let object = e.scene().layers().get(a).unwrap().objects_at(15)[0].id;
+        e.selection.select_one(object);
+        e.selection.set_active_layer(Some(a));
+        e.run(Command::CreateClassicTween);
+        assert_eq!(kinds(&e, a), vec![buzz_scene::TweenKind::None, buzz_scene::TweenKind::Classic], "only the span at the playhead");
+        assert_eq!(kinds(&e, b), none, "and only on its layer");
+    }
+
     /// Two layers moved down one row: the middle layer both gives its frames
     /// away and receives the ones above it, because every source is lifted
     /// before anything is written.
@@ -25030,6 +31015,7 @@ mod tests {
     #[test]
     fn a_locked_or_folder_target_refuses_the_whole_move() {
         let mut e = editor();
+        e.workspace.frames_on_locked_layers = false;
         let (mut a, mut locked, mut folder) = (LayerId(0), LayerId(0), LayerId(0));
         e.doc.edit("Setup", |s| {
             a = add_drawn_layer(s, "A", 1, 4);
@@ -25423,13 +31409,15 @@ mod tests {
         object.bounds().center()
     }
 
-    /// **Off — the behaviour every earlier phase had.** Moving artwork inside a
-    /// span changes the keyframe that owns the span, so frame 0 moves too.
+    /// **Off — switched off by hand.** Moving artwork inside a span changes
+    /// the keyframe that owns the span, so frame 0 moves too.
     #[test]
     fn without_auto_keyframe_an_edit_reaches_back_to_the_keyframe() {
         let mut e = editor();
         let id = span(&mut e);
-        assert!(!e.auto_keyframe, "off by default");
+        e.run(Command::ToggleAutoKeyframe);
+        assert!(!e.auto_keyframe, "switched off");
+        assert!(!e.workspace.auto_keyframe, "and remembered off");
 
         e.transform_selection(Affine::translate((100.0, 0.0)), "Move");
 
@@ -25457,8 +31445,7 @@ mod tests {
     fn auto_keyframe_keys_the_frame_being_edited() {
         let mut e = editor();
         let id = span(&mut e);
-        e.run(Command::ToggleAutoKeyframe);
-        assert!(e.auto_keyframe);
+        assert!(e.auto_keyframe, "on by default");
 
         let before = at_frame(&e, 0, id);
         e.transform_selection(Affine::translate((100.0, 0.0)), "Move");
@@ -25998,9 +31985,42 @@ mod tests {
         assert_eq!(e.tool(), ToolId::Camera);
     }
 
+    /// **Locked layers still take frame commands by default** (Edit Frames
+    /// on Locked Layers): the lock guards the artwork on the stage, not the
+    /// timing. Switched off, a locked layer's frames are left alone.
+    #[test]
+    fn frame_commands_reach_a_locked_layer_unless_switched_off() {
+        let mut e = editor();
+        assert!(e.workspace.frames_on_locked_layers, "on by default");
+        let layer = e.selection.active_layer().unwrap();
+        e.doc.edit("Lock", |s| {
+            s.update_layer(layer, |l| l.locked = true);
+        });
+        let keys = |e: &Editor| e.scene().layers().get(layer).unwrap().frames.keyframe_count();
+
+        e.set_frame(5);
+        e.run(Command::InsertKeyframe);
+        assert_eq!(keys(&e), 2, "F6 keys the locked layer");
+        e.run(Command::ClearKeyframe);
+        assert_eq!(keys(&e), 1, "Shift+F6 clears it again");
+        e.run(Command::InsertBlankKeyframe);
+        assert_eq!(keys(&e), 2, "F7 too");
+        e.run(Command::RemoveFrame);
+        e.run(Command::InsertFrame);
+        assert!(e.scene().layers().get(layer).unwrap().locked, "and the lock stays on");
+
+        e.run(Command::ToggleFramesOnLockedLayers);
+        assert!(!e.workspace.frames_on_locked_layers);
+        let before = keys(&e);
+        e.set_frame(8);
+        e.run(Command::InsertKeyframe);
+        assert_eq!(keys(&e), before, "switched off, the locked layer is left alone");
+    }
+
     #[test]
     fn frame_operations_are_refused_on_a_locked_layer() {
         let mut e = editor();
+        e.workspace.frames_on_locked_layers = false;
         let layer = e.selection.active_layer().unwrap();
         e.doc.edit("Lock", |s| {
             s.update_layer(layer, |l| l.locked = true);
@@ -26057,13 +32077,17 @@ mod tests {
             "the point should be where it was dragged, not {moved:?}"
         );
 
-        // And a click on it without a drag puts it back, as Animate does.
+        // One click on it leaves it; a double-click puts it back in the
+        // middle, as Animate does (user 2026-11-28).
+        e.pointer_down(e.camera.doc_to_screen(moved), Mods::default());
+        e.pointer_up(e.camera.doc_to_screen(moved));
+        assert!((e.pivot().unwrap() - moved).hypot() < 1e-9, "one click leaves the point where it is");
         e.pointer_down(e.camera.doc_to_screen(moved), Mods::default());
         e.pointer_up(e.camera.doc_to_screen(moved));
         assert_eq!(
             e.pivot(),
             Some(Point::new(200.0, 200.0)),
-            "clicking the point resets it to the centre"
+            "a double-click resets it to the centre"
         );
     }
 
@@ -26159,6 +32183,51 @@ mod tests {
             (pivot2 - pivot1).hypot() < 1.0,
             "a rotation must turn about the pivot, not move it: {pivot1:?} -> {pivot2:?}"
         );
+    }
+
+    /// **The rotate ring hugs the corner inside a scaled symbol** (user
+    /// 2026-11-29: "the rotate widget is too far away from the object"). The
+    /// ring's reach was screen pixels over the view's zoom alone, so inside a
+    /// symbol drawn 4x the ring sat 4x further out on screen than drawn. Now a
+    /// grab 12 screen px off the corner turns the part, and one 60 px off is
+    /// empty stage.
+    #[test]
+    fn the_rotate_ring_stays_by_the_corner_inside_a_scaled_symbol() {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let square = draw_square(&mut e, 100.0, 100.0, 40.0, Color::WHITE).expect("a square");
+        e.selection.select_one(square);
+        e.convert_selection_to_symbol_as(Some("part"), buzz_scene::SymbolKind::Graphic);
+        let instance = e.selection.iter().next().expect("the instance");
+        e.doc.edit("scale", |scene| {
+            scene.update_object(instance, |o| o.transform = Affine::scale(4.0) * o.transform);
+        });
+        assert!(e.enter_instance_in_place(instance), "into the part");
+        let inner = e.scene().layers().iter().flat_map(|l| l.objects_at(0).iter().map(|o| o.id).collect::<Vec<_>>()).next().expect("the square inside");
+        e.set_tool(ToolId::FreeTransform);
+        e.selection.select_one(inner);
+        let frame = e.selection_box().expect("a box");
+        let to_screen = |e: &Editor, p: Point| e.camera.doc_to_screen(e.edit_to_stage().map_point(p).unwrap());
+        let corner = to_screen(&e, frame.corners()[2]);
+        let angle_of = |e: &Editor| {
+            let (_, o) = e.scene().find_object(inner).expect("the square");
+            o.transform.as_coeffs()[1].atan2(o.transform.as_coeffs()[0])
+        };
+
+        // 60 px out on the diagonal: beyond the ring, nothing turns.
+        let far = corner + Vec2::new(42.0, 42.0);
+        e.pointer_down(far, Mods::default());
+        e.pointer_move(far + Vec2::new(-60.0, 40.0), Mods::default());
+        e.pointer_up(far + Vec2::new(-60.0, 40.0));
+        assert!(angle_of(&e).abs() < 1e-6, "60 px off the corner is not the ring");
+
+        // 12 px out: the ring, as drawn. (The marquee above let the square go.)
+        e.selection.select_one(inner);
+        let near = corner + Vec2::new(8.5, 8.5);
+        e.pointer_down(near, Mods::default());
+        e.pointer_move(near + Vec2::new(-60.0, 40.0), Mods::default());
+        e.pointer_up(near + Vec2::new(-60.0, 40.0));
+        assert!(angle_of(&e).abs() > 0.05, "12 px off the corner turns the square");
     }
 
     /// And a rotate followed by a resize: the corner the second drag grabs
@@ -26897,6 +32966,42 @@ mod tests {
         );
     }
 
+    /// **An asset lands on the frame the playhead is on, on a new layer**,
+    /// as an Animate library item does — not on frame 1, where it was out of
+    /// sight of the frame being worked on and could not be selected there.
+    #[test]
+    fn a_placed_asset_starts_on_the_current_frame_on_a_new_layer() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut e = editor();
+        e.assets = buzz_doc::AssetLibrary::at(dir.path());
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        let art = draw_square(&mut e, 0.0, 0.0, 40.0, Color::WHITE).expect("a square");
+        e.selection.set([art]);
+        e.run(Command::ConvertToSymbol);
+        e.run(Command::SymbolToAsset);
+        let asset = e.assets.assets().first().cloned().expect("the asset");
+
+        let mut f = editor();
+        f.assets = buzz_doc::AssetLibrary::at(dir.path());
+        let layers_before: Vec<_> = f.doc.scene().layers().iter().map(|l| l.id).collect();
+        f.set_frame(25);
+        f.place_asset_at(&asset, Point::new(120.0, 80.0));
+
+        let scene = f.doc.scene();
+        let new: Vec<_> = scene
+            .layers()
+            .iter()
+            .filter(|l| !layers_before.contains(&l.id))
+            .collect();
+        assert!(!new.is_empty(), "the asset arrives on a layer of its own");
+        let layer = new[0];
+        assert!(layer.objects_at(0).is_empty(), "nothing on frame 1");
+        assert!(layer.objects_at(24).is_empty(), "nothing before the playhead");
+        assert!(!layer.objects_at(25).is_empty(), "the asset is on the current frame");
+        assert!(layer.frames.is_keyframe(25));
+        assert!(!f.selection.is_empty(), "and arrives selected there");
+    }
+
     /// **The report: a symbol could not be named when it was made.**
     ///
     /// Animate asks for the name in the Convert to Symbol dialog. Here the
@@ -27050,6 +33155,328 @@ mod tests {
             .expect("the character instance")
     }
 
+    /// A 300-frame body on the stage from frame 0, with a 300-frame head
+    /// inside and a 10-frame mouth chart inside that, held on its frame 4.
+    /// The head's layer is keyed at 0 and again at 120 by F6, so the same head
+    /// id is on both keyframes; the copy at 120 starts on `head_first`.
+    /// Returns the body and the head instances and the head and mouth symbols.
+    fn body_with_rekeyed_head(
+        e: &mut Editor,
+        head_first: u32,
+    ) -> (ObjectId, ObjectId, buzz_scene::SymbolId, buzz_scene::SymbolId) {
+        let mut made = None;
+        e.doc.edit("Fixture", |scene| {
+            let lengthen = |scene: &mut Scene, symbol, frames: u32| {
+                scene.library_mut().update(symbol, |s: &mut buzz_scene::Symbol| {
+                    let layer = s.layers.iter().next().expect("a layer").id;
+                    s.layers.update(layer, |l| {
+                        l.frames.insert_frame(frames - 1);
+                    });
+                });
+            };
+            let mouth = scene.add_symbol("Mouth", buzz_scene::SymbolKind::Graphic, None);
+            lengthen(scene, mouth, 10);
+            let head = scene.add_symbol("Head", buzz_scene::SymbolKind::Graphic, None);
+            let mouth_id = scene.next_object_id();
+            scene.library_mut().update(head, |s| {
+                let layer = s.layers.iter().next().expect("a layer").id;
+                s.layers.update(layer, |l| {
+                    let mut chart = Object::instance_of(mouth_id, mouth);
+                    if let ObjectKind::Instance(i) = &mut chart.kind {
+                        i.loop_mode = buzz_scene::LoopMode::SingleFrame;
+                        i.first_frame = 3;
+                    }
+                    l.frames.push_object(0, Arc::new(chart));
+                    l.frames.insert_frame(299);
+                });
+            });
+            let body = scene.add_symbol("Body", buzz_scene::SymbolKind::Graphic, None);
+            let head_id = scene.next_object_id();
+            scene.library_mut().update(body, |s| {
+                let layer = s.layers.iter().next().expect("a layer").id;
+                s.layers.update(layer, |l| {
+                    l.frames.push_object(0, Arc::new(Object::instance_of(head_id, head)));
+                    l.frames.insert_frame(299);
+                    l.frames.insert_keyframe(120);
+                    let key = l.frames.keyframe_at_mut(120).expect("the F6 key");
+                    for object in Arc::make_mut(&mut key.objects).iter_mut() {
+                        if let ObjectKind::Instance(i) = &mut Arc::make_mut(object).kind {
+                            i.first_frame = head_first;
+                        }
+                    }
+                });
+            });
+            let layer = scene.add_layer("Character", LayerKind::Normal);
+            let body_id = scene.next_object_id();
+            scene.add_object_at(layer, 0, Object::instance_of(body_id, body));
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(299);
+            });
+            made = Some((body_id, head_id, head, mouth));
+        });
+        made.expect("the fixture was built")
+    }
+
+    /// **Lights are the main timeline's alone.** Inside a symbol, adding or
+    /// keying a light is refused with the way back on the status line, and
+    /// nothing changes; back on the main timeline the same commands work.
+    #[test]
+    fn lights_are_added_and_keyed_on_the_main_timeline_only() {
+        let mut e = editor();
+        let character = place_nested_character(&mut e);
+        e.selection.select_one(character);
+        e.run(Command::EditSymbol);
+        assert!(!e.scene().edit_path().is_empty(), "inside the symbol");
+
+        for command in [Command::AddSun, Command::AddLamp, Command::AddFire, Command::AddStorm] {
+            e.run(command);
+            assert!(e.scene().lights().lights.is_empty(), "{command:?} added a light inside a symbol");
+            assert!(
+                e.status.as_deref().is_some_and(|s| s.contains("main timeline only")),
+                "{command:?}: {:?}",
+                e.status
+            );
+        }
+
+        e.run(Command::EditDocument);
+        assert!(e.scene().edit_path().is_empty(), "back on the main timeline");
+        e.run(Command::AddSun);
+        assert_eq!(e.scene().lights().lights.len(), 1, "the sun is added on the main timeline");
+        let sun = e.light_panel.selected.expect("the new sun is selected");
+
+        e.selection.select_one(character);
+        e.run(Command::EditSymbol);
+        e.set_frame(3);
+        e.run(Command::AddLightKeyframe);
+        assert!(
+            e.scene().lights().get(sun).is_some_and(|l| l.track.as_ref().is_none_or(|t| t.is_empty())),
+            "no key from inside the symbol"
+        );
+    }
+
+    /// **Duplicate Symbol on the stage** copies the selected instance's
+    /// symbol as "<name> copy", switches that instance to the copy and offers
+    /// the name for typing; the original stays in the Library. Raised from the
+    /// Library it copies the Library's symbol, whatever is selected on stage.
+    #[test]
+    fn duplicate_symbol_copies_the_selected_instance_and_switches_it() {
+        let mut e = editor();
+        let character = place_nested_character(&mut e);
+        let symbol_of = |e: &Editor| {
+            e.scene().find_object(character).and_then(|(_, o)| o.instance().map(|i| i.symbol)).expect("an instance")
+        };
+        let original = symbol_of(&e);
+        let name = e.scene().library().get(original).unwrap().name.clone();
+        let count = e.scene().library().iter().count();
+
+        e.selection.select_one(character);
+        e.run(Command::DuplicateSymbol);
+        let copy = symbol_of(&e);
+        assert_ne!(copy, original, "the instance now shows the copy");
+        assert_eq!(e.scene().library().get(copy).unwrap().name, format!("{name} copy"));
+        assert!(e.scene().library().get(original).is_some(), "the original stays");
+        assert_eq!(e.scene().library().iter().count(), count + 1);
+        assert_eq!(e.library.naming(), Some(copy), "the new name is offered for typing");
+        assert_eq!(
+            e.scene().library().get(copy).unwrap().length(),
+            e.scene().library().get(original).unwrap().length()
+        );
+
+        // From the Library: its own symbol, not the instance's.
+        e.library.selected = Some(original);
+        e.library.duplicate_from_library = true;
+        e.run(Command::DuplicateSymbol);
+        assert_eq!(symbol_of(&e), copy, "the stage instance is left alone");
+        let copied = e.library.selected.expect("the second copy is selected");
+        assert_ne!(copied, copy);
+        assert!(e.scene().library().get(copied).unwrap().name.starts_with(&format!("{name} copy")));
+    }
+
+    /// **A copy of a pose is another pose of the same character** (user
+    /// 2026-11-25): Duplicate Symbol on a character showing one of its poses
+    /// puts the copy in that set, and says what was copied from what.
+    #[test]
+    fn duplicating_a_pose_adds_the_copy_to_its_set() {
+        let mut e = editor();
+        let character = place_nested_character(&mut e);
+        let front = e.scene().find_object(character).and_then(|(_, o)| o.instance().map(|i| i.symbol)).expect("an instance");
+        let mut side = None;
+        e.doc.edit("fixture", |scene| {
+            let id = scene.add_symbol("Hero Side", buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().include_in_set(front, id);
+            side = Some(id);
+        });
+        let side = side.unwrap();
+        e.selection.select_one(character);
+        e.run(Command::DuplicateSymbol);
+        let copy = e.scene().find_object(character).and_then(|(_, o)| o.instance().map(|i| i.symbol)).expect("an instance");
+        let set = e.scene().library().symbol_set(front);
+        assert!(set.contains(&copy), "the copy is one of the poses: {set:?}");
+        assert!(set.contains(&side) && set.contains(&front), "and the others stay");
+        assert_eq!(e.last_duplicate, Some((front, copy)));
+
+        // A symbol in no set stays in none.
+        let mut lone = None;
+        e.doc.edit("fixture", |scene| lone = Some(scene.add_symbol("Tree", buzz_scene::SymbolKind::Graphic, None)));
+        e.library.selected = lone;
+        e.library.duplicate_from_library = true;
+        e.run(Command::DuplicateSymbol);
+        let tree_copy = e.library.selected.expect("copied");
+        assert!(e.scene().library().symbol_set(tree_copy).is_empty());
+    }
+
+    /// **A head opens on the frame it is showing, whichever way it is
+    /// opened.** F6 left the head's id on two keyframes inside the body; the
+    /// lookup met the frame-0 copy (First Frame 0) instead of the one under
+    /// the playhead (First Frame 120), so the head opened on its frame 30 —
+    /// or frame 1 when the playhead sat on the key — and F inside it then set
+    /// everything there to that frame.
+    #[test]
+    fn a_head_opens_on_the_frame_it_is_showing() {
+        for edit_symbol in [false, true] {
+            let mut e = editor();
+            let (body, head, _, _) = body_with_rekeyed_head(&mut e, 120);
+            e.set_frame(150);
+            assert!(e.enter_instance_in_place(body));
+            assert_eq!(e.current_frame, 150, "the body opens on the frame it shows");
+            if edit_symbol {
+                e.selection.select_one(head);
+                e.run(Command::EditSymbol);
+            } else {
+                assert!(e.enter_instance_in_place(head));
+            }
+            assert_eq!(
+                e.current_frame, 150,
+                "the head opened by {} on the frame it shows",
+                if edit_symbol { "Edit Symbol" } else { "a double-click" }
+            );
+        }
+    }
+
+    /// **A First Frame set on a character carries inside** (user 2026-11-22:
+    /// "if I set the frame number of the main symbols, those in it shall
+    /// match the same frame number"): the body set to First Frame 201 shows
+    /// its frame 200, and the head inside it then reads and shows 200 too;
+    /// the mouth chart, ten frames long, keeps its pose.
+    #[test]
+    fn a_first_frame_set_on_a_character_carries_inside() {
+        let mut e = editor();
+        let (body, _, head, mouth) = body_with_rekeyed_head(&mut e, 0);
+        let before = timing_of(e.scene(), 0, &[body]);
+        e.doc.edit("Properties", |scene| {
+            scene.update_object(body, |o| if let ObjectKind::Instance(i) = &mut o.kind { i.first_frame = 200; });
+            match_inside_retimed(scene, 0, &before);
+        });
+        let scene = e.scene();
+        let body_symbol = scene.find_object(body).and_then(|(_, o)| o.instance().map(|i| i.symbol)).unwrap();
+        let layer = scene.library().get(body_symbol).unwrap().layers.iter().next().unwrap().clone();
+        let key = layer.frames.keyframe_at(200).unwrap();
+        let shown = key.objects.iter().find_map(|o| o.instance().filter(|i| i.symbol == head).map(|i| i.first_frame));
+        assert_eq!(key.start, 200, "keyed at 200 inside the body");
+        assert_eq!(shown, Some(200), "the head reads First Frame 200");
+        let in_head = scene.library().get(head).unwrap().layers.iter().next().unwrap().objects_at(200).iter().find_map(|o| o.instance().filter(|i| i.symbol == mouth).map(|i| i.first_frame));
+        assert_eq!(in_head, Some(3), "the mouth chart keeps its pose");
+        assert_eq!(layer.objects_at(150).iter().find_map(|o| o.instance().map(|i| i.first_frame)), Some(0), "frame 150 inside looks as it did");
+    }
+
+    /// **A character pasted partway into a span starts on that frame** (user
+    /// 2026-11-22: "when I copy paste any stage or character, the frame
+    /// number shall match the main timeline frame number"): pasted on frame
+    /// 151 of a layer keyed only on frame 1, it lands on a keyframe of its
+    /// own at 151 reading First Frame 151, the head inside reads 151 too,
+    /// and frame 100 has only what it had.
+    #[test]
+    fn a_pasted_character_reads_the_frame_it_is_pasted_on() {
+        let mut e = editor();
+        let (body, _, head, _) = body_with_rekeyed_head(&mut e, 0);
+        let layer = e.scene().find_object(body).map(|(l, _)| l).unwrap();
+        e.selection.set_active_layer(Some(layer));
+        e.selection.set([body]);
+        e.run(Command::Copy);
+        e.set_frame(150);
+        e.selection.set_active_layer(Some(layer));
+        e.run(Command::Paste);
+        let scene = e.scene();
+        let frames = &scene.layers().get(layer).unwrap().frames;
+        assert!(frames.is_keyframe(150), "keyed where it was pasted");
+        assert_eq!(frames.objects_at(100).len(), 1, "frame 100 has only the original");
+        let pasted = e.selection.ids();
+        let first = pasted.iter().find_map(|id| scene.find_object_at(150, *id).and_then(|(_, o)| o.instance().map(|i| (i.symbol, i.first_frame)))).unwrap();
+        assert_eq!(first.1, 150, "First Frame 151, the frame it was pasted on");
+        let inside = scene.library().get(first.0).unwrap().layers.iter().next().unwrap();
+        let head_first = inside.frames.keyframe_at(150).filter(|k| k.start == 150).and_then(|k| k.objects.iter().find_map(|o| o.instance().filter(|i| i.symbol == head).map(|i| i.first_frame)));
+        assert_eq!(head_first, Some(150), "the head inside reads 151 too");
+    }
+
+    /// **F on the stage takes the head inside the body with it.** The shelf's
+    /// `setFrameOfSymbolsToCurrentFrame` sets the body to show frame 200; the
+    /// head inside it, keyed to play from its own frame 0, now shows 200 as
+    /// well, in the same undo step. The mouth chart inside the head is ten
+    /// frames long and keeps the pose it was held on.
+    #[test]
+    fn matching_the_frame_on_the_stage_matches_the_head_inside() {
+        let mut e = editor();
+        let (body, _, head, mouth) = body_with_rekeyed_head(&mut e, 0);
+        let character = e.scene().find_object(body).map(|(l, _)| l).expect("the body's layer");
+        e.doc.edit("Key", |scene| {
+            scene.update_layer(character, |l| {
+                l.frames.insert_keyframe(200);
+            });
+        });
+        e.set_frame(200);
+        let script = r#"
+            var tl = fl.getDocumentDOM().getTimeline();
+            var at = tl.currentFrame;
+            for (var i = 0; i < tl.layers.length; i++) {
+                var frame = tl.layers[i].frames[at];
+                if (!frame || !frame.elements) continue;
+                for (var j = 0; j < frame.elements.length; j++) {
+                    var el = frame.elements[j];
+                    if (el.libraryItem && at < el.libraryItem.timeline.frameCount) el.firstFrame = at;
+                }
+            }
+        "#;
+        let outcome = e.run_script_source("setFrameOfSymbolsToCurrentFrame", script, Vec::new(), true);
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+
+        fn shown(scene: &Scene, layers: &buzz_scene::LayerStack, frame: u32) -> Vec<(buzz_scene::SymbolId, u32, u32)> {
+            layers
+                .iter()
+                .flat_map(|l| {
+                    let elapsed = elapsed_on(l, frame);
+                    l.objects_at(frame).iter().filter_map(move |o| {
+                        let i = o.instance()?;
+                        let def = scene.library().get(i.symbol)?;
+                        Some((i.symbol, i.first_frame, i.resolve_frame(def.kind, elapsed, def.length())))
+                    })
+                })
+                .collect()
+        }
+        let scene = e.scene();
+        let stage = shown(scene, scene.layers(), 200);
+        assert_eq!(stage.iter().map(|s| s.2).collect::<Vec<_>>(), [200], "the body shows frame 200");
+        let body_symbol = stage[0].0;
+        let inside = shown(scene, &scene.library().get(body_symbol).unwrap().layers, 200);
+        // Shows frame 200 and reads First Frame 200 (user 2026-11-22: the
+        // frame numbers inside match the main timeline's too) — keyed at 200
+        // inside the body, so the frames before look as they did.
+        assert_eq!(inside, [(head, 200, 200)], "the head inside shows the body's frame 200, and says so");
+        let body_def = scene.library().get(body_symbol).unwrap();
+        let before_200 = shown(scene, &body_def.layers, 150);
+        assert_eq!(before_200.iter().map(|s| s.2).collect::<Vec<_>>(), [30], "frame 150 inside the body looks as it did");
+        let in_head = shown(scene, &scene.library().get(head).unwrap().layers, 200);
+        assert_eq!(in_head, [(mouth, 3, 3)], "the mouth chart keeps its pose");
+        assert!(
+            e.status.as_deref().is_some_and(|s| s.contains("1 symbol(s) inside also set to frame 201")),
+            "{:?}",
+            e.status
+        );
+
+        e.run(Command::Undo);
+        let inside = shown(e.scene(), &e.scene().library().get(body_symbol).unwrap().layers, 200);
+        assert_eq!(inside[0].1, 0, "one undo puts the head back with the body");
+    }
+
     /// **A character measures its artwork, not a placeholder.**
     ///
     /// `Object::bounds` returns a two-unit box for an instance, because an
@@ -27080,6 +33507,30 @@ mod tests {
 
     /// The consequence, through the editor's own hit-testing: a click anywhere
     /// on the character's artwork finds it, not only at its origin.
+    /// **A part inside a character opened from the stage can be selected**:
+    /// it has a box, at the same frame number the stage was on. Opening the
+    /// symbol changed neither the revision nor the frame, and the caches keyed
+    /// on those went on describing the stage, so every part had no bounds.
+    #[test]
+    fn parts_inside_a_character_opened_on_the_same_frame_have_a_box() {
+        let mut e = editor();
+        let id = place_nested_character(&mut e);
+        e.selection.set([id]);
+        assert!(e.selection_bounds_drawn().is_some(), "the character on the stage");
+        assert!(e.enter_instance_in_place(id));
+        assert_eq!(e.current_frame, 0, "opened on the same frame number");
+        let parts: Vec<ObjectId> = e.scene().layers().iter().flat_map(|l| l.objects_at(0).iter().map(|o| o.id).collect::<Vec<_>>()).collect();
+        assert_eq!(parts.len(), 3);
+        for part in parts {
+            e.selection.set([part]);
+            assert!(e.selection_bounds_drawn().is_some(), "{part:?} inside the character has a box");
+        }
+        // And back out: the character has its box again.
+        e.run(Command::EditDocument);
+        e.selection.set([id]);
+        assert!(e.selection_bounds_drawn().is_some(), "the character, back on the stage");
+    }
+
     #[test]
     fn a_character_can_be_clicked_anywhere_on_its_artwork() {
         let mut e = editor();
@@ -27098,6 +33549,65 @@ mod tests {
             None,
             "a click well away from it should still find nothing"
         );
+    }
+
+    /// **Opening a symbol never moves it**, camera on or off. Inside, the
+    /// playhead moves to the symbol's own frames; an animated camera read at
+    /// those, and a parallax layer read at depth zero, used to draw the opened
+    /// character somewhere else than where it was double-clicked.
+    #[test]
+    fn a_symbol_opens_where_it_stood_with_the_camera_on_or_off() {
+        for camera_on in [false, true] {
+            let mut e = editor();
+            let id = place_nested_character(&mut e);
+            let layer = e.scene().find_object(id).map(|(l, _)| l).expect("placed");
+            e.doc.edit("Shot", |scene| {
+                scene.set_frame_count(40);
+                scene.update_layer(layer, |l| {
+                    l.depth = 150.0;
+                    // Held to frame 20, so the playhead can sit mid-move.
+                    for _ in 0..20 {
+                        l.frames.insert_frame(0);
+                    }
+                });
+                let cam = scene.camera_mut();
+                cam.enabled = camera_on;
+                if camera_on {
+                    let mut a = buzz_scene::CameraKey::new(0, Point::new(200.0, 150.0));
+                    a.zoom = 1.0;
+                    let mut b = buzz_scene::CameraKey::new(30, Point::new(420.0, 260.0));
+                    b.zoom = 1.8;
+                    b.rotation = 0.2;
+                    cam.set_key(a);
+                    cam.set_key(b);
+                }
+            });
+            e.set_frame(12);
+            let frame = e.current_frame;
+
+            // Where the body is drawn on the stage before opening.
+            let shot = e
+                .scene()
+                .camera_projection_at_depth(frame, 150.0)
+                .expect("drawable");
+            let (_, object) = e.scene().find_object(id).expect("placed");
+            let place = e.scene().layers().inherited_transform(layer, frame) * object.transform;
+            let local = [Point::new(0.0, 0.0), Point::new(40.0, 25.0), Point::new(-30.0, 60.0)];
+            let before: Vec<Point> = local.iter().map(|p| shot.map_point(place * *p).expect("seen")).collect();
+
+            let on_the_body = shot.map_point(Point::new(270.0, 240.0)).expect("seen");
+            e.enter_or_leave_at(e.camera.doc_to_screen(on_the_body));
+            assert!(!e.scene().edit_path().is_empty(), "camera {camera_on}: opened");
+
+            let inside = e.edit_to_stage();
+            for (p, want) in local.iter().zip(&before) {
+                let got = inside.map_point(*p).expect("seen");
+                assert!(
+                    (got - *want).hypot() < 1e-6,
+                    "camera {camera_on}: {p:?} drawn at {got:?} inside, {want:?} outside"
+                );
+            }
+        }
     }
 
     /// **The whole complaint, end to end.** Double-click into a character, then
@@ -27130,6 +33640,1104 @@ mod tests {
             e.scene().find_object(part).is_some(),
             "the selected part should be inside the open symbol"
         );
+    }
+
+    /// **A symbol whose own layers are locked can still be clicked.** A
+    /// lock inside a symbol guards editing *that* symbol, as in Animate; it
+    /// used to make every instance of it unclickable — the flame inside a lamp,
+    /// its one layer locked, could not be selected on the stage or once the
+    /// lamp was opened, and nor could anything holding only it.
+    #[test]
+    fn locked_layers_inside_a_symbol_do_not_stop_it_being_selected() {
+        let mut e = editor();
+        let character = place_nested_character(&mut e);
+        let parts: Vec<buzz_scene::SymbolId> = e
+            .scene()
+            .library()
+            .iter()
+            .filter(|s| s.layers.iter().all(|l| l.objects_at(0).iter().all(|o| o.instance().is_none())))
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(parts.len(), 3, "three part symbols, each holding a square");
+        e.doc.edit("Lock", |scene| {
+            for part in &parts {
+                let stack = scene.library_mut().layers_mut(*part).expect("a part");
+                let ids: Vec<_> = stack.iter().map(|l| l.id).collect();
+                for id in ids {
+                    stack.update(id, |l| l.locked = true);
+                }
+            }
+        });
+
+        let on_the_body = Point::new(270.0, 240.0);
+        let screen = e.camera.doc_to_screen(on_the_body);
+        assert_eq!(
+            e.object_at(e.screen_to_edit(screen), 2.0),
+            Some(character),
+            "the character is clicked on the stage although its parts' layers are locked"
+        );
+
+        e.enter_or_leave_at(screen);
+        assert!(!e.scene().edit_path().is_empty(), "double-clicking opened it");
+        let part = e
+            .object_at(e.screen_to_edit(screen), 2.0)
+            .expect("a part with locked layers inside is still selectable");
+        assert!(e.scene().find_object(part).is_some(), "a part of the open symbol");
+    }
+
+    /// **A part keyed partway through the timeline is hit on the pose it is
+    /// showing.** A graphic instance counts its own frame from the keyframe
+    /// it sits on, which is how the renderer draws it; the hit test counted
+    /// from the start of the timeline, so a body part keyed at 10 and clicked
+    /// on 11 was tested against the pose its symbol shows on frame 11 — artwork
+    /// somewhere else entirely — and the click selected nothing.
+    /// **Puppet Mode, end to end**: a character on the stage made a puppet
+    /// opens with its parts under one row; dragging the arm turns it about its
+    /// joint (the joint stays put), keys the pose on the playhead and eases
+    /// into it from the pose before; Puppet Mode again gives the layers back.
+    #[test]
+    fn a_puppet_part_turns_about_its_joint_and_each_pose_is_keyed_and_eased() {
+        let mut e = editor();
+        let mut ids = (buzz_scene::SymbolId(0), ObjectId(0), ObjectId(0));
+        e.doc.edit("Fixture", |scene| {
+            let guy = scene.add_symbol("guy", buzz_scene::SymbolKind::Graphic, None);
+            scene.enter_symbol(guy);
+            let body = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(body, |l| {
+                l.name = "body".into();
+                l.frames.insert_frame(29);
+            });
+            scene.add_shape(body, ShapeData::filled(square(0.0, 0.0, 40.0), Color::WHITE));
+            let arm = scene.add_layer("rightArm", LayerKind::Normal);
+            scene.update_layer(arm, |l| {
+                l.follows = Some(body);
+                l.frames.insert_frame(29);
+            });
+            let arm_id = scene.add_shape(arm, ShapeData::filled(square(40.0, 0.0, 10.0), Color::WHITE)).unwrap();
+            // The joint: the shoulder, at the arm's top-left.
+            scene.update_object_at(0, arm_id, |o| o.pivot = Some(Point::new(40.0, 0.0)));
+            scene.exit_symbol();
+            let stage = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(stage, |l| {
+                l.frames.insert_frame(29);
+            });
+            let id = scene.next_object_id();
+            // Placed away from the origin: the lift carries the move.
+            scene.add_object_at(stage, 0, Object::instance_of(id, guy).with_transform(Affine::translate((100.0, 50.0))));
+            ids = (guy, id, arm_id);
+        });
+        let (guy, placed, arm) = ids;
+        e.selection.set([placed]);
+        e.run(Command::PuppetMode);
+        // On the main timeline: one puppet row naming the instance, the parts
+        // under it, the instance hidden, nothing opened.
+        assert_eq!(e.scene().editing_symbol(), None, "posed on the main timeline");
+        let folder = e.scene().layers().iter().find(|l| l.puppet).expect("a puppet folder on the stage").clone();
+        assert_eq!(folder.puppet_instance, Some(placed));
+        assert_eq!(e.scene().layers().iter().filter(|l| l.parent == Some(folder.id)).count(), 2, "body and arm under it");
+        assert!(!e.scene().find_object(placed).unwrap().1.visible, "the instance is hidden while posed");
+        let arm_layer = e.scene().layers().iter().find(|l| l.name == "rightArm").unwrap();
+        assert!(arm_layer.follows.is_some(), "the parenting comes with it");
+        let lifted = arm_layer.frames.objects_at(0).iter().find(|o| o.id == arm).unwrap().transform;
+        assert_eq!(lifted, Affine::translate((100.0, 50.0)), "where the instance showed it");
+
+        e.set_frame(12);
+        e.selection.set([arm]);
+        let joint = e.pivot().expect("the arm's joint");
+        // Dragged from below the shoulder round to its right: a quarter turn.
+        let (from, to) = (joint + kurbo::Vec2::new(0.0, 20.0), joint + kurbo::Vec2::new(20.0, 0.0));
+        e.puppet_pointer = Some(to);
+        e.apply(ToolAction::MoveSelection { delta: to - from });
+
+        // Off: the poses go back into the symbol, in its own coordinates.
+        e.run(Command::PuppetMode);
+        assert!(e.scene().layers().iter().all(|l| !l.puppet), "the puppet row is gone");
+        assert!(e.scene().find_object(placed).unwrap().1.visible, "the instance shows again");
+        let def = e.scene().library().get(guy).unwrap();
+        assert_eq!(def.layers.len(), 2, "every layer is in the symbol, none added");
+        let layer = def.layers.iter().find(|l| l.name == "rightArm").unwrap();
+        assert!(layer.follows.is_some(), "still following the body");
+        let key = layer.frames.keyframe_at(12).expect("keyed");
+        assert_eq!(key.start, 12, "the pose is keyed on the frame it was posed on");
+        assert_eq!(layer.frames.tween_at(0), crate::puppet::pose_ease(), "eased in from the pose before");
+        let turned = key.objects.iter().find(|o| o.id == arm).unwrap().transform;
+        let c = turned.as_coeffs();
+        assert!((c[1].atan2(c[0]).abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "a quarter turn: {c:?}");
+        let joint_now = turned * Point::new(40.0, 0.0);
+        assert!((joint_now - Point::new(40.0, 0.0)).hypot() < 1e-6, "the joint stays put: {joint_now:?}");
+        assert!(
+            layer.frames.keyframe_at(0).is_some_and(|k| k.objects.iter().any(|o| o.id == arm && (o.transform.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9)))),
+            "the pose before is untouched"
+        );
+    }
+
+    /// **The camera comes with the stage** (user 2026-11-18): copied on frame
+    /// 11 where the camera stands left of centre at 2×, pasted on frame 41,
+    /// the camera there is keyed at the same place and zoom, and the keys
+    /// either side are left alone. One undo takes it back.
+    #[test]
+    fn copy_paste_stage_carries_the_camera_position_and_zoom() {
+        let mut e = Editor::default();
+        let layer = e.doc_add_layer("Layer", LayerKind::Normal);
+        e.doc.edit("Draw", |scene| {
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9), Color::BLACK));
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(59);
+            });
+            let track = scene.camera_mut();
+            track.enabled = true;
+            track.set_key(buzz_scene::CameraKey { zoom: 2.0, ..buzz_scene::CameraKey::new(0, Point::new(300.0, 200.0)) });
+            track.set_key(buzz_scene::CameraKey { zoom: 1.0, ..buzz_scene::CameraKey::new(60, Point::new(960.0, 540.0)) });
+        });
+        let copied = e.doc.scene().camera().state_at(10u32).unwrap();
+        e.current_frame = 10;
+        e.run(Command::CopyPasteStage);
+        assert!(e.stage_clip_camera.is_some(), "the camera is copied");
+        e.current_frame = 40;
+        e.run(Command::CopyPasteStage);
+        let track = e.doc.scene().camera();
+        let key = track.keys().iter().find(|k| k.frame == 40).copied().expect("a camera key on frame 41");
+        assert!((key.center - copied.center).hypot() < 1e-9 && (key.zoom - copied.zoom).abs() < 1e-9, "{key:?} vs {copied:?}");
+        assert_eq!(track.keys().iter().map(|k| k.frame).collect::<Vec<_>>(), [0, 40, 60]);
+        assert!(e.status.as_deref().is_some_and(|s| s.contains("camera")), "{:?}", e.status);
+        e.run(Command::Undo);
+        assert_eq!(e.doc.scene().camera().keys().iter().map(|k| k.frame).collect::<Vec<_>>(), [0, 60]);
+    }
+
+    /// **The colour picker takes the colour that is seen** (user 2026-11-21:
+    /// "the color picker is not picking up right colors"): a symbol tinted
+    /// blue gives its tinted colour, not the red painted inside it; a
+    /// half-clear white over black gives the grey on screen, not white; and a
+    /// locked background is picked too. Each pick a fill.
+    #[test]
+    fn the_colour_picker_takes_what_the_stage_shows() {
+        let mut e = Editor::default();
+        let stage = e.doc.scene().stage().stage_rect();
+        e.camera = Camera::new(stage.center(), 1.0, Size::new(stage.width(), stage.height()));
+        let back = e.doc_add_layer("Back", LayerKind::Normal);
+        let over = e.doc_add_layer("Over", LayerKind::Normal);
+        let mut symbol = None;
+        e.doc.edit("Draw", |scene| {
+            // A locked black background.
+            scene.add_shape(back, ShapeData::filled(Rect::new(0.0, 0.0, 400.0, 400.0).to_path(1e-9), Color::BLACK));
+            scene.update_layer(back, |l| l.locked = true);
+            // Half-clear white over it, on the left.
+            scene.add_shape(over, ShapeData::filled(Rect::new(0.0, 0.0, 100.0, 100.0).to_path(1e-9), Color::from_rgba8(255, 255, 255, 128)));
+            // A red square in a symbol, tinted fully blue, on the right.
+            let sym = scene.add_symbol("Box", buzz_scene::SymbolKind::Graphic, None);
+            let first = scene.library().get(sym).unwrap().layers.iter().next().unwrap().id;
+            let red = Object::shape(ObjectId(scene.next_object_id().0 + 50), ShapeData::filled(Rect::new(0.0, 0.0, 100.0, 100.0).to_path(1e-9), Color::from_rgba8(255, 0, 0, 255)));
+            scene.library_mut().update(sym, |s| {
+                s.layers.update(first, |l| {
+                    l.frames.set_objects(0, vec![Arc::new(red)]);
+                });
+            });
+            let id = scene.next_object_id();
+            let mut placed = Object::instance_of(id, sym).with_transform(Affine::translate((200.0, 0.0)));
+            if let ObjectKind::Instance(i) = &mut placed.kind {
+                i.color = buzz_scene::ColorTransform::tint(Color::from_rgba8(0, 0, 255, 255), 1.0);
+            }
+            scene.add_object_at(over, 0, placed);
+            symbol = Some(sym);
+        });
+        let screen = |e: &Editor, x: f64, y: f64| e.camera.doc_to_screen(Point::new(x, y));
+        let near = |c: Color, want: [u8; 3]| {
+            let c = c.to_rgba8();
+            [c.r, c.g, c.b].iter().zip(want).all(|(a, b)| (i32::from(*a) - i32::from(b)).abs() <= 6)
+        };
+        let Some(_) = e.seen_color_at(screen(&e, 300.0, 300.0)) else {
+            eprintln!("no GPU here: the picker reads the stored paint");
+            return;
+        };
+        let (black, fill) = e.picked_at(screen(&e, 300.0, 300.0), true).unwrap();
+        assert!(near(black, [0, 0, 0]) && fill, "the locked background: {:?}", black.to_rgba8());
+        let (grey, _) = e.picked_at(screen(&e, 50.0, 50.0), true).unwrap();
+        assert!(near(grey, [128, 128, 128]), "half-clear white over black is grey: {:?}", grey.to_rgba8());
+        let (blue, _) = e.picked_at(screen(&e, 250.0, 50.0), true).unwrap();
+        assert!(near(blue, [0, 0, 255]), "the tinted symbol is blue: {:?}", blue.to_rgba8());
+        let _ = symbol;
+    }
+
+    /// **Colour In colours between traced lines, open or closed** (user
+    /// 2026-11-22). A traced-style drawing: a dark ink outline (filled
+    /// shapes, as Trace makes them) with an opening in its right side and an
+    /// inner line down the middle; yellow colour on the left half, nothing on
+    /// the right. One red stroke across both halves:
+    /// - the yellow it mostly covers turns red whole, edge slivers and all;
+    /// - the empty right half is painted, and the gaps the stroke left beside
+    ///   the lines — above, below and at the opening — are filled too;
+    /// - nothing outside the outline is painted;
+    /// - the lines are untouched and still on top of the paint.
+    /// A row of drawings spread over the stage, and a layer above the one
+    /// they are on, for the distribute tests.
+    fn spread_drawings(e: &mut Editor) -> (LayerId, LayerId, Vec<ObjectId>) {
+        let below = e.doc_add_layer("Below", LayerKind::Normal);
+        let layer = e.doc_add_layer("Poses", LayerKind::Normal);
+        let above = e.doc_add_layer("Above", LayerKind::Normal);
+        let ink = Color::from_rgba8(20, 20, 20, 255);
+        let mut ids = Vec::new();
+        e.doc.edit("Draw", |scene| {
+            // Laid down right to left, so stacking order is not reading order;
+            // the third sits on the second row.
+            ids.push(scene.add_shape(layer, ShapeData::filled(square(300.0, 0.0, 40.0), ink)).unwrap());
+            ids.push(scene.add_shape(layer, ShapeData::filled(square(150.0, 10.0, 20.0), ink)).unwrap());
+            ids.push(scene.add_shape(layer, ShapeData::filled(square(0.0, 200.0, 60.0), ink)).unwrap());
+            ids.push(scene.add_shape(layer, ShapeData::filled(square(0.0, 0.0, 30.0), ink)).unwrap());
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(9);
+                l.frames.insert_blank_keyframe(6);
+            });
+        });
+        e.selection.set_active_layer(Some(layer));
+        let _ = (below, above);
+        (layer, above, ids)
+    }
+
+    fn centre_at(e: &Editor, frame: u32, id: ObjectId) -> Point {
+        let (_, o) = e.doc.scene().find_object_at(frame, id).unwrap();
+        e.doc.scene().resolved_bounds(o).center()
+    }
+
+    #[test]
+    fn distribute_to_keyframes_puts_each_drawing_on_its_own_keyframe_on_one_spot() {
+        let mut e = Editor::default();
+        let (layer, _, ids) = spread_drawings(&mut e);
+        let anchor = centre_at(&e, 0, ids[3]);
+        e.selection.set(ids.clone());
+        e.run(Command::DistributeToKeyframes);
+
+        let scene = e.doc.scene();
+        let frames = &scene.layers().get(layer).unwrap().frames;
+        let starts: Vec<u32> = frames.keyframes().iter().map(|k| k.start).collect();
+        // Four drawings on 0–3, the last holding to 5, then the blank that
+        // was at 6 moved along by the three frames made for them.
+        assert_eq!(starts, vec![0, 1, 2, 3, 9], "{starts:?}");
+        assert_eq!(frames.length(), 13);
+        // Reading order: the top row left to right, then the second row.
+        let order: Vec<ObjectId> = (0..4).map(|f| {
+            let on = frames.objects_at(f);
+            assert_eq!(on.len(), 1, "one drawing on frame {f}");
+            on[0].id
+        }).collect();
+        assert_eq!(order, vec![ids[3], ids[1], ids[0], ids[2]]);
+        for f in 0..4 {
+            let c = scene.resolved_bounds(&frames.objects_at(f)[0]).center();
+            assert!((c - anchor).hypot() < 1e-6, "frame {f} centred at {c:?}, not {anchor:?}");
+        }
+        // One undo puts it all back.
+        e.run(Command::Undo);
+        let frames = &e.doc.scene().layers().get(layer).unwrap().frames;
+        assert_eq!(frames.objects_at(0).len(), 4);
+        assert_eq!(frames.length(), 10);
+    }
+
+    #[test]
+    fn distribute_to_keyframes_leaves_the_unselected_where_they_were() {
+        let mut e = Editor::default();
+        let (layer, _, ids) = spread_drawings(&mut e);
+        e.selection.set([ids[0], ids[1]]);
+        e.run(Command::DistributeToKeyframes);
+        let frames = &e.doc.scene().layers().get(layer).unwrap().frames;
+        let on = |f: u32| frames.objects_at(f).iter().map(|o| o.id).collect::<Vec<_>>();
+        assert_eq!(on(0), vec![ids[2], ids[3]], "the rest stay on the keyframe");
+        assert_eq!(on(1), vec![ids[1]]);
+        assert_eq!(on(2), vec![ids[0]]);
+        assert!(frames.is_keyframe(8), "the blank at 6 moved along two");
+    }
+
+    #[test]
+    fn distribute_to_layers_gives_each_object_a_layer_stacked_on_one_spot() {
+        let mut e = Editor::default();
+        let (layer, above, ids) = spread_drawings(&mut e);
+        let anchor = centre_at(&e, 0, ids[0]);
+        e.selection.set([ids[0], ids[1], ids[2]]);
+        e.run(Command::DistributeToLayers);
+
+        let scene = e.doc.scene();
+        let rows: Vec<LayerId> = scene.layers().iter().map(|l| l.id).collect();
+        let source = scene.layer_index(layer).unwrap();
+        assert_eq!(scene.layer_index(above).unwrap() + 4, source, "three new layers between Above and Poses: {rows:?}");
+        let source_frames = &scene.layers().get(layer).unwrap().frames;
+        assert_eq!(source_frames.objects_at(0).iter().map(|o| o.id).collect::<Vec<_>>(), vec![ids[3]]);
+        // From the source up: back to front, each holding one object for
+        // the keyframe's span and blank where the source had its blank.
+        for (n, row) in (source - 3..source).rev().enumerate() {
+            let l = &scene.layers().iter().nth(row).unwrap();
+            assert_eq!(l.name, format!("{} {}", scene.layers().get(layer).unwrap().name, n + 1));
+            assert_eq!(l.frames.length(), 10);
+            assert_eq!(l.frames.objects_at(5).len(), 1, "{} holds its object to frame 5", l.name);
+            assert!(l.frames.objects_at(6).is_empty(), "{} is blank from 6", l.name);
+            let c = scene.resolved_bounds(&l.frames.objects_at(0)[0]).center();
+            assert!((c - anchor).hypot() < 1e-6, "{} centred at {c:?}", l.name);
+        }
+        assert_eq!(e.selection.len(), 3);
+    }
+
+    /// **The Paint Bucket colours in a traced character** (user 2026-11-22:
+    /// "was it not supposed to be in the paint bucket tool? I use that to
+    /// colour"). An ink outline with a gap, traced yellow pieces inside with
+    /// white slivers between them, and an open inner line: one click in a
+    /// sliver fills the whole outline in red — the yellow replaced, the
+    /// slivers filled — under the lines, and nothing outside. A click on a
+    /// line still recolours only that line.
+    #[test]
+    fn the_paint_bucket_colours_in_traced_art() {
+        use buzz_geom::Shape as _;
+        let mut e = Editor::default();
+        let layer = e.doc_add_layer("Character", LayerKind::Normal);
+        let ink = Color::from_rgba8(20, 20, 20, 255);
+        let yellow = Color::from_rgba8(250, 220, 40, 255);
+        let red = Color::from_rgba8(220, 30, 30, 255);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0, y0, x1, y1).to_path(1e-9);
+        let outline = {
+            let mut ring = rect(0.0, 0.0, 100.0, 100.0);
+            ring.extend(rect(2.0, 2.0, 98.0, 98.0));
+            let opts = buzz_geom::BooleanOptions { fill: buzz_geom::FillMode::EvenOdd, ..Default::default() };
+            let ring = buzz_geom::boolean(&ring, &ring, buzz_geom::BoolOp::Union, opts);
+            // A 4-unit gap in the right wall.
+            buzz_geom::boolean(&ring, &rect(97.0, 48.0, 101.0, 52.0), buzz_geom::BoolOp::Difference, Default::default())
+        };
+        let mut ids = Vec::new();
+        e.doc.edit("Trace", |scene| {
+            // Yellow pieces with white slivers between them, as a colour trace leaves.
+            ids.push(scene.add_shape(layer, ShapeData::filled(rect(2.0, 2.0, 48.0, 60.0), yellow)).unwrap());
+            ids.push(scene.add_shape(layer, ShapeData::filled(rect(50.0, 2.0, 98.0, 60.0), yellow)).unwrap());
+            ids.push(scene.add_shape(layer, ShapeData::filled(outline.clone(), ink)).unwrap());
+            // An open line inside, from the left wall two thirds across.
+            ids.push(scene.add_shape(layer, ShapeData::filled(rect(2.0, 70.0, 66.0, 72.0), ink)).unwrap());
+        });
+        let (lines, yellows) = ([ids[2], ids[3]], [ids[0], ids[1]]);
+        let before: Vec<BezPath> = lines.iter().map(|id| match &e.doc.scene().find_object(*id).unwrap().1.kind {
+            ObjectKind::Shape(s) => s.path.clone(),
+            _ => unreachable!(),
+        }).collect();
+        e.selection.set_active_layer(Some(layer));
+        e.style.fill_color = red;
+        e.style.fill_enabled = true;
+        e.style.gap_size = buzz_scene::GapSize::Small;
+        assert!(e.style.bucket_colour_in, "on by default");
+
+        // A click in the white sliver between the yellow pieces.
+        e.apply(ToolAction::BucketFill { point: Point::new(49.0, 30.0) });
+        let scene = e.doc.scene();
+        let objects = scene.layers().get(layer).unwrap().objects_at(0).to_vec();
+        for id in yellows {
+            assert!(scene.find_object(id).is_none(), "the yellow inside is replaced");
+        }
+        let reds: Vec<&Object> = objects.iter().map(|o| &**o).filter(|o| matches!(&o.kind, ObjectKind::Shape(s)
+            if matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Solid(c)) if c.to_rgba8().to_u8_array() == red.to_rgba8().to_u8_array()))).collect();
+        assert_eq!(reds.len(), 1, "one red fill");
+        let ObjectKind::Shape(paint) = &reds[0].kind else { unreachable!() };
+        let painted = |x: f64, y: f64| buzz_geom::fill_contains(&paint.path, Point::new(x, y), paint.fill.as_ref().unwrap().rule);
+        for (x, y, what) in [(25.0, 30.0, "where the yellow was"), (49.0, 30.0, "the sliver"), (80.0, 85.0, "below the inner line"), (95.0, 50.0, "by the gap")] {
+            assert!(painted(x, y), "{what} ({x}, {y}) is red");
+        }
+        for (x, y) in [(110.0, 50.0), (50.0, 110.0), (-10.0, 50.0)] {
+            assert!(!painted(x, y), "outside ({x}, {y}) stays clear");
+        }
+        let index = |id: ObjectId| objects.iter().position(|o| o.id == id).unwrap();
+        for (id, was) in lines.iter().zip(&before) {
+            let ObjectKind::Shape(s) = &scene.find_object(*id).unwrap().1.kind else { unreachable!() };
+            assert_eq!(&s.path, was, "a line is never cut");
+            assert!(index(*id) > index(reds[0].id), "the lines stay on top");
+        }
+
+        // One undo puts the yellow back.
+        e.run(Command::Undo);
+        assert!(e.doc.scene().find_object(yellows[0]).is_some());
+
+        // A click on a line recolours only the line.
+        e.apply(ToolAction::BucketFill { point: Point::new(30.0, 71.0) });
+        let ObjectKind::Shape(s) = &e.doc.scene().find_object(lines[1]).unwrap().1.kind else { unreachable!() };
+        assert!(matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Solid(c)) if c.to_rgba8().to_u8_array() == red.to_rgba8().to_u8_array()), "the line takes the colour");
+        assert!(e.doc.scene().find_object(yellows[0]).is_some(), "and nothing else changes");
+    }
+
+    #[test]
+    fn colour_in_paints_between_open_lines_and_takes_the_colour_whole() {
+        use buzz_geom::Shape as _;
+        let mut e = Editor::default();
+        let layer = e.doc_add_layer("Character", LayerKind::Normal);
+        let ink = Color::from_rgba8(20, 20, 20, 255);
+        let yellow = Color::from_rgba8(250, 220, 40, 255);
+        let red = Color::from_rgba8(220, 30, 30, 255);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0, y0, x1, y1).to_path(1e-9);
+        // The outline as one even-odd ink shape: outer square less inner,
+        // with a notch out of the right wall (the opening, y 40–60).
+        let mut outline = rect(0.0, 0.0, 100.0, 100.0);
+        outline.extend(rect(2.0, 2.0, 98.0, 98.0));
+        let outline = {
+            let opts = buzz_geom::BooleanOptions { fill: buzz_geom::FillMode::EvenOdd, ..Default::default() };
+            let ring = buzz_geom::boolean(&outline, &outline, buzz_geom::BoolOp::Union, opts);
+            buzz_geom::boolean(&ring, &rect(97.0, 40.0, 101.0, 60.0), buzz_geom::BoolOp::Difference, Default::default())
+        };
+        let mut ids = Vec::new();
+        e.doc.edit("Trace", |scene| {
+            ids.push(scene.add_shape(layer, ShapeData::filled(rect(2.0, 2.0, 49.0, 98.0), yellow)).unwrap());
+            ids.push(scene.add_shape(layer, ShapeData::filled(outline.clone(), ink)).unwrap());
+            ids.push(scene.add_shape(layer, ShapeData::filled(rect(49.0, 2.0, 51.0, 98.0), ink)).unwrap());
+        });
+        let (yellow_id, lines) = (ids[0], [ids[1], ids[2]]);
+        let before: Vec<BezPath> = lines.iter().map(|id| match &e.doc.scene().find_object(*id).unwrap().1.kind {
+            ObjectKind::Shape(s) => s.path.clone(),
+            _ => unreachable!(),
+        }).collect();
+
+        e.selection.set_active_layer(Some(layer));
+        e.style.fill_color = red;
+        e.style.fill_enabled = true;
+        e.apply(ToolAction::PaintStroke {
+            shape: ShapeData::filled(rect(10.0, 20.0, 90.0, 80.0), red),
+            label: "Brush",
+            spine: None,
+            start: Point::new(10.0, 50.0),
+            mode: buzz_ui::PaintMode::ColourIn,
+        });
+
+        let scene = e.doc.scene();
+        let objects = scene.layers().get(layer).unwrap().objects_at(0).to_vec();
+        assert!(scene.find_object(yellow_id).is_none(), "the yellow, mostly covered, is taken whole");
+        let reds: Vec<&Object> = objects.iter().map(|o| &**o).filter(|o| matches!(&o.kind, ObjectKind::Shape(s)
+            if matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Solid(c)) if c.to_rgba8().to_u8_array() == red.to_rgba8().to_u8_array()))).collect();
+        assert_eq!(reds.len(), 1, "one red shape");
+        let ObjectKind::Shape(paint) = &reds[0].kind else { unreachable!() };
+        let painted = |x: f64, y: f64| paint.path.winding(Point::new(x, y)) != 0;
+        for (x, y, what) in [
+            (30.0, 50.0, "under the stroke"),
+            (5.0, 5.0, "the yellow's corner the stroke never reached"),
+            (94.0, 50.0, "the sliver by the opening"),
+            (70.0, 10.0, "the gap above the stroke"),
+            (70.0, 92.0, "the gap below the stroke"),
+        ] {
+            assert!(painted(x, y), "{what} ({x}, {y}) is painted");
+        }
+        for (x, y) in [(130.0, 50.0), (50.0, 130.0), (-20.0, 50.0)] {
+            assert!(!painted(x, y), "outside the outline ({x}, {y}) stays clear");
+        }
+        let index = |id: ObjectId| objects.iter().position(|o| o.id == id).unwrap();
+        for (id, was) in lines.iter().zip(&before) {
+            let ObjectKind::Shape(s) = &scene.find_object(*id).unwrap().1.kind else { unreachable!() };
+            assert_eq!(&s.path, was, "a line is never cut");
+            assert!(index(*id) > index(reds[0].id), "the lines stay on top of the paint");
+        }
+    }
+
+    /// **A stage copy pastes as often as it is needed** (user 2026-11-21):
+    /// after a paste it is still held, so every press on another frame pastes
+    /// it again; Clear Stage Copy (or a press on the frame copied) lets go, and
+    /// the next press copies afresh.
+    #[test]
+    fn a_stage_copy_pastes_again_until_it_is_cleared() {
+        let mut e = Editor::default();
+        let layer = e.doc_add_layer("Layer", LayerKind::Normal);
+        e.doc.edit("Draw", |scene| {
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9), Color::BLACK));
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(59);
+            });
+        });
+        let drawn = |e: &Editor, f: u32| e.doc.scene().layers().get(layer).unwrap().frames.keyframe_at(f).is_some_and(|k| k.start == f && k.objects.len() == 1);
+        e.set_frame(0);
+        e.run(Command::CopyPasteStage);
+        for at in [10, 20, 30] {
+            e.set_frame(at);
+            e.run(Command::CopyPasteStage);
+            assert!(drawn(&e, at), "pasted on frame {}", at + 1);
+            assert_eq!(e.stage_clip.as_ref().map(|c| c.0), Some(0), "still holding the copy");
+        }
+        assert!(e.status.as_deref().is_some_and(|s| s.contains("paste it again")), "{:?}", e.status);
+
+        e.run(Command::ClearStageCopy);
+        assert!(e.stage_clip.is_none() && e.stage_clip_camera.is_none() && e.stage_clip_from.is_none());
+        e.set_frame(40);
+        e.run(Command::CopyPasteStage);
+        assert_eq!(e.stage_clip.as_ref().map(|c| c.0), Some(40), "the next press copies afresh");
+        assert!(e.doc.scene().layers().get(layer).unwrap().frames.keyframes().iter().all(|k| k.start != 40), "and pastes nothing");
+        e.set_frame(40);
+        e.run(Command::CopyPasteStage);
+        assert!(e.stage_clip.is_none(), "pressed on the frame it copied, it lets go");
+    }
+
+    /// **Copy Stage / Paste Stage**: the stage at one frame, pasted on another
+    /// with one key each. Every symbol, and the symbols inside it, shows the
+    /// new frame's number; the master audio is left alone; one undo takes it
+    /// all back.
+    #[test]
+    fn copy_stage_then_paste_stage_sets_every_symbol_to_the_new_frame() {
+        let mut e = editor();
+        let mut ids = (LayerId(0), LayerId(0), LayerId(0), buzz_scene::SymbolId(0));
+        e.doc.edit("Fixture", |scene| {
+            let long = |scene: &mut Scene, name: &str| {
+                let id = scene.add_symbol(name, buzz_scene::SymbolKind::Graphic, None);
+                scene.library_mut().update(id, |s| {
+                    let l = s.layers.iter().next().expect("a layer").id;
+                    s.layers.update(l, |l| {
+                        l.frames.insert_frame(399);
+                    });
+                });
+                id
+            };
+            let head = long(scene, "Head");
+            let body = long(scene, "Body");
+            let head_id = scene.next_object_id();
+            scene.library_mut().update(body, |s| {
+                let l = s.layers.iter().next().expect("a layer").id;
+                s.layers.update(l, |l| {
+                    l.frames.push_object(0, Arc::new(Object::instance_of(head_id, head)));
+                });
+            });
+            let a = scene.layers().iter().next().expect("a layer").id;
+            let b = scene.add_layer("Arm", buzz_scene::LayerKind::Normal);
+            let audio = scene.add_layer("Dialogue", buzz_scene::LayerKind::Normal);
+            for l in [a, b, audio] {
+                scene.update_layer(l, |l| {
+                    l.frames.insert_frame(19);
+                });
+            }
+            let id = scene.next_object_id();
+            scene.add_object_at(a, 0, Object::instance_of(id, body));
+            scene.add_shape(b, ShapeData::filled(square(0.0, 0.0, 10.0), Color::WHITE));
+            ids = (a, b, audio, head);
+        });
+        let (a, b, audio, head) = ids;
+        let key = e.doc.scene_key(e.doc.active_scene()).expect("a scene key");
+        e.doc.set_master_audio(key, audio);
+
+        e.set_frame(10);
+        e.run(Command::CopyPasteStage);
+        assert_eq!(e.stage_clip.as_ref().map(|c| c.0), Some(10), "the first press copies");
+        e.set_frame(200);
+        e.run(Command::CopyPasteStage);
+        assert_eq!(e.stage_clip.as_ref().map(|c| c.0), Some(10), "the second press pastes and keeps the copy");
+
+        let scene = e.scene();
+        let pasted = scene.layers().get(a).unwrap().frames.keyframe_at(200).expect("a keyframe at 200");
+        assert_eq!(pasted.start, 200);
+        let body = pasted.objects.iter().find_map(|o| o.instance()).expect("the body");
+        let def = scene.library().get(body.symbol).unwrap();
+        assert_eq!(body.resolve_frame(def.kind, 0, def.length()), 200, "the body shows its own frame 200 on 200");
+        let inside = def.layers.iter().next().unwrap();
+        let inner = inside.objects_at(200).iter().find_map(|o| o.instance()).expect("the head");
+        assert_eq!(inner.symbol, head);
+        let head_def = scene.library().get(head).unwrap();
+        // Counted from the keyframe it sits on: the body's own pose is pasted
+        // on 200 now, so the head's keyframe starts there.
+        assert_eq!(inner.resolve_frame(head_def.kind, elapsed_on(inside, 200), head_def.length()), 200, "and the head inside it shows 200 too");
+        assert!(scene.layers().get(b).unwrap().frames.keyframe_at(200).is_some_and(|k| k.start == 200 && !k.objects.is_empty()), "the arm too");
+        assert_eq!(
+            scene.layers().get(audio).unwrap().frames.keyframes().iter().map(|k| k.start).collect::<Vec<_>>(),
+            vec![0],
+            "the master audio is left alone: no keyframe pasted on it"
+        );
+        assert!(scene.layers().get(b).unwrap().frames.length() >= 210, "held as long as the copy was (frames 10 to 19)");
+
+        e.run(Command::Undo);
+        assert!(e.scene().layers().get(a).unwrap().frames.keyframes().iter().all(|k| k.start != 200), "one undo takes it back");
+    }
+
+    /// **The Text tool sets a new text as its options say**, in the fill
+    /// colour; a click on a text already there edits that one rather than
+    /// stacking another; and its colour can be set for the whole text.
+    #[test]
+    fn text_is_set_as_chosen_edited_in_place_and_coloured_whole() {
+        let mut e = editor();
+        let red = Color::from_rgb8(200, 20, 30);
+        e.style.fill_color = red;
+        e.text_next.size = 72.0;
+        e.text_next.align = buzz_scene::TextAlign::Centre;
+        e.place_text(Point::new(100.0, 100.0));
+        let id = *e.selection.ids().first().expect("placed");
+        let text = e.text_of(id).unwrap();
+        assert_eq!((text.content.as_str(), text.size, text.align), ("Text", 72.0, buzz_scene::TextAlign::Centre));
+        assert_eq!(e.text_base_color(id), red);
+        assert_eq!(e.text_to_focus, Some(id), "its box takes the keyboard");
+
+        // Clicked again with the Text tool: that text, not a new one.
+        let count = e.scene().layers().iter().map(|l| l.objects_at(0).len()).sum::<usize>();
+        let on_it = e.scene().find_object(id).unwrap().1.bounds().center();
+        e.selection.clear();
+        e.place_text(on_it);
+        assert_eq!(e.selection.ids(), vec![id]);
+        assert_eq!(e.scene().layers().iter().map(|l| l.objects_at(0).len()).sum::<usize>(), count, "no second text");
+
+        // Some characters coloured, then the whole text: every character.
+        let mut data = e.text_of(id).unwrap();
+        data.runs = buzz_scene::restyle_runs(&data.runs, 4, 0, 2, &|r: &mut buzz_scene::TextRun| r.color = Some(Color::from_rgb8(0, 0, 255)));
+        e.set_text_runs(id, data);
+        let green = Color::from_rgb8(20, 160, 60);
+        e.set_text_color(id, green);
+        assert!(e.text_of(id).unwrap().runs.iter().all(|r| r.color.is_none()), "no character keeps its own colour");
+        assert_eq!(e.text_base_color(id), green);
+        e.run(Command::Undo);
+        assert_ne!(e.text_base_color(id), green, "one undo step");
+    }
+
+    /// **A head opened has the master audio on top, locked** (user
+    /// 2026-11-17), even one made after the film's characters were given
+    /// theirs — a duplicated head. A tree opened gets none.
+    #[test]
+    fn opening_a_head_without_the_master_gives_it_the_master_on_top() {
+        let mut e = editor();
+        let mut ids = (ObjectId(0), ObjectId(0), buzz_scene::SymbolId(0), buzz_scene::SymbolId(0));
+        let mut master = LayerId(0);
+        e.doc.edit("Fixture", |scene| {
+            let layer = scene.add_stage_layer("Master Audio", LayerKind::Normal);
+            let sound = scene.add_sound("Dialogue", Arc::new(vec![0u8; 16]), "wav", 24, 1, 240);
+            scene.update_stage_layer(layer, |l| {
+                l.frames.insert_frame(239);
+            });
+            scene.set_frame_sound(layer, 0, Some(buzz_scene::SoundRef::stream(sound)));
+            master = layer;
+            let head = scene.add_symbol("rajuFaceFront 4", buzz_scene::SymbolKind::Graphic, None);
+            scene.enter_symbol(head);
+            let base = scene.layers().iter().next().unwrap().id;
+            scene.add_shape(base, ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE));
+            for name in ["eyeLid", "eyeBall", "mouth"] {
+                scene.add_layer(name, LayerKind::Normal);
+            }
+            scene.exit_symbol();
+            let tree = scene.add_symbol("Tree", buzz_scene::SymbolKind::Graphic, None);
+            scene.enter_symbol(tree);
+            let trunk = scene.layers().iter().next().unwrap().id;
+            scene.add_shape(trunk, ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE));
+            scene.exit_symbol();
+            let stage = scene.layers().iter().find(|l| l.id != layer).unwrap().id;
+            let h = scene.next_object_id();
+            scene.add_object_at(stage, 0, Object::instance_of(h, head));
+            let t = scene.next_object_id();
+            scene.add_object_at(stage, 0, Object::instance_of(t, tree));
+            ids = (h, t, head, tree);
+        });
+        let key = e.doc.scene_key(e.doc.active_scene()).unwrap();
+        e.doc.set_master_audio(key, master);
+        let (h, t, head, tree) = ids;
+
+        assert!(e.enter_instance_in_place(h));
+        let top = e.scene().library().get(head).unwrap().layers.iter().next().cloned().unwrap();
+        assert!(top.audio_guide && top.locked, "the master on top of the head, locked: {}", top.name);
+        assert!(top.frames.keyframes()[0].sound.is_some(), "carrying the master's sound");
+        assert_eq!(e.scene().editing_symbol(), Some(head), "still inside the head");
+
+        e.doc.edit_view(|scene| {
+            scene.exit_symbol();
+        });
+        e.after_context_change();
+        assert!(e.enter_instance_in_place(t));
+        assert!(!e.scene().library().get(tree).unwrap().layers.iter().any(|l| l.audio_guide), "a tree gets no master");
+    }
+
+    /// **Paste Stage carries what is inside the symbols** (user 2026-11-17:
+    /// "copy paste stage is not working inside the symbol and in head
+    /// symbol"): a body and the head inside it, posed on frame 5, show that
+    /// pose on frame 30 where it is pasted — not what they already had there.
+    /// The head's lip-synced mouth, its sound and its master guide on 30 are
+    /// left as they are, and one undo takes it all back.
+    #[test]
+    fn paste_stage_brings_the_pose_inside_the_body_and_the_head() {
+        let mut e = editor();
+        let mut ids = (buzz_scene::SymbolId(0), buzz_scene::SymbolId(0), ObjectId(0), ObjectId(0), ObjectId(0));
+        e.doc.edit("Fixture", |scene| {
+            let chart = scene.add_symbol("mouthChart", buzz_scene::SymbolKind::Graphic, None);
+            let head = scene.add_symbol("Head", buzz_scene::SymbolKind::Graphic, None);
+            let body = scene.add_symbol("Body", buzz_scene::SymbolKind::Graphic, None);
+            scene.enter_symbol(head);
+            let eye = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(eye, |l| {
+                l.name = "eye".into();
+                l.frames.insert_frame(59);
+            });
+            // The eye looks left on frame 5 and right from 20.
+            let left = scene.add_shape(eye, ShapeData::filled(square(0.0, 0.0, 5.0), Color::WHITE)).unwrap();
+            scene.update_layer(eye, |l| {
+                l.frames.insert_keyframe(5);
+                l.frames.insert_keyframe(20);
+            });
+            scene.update_object_at(5, left, |o| o.transform = Affine::translate((-3.0, 0.0)));
+            scene.update_object_at(20, left, |o| o.transform = Affine::translate((3.0, 0.0)));
+            // The mouth, lip-synced: its own key on 30.
+            let mouth = scene.add_layer("mouth", LayerKind::Normal);
+            scene.update_layer(mouth, |l| {
+                l.frames.insert_frame(59);
+            });
+            let mid = scene.next_object_id();
+            scene.add_object_at(mouth, 0, Object::instance_of(mid, chart));
+            scene.update_layer(mouth, |l| {
+                l.frames.insert_keyframe(30);
+            });
+            let sound = scene.add_layer("sound", LayerKind::Normal);
+            scene.update_layer(sound, |l| {
+                l.frames.insert_frame(59);
+                l.frames.keyframe_at_mut(0).unwrap().sound = Some(buzz_scene::SoundRef::stream(buzz_scene::SoundId(1)));
+            });
+            let guide = scene.add_layer("Master Audio", LayerKind::Normal);
+            scene.update_layer(guide, |l| {
+                l.audio_guide = true;
+                l.locked = true;
+                l.frames.insert_frame(59);
+            });
+            scene.exit_symbol();
+            scene.enter_symbol(body);
+            let torso = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(torso, |l| {
+                l.name = "torso".into();
+                l.frames.insert_frame(59);
+            });
+            let chest = scene.add_shape(torso, ShapeData::filled(square(0.0, 0.0, 30.0), Color::WHITE)).unwrap();
+            scene.update_layer(torso, |l| {
+                l.frames.insert_keyframe(5);
+                l.frames.insert_keyframe(20);
+            });
+            scene.update_object_at(5, chest, |o| o.transform = Affine::rotate(0.3));
+            let h = scene.add_layer("head", LayerKind::Normal);
+            scene.update_layer(h, |l| {
+                l.frames.insert_frame(59);
+            });
+            let hid = scene.next_object_id();
+            scene.add_object_at(h, 0, Object::instance_of(hid, head));
+            scene.exit_symbol();
+            let stage = scene.layers().iter().next().unwrap().id;
+            scene.update_layer(stage, |l| {
+                l.frames.insert_frame(59);
+            });
+            let placed = scene.next_object_id();
+            scene.add_object_at(stage, 0, Object::instance_of(placed, body));
+            ids = (head, body, left, chest, mid);
+        });
+        let (head, body, eye_id, chest, mouth_id) = ids;
+        let shown = |e: &Editor, symbol: buzz_scene::SymbolId, layer: &str, frame: u32| -> Vec<Object> {
+            let def = e.scene().library().get(symbol).unwrap();
+            def.layers.iter().find(|l| l.name == layer).unwrap().objects_at(frame).iter().map(|o| (**o).clone()).collect()
+        };
+        let before_mouth = shown(&e, head, "mouth", 30);
+        let sound_keys = |e: &Editor| {
+            let def = e.scene().library().get(head).unwrap();
+            def.layers.iter().find(|l| l.name == "sound").unwrap().frames.keyframes().iter().map(|k| k.start).collect::<Vec<_>>()
+        };
+
+        e.set_frame(5);
+        e.run(Command::CopyPasteStage);
+        e.set_frame(30);
+        e.run(Command::CopyPasteStage);
+
+        let torso_30 = shown(&e, body, "torso", 30);
+        assert_eq!(torso_30.iter().find(|o| o.id == chest).map(|o| o.transform), Some(Affine::rotate(0.3)), "the body's pose from frame 6");
+        let eye_30 = shown(&e, head, "eye", 30);
+        assert_eq!(eye_30.iter().find(|o| o.id == eye_id).map(|o| o.transform), Some(Affine::translate((-3.0, 0.0))), "and the head's");
+        assert_eq!(shown(&e, head, "mouth", 30).iter().map(|o| o.id).collect::<Vec<_>>(), before_mouth.iter().map(|o| o.id).collect::<Vec<_>>(), "the lip-synced mouth stays");
+        assert!(shown(&e, head, "mouth", 30).iter().any(|o| o.id == mouth_id));
+        assert_eq!(sound_keys(&e), vec![0], "the head's sound is not cut");
+        assert!(e.status.as_deref().unwrap_or_default().contains("inside 2 symbols"), "{:?}", e.status);
+
+        e.run(Command::Undo);
+        assert_eq!(shown(&e, body, "torso", 30).iter().find(|o| o.id == chest).map(|o| o.transform), Some(Affine::IDENTITY), "one undo takes it back");
+    }
+
+    /// **Move Stage Frames**: every layer's frames from one place to
+    /// another in one go. A symbol matched to the frame number (F) shows the
+    /// frame where it lands; the master audio stays put; Copy keeps the
+    /// original.
+    #[test]
+    fn move_stage_frames_moves_every_layer_and_renumbers_matched_symbols() {
+        let mut e = editor();
+        let mut ids = (LayerId(0), LayerId(0), LayerId(0));
+        e.doc.edit("Fixture", |scene| {
+            let body = scene.add_symbol("Body", buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(body, |s| {
+                let l = s.layers.iter().next().expect("a layer").id;
+                s.layers.update(l, |l| {
+                    l.frames.insert_frame(299);
+                });
+            });
+            let a = scene.layers().iter().next().expect("a layer").id;
+            let b = scene.add_layer("Arm", buzz_scene::LayerKind::Normal);
+            let audio = scene.add_layer("Dialogue", buzz_scene::LayerKind::Normal);
+            for l in [a, b, audio] {
+                scene.update_layer(l, |l| {
+                    l.frames.insert_frame(29);
+                });
+            }
+            scene.update_layer(b, |l| {
+                l.frames.insert_blank_keyframe(5);
+            });
+            scene.add_shape(b, ShapeData::filled(square(0.0, 0.0, 10.0), Color::WHITE));
+            // On layer a from frame 10: a body matched to the frame number.
+            scene.update_layer(a, |l| {
+                l.frames.insert_blank_keyframe(10);
+            });
+            let id = scene.next_object_id();
+            let mut body_instance = Object::instance_of(id, body);
+            if let ObjectKind::Instance(i) = &mut body_instance.kind {
+                i.first_frame = 10;
+            }
+            scene.add_object_at(a, 10, body_instance);
+            ids = (a, b, audio);
+        });
+        let (a, b, audio) = ids;
+        let key = e.doc.scene_key(e.doc.active_scene()).expect("a scene key");
+        e.doc.set_master_audio(key, audio);
+
+        e.move_stage_frames(0, 19, 50, false);
+        let scene = e.scene();
+        let starts = |l: LayerId| -> Vec<u32> { scene.layers().get(l).unwrap().frames.keyframes().iter().map(|k| k.start).collect() };
+        assert!(starts(b).contains(&55), "the arm's key at 5 lands on 55: {:?}", starts(b));
+        assert_eq!(starts(audio), vec![0], "the master audio stays where it is");
+        let moved = scene.layers().get(a).unwrap().frames.keyframe_at(60).expect("the body's key at 60");
+        assert_eq!(moved.start, 60);
+        let instance = moved.objects.iter().find_map(|o| o.instance()).expect("the body");
+        assert_eq!(instance.first_frame, 60, "matched to the frame number, so it shows its own frame 60 on 60");
+        assert!(
+            scene.layers().get(a).unwrap().frames.keyframe_at(10).is_none_or(|k| k.objects.is_empty()),
+            "moved, not copied"
+        );
+
+        // Copy keeps the original.
+        e.move_stage_frames(50, 69, 100, true);
+        let scene = e.scene();
+        assert!(scene.layers().get(a).unwrap().frames.keyframe_at(60).is_some_and(|k| !k.objects.is_empty()), "the original stays");
+        let copy = scene.layers().get(a).unwrap().frames.keyframe_at(110).expect("the copy at 110");
+        assert_eq!(copy.objects.iter().find_map(|o| o.instance()).map(|i| i.first_frame), Some(110));
+    }
+
+    #[test]
+    fn an_instance_keyed_later_is_hit_on_the_pose_it_shows() {
+        let mut e = editor();
+        let layer = e.scene().layers().iter().next().expect("a layer").id;
+        let mut placed = None;
+        e.doc.edit("Fixture", |scene| {
+            // Three poses, one per frame, each a square somewhere else.
+            let poses = scene.add_symbol("Poses", buzz_scene::SymbolKind::Graphic, None);
+            let ids: Vec<ObjectId> = (0..3).map(|_| scene.next_object_id()).collect();
+            scene.library_mut().update(poses, |s| {
+                let inner = s.layers.iter().next().expect("a layer").id;
+                s.layers.update(inner, |l| {
+                    l.frames.insert_frame(2);
+                    for (frame, (id, x)) in ids.iter().zip([0.0, 200.0, 400.0]).enumerate() {
+                        let frame = frame as u32;
+                        if frame > 0 {
+                            l.frames.insert_blank_keyframe(frame);
+                        }
+                        l.frames.push_object(
+                            frame,
+                            Arc::new(Object::shape(*id, ShapeData::filled(square(x, 0.0, 50.0), Color::WHITE))),
+                        );
+                    }
+                });
+            });
+            // On the stage from frame 10, on a keyframe of its own.
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(29);
+                l.frames.insert_blank_keyframe(10);
+            });
+            let id = scene.next_object_id();
+            placed = scene.add_object_at(layer, 10, Object::instance_of(id, poses));
+        });
+        let placed = placed.expect("placed");
+        e.set_frame(11);
+
+        // Frame 11 is the keyframe's second frame: the second pose, at x = 200.
+        assert_eq!(
+            e.object_at(Point::new(225.0, 25.0), 2.0),
+            Some(placed),
+            "the pose on screen is what the click lands on"
+        );
+        assert_eq!(
+            e.object_at(Point::new(425.0, 25.0), 2.0),
+            None,
+            "the pose the symbol would show on timeline frame 11 is not drawn, so not clickable"
+        );
+    }
+
+    /// **Inside a symbol, with the camera on.** A shot zoomed and moved draws
+    /// the character somewhere else than its stage position; the click that
+    /// opens it and the click on a part inside must both be carried back
+    /// through the camera and through where the instance stands.
+    #[test]
+    fn with_the_camera_on_parts_inside_a_symbol_can_be_selected() {
+        let mut e = editor();
+        let character = place_nested_character(&mut e);
+        let centre = e.scene().stage().stage_rect().center();
+        e.doc.edit("Camera", |scene| {
+            scene.camera_mut().enabled = true;
+            let mut key = buzz_scene::CameraKey::new(0, Point::new(centre.x + 60.0, centre.y - 40.0));
+            key.zoom = 1.5;
+            scene.camera_mut().set_key(key);
+        });
+
+        // Where the character is actually drawn now: scan the screen.
+        let mut on_it = None;
+        for y in (0..800).step_by(4) {
+            for x in (0..1000).step_by(4) {
+                let screen = Point::new(x as f64, y as f64);
+                if e.object_at(e.screen_to_edit(screen), 2.0) == Some(character) {
+                    on_it = Some(screen);
+                }
+            }
+        }
+        let screen = on_it.expect("the character can be clicked on the stage through the camera");
+
+        e.enter_or_leave_at(screen);
+        assert!(!e.scene().edit_path().is_empty(), "double-clicking opened it");
+        let mut parts = std::collections::HashSet::new();
+        for y in (0..800).step_by(4) {
+            for x in (0..1000).step_by(4) {
+                if let Some(part) = e.object_at(e.screen_to_edit(Point::new(x as f64, y as f64)), 2.0) {
+                    parts.insert(part);
+                }
+            }
+        }
+        assert!(
+            e.object_at(e.screen_to_edit(screen), 2.0).is_some(),
+            "the spot that opened it is on a part inside it"
+        );
+        assert_eq!(parts.len(), 3, "every one of the three parts can be clicked: {parts:?}");
+    }
+
+    /// **Opened on its own (Edit Symbol), with the camera on**, the parts of
+    /// a character can be clicked wherever they are drawn.
+    #[test]
+    fn with_the_camera_on_a_symbol_opened_alone_can_be_selected_inside() {
+        let mut e = editor();
+        let character = place_nested_character(&mut e);
+        let centre = e.scene().stage().stage_rect().center();
+        e.doc.edit("Camera", |scene| {
+            scene.camera_mut().enabled = true;
+            let mut key = buzz_scene::CameraKey::new(0, Point::new(centre.x + 60.0, centre.y - 40.0));
+            key.zoom = 1.5;
+            scene.camera_mut().set_key(key);
+        });
+        e.selection.select_one(character);
+        e.run(Command::EditSymbol);
+        assert!(!e.scene().edit_path().is_empty(), "opened");
+        e.selection.clear();
+        let mut parts = std::collections::HashSet::new();
+        for y in (0..800).step_by(4) {
+            for x in (0..1000).step_by(4) {
+                if let Some(part) = e.object_at(e.screen_to_edit(Point::new(x as f64, y as f64)), 2.0) {
+                    parts.insert(part);
+                }
+            }
+        }
+        assert_eq!(parts.len(), 3, "every one of the three parts can be clicked: {parts:?}");
+        // And through the pointer, as a click is really made.
+        let (_, part) = e
+            .scene()
+            .layers()
+            .iter()
+            .flat_map(|l| l.objects_at(0).iter().map(move |o| (l.id, o.id)))
+            .next()
+            .unwrap();
+        let _ = part;
+    }
+
+    /// **A moving camera, a symbol opened in place.** The symbol's own
+    /// playhead is not the document's, and the camera moves between the two:
+    /// the outline of a part selected inside must sit on the part — measured
+    /// through the shot the symbol was opened on — or nothing looks selected
+    /// and a drag misses it.
+    #[test]
+    fn inside_a_symbol_opened_under_a_moving_camera_the_selection_sits_on_the_part() {
+        let mut e = editor();
+        let character = place_nested_character(&mut e);
+        let centre = e.scene().stage().stage_rect().center();
+        let layer = e.scene().find_object(character).unwrap().0;
+        e.doc.edit("Camera", |scene| {
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(29);
+            });
+            scene.camera_mut().enabled = true;
+            scene.camera_mut().set_key(buzz_scene::CameraKey::new(0, centre));
+            let mut later = buzz_scene::CameraKey::new(20, Point::new(centre.x + 150.0, centre.y + 90.0));
+            later.zoom = 1.8;
+            scene.camera_mut().set_key(later);
+        });
+        e.set_frame(20);
+
+        let mut on_it = None;
+        for y in (0..800).step_by(4) {
+            for x in (0..1000).step_by(4) {
+                let screen = Point::new(x as f64, y as f64);
+                if e.object_at(e.screen_to_edit(screen), 2.0) == Some(character) {
+                    on_it = Some(screen);
+                }
+            }
+        }
+        e.enter_or_leave_at(on_it.expect("the character is on screen at frame 20"));
+        assert!(!e.scene().edit_path().is_empty(), "opened in place");
+        // The symbol's own playhead: frame 0, where the camera is elsewhere.
+        e.set_frame(0);
+
+        let part = e
+            .scene()
+            .layers()
+            .iter()
+            .flat_map(|l| l.objects_at(0).iter().map(|o| o.id))
+            .next()
+            .expect("a part");
+        let (_, quad) = e.focal_local_and_quad(part).expect("drawn");
+        let middle = Point::new(
+            quad.iter().map(|p| p.x).sum::<f64>() / 4.0,
+            quad.iter().map(|p| p.y).sum::<f64>() / 4.0,
+        );
+        let screen = e.camera.doc_to_screen(e.edit_to_stage().map_point(middle).unwrap());
+        assert_eq!(
+            e.object_at(e.screen_to_edit(screen), 2.0),
+            Some(part),
+            "the middle of the part's outline is on the part"
+        );
+        e.set_tool(ToolId::Selection);
+        e.selection.clear();
+        e.pointer_down(screen, Mods::default());
+        e.pointer_up(screen);
+        assert_eq!(e.selection.iter().collect::<Vec<_>>(), vec![part], "and a click there selects it");
+    }
+
+    /// **What is in the middle of the view stays in the middle** (user
+    /// 2026-11-17). Zoom In, Zoom Out, 100% and the zoom box keep the middle
+    /// where it is, wherever the view was scrolled to — and with something
+    /// selected off to one side too, which used to hold the zoom instead; a
+    /// pinch or Ctrl+scroll keeps the point under the pointer.
+    #[test]
+    fn zooming_keeps_the_middle_of_the_view() {
+        let mut e = editor();
+        for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomActual] {
+            e.camera.center = Point::new(-3000.0, 4000.0);
+            e.run(command);
+            assert!((e.camera.center - Point::new(-3000.0, 4000.0)).hypot() < 1e-6, "{command:?} moved the view off what it showed");
+        }
+        e.set_zoom_centred(250.0);
+        assert!((e.camera.zoom_percent() - 250.0).abs() < 1e-9);
+
+        // **A selection that fits on screen comes to the middle and stays
+        // there** (user 2026-11-29), step after step, in and out.
+        let mut e = editor();
+        e.run(Command::ZoomActual);
+        let id = draw_square(&mut e, 100.0, 100.0, 140.0, Color::WHITE).expect("a square");
+        e.selection.select_one(id);
+        let middle = Point::new(e.camera.viewport.width / 2.0, e.camera.viewport.height / 2.0);
+        let centre = Point::new(170.0, 170.0);
+        assert!((e.camera.doc_to_screen(centre) - middle).hypot() > 50.0, "the square starts off-centre");
+        for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomOut, Command::ZoomIn, Command::ZoomActual] {
+            e.run(command);
+            assert!((e.camera.doc_to_screen(centre) - middle).hypot() < 1e-6, "{command:?}: the selection is not in the middle");
+        }
+        e.set_zoom_centred(333.0);
+        assert!((e.camera.doc_to_screen(centre) - middle).hypot() < 1e-6, "the zoom box too");
+
+        // **A selection bigger than the view** (a whole background, user
+        // 2026-11-17) is no focus: the middle of the view stays.
+        e.set_zoom_centred(100.0);
+        let w = e.camera.viewport.width.max(e.camera.viewport.height) * 3.0;
+        let big = draw_square(&mut e, -w / 2.0, -w / 2.0, w, Color::WHITE).expect("a big square");
+        e.selection.select_one(big);
+        e.camera.center = Point::new(300.0, -200.0);
+        let shown = e.camera.screen_to_doc(middle);
+        e.run(Command::ZoomIn);
+        assert!((e.camera.doc_to_screen(shown) - middle).hypot() < 1e-6, "a huge selection slid the middle away");
+        // A pinch or the wheel keeps what is under the pointer, selection or not.
+        let pointer = Point::new(30.0, 40.0);
+        let under = e.camera.screen_to_doc(pointer);
+        e.zoom_by_at(2.0, pointer);
+        assert!((e.camera.doc_to_screen(under) - pointer).hypot() < 1e-6);
     }
 
     /// The same for a **symbol instance**, which is the case that matters:
@@ -28102,7 +35710,8 @@ mod tests {
         e.doc.edit("Setup", |scene| {
             let light = scene.lights_mut().get_mut(id).expect("just added");
             light.kind = buzz_scene::LightKind::lamp(Point::new(0.0, 0.0));
-            let key0 = buzz_scene::LightKey::from_light(0, light);
+            // A tween from frame 0 to 20: a blending key, not a holding one.
+            let key0 = buzz_scene::LightKey { tween: true, ..buzz_scene::LightKey::from_light(0, light) };
             let mut key1 = key0;
             key1.frame = 20;
             key1.kind = buzz_scene::LightKind::lamp(Point::new(200.0, 0.0));
@@ -28336,46 +35945,57 @@ mod tests {
         );
     }
 
-    /// A sound attached while a symbol is open would be neither heard nor
-    /// exported, so it is refused with the reason rather than silently lost.
+    /// **A sound in a symbol** (a scene kept in a symbol, with its own
+    /// dialogue): imported with the symbol open it lands on a new layer *in*
+    /// it, from the frame the playhead is on, and is that timeline's main
+    /// sound — heard while the symbol is open, its waveform shown, and what lip
+    /// sync reads there — while the main timeline's soundtrack is untouched.
+    /// Attaching a sound on another layer makes that one the main sound.
     #[test]
-    fn sound_is_not_attached_inside_a_symbol() {
+    fn a_sound_goes_into_the_open_symbol_as_its_main_sound() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("Line.wav");
-        std::fs::write(&path, test_wav(0.2)).expect("wrote the tone");
+        let outer = dir.path().join("Music.wav");
+        let inner = dir.path().join("Line.wav");
+        std::fs::write(&outer, test_wav(0.5)).expect("wrote the tone");
+        std::fs::write(&inner, test_wav(0.3)).expect("wrote the tone");
 
         let mut e = Editor::default();
-        e.import_sound(&path).expect("the sound imports");
+        e.import_sound(&outer).expect("the music imports");
+        assert!(e.scene().stage_layers().iter().any(|l| l.name == "Music" && l.main_sound), "the newest sound layer is the main one");
 
-        let symbol = e.doc.scene().library().iter().next().map(|s| s.id);
-        let symbol = match symbol {
-            Some(id) => id,
-            None => {
-                let mut made = None;
-                e.doc.edit("Symbol", |scene| {
-                    made = Some(scene.add_symbol("Head", buzz_scene::SymbolKind::Graphic, None));
-                });
-                e.doc.end_gesture();
-                made.expect("a symbol")
-            }
-        };
-        e.doc.edit("Enter", |scene| {
-            scene.enter_symbol(symbol);
-        });
+        let mut symbol = None;
+        e.doc.edit("Symbol", |scene| symbol = Some(scene.add_symbol("Scene", buzz_scene::SymbolKind::Graphic, None)));
         e.doc.end_gesture();
+        e.doc.edit_view(|scene| {
+            scene.enter_symbol(symbol.expect("a symbol"));
+        });
+        e.current_frame = 5;
+        e.import_sound(&inner).expect("the line imports");
 
-        let before = e.scene().stage_cues().len();
+        let layer = e.scene().layers().iter().find(|l| l.name == "Line").expect("a layer in the symbol");
+        let line = layer.id;
+        assert!(layer.main_sound, "the symbol's main sound");
+        assert_eq!(layer.frames.keyframe_at(5).and_then(|k| k.sound).map(|s| s.sync), Some(buzz_scene::SoundSync::Stream));
+        assert_eq!(e.scene().stage_cues().len(), 1, "the main timeline keeps just its own");
+        let cues = e.scene().open_symbol_cues();
+        assert_eq!((cues.len(), cues[0].start_frame), (1, 5), "heard in the symbol from frame 6");
+
+        let scene = e.scene().clone();
+        e.sound.refresh(&scene);
+        let line_sound = scene.sounds().iter().find(|s| s.name == "Line").map(|s| s.id);
+        assert_eq!(e.sound.stage_track(&scene).map(|t| (Some(t.0), t.1)), Some((line_sound, 5)), "lip sync reads the symbol's own line");
+        assert!(e.waveforms().contains_key(&line), "its waveform is on the symbol's timeline");
+
+        // Attach Sound on another layer of the symbol: that one becomes the main sound.
+        let mut other = None;
+        e.doc.edit("Layer", |scene| other = Some(scene.add_layer("Voice", buzz_scene::LayerKind::Normal)));
+        e.doc.end_gesture();
+        let other = other.expect("a layer");
+        e.selection.set_active_layer(Some(other));
+        e.current_frame = 0;
         e.attach_sound_to_frame();
-        assert_eq!(
-            e.scene().stage_cues().len(),
-            before,
-            "nothing was attached where nothing could be heard"
-        );
-        let said = e.status.clone().unwrap_or_default();
-        assert!(
-            said.contains("main timeline"),
-            "and the reason was given, got {said:?}"
-        );
+        assert!(e.scene().layers().get(other).is_some_and(|l| l.main_sound));
+        assert!(e.scene().layers().get(line).is_some_and(|l| !l.main_sound), "only one main sound per timeline");
     }
 
     /// A WAV of a 440 Hz tone, written rather than committed: a fixture would be

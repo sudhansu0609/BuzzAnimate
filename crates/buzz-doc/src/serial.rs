@@ -219,7 +219,23 @@ use serde::{Deserialize, Serialize};
 ///   every layer that casts, which is every layer of every older document,
 ///   so a document with every layer casting is written exactly as version 48
 ///   wrote it.
-pub const FORMAT_VERSION: u32 = 49;
+/// * **50** — a brush stroke carries `brush`: the samples and profile it was
+///   drawn from, so it can be re-widthed and re-smoothed later. Absent for
+///   everything else, which is every object of every older document.
+/// * **51** — the stage carries `auto_depth`: **Auto Depth**, every layer's
+///   depth set from its name and its place in the timeline. Absent when off,
+///   which is every older document, so a document without it is written
+///   exactly as version 50 wrote it.
+/// * **52** — a layer carries `edit_hidden`: hidden while its symbol is
+///   edited, and drawn wherever the symbol is shown. Absent for every other
+///   layer, which is every layer of every older document.
+/// * **53** — a puppet folder lifted onto the main timeline carries
+///   `puppet_instance`: the character instance it was lifted from. Absent on
+///   every other layer, which is every layer of every older document.
+/// * **54** — the document carries a **Shadow layer** (`shadow_layer`): each
+///   stage object's own ground shadow, keyed on its row under the camera's.
+///   Absent in every older file and in any document that never added it.
+pub const FORMAT_VERSION: u32 = 54;
 
 /// Anything that can go wrong converting to or from the document model.
 #[derive(Debug, thiserror::Error)]
@@ -322,6 +338,118 @@ pub struct DocumentDto {
     /// makes a cycle impossible to write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rig_parts: Vec<RigPartDto>,
+    /// The Shadow layer. Version 54. Absent when it was never added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_layer: Option<ShadowLayerDto>,
+}
+
+/// **The Shadow layer**, as written: its switches and its keys. See
+/// [`buzz_scene::shadow_layer`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowLayerDto {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<ShadowKeyDto>,
+}
+
+/// One key on the Shadow row: every object's shadow at its frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowKeyDto {
+    pub frame: u32,
+    #[serde(default)]
+    pub ease: buzz_scene::Easing,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadows: Vec<ObjectShadowDto>,
+}
+
+/// One object's shadow at one key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectShadowDto {
+    /// The object casting it.
+    pub object: u64,
+    pub on: bool,
+    pub angle: f64,
+    pub length: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset_x: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset_y: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skew: f64,
+    pub softness: f64,
+    pub darkness: f32,
+    /// `#RRGGBB` or `#RRGGBBAA`.
+    pub color: String,
+}
+
+impl ShadowLayerDto {
+    fn from_layer(layer: &buzz_scene::ShadowLayer) -> Option<Self> {
+        (!layer.is_unused()).then(|| Self {
+            enabled: layer.enabled,
+            hidden: layer.hidden,
+            locked: layer.locked,
+            keys: layer
+                .keys()
+                .iter()
+                .map(|k| ShadowKeyDto {
+                    frame: k.frame,
+                    ease: k.ease,
+                    shadows: k
+                        .shadows
+                        .iter()
+                        .map(|(id, s)| ObjectShadowDto {
+                            object: id.0,
+                            on: s.on,
+                            angle: s.angle,
+                            length: s.length,
+                            offset_x: s.offset.x,
+                            offset_y: s.offset.y,
+                            scale_x: s.scale_x,
+                            scale_y: s.scale_y,
+                            skew: s.skew,
+                            softness: s.softness,
+                            darkness: s.darkness,
+                            color: color_to_hex(s.color),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+
+    fn to_layer(&self) -> Result<buzz_scene::ShadowLayer, SerialError> {
+        let finite = |v: f64, or: f64| if v.is_finite() { v } else { or };
+        let mut keys = Vec::with_capacity(self.keys.len());
+        for k in &self.keys {
+            let mut key = buzz_scene::ShadowKey::new(k.frame);
+            key.ease = k.ease;
+            for s in &k.shadows {
+                key.shadows.insert(
+                    buzz_scene::ObjectId(s.object),
+                    buzz_scene::ObjectShadow {
+                        on: s.on,
+                        angle: finite(s.angle, 70.0),
+                        length: finite(s.length, 0.35).max(0.0),
+                        offset: buzz_geom::Vec2::new(finite(s.offset_x, 0.0), finite(s.offset_y, 0.0)),
+                        scale_x: finite(s.scale_x, 1.0),
+                        scale_y: finite(s.scale_y, 1.0),
+                        skew: finite(s.skew, 0.0),
+                        softness: finite(s.softness, 0.0).max(0.0),
+                        darkness: if s.darkness.is_finite() { s.darkness.clamp(0.0, 1.0) } else { 0.45 },
+                        color: color_from_hex(&s.color)?,
+                    },
+                );
+            }
+            keys.push(key);
+        }
+        Ok(buzz_scene::ShadowLayer::from_keys(self.enabled, self.hidden, self.locked, keys))
+    }
 }
 
 /// A named colour.
@@ -366,6 +494,15 @@ pub struct LightRigDto {
     /// [`buzz_scene::ShadeModel`].
     #[serde(default)]
     pub model: buzz_scene::ShadeModel,
+    /// Cast shadows without the light's shading and tint. Absent → off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadows_only: bool,
+    /// Lit artwork keeps its painted colours. Absent → off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub painted_colours: bool,
+    /// The built-in character shadows turned off. Absent → on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_character_shadows: bool,
     pub lights: Vec<LightDto>,
 }
 
@@ -424,6 +561,10 @@ pub struct LightDto {
     /// stack, which lights the whole picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub above: Option<u64>,
+    /// Locked on its timeline row. Absent in older files and on every
+    /// unlocked light.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     /// Sun: the compass bearing and how high it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub azimuth: Option<f64>,
@@ -487,6 +628,13 @@ pub struct LightKeyDto {
     pub throw: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
+    /// The light on from this key (absent: on, as every key of an older file).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// Blend into the next key (absent: blend, as every key of an older file);
+    /// `false` holds.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub tween: bool,
 }
 
 /// The flat serialised form of a [`buzz_scene::LightKind`]: a kind string plus
@@ -632,6 +780,8 @@ impl LightKeyDto {
             radius: flat.radius,
             throw: flat.throw,
             width: flat.width,
+            enabled: key.enabled,
+            tween: key.tween,
         }
     }
 
@@ -655,6 +805,8 @@ impl LightKeyDto {
                 self.throw,
                 self.width,
             )?,
+            enabled: self.enabled,
+            tween: self.tween,
         })
     }
 }
@@ -1057,6 +1209,10 @@ pub struct StageDto {
     /// off, which is every older file and most documents.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sort_by_depth: bool,
+    /// **Auto Depth** on. Version 51. Absent when off, which is every older
+    /// file and most documents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_depth: bool,
 }
 
 /// The compositor settings. Written flat, like [`LightDto`], so the runtime
@@ -1247,6 +1403,10 @@ pub struct LayerDto {
     /// every older document.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlit: bool,
+    /// Hidden only while its symbol is edited. Version 52; absent means not,
+    /// which is every layer of every older document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit_hidden: bool,
     /// Cast shadow. Version 49; absent means the layer casts, which is every
     /// layer of every older document.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
@@ -1275,6 +1435,17 @@ pub struct LayerDto {
     /// an ordinary layer, which is every layer of every older document.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio_guide: bool,
+    /// A puppet folder (see `Layer::puppet`). Absent means not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub puppet: bool,
+    /// The instance a lifted puppet came from (see `Layer::puppet_instance`).
+    /// Version 53; absent on every other layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puppet_instance: Option<u64>,
+    /// The main sound layer of its timeline (see `Layer::main_sound`). Absent
+    /// means not, which is every layer of every older document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main_sound: bool,
     /// Where a lifted Cast character came from (see `Layer::cast_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast_source: Option<String>,
@@ -1346,7 +1517,20 @@ pub struct KeyframeDto {
     /// A sound starting on this keyframe. Version 7.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<SoundDto>,
+    /// The keyframe's own colour effect. Defaulted and skipped when plain,
+    /// so a file with no such keyframe saves exactly as it did before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<buzz_scene::ColorTransform>,
+    /// Read only: the alpha-only form a build of the same day wrote before
+    /// `color` replaced it. Never written.
+    #[serde(default = "one_f32", skip_serializing)]
+    pub alpha: f32,
 }
+
+fn one_f32() -> f32 {
+    1.0
+}
+
 
 /// A sound placed on a keyframe.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1529,13 +1713,38 @@ pub struct ModifierDto {
     pub y: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
-    /// Hair Flow: wave length as a fraction of the hair, wind direction in
-    /// degrees, follow-through time constant in seconds. `amount` carries the
-    /// strength, `frequency` the rate and `root` the pinned end.
+    /// Pendulum: natural period in seconds. Absent in files written before
+    /// the pendulum existed, which cannot contain one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<f64>,
+    /// Pendulum: how much of the object's own motion shakes the pivot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<f64>,
+    /// Pendulum: starting angle in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f64>,
+    /// Pendulum: idle sway in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sway: Option<f64>,
+    /// Pendulum: hard stop in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_angle: Option<f64>,
+    /// Hair / cloth: how many links the chain is divided into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<u64>,
+    /// Hair / cloth: the pinned side, 0 top, 1 left, 2 right, 3 bottom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<u64>,
+    /// Hair Flow: wave length as a fraction of the hair. Its wind (direction
+    /// in degrees) and lag (follow-through time constant in seconds) share the
+    /// fields below; `amount` carries the strength, `frequency` the rate and
+    /// `root` the pinned end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wavelength: Option<f64>,
+    /// Hair / cloth: wind strength. Hair Flow: wind direction in degrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind: Option<f64>,
+    /// Hair / cloth: how much the tip lags the motion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lag: Option<f64>,
 }
@@ -1556,6 +1765,13 @@ impl ModifierDto {
             x: None,
             y: None,
             amount: None,
+            period: None,
+            reaction: None,
+            angle: None,
+            sway: None,
+            max_angle: None,
+            segments: None,
+            side: None,
             wavelength: None,
             wind: None,
             lag: None,
@@ -1660,6 +1876,56 @@ impl ModifierDto {
                 frequency: Some(phase),
                 ..base
             },
+            // The height on `amount`, the bobs a second on `frequency`.
+            Modifier::Bob { amplitude, frequency } => Self {
+                kind: "bob".to_string(),
+                amount: Some(amplitude),
+                frequency: Some(frequency),
+                ..base
+            },
+            // The pivot offset rides on the `x`/`y` the look-at already uses.
+            Modifier::Pendulum {
+                period,
+                damping,
+                reaction,
+                initial_angle,
+                sway,
+                max_angle,
+                pivot_dx,
+                pivot_dy,
+            } => Self {
+                kind: "pendulum".to_string(),
+                period: Some(period),
+                damping: Some(damping),
+                reaction: Some(reaction),
+                angle: Some(initial_angle),
+                sway: Some(sway),
+                max_angle: Some(max_angle),
+                x: Some(pivot_dx),
+                y: Some(pivot_dy),
+                ..base
+            },
+            // `stiffness`/`damping` are the link spring, `frequency` the wind's
+            // gusts per second.
+            Modifier::Hair {
+                side,
+                segments,
+                stiffness,
+                damping,
+                wind,
+                wind_rate,
+                lag,
+            } => Self {
+                kind: "hair".to_string(),
+                side: Some(side.index() as u64),
+                segments: Some(segments as u64),
+                stiffness: Some(stiffness),
+                damping: Some(damping),
+                wind: Some(wind),
+                frequency: Some(wind_rate),
+                lag: Some(lag),
+                ..base
+            },
         }
     }
 
@@ -1713,6 +1979,29 @@ impl ModifierDto {
                 dy: self.y.unwrap_or(0.0),
                 span: self.amount.unwrap_or(0.0),
                 phase: self.frequency.unwrap_or(0.0),
+            }),
+            "bob" => Some(Modifier::Bob {
+                amplitude: self.amount.unwrap_or(10.0),
+                frequency: self.frequency.unwrap_or(0.5),
+            }),
+            "pendulum" => Some(Modifier::Pendulum {
+                period: self.period.unwrap_or(1.6),
+                damping: self.damping.unwrap_or(0.12),
+                reaction: self.reaction.unwrap_or(0.5),
+                initial_angle: self.angle.unwrap_or(0.0),
+                sway: self.sway.unwrap_or(0.0),
+                max_angle: self.max_angle.unwrap_or(80.0),
+                pivot_dx: self.x.unwrap_or(0.0),
+                pivot_dy: self.y.unwrap_or(0.0),
+            }),
+            "hair" => Some(Modifier::Hair {
+                side: buzz_scene::PinSide::from_index(self.side.unwrap_or(0) as usize),
+                segments: self.segments.unwrap_or(6) as usize,
+                stiffness: self.stiffness.unwrap_or(120.0),
+                damping: self.damping.unwrap_or(10.0),
+                wind: self.wind.unwrap_or(0.0),
+                wind_rate: self.frequency.unwrap_or(0.6),
+                lag: self.lag.unwrap_or(1.0),
             }),
             _ => None,
         }
@@ -1840,7 +2129,51 @@ pub struct ObjectDto {
     /// means merge paint, which is every object written before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drawing_object: bool,
+    /// The spine of a brush stroke. Version 50; absent means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush: Option<BrushSpineDto>,
     pub kind: ObjectKindDto,
+}
+
+/// A brush stroke's spine: its samples as `[x, y, pressure, time]` rows, and
+/// the profile that outlines them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrushSpineDto {
+    pub samples: Vec<[f64; 4]>,
+    pub profile: buzz_geom::BrushProfile,
+}
+
+impl BrushSpineDto {
+    fn from_spine(spine: &buzz_geom::BrushSpine) -> Self {
+        Self {
+            samples: spine
+                .samples
+                .iter()
+                .map(|s| [s.point.x, s.point.y, s.pressure, s.time])
+                .collect(),
+            profile: spine.profile,
+        }
+    }
+
+    /// The spine, vouching for `path`: it was written only while it still
+    /// described the artwork (see `from_object`), so it is trusted to describe
+    /// the path read back with it rather than rebuilt to check — which would
+    /// cost an outline per stroke on every open.
+    fn to_spine(&self, path: &BezPath) -> buzz_geom::BrushSpine {
+        buzz_geom::BrushSpine {
+            samples: self
+                .samples
+                .iter()
+                .map(|r| buzz_geom::StrokeSample {
+                    point: buzz_geom::Point::new(r[0], r[1]),
+                    pressure: r[2],
+                    time: r[3],
+                })
+                .collect(),
+            profile: self.profile,
+            fingerprint: buzz_geom::brush::path_fingerprint(path),
+        }
+    }
 }
 
 fn identity_coeffs() -> [f64; 6] {
@@ -2548,6 +2881,7 @@ impl LayerDto {
             outline: layer.outline,
             highlight: layer.highlight.map(color_to_hex),
             unlit: layer.unlit,
+            edit_hidden: layer.edit_hidden,
             casts_shadow: layer.casts_shadow,
             alpha: layer.alpha,
             brightness: layer.brightness,
@@ -2559,6 +2893,9 @@ impl LayerDto {
             depth: layer.depth,
             collapsed: layer.collapsed,
             audio_guide: layer.audio_guide,
+            puppet: layer.puppet,
+            puppet_instance: layer.puppet_instance.map(|id| id.0),
+            main_sound: layer.main_sound,
             cast_source: layer.cast_source.clone(),
             filters: layer.filters.iter().map(FilterDto::from_filter).collect(),
             length: layer.frames.length(),
@@ -2576,6 +2913,8 @@ impl LayerDto {
                         .collect(),
                     tween: k.tween,
                     ease_curve: k.ease_curve.clone(),
+                    color: (!k.color.is_identity()).then_some(k.color),
+                    alpha: 1.0,
                     sound: k.sound.map(|s| SoundDto {
                         sound: s.sound.0,
                         sync: s.sync,
@@ -2604,6 +2943,7 @@ impl LayerDto {
         layer.locked = self.locked;
         layer.outline = self.outline;
         layer.unlit = self.unlit;
+        layer.edit_hidden = self.edit_hidden;
         layer.casts_shadow = self.casts_shadow;
         layer.highlight = match &self.highlight {
             Some(h) => Some(color_from_hex(h)?),
@@ -2627,6 +2967,9 @@ impl LayerDto {
         };
         layer.collapsed = self.collapsed;
         layer.audio_guide = self.audio_guide;
+        layer.puppet = self.puppet;
+        layer.puppet_instance = self.puppet_instance.map(buzz_scene::ObjectId);
+        layer.main_sound = self.main_sound;
         layer.cast_source = self.cast_source.clone();
         layer.brightness = self.brightness;
         if let Some(t) = &self.tint {
@@ -2648,6 +2991,8 @@ impl LayerDto {
                 tween: Tween::default(),
                 ease_curve: None,
                 sound: None,
+                color: None,
+                alpha: 1.0,
             }]
         } else {
             self.keyframes.clone()
@@ -2665,6 +3010,7 @@ impl LayerDto {
                 label: k.label.clone(),
                 tween: k.tween,
                 ease_curve: k.ease_curve.clone(),
+                color: k.color.unwrap_or_else(|| buzz_scene::ColorTransform::alpha(k.alpha)),
                 sound: k.sound.map(|s| buzz_scene::SoundRef {
                     sound: buzz_scene::SoundId(s.sound),
                     sync: s.sync,
@@ -2752,6 +3098,7 @@ impl DocumentDto {
                 frame_rate: scene.stage().frame_rate,
                 post: PostDto::from_settings(&scene.stage().post),
                 sort_by_depth: scene.stage().sort_by_depth,
+                auto_depth: scene.stage().auto_depth,
             },
             layers,
             max_id,
@@ -2841,12 +3188,15 @@ impl DocumentDto {
                 end: scene.looping().end,
                 repeats: scene.looping().repeats,
             }),
-            lights: (!scene.lights().lights.is_empty()).then(|| LightRigDto {
+            lights: (!scene.lights().lights.is_empty() || scene.lights().no_character_shadows).then(|| LightRigDto {
                 enabled: scene.lights().enabled,
                 base: color_to_hex(scene.lights().base),
                 modelling: scene.lights().modelling,
                 edges: scene.lights().edges,
                 model: scene.lights().model,
+                shadows_only: scene.lights().shadows_only,
+                painted_colours: scene.lights().painted_colours,
+                no_character_shadows: scene.lights().no_character_shadows,
                 lights: scene
                     .lights()
                     .lights
@@ -2873,6 +3223,7 @@ impl DocumentDto {
                             glint: light.glint,
                             storm: light.storm,
                             above: light.above,
+                            locked: light.locked,
                             azimuth: None,
                             elevation: None,
                             horizon: None,
@@ -2921,6 +3272,7 @@ impl DocumentDto {
                     .collect(),
             }),
             rig_parts: Vec::new(),
+            shadow_layer: ShadowLayerDto::from_layer(scene.shadow_layer()),
         };
         dto.rig_parts = pool.parts;
         dto
@@ -2984,6 +3336,7 @@ impl DocumentDto {
                 None => buzz_scene::PostSettings::default(),
             },
             sort_by_depth: self.stage.sort_by_depth,
+            auto_depth: self.stage.auto_depth,
         };
 
         // The rig-part table is resolved before anything that refers to it. A
@@ -3113,6 +3466,9 @@ impl DocumentDto {
             lights.modelling = rig.modelling;
             lights.edges = rig.edges;
             lights.model = rig.model;
+            lights.shadows_only = rig.shadows_only;
+            lights.painted_colours = rig.painted_colours;
+            lights.no_character_shadows = rig.no_character_shadows;
 
             for dto in &rig.lights {
                 // An unknown kind loads as a sky rather than being dropped: a
@@ -3170,6 +3526,7 @@ impl DocumentDto {
                     glint: dto.glint,
                     storm: dto.storm,
                     above: dto.above,
+                    locked: dto.locked,
                     track: dto
                         .track
                         .as_ref()
@@ -3177,6 +3534,10 @@ impl DocumentDto {
                         .transpose()?,
                 });
             }
+        }
+
+        if let Some(shadows) = &self.shadow_layer {
+            *scene.shadow_layer_mut() = shadows.to_layer()?;
         }
 
         // Raise the allocator past everything the file already uses, so a new
@@ -3329,6 +3690,8 @@ impl ObjectDto {
                 })
                 .collect(),
             drawing_object: object.drawing_object,
+            // Only a spine that still describes the artwork is worth keeping.
+            brush: object.brush_spine().map(BrushSpineDto::from_spine),
             kind,
         }
     }
@@ -3474,6 +3837,10 @@ impl ObjectDto {
         for filter in &self.filters {
             filters.push(filter.to_filter()?);
         }
+        let brush = match (&self.brush, &kind) {
+            (Some(b), ObjectKind::Shape(s)) => Some(std::sync::Arc::new(b.to_spine(&s.path))),
+            _ => None,
+        };
 
         Ok(Object {
             id: ObjectId(self.id),
@@ -3555,6 +3922,7 @@ impl ObjectDto {
                 turnaround
             },
             drawing_object: self.drawing_object,
+            brush,
         })
     }
 }
@@ -3704,6 +4072,36 @@ mod tests {
         }
     }
 
+    /// **The Shadow layer survives save and load** (version 54), and a
+    /// document that never added one writes nothing for it.
+    #[test]
+    fn the_shadow_layer_round_trips() {
+        let plain = Scene::empty();
+        let plain_json = serde_json::to_string(&DocumentDto::from_scene(&plain)).unwrap();
+        assert!(!plain_json.contains("shadow_layer"), "{plain_json}");
+
+        let mut scene = Scene::empty();
+        let shadow = buzz_scene::ObjectShadow {
+            angle: 120.0,
+            length: 0.8,
+            offset: buzz_geom::Vec2::new(4.0, -2.0),
+            skew: 12.0,
+            softness: 6.0,
+            darkness: 0.6,
+            color: Color::from_rgb8(0x20, 0x10, 0x40),
+            ..Default::default()
+        };
+        {
+            let layer = scene.shadow_layer_mut();
+            layer.enabled = true;
+            layer.set_shadow(0, buzz_scene::ObjectId(42), shadow, true);
+            layer.set_shadow(12, buzz_scene::ObjectId(42), buzz_scene::ObjectShadow { on: false, ..shadow }, true);
+            layer.locked = true;
+        }
+        let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
+        assert_eq!(back.shadow_layer(), scene.shadow_layer());
+    }
+
     #[test]
     fn a_layers_highlight_round_trips() {
         let mut plain_scene = Scene::empty();
@@ -3733,6 +4131,48 @@ mod tests {
         scene.update_layer(marked, |l| l.highlight = None);
         let cleared_json = serde_json::to_string(&DocumentDto::from_scene(&scene)).unwrap();
         assert!(!cleared_json.contains("highlight"));
+    }
+
+    /// A keyframe's alpha survives save and load, and a solid keyframe does
+    /// not gain a new field in the file.
+    #[test]
+    fn a_keyframes_alpha_round_trips() {
+        let mut scene = Scene::empty();
+        let layer = scene.add_layer("Fog", LayerKind::Normal);
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(19);
+        });
+        let plain = DocumentDto::from_scene(&scene);
+        for key in plain.layers.iter().flat_map(|l| l.keyframes.iter()) {
+            let json = serde_json::to_string(key).unwrap();
+            assert!(!json.contains("color"), "a plain keyframe writes no colour effect: {json}");
+            assert!(!json.contains("alpha"), "nor the old alpha: {json}");
+        }
+
+        assert!(scene.set_keyframe_alpha(layer, 10, 10, 0.3, true));
+        assert!(scene.set_keyframe_color(
+            layer,
+            15,
+            15,
+            buzz_scene::ColorTransform::brightness(-0.5),
+            true
+        ));
+        let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
+        let frames = &back.layers().get(layer).unwrap().frames;
+        assert!((frames.alpha_at(12) - 0.3).abs() < 1e-6);
+        assert!((frames.alpha_at(5) - 1.0).abs() < 1e-6);
+        assert_eq!(frames.color_at(16), buzz_scene::ColorTransform::brightness(-0.5));
+    }
+
+    /// A keyframe written by the alpha-only build of the same day opens with
+    /// that alpha as its colour effect.
+    #[test]
+    fn an_alpha_only_keyframe_opens_as_a_colour_effect() {
+        let dto: KeyframeDto = serde_json::from_str(r#"{"start":0,"alpha":0.25}"#).unwrap();
+        assert!(dto.color.is_none());
+        assert!((dto.alpha - 0.25).abs() < 1e-6);
+        let plain: KeyframeDto = serde_json::from_str(r#"{"start":0}"#).unwrap();
+        assert!((plain.alpha - 1.0).abs() < 1e-6, "an older keyframe is solid");
     }
 
     /// A symbol's set survives save and load, and a symbol with no set does
@@ -3949,6 +4389,26 @@ mod tests {
                 span: 600.0,
                 phase: 0.4,
             });
+            o.modifiers.push(buzz_scene::Modifier::Bob { amplitude: 18.0, frequency: 1.25 });
+            o.modifiers.push(buzz_scene::Modifier::Pendulum {
+                period: 2.2,
+                damping: 0.2,
+                reaction: 0.7,
+                initial_angle: 15.0,
+                sway: 2.0,
+                max_angle: 60.0,
+                pivot_dx: 4.0,
+                pivot_dy: -6.0,
+            });
+            o.modifiers.push(buzz_scene::Modifier::Hair {
+                side: buzz_scene::PinSide::Right,
+                segments: 8,
+                stiffness: 90.0,
+                damping: 7.0,
+                wind: 0.4,
+                wind_rate: 0.8,
+                lag: 1.5,
+            });
         });
 
         let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
@@ -3986,6 +4446,26 @@ mod tests {
                     dy: -1.5,
                     span: 600.0,
                     phase: 0.4
+                },
+                buzz_scene::Modifier::Bob { amplitude: 18.0, frequency: 1.25 },
+                buzz_scene::Modifier::Pendulum {
+                    period: 2.2,
+                    damping: 0.2,
+                    reaction: 0.7,
+                    initial_angle: 15.0,
+                    sway: 2.0,
+                    max_angle: 60.0,
+                    pivot_dx: 4.0,
+                    pivot_dy: -6.0,
+                },
+                buzz_scene::Modifier::Hair {
+                    side: buzz_scene::PinSide::Right,
+                    segments: 8,
+                    stiffness: 90.0,
+                    damping: 7.0,
+                    wind: 0.4,
+                    wind_rate: 0.8,
+                    lag: 1.5,
                 },
             ]
         );
@@ -4979,6 +5459,7 @@ mod tests {
                 text: None,
                 turnaround: Default::default(),
                 drawing_object: false,
+                brush: None,
             },
         );
         scene
@@ -5296,6 +5777,7 @@ mod tests {
                 text: None,
                 turnaround: Default::default(),
                 drawing_object: false,
+                brush: None,
             },
         );
 
@@ -5568,6 +6050,8 @@ mod layer_alpha_tests {
         let mut track = buzz_scene::LightTrack::new();
         track.enabled = true;
         track.set_key(buzz_scene::LightKey {
+            enabled: true,
+            tween: true,
             frame: 0,
             color: peniko::Color::from_rgb8(0x0B, 0x0E, 0x18),
             intensity: 1.0,
@@ -5578,6 +6062,8 @@ mod layer_alpha_tests {
             kind,
         });
         track.set_key(buzz_scene::LightKey {
+            enabled: true,
+            tween: true,
             frame: 48,
             color: peniko::Color::from_rgb8(0x0B, 0x0E, 0x18),
             intensity: 0.4,
@@ -5623,6 +6109,8 @@ mod layer_alpha_tests {
         let mut track = buzz_scene::LightTrack::new();
         track.enabled = true;
         track.set_key(buzz_scene::LightKey {
+            enabled: true,
+            tween: true,
             frame: 0,
             color: peniko::Color::WHITE,
             intensity: 1.0,
@@ -5636,6 +6124,8 @@ mod layer_alpha_tests {
             },
         });
         track.set_key(buzz_scene::LightKey {
+            enabled: true,
+            tween: true,
             frame: 24,
             color: peniko::Color::from_rgb8(0xFF, 0x80, 0x00),
             intensity: 2.0,
@@ -5824,6 +6314,30 @@ mod layer_alpha_tests {
         on.stage_mut().sort_by_depth = true;
         let back = DocumentDto::from_scene(&on).to_scene().expect("round trip");
         assert!(back.stage().sort_by_depth);
+    }
+
+    /// **Hidden for editing** survives a save, and is not written for a layer
+    /// that is not.
+    #[test]
+    fn a_layer_hidden_for_editing_survives_the_round_trip() {
+        let mut scene = Scene::default();
+        let id = scene.layers().iter().next().expect("a layer").id;
+        let json = serde_json::to_string(&DocumentDto::from_scene(&scene)).expect("serialise");
+        assert!(!json.contains("edit_hidden"), "not written when off");
+        scene.update_layer(id, |l| l.edit_hidden = true);
+        let back = DocumentDto::from_scene(&scene).to_scene().expect("round trip");
+        assert!(back.layers().get(id).expect("the layer").edit_hidden);
+    }
+
+    /// **Auto Depth** is not written while off, and survives a save when on.
+    #[test]
+    fn auto_depth_survives_the_round_trip_and_defaults_off() {
+        let json = serde_json::to_value(DocumentDto::from_scene(&Scene::default())).expect("serialise");
+        assert!(json["stage"].as_object().expect("stage").get("auto_depth").is_none(), "a default document must not write auto_depth");
+        let mut on = Scene::default();
+        on.stage_mut().auto_depth = true;
+        let back = DocumentDto::from_scene(&on).to_scene().expect("round trip");
+        assert!(back.stage().auto_depth);
     }
 
     /// A whole turnaround survives, and each drawing stays at its own angle.
@@ -6368,6 +6882,7 @@ pub(crate) mod test_support {
                 text: None,
                 turnaround: Default::default(),
                 drawing_object: false,
+                brush: None,
             },
         );
 
@@ -6674,6 +7189,7 @@ mod rig_part_table_tests {
             text: None,
             turnaround: Default::default(),
             drawing_object: false,
+            brush: None,
         };
         scene.library_mut().update(symbol, |s| {
             s.layers.update(symbol_layer, |l| {

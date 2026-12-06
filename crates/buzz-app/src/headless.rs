@@ -293,14 +293,23 @@ fn build(job: &RenderJob, report: &mut Vec<String>) -> Result<Document> {
             current_frame: 0,
             selection: Vec::new(),
             active_layer: None,
+            selected_layers: Vec::new(),
             config_dir: buzz_script::default_config_dir(),
-            asset_root: buzz_doc::AssetLibrary::user()
-                .root()
-                .map(|p| p.to_path_buf()),
+            // The folder, not a scan of it (`AssetLibrary::user` opens every asset).
+            asset_root: Some(buzz_doc::assets::default_root()),
             // Unattended: every `prompt()` answers with its own default.
             prompt_answers: Vec::new(),
             hooks: Default::default(),
             overrides: Vec::new(),
+            dialogue: None,
+            listener: None,
+            lip_sync: None,
+            // The run starts on the first scene; the master audio is kept
+            // when that is where it lives.
+            master_audio: doc
+                .master_audio()
+                .filter(|(key, _)| doc.index_of_key(*key) == Some(0))
+                .map(|(_, layer)| layer),
         };
         // **A generous budget, because nobody is waiting on it.** The five
         // seconds a script gets in the editor is right there -- a mistake must

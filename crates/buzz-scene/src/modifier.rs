@@ -259,6 +259,130 @@ pub enum Modifier {
         span: f64,
         phase: f64,
     },
+    /// **Bobbing** (user 2026-11-29): the object goes up and down, smoothly,
+    /// for ever — a boat on water, a balloon, a floating ghost, a character
+    /// bouncing on the spot.
+    ///
+    /// `amplitude` is how far it rises above (and sinks below) where it is
+    /// placed, in stage units; `frequency` is how many times a second it goes
+    /// up and down. It starts where it is placed and rises first, so frame 0
+    /// is the pose as drawn. A placement move only: the drawing is not bent.
+    Bob { amplitude: f64, frequency: f64 },
+    /// **A pendulum.** The object hangs from a pivot and swings about it like
+    /// a lamp, an earring or a shop sign.
+    ///
+    /// # What drives it
+    ///
+    /// Gravity pulls it back to hanging straight down, and — the part that
+    /// makes it read as *attached to* something — **the object's own keyed
+    /// motion shakes the pivot**. Slide the lamp's keyframes to the left and
+    /// it swings right, overshoots, and settles; stop it dead and it keeps
+    /// going for a few swings. See [`crate::secondary::pendulum_angles`] for
+    /// the equation and [`crate::secondary`] for why the result is the same
+    /// whatever order frames are drawn in.
+    ///
+    /// # The pivot
+    ///
+    /// Top-centre of the drawing's bounds, moved by `(pivot_dx, pivot_dy)`
+    /// stage units (so a sign hung from a corner, or a pendulum pivoted well
+    /// above its drawing, is an offset away). The rotation is composed about
+    /// that point, so the pivot itself never moves.
+    ///
+    /// # The numbers
+    ///
+    /// * `period` — seconds for one small swing; the effective length follows
+    ///   from it (about a metre at two seconds).
+    /// * `damping` — damping ratio: `0` never settles, around `0.1` swings a
+    ///   handful of times, `1` returns without overshooting.
+    /// * `reaction` — how much of the object's own motion shakes it; `0`
+    ///   makes it a lamp on a rock-steady ceiling, `1` is physical.
+    /// * `initial_angle`, `sway`, `max_angle` — in degrees: where it starts,
+    ///   the size of an idle breeze (`0` for none), and the hard stop.
+    Pendulum {
+        period: f64,
+        damping: f64,
+        reaction: f64,
+        initial_angle: f64,
+        sway: f64,
+        max_angle: f64,
+        pivot_dx: f64,
+        pivot_dy: f64,
+    },
+    /// **Hair and cloth.** The drawing bends along a chain of springs hanging
+    /// from one pinned edge — a scarf, a ponytail, a flag, a cape, a tail —
+    /// lagging behind the object's own keyed motion and settling after it.
+    ///
+    /// # How it works
+    ///
+    /// The drawing is divided, along the direction away from the pinned
+    /// `side`, into `segments` links. Each link is a damped spring (the same
+    /// [`buzz_physics::Spring`] the follow-through baker drives bones with)
+    /// chasing its parent link, pushed opposite to the pinned edge's own
+    /// sideways acceleration, so a move to the right leaves the tip behind and
+    /// it swings through and settles. The artwork is then **deformed**, not
+    /// sliced: each point goes to the matching spot on a smooth curve through
+    /// the chain, so there are no seams. The pinned edge never moves.
+    ///
+    /// It reaches the artwork the way a breath does — through the renderer —
+    /// so it works on shapes, groups, rigs and the contents of symbol
+    /// instances alike. See [`crate::secondary::ChainBend`].
+    ///
+    /// # Because it is a deformation
+    ///
+    /// **Bake Modifiers leaves it live**, exactly as it does a breath: a
+    /// keyframe holds a placement, and a bent drawing is not one. Clear
+    /// Modifiers removes it.
+    ///
+    /// # The numbers
+    ///
+    /// * `side` — which edge is pinned.
+    /// * `segments` — how many links (2 to 12). More is smoother and ripples
+    ///   more; fewer is a stiffer, simpler curve.
+    /// * `stiffness`, `damping` — each link's spring. Stiff and damped is a
+    ///   heavy cloth; loose and light is silk.
+    /// * `wind`, `wind_rate` — a gusting push (strength about `0..1`, gusts a
+    ///   second), so a flag keeps rippling after its pole stops. `0` is none.
+    /// * `lag` — how far the tip is left behind by a move; `1` is natural.
+    Hair {
+        side: crate::secondary::PinSide,
+        segments: usize,
+        stiffness: f64,
+        damping: f64,
+        wind: f64,
+        wind_rate: f64,
+        lag: f64,
+    },
+}
+
+impl Modifier {
+    /// Hair / cloth with the dialog's starting values: pinned at the top, six
+    /// links, a soft hair-like spring, a light breeze.
+    pub const fn hair() -> Self {
+        Modifier::Hair {
+            side: crate::secondary::PinSide::Top,
+            segments: 6,
+            stiffness: 120.0,
+            damping: 10.0,
+            wind: 0.0,
+            wind_rate: 0.6,
+            lag: 1.0,
+        }
+    }
+
+    /// A pendulum with the dialog's starting values: a lamp-sized swing that
+    /// settles in a few seconds and reacts to its own motion.
+    pub const fn pendulum() -> Self {
+        Modifier::Pendulum {
+            period: 1.6,
+            damping: 0.12,
+            reaction: 0.5,
+            initial_angle: 0.0,
+            sway: 0.0,
+            max_angle: 80.0,
+            pivot_dx: 0.0,
+            pivot_dy: 0.0,
+        }
+    }
 }
 
 impl Modifier {
@@ -275,6 +399,9 @@ impl Modifier {
             Modifier::Sway { .. } => "Sway",
             Modifier::HairFlow { .. } => "Hair Flow",
             Modifier::Drift { .. } => "Drift",
+            Modifier::Bob { .. } => "Bob",
+            Modifier::Pendulum { .. } => "Pendulum",
+            Modifier::Hair { .. } => "Hair / Cloth",
         }
     }
 
@@ -294,7 +421,17 @@ use std::sync::Arc;
 use buzz_geom::{Affine, Point};
 use buzz_physics::{Spring, Wiggle, wiggle_at};
 
-use crate::{LayerId, Object, ObjectId, ObjectKind, Scene};
+use crate::{LayerId, LayerStack, Object, ObjectId, ObjectKind, Scene};
+
+/// **How high a bob has lifted the object** at `t_seconds`, in stage units:
+/// a sine, starting at rest and rising, `amplitude` either side of rest and
+/// `frequency` times a second. Nothing for a zero or nonsense setting.
+pub fn bob_at(amplitude: f64, frequency: f64, t_seconds: f64) -> f64 {
+    if !(amplitude.is_finite() && frequency.is_finite()) || frequency <= 0.0 {
+        return 0.0;
+    }
+    amplitude * (std::f64::consts::TAU * frequency * t_seconds).sin()
+}
 
 /// **One breath, in `-1..=1`.**
 ///
@@ -708,6 +845,188 @@ impl Breath {
     /// moves nothing, and the renderer should not pay for it.
     pub fn is_still(&self) -> bool {
         self.rise.abs() < 1e-6 && self.widen.abs() < 1e-6
+    }
+}
+
+/// **Everything that deforms an object's artwork, rather than placing it.**
+///
+/// A breath and a hair / cloth bend are the same kind of thing to the
+/// renderer: a map from stage-space points to stage-space points, applied where
+/// the artwork is — after its transform, inside symbols — because no single
+/// affine can express them. One type carries both so the renderer threads one
+/// value through its caches and fingerprints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Deform {
+    pub breath: Option<Breath>,
+    pub bend: Option<crate::secondary::ChainBend>,
+    /// **Where the deformation was worked out**, carried to the space the
+    /// renderer applies it in. Identity for an object on the timeline being
+    /// drawn, whose layer space *is* that space; for an object inside a
+    /// symbol instance it is the instance's placement, so a hair bend measured
+    /// in the character's own units lands on the hair where the character
+    /// stands. See [`Deform::placed`].
+    pub space: Affine,
+    /// What deforms the artwork **around** this one — the breath of the
+    /// character a bending lock of hair is part of — applied after it, so the
+    /// hair bends and then breathes with the body. One level: see
+    /// [`Deform::inside`].
+    pub outer: Option<OuterDeform>,
+}
+
+/// An enclosing [`Deform`], without its own enclosure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OuterDeform {
+    pub breath: Option<Breath>,
+    pub bend: Option<crate::secondary::ChainBend>,
+    pub space: Affine,
+}
+
+/// `p` through a breath then a bend, worked out in `space`.
+fn deform_point(
+    breath: &Option<Breath>,
+    bend: &Option<crate::secondary::ChainBend>,
+    space: Affine,
+    p: Point,
+) -> Point {
+    let own = |p: Point| {
+        let p = breath.map_or(p, |b| b.at(p));
+        bend.map_or(p, |b| b.at(p))
+    };
+    if space == Affine::IDENTITY {
+        return own(p);
+    }
+    match invert(space) {
+        Some(back) => space * own(back * p),
+        None => p,
+    }
+}
+
+/// A path through a breath then a bend, worked out in `space`.
+fn deform_path(
+    breath: &Option<Breath>,
+    bend: &Option<crate::secondary::ChainBend>,
+    space: Affine,
+    path: &buzz_geom::BezPath,
+) -> buzz_geom::BezPath {
+    let own = |path: &buzz_geom::BezPath| {
+        let breathed = match breath {
+            Some(b) => b.path(path),
+            None => path.clone(),
+        };
+        match bend {
+            Some(b) => b.path(&breathed),
+            None => breathed,
+        }
+    };
+    if space == Affine::IDENTITY {
+        return own(path);
+    }
+    match invert(space) {
+        Some(back) => space * own(&(back * path.clone())),
+        // A placement squashed flat has no artwork to deform.
+        None => path.clone(),
+    }
+}
+
+/// The inverse of a placement that has one.
+fn invert(a: Affine) -> Option<Affine> {
+    let det = a.determinant();
+    (det.is_finite() && det.abs() > 1e-12).then(|| a.inverse())
+}
+
+/// How much `a` scales a length, for a reach measured in its source space.
+fn length_scale(a: Affine) -> f64 {
+    let s = a.determinant().abs().sqrt();
+    if s.is_finite() { s } else { 1.0 }
+}
+
+impl Deform {
+    /// `None` when there is nothing to deform by.
+    pub fn new(breath: Option<Breath>, bend: Option<crate::secondary::ChainBend>) -> Option<Self> {
+        (breath.is_some() || bend.is_some()).then_some(Self {
+            breath,
+            bend,
+            space: Affine::IDENTITY,
+            outer: None,
+        })
+    }
+
+    /// This deformation, worked out in a space that `placement` carries to the
+    /// one it will be applied in — an object inside a symbol, deformed in the
+    /// symbol's units and drawn where the instance stands. Composes with any
+    /// placement it already had (and its enclosure's, which was set in the
+    /// space it is applied in and so stays).
+    pub fn placed(self, placement: Affine) -> Self {
+        Self {
+            space: placement * self.space,
+            ..self
+        }
+    }
+
+    /// This deformation inside `outer` — what deforms the artwork round it —
+    /// applied after it. `outer`'s own enclosure is dropped: two levels of
+    /// deforming artwork, a breathing character with bending hair, is what
+    /// characters are made of, and a third is rare enough not to carry.
+    pub fn inside(self, outer: &Deform) -> Self {
+        Self {
+            outer: Some(OuterDeform {
+                breath: outer.breath,
+                bend: outer.bend,
+                space: outer.space,
+            }),
+            ..self
+        }
+    }
+
+    /// Where a point of the artwork goes: breathed, then bent, then whatever
+    /// encloses it.
+    pub fn at(&self, p: Point) -> Point {
+        let p = deform_point(&self.breath, &self.bend, self.space, p);
+        match &self.outer {
+            Some(o) => deform_point(&o.breath, &o.bend, o.space, p),
+            None => p,
+        }
+    }
+
+    /// The path, deformed.
+    pub fn path(&self, path: &buzz_geom::BezPath) -> buzz_geom::BezPath {
+        let own = deform_path(&self.breath, &self.bend, self.space, path);
+        match &self.outer {
+            Some(o) => deform_path(&o.breath, &o.bend, o.space, &own),
+            None => own,
+        }
+    }
+
+    /// How far beyond its own bounds the artwork can now reach, for the
+    /// renderer's culling box.
+    pub fn reach(&self) -> f64 {
+        self.bend.map_or(0.0, |b| b.reach()) * length_scale(self.space)
+            + self
+                .outer
+                .as_ref()
+                .map_or(0.0, |o| o.bend.map_or(0.0, |b| b.reach()) * length_scale(o.space))
+    }
+
+    /// Every number that shapes the deformation, as bits, for the renderer's
+    /// cache keys: two evaluations that differ at all must hash differently.
+    pub fn fingerprint(&self) -> Vec<u64> {
+        let mut words = Vec::new();
+        let mut one = |breath: &Option<Breath>, bend: &Option<crate::secondary::ChainBend>, space: Affine| {
+            match breath {
+                Some(b) => words.extend([b.hips, b.shoulders, b.centre, b.rise, b.widen].map(f64::to_bits)),
+                None => words.push(0),
+            }
+            match bend {
+                Some(b) => words.extend(b.words()),
+                None => words.push(0),
+            }
+            words.extend(space.as_coeffs().map(f64::to_bits));
+        };
+        one(&self.breath, &self.bend, self.space);
+        if let Some(o) = &self.outer {
+            one(&o.breath, &o.bend, o.space);
+        }
+        words
     }
 }
 
@@ -1151,10 +1470,11 @@ fn hair_flow_into(object: &mut Object, field: &HairField, acc: Affine) {
 pub struct ModifierEval {
     pub prepend: Affine,
     pub object: Option<Object>,
-    /// The breath to deform this object's artwork by, if it breathes. Applied
-    /// by the renderer, because the renderer is what expands a symbol into the
-    /// artwork a breath has to reach. See [`Breath`].
-    pub breath: Option<Breath>,
+    /// What deforms this object's artwork — a breath, a hair / cloth bend —
+    /// if anything does. Applied by the renderer, because the renderer is what
+    /// expands a symbol into the artwork a deformation has to reach. See
+    /// [`Deform`].
+    pub deform: Option<Deform>,
 }
 
 impl Scene {
@@ -1166,6 +1486,25 @@ impl Scene {
     /// modified object to draw in place of the original.
     pub fn modified_object_at(
         &self,
+        layer: LayerId,
+        object: &Object,
+        at: impl crate::time::AtTime,
+    ) -> Option<ModifierEval> {
+        self.modified_object_in(self.layers(), layer, object, at)
+    }
+
+    /// [`Self::modified_object_at`] for an object on a layer of `layers` —
+    /// the stack it actually lives in. The renderer passes a symbol's own
+    /// stack for the objects inside an instance, so hair, springs, pendulums
+    /// and squash read their layer's motion there, exactly as they do with the
+    /// symbol open (where [`Scene::layers`] *is* that stack). Read through
+    /// `self.layers()` instead, a layer inside a symbol was not found from the
+    /// main timeline and the motion that needs it never ran (user 2026-12-01:
+    /// "the live motion like hair works in the symbol … but it is not seen on
+    /// the main timeline").
+    pub fn modified_object_in(
+        &self,
+        layers: &LayerStack,
         layer: LayerId,
         object: &Object,
         at: impl crate::time::AtTime,
@@ -1183,6 +1522,7 @@ impl Scene {
         let mut prepend = Affine::IDENTITY;
         let mut posed: Option<Object> = None;
         let mut breath: Option<Breath> = None;
+        let mut bend: Option<crate::secondary::ChainBend> = None;
 
         for modifier in &object.modifiers {
             match *modifier {
@@ -1211,7 +1551,7 @@ impl Scene {
                     // them to ask for: the pose is held across the shutter.
                     let spring = Spring { stiffness, damping };
                     if let Some(seq) =
-                        self.spring_sequence(layer, object, root, spring, coupling, fps)
+                        self.spring_sequence(layers, layer, object, root, spring, coupling, fps)
                     {
                         let index = (frame as usize).min(seq.len().saturating_sub(1));
                         if let Some(pose) = seq.get(index) {
@@ -1243,7 +1583,7 @@ impl Scene {
                     let before = if frame == 0 {
                         here
                     } else {
-                        self.layers()
+                        layers
                             .get(layer)
                             .and_then(|l| {
                                 l.frames
@@ -1373,7 +1713,7 @@ impl Scene {
                 } => {
                     let seconds = time / fps;
                     let lag_map = if lag > 1e-6 {
-                        self.hair_lag(layer, object, time, fps, lag)
+                        self.hair_lag(layers, layer, object, time, fps, lag)
                     } else {
                         None
                     };
@@ -1418,6 +1758,88 @@ impl Scene {
                         prepend = Affine::translate((dx * step, dy * step)) * prepend;
                     }
                 }
+                Modifier::Bob { amplitude, frequency } => {
+                    // Continuous in time, like the drift: sampling it per
+                    // frame rather than per shutter would step a slow bob.
+                    // `y` grows downwards, so up is negative.
+                    let lift = bob_at(amplitude, frequency, time / fps);
+                    prepend = Affine::translate((0.0, -lift)) * prepend;
+                }
+                Modifier::Pendulum {
+                    period,
+                    damping,
+                    reaction,
+                    initial_angle,
+                    sway,
+                    max_angle,
+                    pivot_dx,
+                    pivot_dy,
+                } => {
+                    let settings = crate::secondary::PendulumSettings::new(
+                        period,
+                        damping,
+                        reaction,
+                        initial_angle,
+                        sway,
+                        max_angle,
+                    );
+                    let offset = buzz_geom::Vec2::new(
+                        if pivot_dx.is_finite() { pivot_dx } else { 0.0 },
+                        if pivot_dy.is_finite() { pivot_dy } else { 0.0 },
+                    );
+                    // Continuous in time, like the wiggle: the table holds one
+                    // angle per frame and a motion-blurred sample reads between
+                    // two of them.
+                    if let Some(angle) =
+                        self.pendulum_angle_at(layers, layer, object, settings, offset, time, fps)
+                    {
+                        // The pivot on the drawing as it is placed *now*
+                        // (including whatever earlier modifiers did), so the
+                        // swing is about the point the drawing actually hangs
+                        // from, and that point does not move.
+                        let bounds =
+                            crate::object::transform_rect(prepend, self.resolved_bounds(object));
+                        let pivot = Point::new(bounds.center().x, bounds.y0) + offset;
+                        if pivot.x.is_finite() && pivot.y.is_finite() && angle != 0.0 {
+                            prepend = Affine::translate(pivot.to_vec2())
+                                * Affine::rotate(angle)
+                                * Affine::translate(-pivot.to_vec2())
+                                * prepend;
+                        }
+                    }
+                }
+                Modifier::Hair {
+                    side,
+                    segments,
+                    stiffness,
+                    damping,
+                    wind,
+                    wind_rate,
+                    lag,
+                } => {
+                    // Resolved bounds, as for the breath and the sway: a hanging
+                    // scarf is usually a symbol instance. A drawing with no
+                    // extent has no chain to bend, which is also what keeps a
+                    // zero-size shape from producing a NaN.
+                    let bounds =
+                        crate::object::transform_rect(prepend, self.resolved_bounds(object));
+                    let length = side.extent(bounds);
+                    if bounds.width() > 0.0 && bounds.height() > 0.0 && length.is_finite() {
+                        let settings = crate::secondary::ChainSettings::new(
+                            segments, stiffness, damping, wind, wind_rate, lag,
+                        );
+                        if let Some(angles) =
+                            self.chain_angles_at(layers, layer, object, side, settings, time, fps)
+                        {
+                            bend = crate::secondary::ChainBend::new(
+                                side.pin_point(bounds),
+                                side.axis(),
+                                length,
+                                &angles,
+                            );
+                        }
+                    }
+                }
                 Modifier::Sway { amount, rate } => {
                     // Resolved, for the same reason as the blink above: a tree
                     // placed as a symbol would otherwise lean about a point two
@@ -1452,7 +1874,7 @@ impl Scene {
         Some(ModifierEval {
             prepend,
             object: posed,
-            breath,
+            deform: Deform::new(breath, bend),
         })
     }
 
@@ -1469,6 +1891,7 @@ impl Scene {
     /// it trailed. The caller scales it by the distance from the root.
     fn hair_lag(
         &self,
+        layers: &LayerStack,
         layer: LayerId,
         object: &Object,
         time: f64,
@@ -1476,7 +1899,6 @@ impl Scene {
         lag: f64,
     ) -> Option<Affine> {
         const SAMPLES: usize = 7;
-        let layers = self.layers();
         let l = layers.get(layer)?;
         let world = |t: f64| -> Affine {
             let t = t.max(0.0);
@@ -1523,6 +1945,7 @@ impl Scene {
     /// or the chain root is out of range.
     fn spring_sequence(
         &self,
+        layers: &LayerStack,
         layer: LayerId,
         object: &Object,
         root: usize,
@@ -1550,7 +1973,6 @@ impl Scene {
         if root >= topology.bones.len() {
             return None;
         }
-        let layers = self.layers();
         let timeline = &layers.get(layer)?.frames;
         let span = timeline.length().max(1);
 
@@ -1800,7 +2222,7 @@ mod tests {
         let sample = |frame: u32, y: f64| {
             let obj = resolved(&scene, layer, id, frame);
             let eval = scene.modified_object_at(layer, &obj, frame).unwrap();
-            let breath = eval.breath.expect("a breath");
+            let breath = eval.deform.and_then(|d| d.breath).expect("a breath");
             breath.at(buzz_geom::Point::new(50.0, y)).y
         };
 
@@ -1856,7 +2278,7 @@ mod tests {
         for frame in 0..60u32 {
             let obj = resolved(&scene, layer, id, frame);
             let eval = scene.modified_object_at(layer, &obj, frame).unwrap();
-            let breath = eval.breath.expect("a breath");
+            let breath = eval.deform.and_then(|d| d.breath).expect("a breath");
             for y in legs {
                 let p = buzz_geom::Point::new(30.0, y);
                 let moved = breath.at(p);
@@ -1893,7 +2315,7 @@ mod tests {
         for frame in [3u32, 9, 17, 26, 38] {
             let obj = resolved(&scene, layer, id, frame);
             let eval = scene.modified_object_at(layer, &obj, frame).unwrap();
-            let breath = eval.breath.expect("a breath");
+            let breath = eval.deform.and_then(|d| d.breath).expect("a breath");
             // The chin and the crown are both above the shoulders, so the
             // distance between them must not change.
             let (chin, crown) = (
@@ -1931,7 +2353,8 @@ mod tests {
         let breath = scene
             .modified_object_at(layer, &obj, 7u32)
             .unwrap()
-            .breath
+            .deform
+            .and_then(|d| d.breath)
             .expect("a breath");
         assert!(
             breath.hips - breath.shoulders > 10.0,
@@ -2627,6 +3050,33 @@ mod tests {
     fn hair_flow_has_a_label_and_changes_the_artwork() {
         assert_eq!(hair_modifier().label(), "Hair Flow");
         assert!(hair_modifier().changes_pose());
+    }
+
+    /// **Bob goes up and down by its amplitude, at its frequency** (user
+    /// 2026-11-29): at rest on frame 0, `amplitude` up a quarter of the way
+    /// through each bob, back at half, `amplitude` down at three quarters —
+    /// and only up and down.
+    #[test]
+    fn a_bob_goes_up_and_down_by_its_amplitude_at_its_frequency() {
+        let mut scene = Scene::empty();
+        let (layer, id) = standing_square(&mut scene, 13);
+        scene.update_object_across(0, 200, id, |o| {
+            o.modifiers.push(Modifier::Bob { amplitude: 20.0, frequency: 0.5 });
+        });
+        let fps = scene.stage().frame_rate.max(1.0);
+        let at = |frame: u32| {
+            let obj = resolved(&scene, layer, id, frame);
+            scene.modified_object_at(layer, &obj, frame).unwrap().prepend.translation()
+        };
+        // Half a bob a second: one up-and-down every two seconds.
+        let quarter = (0.5 * fps) as u32;
+        assert!(at(0).hypot() < 1e-9, "at rest on frame 0: {:?}", at(0));
+        assert!((at(quarter).y + 20.0).abs() < 1e-6, "20 up after half a second: {:?}", at(quarter));
+        assert!(at(2 * quarter).y.abs() < 1e-6, "back after a second: {:?}", at(2 * quarter));
+        assert!((at(3 * quarter).y - 20.0).abs() < 1e-6, "20 down after a second and a half: {:?}", at(3 * quarter));
+        assert!(at(4 * quarter).y.abs() < 1e-6, "round again after two seconds");
+        assert!((0..=4 * quarter).all(|f| at(f).x.abs() < 1e-9), "never sideways");
+        assert_eq!(Modifier::Bob { amplitude: 1.0, frequency: 1.0 }.label(), "Bob");
     }
 
     /// **A drift loops, and its phase says where in the loop it starts.**

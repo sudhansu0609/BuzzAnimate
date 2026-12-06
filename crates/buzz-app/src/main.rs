@@ -51,6 +51,7 @@ fn main() -> Result<()> {
     buzz_ai::ai_config::ensure_claude_key();
 
     init_tracing();
+    keep_crashes();
 
     // `--gpu <substring>` forces a specific adapter; `--script <file>` runs a
     // script over the document once it is open; `--brief <file>` and
@@ -256,6 +257,43 @@ fn init_tracing() {
         .init();
 }
 
+/// Where logs and crash reports go: `%LOCALAPPDATA%\BuzzAnimate\logs` on
+/// Windows; without LOCALAPPDATA, `~/Library/Logs/BuzzAnimate` on a Mac and
+/// `~/.config/BuzzAnimate/logs` elsewhere.
+fn log_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let fallback_dir = home.map(|h| h.join("Library").join("Logs").join("BuzzAnimate"));
+    #[cfg(not(target_os = "macos"))]
+    let fallback_dir = home.map(|h| h.join(".config").join("BuzzAnimate").join("logs"));
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| std::path::PathBuf::from(base).join("BuzzAnimate").join("logs"))
+        .or(fallback_dir)
+}
+
+/// **A crash leaves its reason behind** (user 2026-11-20: "the app crashed",
+/// with nothing to say why). A panic in an app opened from Finder printed to
+/// a terminal nobody had, and `last.log` starts afresh at the next launch.
+/// Now what panicked, where, and the backtrace go to the log and to a file of
+/// their own, `crash-<time>.log` beside it, which no launch overwrites; the
+/// panic then goes on as before.
+fn keep_crashes() {
+    let dir = log_dir();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let report = format!("BuzzAnimate panicked on thread '{thread}': {info}\n\n{backtrace}\n");
+        tracing::error!("{report}");
+        if let Some(dir) = &dir {
+            let _ = std::fs::create_dir_all(dir);
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let _ = std::fs::write(dir.join(format!("crash-{stamp}.log")), &report);
+        }
+        previous(info);
+    }));
+}
+
 /// **Release build: tracing to a log file**, because `windows_subsystem =
 /// "windows"` (see the module doc) means this build has no console for
 /// `tracing_subscriber`'s default stderr writer to reach — today, a hang or a
@@ -269,16 +307,7 @@ fn init_tracing() {
 /// diagnostic.
 #[cfg(not(debug_assertions))]
 fn init_tracing() {
-    // Without LOCALAPPDATA (macOS, Linux): `~/Library/Logs/BuzzAnimate` on a
-    // Mac, `~/.config/BuzzAnimate/logs` elsewhere.
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let fallback_dir = home.map(|h| h.join("Library").join("Logs").join("BuzzAnimate"));
-    #[cfg(not(target_os = "macos"))]
-    let fallback_dir = home.map(|h| h.join(".config").join("BuzzAnimate").join("logs"));
-    let file = std::env::var_os("LOCALAPPDATA")
-        .map(|base| std::path::PathBuf::from(base).join("BuzzAnimate").join("logs"))
-        .or(fallback_dir)
+    let file = log_dir()
         .and_then(|dir| {
             std::fs::create_dir_all(&dir).ok()?;
             // Truncated (not appended): `File::create` — each launch starts

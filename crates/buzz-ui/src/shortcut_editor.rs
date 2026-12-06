@@ -161,3 +161,47 @@ pub fn shortcut_editor(
     }
     changed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `open` shows the editor and wipes the previous session's filter text
+    /// and any half-finished key capture, so a reopened editor never binds
+    /// the next keypress to a stale row.
+    #[test]
+    fn open_resets_filter_and_capture() {
+        let mut state = ShortcutEditorState {
+            open: false,
+            filter: "save".into(),
+            capturing: Some(Command::Save),
+        };
+        state.open();
+        assert!(state.open);
+        assert!(state.filter.is_empty());
+        assert!(state.capturing.is_none());
+        state.open(); // idempotent
+        assert!(state.open);
+    }
+
+    /// A new state is closed with nothing captured.
+    #[test]
+    fn default_state_is_closed() {
+        let state = ShortcutEditorState::default();
+        assert!(!state.open && state.filter.is_empty() && state.capturing.is_none());
+    }
+
+    /// A closed editor draws nothing and never reports a keymap change, even
+    /// with a capture pending (it cannot see keys while closed).
+    #[test]
+    fn closed_editor_reports_no_change() {
+        let ctx = egui::Context::default();
+        let mut state = ShortcutEditorState { capturing: Some(Command::New), ..Default::default() };
+        let mut workspace = Workspace::default();
+        let before = format!("{:?}", workspace.keymap);
+        let changed = shortcut_editor(&ctx, &mut state, &mut workspace);
+        assert!(!changed);
+        assert!(!state.open);
+        assert_eq!(format!("{:?}", workspace.keymap), before);
+    }
+}

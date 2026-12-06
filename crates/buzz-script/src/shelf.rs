@@ -163,6 +163,32 @@ pub(crate) fn install<'js>(
             .unwrap_or(0))
     });
 
+    // `getSelectedLayers()`: the layers the script last named with
+    // `setSelectedLayers`, else those selected on the timeline when it
+    // started, else the current layer — indices, as Animate gives them.
+    host_fn!(ctx, host, state, "selectedLayerIndices", |state| {
+        let s = state.borrow();
+        let picked: Vec<i32> = match s.selected_layer {
+            Some(i) => vec![i],
+            None => {
+                let layers = s.scene().layers();
+                let mut found: Vec<i32> = s
+                    .context
+                    .selected_layers
+                    .iter()
+                    .filter_map(|id| layers.iter().position(|l| l.id == *id))
+                    .map(|p| p as i32)
+                    .collect();
+                if found.is_empty() {
+                    found.extend(s.context.active_layer.and_then(|a| layers.iter().position(|l| l.id == a)).map(|p| p as i32));
+                }
+                found.sort_unstable();
+                found
+            }
+        };
+        Ok(serde_json::to_string(&picked).unwrap_or_else(|_| "[]".into()))
+    });
+
     host_fn!(ctx, host, state, "sceneRevision", |state| {
         Ok(state.borrow().scene().revision() as f64)
     });
@@ -191,11 +217,7 @@ pub(crate) fn install<'js>(
             let skew_x = (-c).atan2(d).to_degrees();
             let (loop_mode, name) = match &obj.kind {
                 ObjectKind::Instance(i) => (
-                    match i.loop_mode {
-                        buzz_scene::LoopMode::Loop => "loop",
-                        buzz_scene::LoopMode::PlayOnce => "play once",
-                        buzz_scene::LoopMode::SingleFrame => "single frame",
-                    },
+                    i.loop_mode.animate_name(),
                     obj.name.clone().unwrap_or_default(),
                 ),
                 _ => ("", obj.name.clone().unwrap_or_default()),
@@ -265,11 +287,7 @@ pub(crate) fn install<'js>(
                     o.name = if n.is_empty() { None } else { Some(n) };
                 }
                 if let (ObjectKind::Instance(i), Some(l)) = (&mut o.kind, loop_mode) {
-                    i.loop_mode = match l.as_str() {
-                        "play once" => buzz_scene::LoopMode::PlayOnce,
-                        "single frame" => buzz_scene::LoopMode::SingleFrame,
-                        _ => buzz_scene::LoopMode::Loop,
-                    };
+                    i.loop_mode = buzz_scene::LoopMode::from_animate_name(&l).unwrap_or_default();
                 }
             });
             Ok(())

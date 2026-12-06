@@ -93,6 +93,49 @@ struct StageStamp {
     /// **into** it. See the reuse test in `run`: it is what makes the frame
     /// after a brush stroke rebuild rather than keep the stale ink.
     painted_preview: bool,
+    /// The unlocked mask layer being drawn on, if the active layer is one: the
+    /// one mask the stage draws unclipped (`MaskDisplay::Editing`), so moving
+    /// on to or off it has to redraw.
+    mask_drawn_on: Option<u64>,
+}
+
+/// Frames drawn and stage re-encodes since launch, and why each re-encode
+/// happened — what to read when the frame time climbs (`GET /api/state`).
+#[derive(Default)]
+struct Perf {
+    frames: u64,
+    encodes: u64,
+    last_cause: String,
+    causes: std::collections::BTreeMap<String, u64>,
+    /// Redraws asked for by background work landing, by what asked.
+    redraws: std::collections::BTreeMap<&'static str, u64>,
+}
+
+/// Why the stage was encoded again: the first refusal that applied, else
+/// the parts of the stamp that moved.
+fn encode_cause<const N: usize>(old: Option<&StageStamp>, new: &StageStamp, refusals: [(&str, bool); N]) -> String {
+    if let Some((why, _)) = refusals.iter().find(|(_, on)| *on) {
+        return (*why).to_string();
+    }
+    let Some(old) = old else { return "first frame".into() };
+    let moved: Vec<&str> = [
+        ("revision", old.revision != new.revision),
+        ("frame", old.frame != new.frame),
+        ("camera", old.camera != new.camera),
+        ("area", old.area != new.area),
+        ("edit path", old.edit_path != new.edit_path),
+        ("onion", old.onion != new.onion),
+        ("edit multiple", old.edit_multiple != new.edit_multiple),
+        ("lights generation", old.lights_generation != new.lights_generation),
+        ("lights", old.lights != new.lights),
+        ("painted preview", old.painted_preview != new.painted_preview),
+        ("mask", old.mask_drawn_on != new.mask_drawn_on),
+    ]
+    .into_iter()
+    .filter(|(_, m)| *m)
+    .map(|(n, _)| n)
+    .collect();
+    if moved.is_empty() { "unknown".into() } else { moved.join("+") }
 }
 
 /// A batch of shading geometry being built off the UI thread.
@@ -250,6 +293,19 @@ fn reveal_in_folder(path: &std::path::Path) {
 }
 
 /// What to call a file in front of a person: its name, not its whole path.
+/// `folder/base.extension`, or with " 2", " 3"\u{2026} after `base` while that
+/// is taken, so an export offered by default never replaces an earlier one.
+fn free_export_name(folder: &std::path::Path, base: &str, extension: Option<&str>) -> std::path::PathBuf {
+    let named = |n: u32| {
+        let base = if n == 1 { base.to_string() } else { format!("{base} {n}") };
+        folder.join(match extension {
+            Some(e) => format!("{base}.{e}"),
+            None => base,
+        })
+    };
+    (1..10_000).map(named).find(|p| !p.exists()).unwrap_or_else(|| named(1))
+}
+
 fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -265,6 +321,127 @@ fn is_animate_file(path: &std::path::Path) -> bool {
         || path.join("DOMDocument.xml").is_file()
 }
 
+/// **A tool cursor whose tip is the point** — the Paint Bucket's stream, the
+/// Eyedropper's fine point — drawn so that `pos` is exactly that tip and
+/// nothing covers it. `peek` is, for the Eyedropper, what it would take there
+/// (shown in its barrel and a chip with the hex code), and for the bucket the
+/// fill it pours.
+fn paint_tip_cursor(painter: &egui::Painter, pos: egui::Pos2, tool: buzz_ui::ToolId, peek: Option<(peniko::Color, bool)>) {
+    // The glyph in a 20-point box whose bottom-left corner is the tip.
+    const S: f32 = 20.0;
+    let at = |u: f32, v: f32| egui::pos2(pos.x + u * S, pos.y + (v - 1.0) * S);
+    let white = egui::Color32::WHITE;
+    let edge = egui::Stroke::new(1.0, egui::Color32::BLACK);
+    let shape = |points: &[(f32, f32)], fill: egui::Color32| {
+        egui::Shape::convex_polygon(points.iter().map(|(u, v)| at(*u, *v)).collect(), fill, edge)
+    };
+    if tool == buzz_ui::ToolId::PaintBucket {
+        // **An ink bucket, plainly** (user 2026-11-28: "make it more visible
+        // and more like an ink bucket, and shorter"): a pail with its rim,
+        // tapered body and handle, tipped so its mouth faces the tip, the
+        // paint — in the fill colour it will lay — in its mouth and in a
+        // short spill ending on the tip. Drawn in screen points about the
+        // tip (14 across, where the old one ran a 20-point stream), and
+        // outlined twice, black then white, so it reads on any artwork.
+        // **White all over, outlined in black** (user 2026-11-28: "the colour
+        // of the ink bucket and eyedropper shall be white so it is easily
+        // visible"): the fill colour about to be laid is in the Tools panel's
+        // well, and a pail painted in it vanished on artwork of that colour.
+        let paint = white;
+        let _ = (at, shape, peek);
+        // The pail upright, its rim's centre at the origin, then turned so
+        // the mouth faces down and to the left, and set up and to the right
+        // of the tip: about 16 points from the tip to the handle.
+        let (sin, cos) = (-135f32).to_radians().sin_cos();
+        let k = 0.95;
+        let place = |x: f32, y: f32| pos + egui::vec2(4.2, -4.2) + egui::vec2(x * cos - y * sin, x * sin + y * cos) * k;
+        let halo = egui::Stroke::new(2.4, egui::Color32::BLACK);
+        let outline = |points: Vec<egui::Pos2>, fill: egui::Color32| {
+            painter.add(egui::Shape::convex_polygon(points.clone(), egui::Color32::TRANSPARENT, halo));
+            painter.add(egui::Shape::convex_polygon(points, fill, egui::Stroke::new(0.8, egui::Color32::BLACK)));
+        };
+        // The handle, swung back behind the pail and showing past its base —
+        // drawn first, so the mouth, the paint and the spill stay clear.
+        let handle: Vec<egui::Pos2> = (0..=12)
+            .map(|a| {
+                let a = std::f32::consts::PI * a as f32 / 12.0;
+                place(-5.4 * a.cos(), 1.0 + 10.5 * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(handle.clone(), egui::Stroke::new(3.0, egui::Color32::BLACK)));
+        painter.add(egui::Shape::line(handle, egui::Stroke::new(1.3, white)));
+        // The body, wider at the rim, with a band round it so it reads as a
+        // pail and not a cup.
+        outline(vec![place(-5.0, 0.0), place(5.0, 0.0), place(3.6, 8.5), place(-3.6, 8.5)], white);
+        painter.line_segment([place(-4.4, 3.8), place(4.4, 3.8)], egui::Stroke::new(1.0, egui::Color32::from_gray(120)));
+        // The rim, full of paint.
+        let rim: Vec<egui::Pos2> = (0..16)
+            .map(|a| {
+                let a = std::f32::consts::TAU * a as f32 / 16.0;
+                place(5.0 * a.cos(), 1.5 * a.sin())
+            })
+            .collect();
+        outline(rim, paint);
+        // The spill: a short run from the lip to a round drop on the tip.
+        let lip = place(0.0, -1.2);
+        painter.line_segment([lip, pos], egui::Stroke::new(3.8, egui::Color32::BLACK));
+        painter.line_segment([lip, pos], egui::Stroke::new(2.0, paint));
+        painter.circle(pos, 2.2, paint, egui::Stroke::new(1.1, egui::Color32::BLACK));
+    } else {
+        let ink = peek.map_or(egui::Color32::from_gray(140), |(c, _)| {
+            let [r, g, b, a] = c.to_rgba8().to_u8_array();
+            egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+        });
+        // **A dropper** (user 2026-11-17: "instead of the big circle, an
+        // eyedropper with one end a small pointed pipe and the other the
+        // dropper's end"): a thin glass pipe, holding what it will take,
+        // narrowing to a point on the tip; a collar; and a rubber bulb with a
+        // rounded end. Laid along the diagonal from the tip, 15 points long.
+        // 15 points long (user 2026-11-28: "make it shorter"); it was 22.
+        const L: f32 = 15.0 / S;
+        // Shorter, not thinner: its width is the 22-point dropper's.
+        const W: f32 = 22.0 / S;
+        let along = |t: f32, w: f32| {
+            let (t, w) = (t * L, w * W);
+            (std::f32::consts::FRAC_1_SQRT_2 * (t + w), 1.0 - std::f32::consts::FRAC_1_SQRT_2 * (t - w))
+        };
+        let piece = |points: &[(f32, f32)], fill: egui::Color32| {
+            let points: Vec<(f32, f32)> = points.iter().map(|(t, w)| along(*t, *w)).collect();
+            shape(&points, fill)
+        };
+        // The pipe.
+        // White, outlined, like the bucket (user 2026-11-28); the colour it
+        // would take is in the chip beside it.
+        painter.add(piece(&[(0.0, 0.0), (0.24, 0.035), (0.80, 0.042), (0.80, -0.042), (0.24, -0.035)], white));
+        // The collar.
+        painter.add(piece(&[(0.78, 0.075), (0.90, 0.075), (0.90, -0.075), (0.78, -0.075)], egui::Color32::from_gray(200)));
+        // The bulb: straight sides and a round end.
+        let mut bulb = vec![(0.90, 0.088), (1.20, 0.088)];
+        for i in 1..8 {
+            let a = std::f32::consts::FRAC_PI_2 - i as f32 / 8.0 * std::f32::consts::PI;
+            bulb.push((1.20 + 0.088 * a.cos(), 0.088 * a.sin()));
+        }
+        bulb.extend([(1.20, -0.088), (0.90, -0.088)]);
+        painter.add(piece(&bulb, white));
+        // The chip: the colour and its code, clear of the tip.
+        let text = match peek {
+            Some((c, is_fill)) => {
+                let [r, g, b, a] = c.to_rgba8().to_u8_array();
+                let hex = if a == 255 { format!("#{r:02X}{g:02X}{b:02X}") } else { format!("#{r:02X}{g:02X}{b:02X}{a:02X}") };
+                format!("{hex} {}", if is_fill { "fill" } else { "stroke" })
+            }
+            None => "nothing here".to_string(),
+        };
+        let galley = painter.layout_no_wrap(text, egui::FontId::monospace(10.0), egui::Color32::WHITE);
+        let chip = egui::Rect::from_min_size(egui::pos2(pos.x + 10.0, pos.y + 6.0), egui::vec2(12.0, 12.0));
+        let label = egui::Rect::from_min_size(egui::pos2(chip.right() + 4.0, chip.center().y - galley.size().y / 2.0), galley.size());
+        painter.rect_filled(chip.union(label).expand(3.0), 3.0, egui::Color32::from_black_alpha(190));
+        egui::color_picker::show_color_at(&painter, ink, chip);
+        painter.rect_stroke(chip, 1.0, egui::Stroke::new(1.0, white), egui::StrokeKind::Inside);
+        painter.galley(label.min, galley, egui::Color32::WHITE);
+    }
+}
+
 /// The resize arrow that lies along `direction` on screen — horizontal,
 /// vertical, or one of the two diagonals, whichever the line is nearest.
 ///
@@ -272,6 +449,91 @@ fn is_animate_file(path: &std::path::Path) -> bool {
 /// into half a turn first: the handle at the top-left and the one at the
 /// bottom-right want the same arrow. Screen y runs down, so a positive-slope
 /// line is the north-west/south-east one.
+/// **Free Transform's pointer, as Animate draws it** (user 2026-11-28: "the
+/// free transform tool shall work exactly like Adobe Animate"): the resize
+/// arrows on a handle, the curved arrow just outside a corner, the skew arrows
+/// on an edge, the arrow with a four-way badge inside the box (a drag there
+/// moves), and the arrow with a small circle over the transformation point.
+/// egui has system cursors only for the resize arrows; the others are drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TransformCursor {
+    /// A system cursor (the resize arrows along a handle).
+    System(egui::CursorIcon),
+    /// Turn: a curved arrow round the hotspot.
+    Rotate,
+    /// Skew: two half arrows sliding past each other along the edge, which
+    /// runs in this direction on screen.
+    Skew(egui::Vec2),
+    /// Inside the box: the arrow, with the four-way move badge.
+    Move,
+    /// On the transformation point: the arrow, with a small circle.
+    Pivot,
+}
+
+/// Animate's rotate cursor: three quarters of a circle round `pos` with an
+/// arrowhead, outlined so it reads on any artwork.
+fn paint_rotate_cursor(painter: &egui::Painter, pos: egui::Pos2) {
+    let r = 7.0;
+    let points: Vec<egui::Pos2> = (0..=18)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 18.0) * 1.5 * std::f32::consts::PI;
+            pos + egui::vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    let end = *points.last().expect("points");
+    // The arrowhead at the arc's end, pointing on round it.
+    let head = [end + egui::vec2(-4.0, -3.5), end, end + egui::vec2(-4.0, 3.5)];
+    for (stroke, width) in [(egui::Color32::BLACK, 3.5), (egui::Color32::WHITE, 1.5)] {
+        painter.add(egui::Shape::line(points.clone(), egui::Stroke::new(width, stroke)));
+        painter.add(egui::Shape::line(head.to_vec(), egui::Stroke::new(width, stroke)));
+    }
+}
+
+/// Animate's skew cursor: two half arrows, one each side of `pos`, pointing
+/// opposite ways along `along`.
+fn paint_skew_cursor(painter: &egui::Painter, pos: egui::Pos2, along: egui::Vec2) {
+    let d = if along.length() > 0.0 { along.normalized() } else { egui::vec2(1.0, 0.0) };
+    let n = egui::vec2(-d.y, d.x);
+    let half = 8.0;
+    for side in [-1.0f32, 1.0] {
+        let base = pos + n * (3.0 * side);
+        let dir = d * side;
+        let tail = base - dir * half;
+        let tip = base + dir * half;
+        // A half arrowhead on the outside of each line, as Animate draws it.
+        let barb = tip - dir * 4.0 + n * (3.5 * side);
+        for (stroke, width) in [(egui::Color32::BLACK, 3.5), (egui::Color32::WHITE, 1.5)] {
+            painter.add(egui::Shape::line(vec![tail, tip, barb], egui::Stroke::new(width, stroke)));
+        }
+    }
+}
+
+/// The badge Animate puts beside its arrow: the four-way move cross, or the
+/// small circle of the transformation point.
+fn paint_cursor_badge(painter: &egui::Painter, pos: egui::Pos2, cursor: TransformCursor) {
+    let at = pos + egui::vec2(14.0, 16.0);
+    match cursor {
+        TransformCursor::Move => {
+            let a = 5.5;
+            for (stroke, width) in [(egui::Color32::BLACK, 3.5), (egui::Color32::WHITE, 1.5)] {
+                let s = egui::Stroke::new(width, stroke);
+                painter.line_segment([at - egui::vec2(a, 0.0), at + egui::vec2(a, 0.0)], s);
+                painter.line_segment([at - egui::vec2(0.0, a), at + egui::vec2(0.0, a)], s);
+                for d in [egui::vec2(1.0, 0.0), egui::vec2(-1.0, 0.0), egui::vec2(0.0, 1.0), egui::vec2(0.0, -1.0)] {
+                    let tip = at + d * a;
+                    let n = egui::vec2(-d.y, d.x);
+                    painter.add(egui::Shape::line(vec![tip - d * 2.5 + n * 2.5, tip, tip - d * 2.5 - n * 2.5], s));
+                }
+            }
+        }
+        TransformCursor::Pivot => {
+            painter.circle_stroke(at, 3.5, egui::Stroke::new(3.0, egui::Color32::BLACK));
+            painter.circle_stroke(at, 3.5, egui::Stroke::new(1.5, egui::Color32::WHITE));
+        }
+        _ => {}
+    }
+}
+
 fn resize_cursor_along(direction: buzz_geom::Vec2) -> egui::CursorIcon {
     let turn = direction.y.atan2(direction.x).rem_euclid(std::f64::consts::PI);
     match (turn / std::f64::consts::FRAC_PI_4).round() as i32 % 4 {
@@ -300,6 +562,72 @@ fn fresh_light_cache() -> buzz_render::document::DrawCache {
         cache.set_symbol_reuse(false);
     }
     cache
+}
+
+/// The side of a Set Visemes picture, in pixels: twice the size it is shown,
+/// so it stays sharp on a Retina screen.
+const VISEME_THUMB_PIXELS: u32 = 88;
+
+/// **Each frame of mouth chart `mouth`, drawn on its own**, `side` pixels
+/// square: an instance frozen on that frame, every frame framed alike — on
+/// the bounds of them all — so the shapes compare at one size. At most 120
+/// frames; none when no exporter can be had (no GPU).
+/// How fast a Cast character breathes when placed: at rest (the Breathe
+/// modifier's own default).
+const CAST_BREATHS_PER_MINUTE: f64 = 14.0;
+
+fn mouth_chart_pictures(scene: &buzz_scene::Scene, mouth: buzz_scene::SymbolId, side: u32) -> Vec<buzz_export::Frame> {
+    let Some(length) = scene.library().get(mouth).map(|s| s.length().clamp(1, 120)) else {
+        return Vec::new();
+    };
+    let Ok(mut exporter) = buzz_export::Exporter::new(&buzz_render::GpuPreference::default()) else {
+        return Vec::new();
+    };
+    let mut mini = scene.clone();
+    mini.edit_document();
+    mini.stage_mut().size = buzz_geom::Size::new(f64::from(side), f64::from(side));
+    mini.camera_mut().enabled = false;
+    for id in mini.layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+        mini.remove_layer(id);
+    }
+    let frozen = |frame: u32| {
+        let mut object = buzz_scene::Object::instance_of(buzz_scene::ObjectId(u64::MAX - 1), mouth);
+        if let buzz_scene::ObjectKind::Instance(instance) = &mut object.kind {
+            instance.first_frame = frame;
+            instance.loop_mode = buzz_scene::LoopMode::SingleFrame;
+        }
+        object
+    };
+    let mut bounds: Option<buzz_geom::Rect> = None;
+    for frame in 0..length {
+        let b = mini.resolved_bounds(&frozen(frame));
+        if b.width() > 0.0 && b.height() > 0.0 {
+            bounds = Some(bounds.map_or(b, |a| a.union(b)));
+        }
+    }
+    let Some(bounds) = bounds else {
+        return Vec::new();
+    };
+    let half = f64::from(side) / 2.0;
+    let scale = (f64::from(side) / bounds.width()).min(f64::from(side) / bounds.height()) / 1.15;
+    let place = buzz_geom::Affine::translate(buzz_geom::Vec2::new(half, half))
+        * buzz_geom::Affine::scale(scale)
+        * buzz_geom::Affine::translate(-bounds.center().to_vec2());
+    let layer = mini.add_layer("Viseme", buzz_scene::LayerKind::Normal);
+    let settings = buzz_export::ExportSettings::for_stage(&mini);
+    let mut out = Vec::new();
+    for frame in 0..length {
+        let mut object = frozen(frame);
+        object.transform = place;
+        mini.update_layer(layer, |l| {
+            l.frames.set_objects(0, vec![std::sync::Arc::new(object)]);
+        });
+        match exporter.render(&mini, 0, &settings) {
+            Ok(picture) => out.push(picture),
+            Err(_) => return Vec::new(),
+        }
+    }
+    out
 }
 
 /// Where a scrollbar's thumb goes, and how much of the extent is on screen.
@@ -361,12 +689,47 @@ fn pasteboard(workspace: &buzz_ui::Workspace) -> Color {
 /// One wheel notch.
 const WHEEL_ZOOM_STEP: f64 = 1.18;
 
+/// The zoom field's number, never wider than "999999": whole percents from
+/// 100, one decimal below, and a power of ten past a million, so the field's
+/// fixed slot in the title bar always holds it (see `status_strip`).
+fn zoom_percent_text(percent: f64) -> String {
+    if percent >= 1e6 {
+        format!("{percent:.1e}")
+    } else if percent >= 100.0 {
+        format!("{percent:.0}")
+    } else {
+        format!("{percent:.1}")
+    }
+}
+
 /// How often autosave is offered a chance to run.
 ///
 /// Once a second: the check itself compares two integers, and the policy it
 /// feeds writes after a pause in drawing, which a five-second poll would blunt
 /// into "up to ten seconds".
 const AUTOSAVE_POLL: Duration = Duration::from_secs(1);
+/// How long a document is left unchanged before File ▸ Auto-Save writes it:
+/// long enough that a burst of edits is one write, short enough that work is
+/// on disk before anyone thinks to reach for Cmd+S.
+const AUTO_SAVE_QUIET: Duration = Duration::from_millis(1500);
+/// How often an idle window checks back on a pending Auto-Save: a write on
+/// the background pool, or a save held off by a mouse button.
+const AUTO_SAVE_RETRY: Duration = Duration::from_millis(250);
+
+/// File ▸ Auto-Save's state between frames.
+struct AutoSaveState {
+    /// The document revision last seen, and when it last changed.
+    revision: Option<u64>,
+    changed_at: Instant,
+    /// The write on the background pool, if one is running.
+    in_flight: Option<std::sync::mpsc::Receiver<(buzz_doc::SavePlan, Result<(), String>)>>,
+}
+
+impl Default for AutoSaveState {
+    fn default() -> Self {
+        Self { revision: None, changed_at: Instant::now(), in_flight: None }
+    }
+}
 
 struct TargetTexture {
     #[allow(dead_code, reason = "kept alive so the view stays valid")]
@@ -444,6 +807,9 @@ pub enum Pick {
     AnimateAssets,
     /// Where an export should be written.
     Export(buzz_ui::ExportKind),
+    /// The export dialog's Choose\u{2026}: where it will write, kept in the
+    /// dialog until Export is pressed.
+    ExportDestination(buzz_ui::ExportKind),
     /// Where to write the document as an Animate `.fla`.
     ExportFla,
     /// A subtitle file to read onto the timeline.
@@ -452,6 +818,30 @@ pub enum Pick {
     ExportCaptions,
     /// A reference image for AI ▸ Scene from Image.
     AiSceneImage,
+    /// The ComfyUI workflow for AI ▸ Generate Image.
+    GenerateWorkflow,
+    /// A recording to use as the Voices panel's take.
+    VoiceTake,
+    /// An Animate keyboard-shortcut file to bring over.
+    AnimateKeymap,
+    /// Bring Character Here's **From a file…**: a document not open, whose
+    /// characters join the list.
+    BringFromFile,
+}
+
+/// **The AI work is done: give its memory back.** The ONNX models (SAM 2, LaMa,
+/// the segmenters), the transcription model and the LM Studio models this app
+/// picked are unloaded; each loads again the next time a task needs it. On a
+/// thread of its own, since LM Studio can take a few seconds to unload.
+fn release_ai_memory() {
+    let _ = std::thread::Builder::new().name("release-ai".into()).spawn(|| {
+        let onnx = buzz_ai::onnx::release_pool();
+        let whisper = buzz_ai::transcribe::release_pooled();
+        let lm_studio = crate::produce::release_used_lm_studio();
+        if onnx > 0 || whisper || !lm_studio.is_empty() {
+            tracing::info!(onnx, whisper, ?lm_studio, "AI work done: models unloaded");
+        }
+    });
 }
 
 /// A compact UTC timestamp, `YYYY-MM-DD HHhMM`, for naming a snapshot. Built
@@ -670,10 +1060,26 @@ enum AiResult {
     /// File > AI > Story to Screenplay (ANIMATE_COPILOT_PLAN B1): the cast
     /// lines and where `screenplay.md` was written.
     StoryConverted { cast: Vec<String>, screenplay: std::path::PathBuf },
+    /// The Lip Sync window's Sync, heard by Rhubarb: keys as Animate visemes
+    /// from the sound's start, and where they go.
+    LipSyncHeard {
+        keys: Vec<(u32, usize)>,
+        length: u32,
+        start: u32,
+        mouth: u64,
+        layer: u64,
+        placement: buzz_geom::Affine,
+        secs: f64,
+    },
+    /// A talking command over the talk ranges, with the dialogue under them
+    /// heard by Rhubarb: keys as Animate visemes from `start`.
+    TalkRangesHeard { pending: PendingTalkRanges, keys: Vec<(u32, usize)>, start: u32, secs: f64 },
     /// Sequence > Lip Sync All Characters (E3): the dialogue heard and matched to the script's lines.
     LipSyncAllHeard {
         lines: Vec<crate::scene_life::SpokenLine>,
         visemes: buzz_audio::VisemeTrack,
+        rhubarb: Option<Vec<(u32, usize)>>,
+        scripted: bool,
         start: u32,
         notes: Vec<String>,
         secs: f64,
@@ -967,13 +1373,21 @@ struct UsageCache {
     /// The document revision `counts` were computed for.
     revision: Option<u64>,
     counts: std::collections::BTreeMap<buzz_scene::SymbolId, usize>,
+    /// The same for pictures and sounds, which the Library counts too.
+    media: MediaUses,
     /// A recompute in flight: the revision it is for, and where it will land.
     #[allow(clippy::type_complexity)]
     in_flight: Option<(
         u64,
-        crossbeam_channel::Receiver<std::collections::BTreeMap<buzz_scene::SymbolId, usize>>,
+        crossbeam_channel::Receiver<(std::collections::BTreeMap<buzz_scene::SymbolId, usize>, MediaUses)>,
     )>,
 }
+
+/// Uses of each picture and of each sound.
+type MediaUses = (
+    std::collections::BTreeMap<buzz_scene::ImageId, usize>,
+    std::collections::BTreeMap<buzz_scene::SoundId, usize>,
+);
 
 impl UsageCache {
     /// The counts to show right now — the freshest that have finished.
@@ -991,7 +1405,7 @@ impl UsageCache {
     fn spawned(
         &mut self,
         revision: u64,
-        rx: crossbeam_channel::Receiver<std::collections::BTreeMap<buzz_scene::SymbolId, usize>>,
+        rx: crossbeam_channel::Receiver<(std::collections::BTreeMap<buzz_scene::SymbolId, usize>, MediaUses)>,
     ) {
         self.in_flight = Some((revision, rx));
     }
@@ -1017,10 +1431,12 @@ impl UsageCache {
         let Some((revision, rx)) = &self.in_flight else {
             return;
         };
-        if let Ok(counts) = rx.try_recv() {
+        if let Ok((counts, media)) = rx.try_recv() {
             let revision = *revision;
             self.in_flight = None;
-            self.install(revision, counts);
+            if self.install(revision, counts) {
+                self.media = media;
+            }
         }
     }
 }
@@ -1032,6 +1448,11 @@ struct ScriptRun {
     result: crossbeam_channel::Receiver<(buzz_scene::Scene, buzz_script::ScriptOutcome)>,
     /// The undo step's name: "Run Script", or the Animate command that ran.
     label: String,
+    /// The film (`Document::uid`) and scene the script ran on: its result
+    /// goes back there and nowhere else, even when another tab is open by
+    /// the time it finishes.
+    doc: u64,
+    scene: usize,
 }
 
 pub struct App {
@@ -1039,6 +1460,9 @@ pub struct App {
     editor: Editor,
     jobs: Arc<JobSystem>,
     preference: GpuPreference,
+    /// Where the last export from the dialog went, so the next is offered
+    /// beside it. This session only.
+    last_export_folder: Option<std::path::PathBuf>,
     /// Each font family traced in its own face, for the picker. View state, and
     /// built lazily: a family is outlined the first time its row is drawn.
     font_previews: buzz_ui::FontPreviews,
@@ -1050,6 +1474,17 @@ pub struct App {
     /// means egui is idle and wants no timed repaint. Folded into
     /// [`App::wants_frame`] so the loop wakes for tooltips and animations.
     egui_repaint: Option<Instant>,
+    /// When to try again for a frame the covered window could not draw.
+    occluded_retry: Option<Instant>,
+    /// Bring Character Here's list while it is open: group, the scene it is
+    /// in when not this one, and the character.
+    #[allow(clippy::type_complexity)]
+    bring_list: Option<Vec<(String, Option<Arc<buzz_scene::Scene>>, crate::bring::Candidate)>>,
+    /// **Files read for Bring Character Here** that are not open: each one's
+    /// name and its scenes (name, scene), so their characters are listed.
+    bring_files: Vec<(String, Vec<(String, Arc<buzz_scene::Scene>)>)>,
+    /// A file being read for Bring Character Here, off the UI thread.
+    bring_loading: Option<(String, crossbeam_channel::Receiver<Result<Vec<(String, Arc<buzz_scene::Scene>)>, String>>)>,
     /// Escape hatch: `BUZZ_POLL=1` forces the old always-redraw loop, for
     /// bisecting any report of stale UI.
     force_poll: bool,
@@ -1059,6 +1494,10 @@ pub struct App {
     /// tooltip, a background install elsewhere) does not re-encode a huge stage.
     /// See [`StageStamp`].
     stage_stamp: Option<StageStamp>,
+    /// Counts for `/api/state`: see [`Perf`].
+    perf: Perf,
+    /// The stage state drawn with no shading owed; see [`ShadingOwed`].
+    shading_owes_nothing: Option<(u64, u32, u64)>,
     /// The stage's scrollable content extent, cached by `(revision, frame)`.
     /// Computing it walks and resolves every object's bounds through the library
     /// — cheap on a small file, seconds on a rig-heavy import — so it must not
@@ -1069,10 +1508,7 @@ pub struct App {
     /// an instance's bounds by re-walking the library is exponential in the
     /// nesting; against this table it is a lookup. Rebuilt only on an edit, so it
     /// stays warm across every frame the user scrubs through.
-    bounds_table: Option<(
-        u64,
-        std::collections::HashMap<buzz_scene::SymbolId, buzz_geom::Rect>,
-    )>,
+    bounds_table: Option<(u64, std::sync::Arc<buzz_scene::BoundsTable>)>,
     /// Bumped whenever installed lighting geometry changes what the stage would
     /// encode, so a retained stage is invalidated when a light's shading lands.
     lights_generation: u64,
@@ -1111,6 +1547,9 @@ pub struct App {
     /// press elsewhere in the same handler can test it against the resize
     /// border without egui's own input state, which is a frame behind.
     last_cursor: Option<egui::Pos2>,
+    /// The system pointer is hidden with `NSCursor.hide` — see
+    /// [`hide_system_cursor`] — and owes an `unhide`.
+    system_cursor_hidden: bool,
     /// Per-frame section timing and the over-budget warning. See
     /// [`crate::profile`].
     profiler: crate::profile::FrameProfiler,
@@ -1126,6 +1565,19 @@ pub struct App {
     /// on their own and do not always carry a force of their own; `None` is a
     /// device with no sensor, which reads as drawing at full pressure.
     pen_pressure: Option<f64>,
+    /// **The pen's pressure on each pointer move since the last frame**, as the
+    /// OS reported it — one entry per `CursorMoved`, `None` for a move that was
+    /// not a pen's. Only macOS fills it: winit 0.30 drops a tablet's pressure
+    /// there, so it is read off the AppKit event (see [`tablet_pressure_now`]).
+    /// egui turns each `CursorMoved` into one `PointerMoved`, so the two lists
+    /// line up, entry for entry.
+    os_pen_moves: Vec<Option<f64>>,
+    /// [`Self::os_pen_moves`] for the frame being built, taken with egui's input.
+    frame_pen_moves: Vec<Option<f64>>,
+    /// The last pressure the OS reported for a pen press or drag, cleared by
+    /// any mouse event that was not a pen's — what a press takes when egui only
+    /// calls the drag started a frame or two after the button went down.
+    os_pen_last: Option<f64>,
     /// Where a Space-drag or middle-button pan last measured the pointer, in
     /// stage-local screen points (see `local` in `handle_stage_input`).
     ///
@@ -1144,6 +1596,26 @@ pub struct App {
     /// A close request with work that would be lost raises this instead of
     /// exiting, so a half-written film is a decision rather than an accident.
     quit_prompt: bool,
+    /// Convert to Symbol / New Symbol, asking for the name and type.
+    symbol_dialog: Option<crate::symbol_dialog::SymbolDialog>,
+    /// Move Stage Frames…: the frames to move and where to, while it is open.
+    move_stage: Option<MoveStageFrames>,
+    /// Mark Talk Range…, while it is open.
+    talk_range_dialog: Option<TalkRangeDialog>,
+    /// **Set Visemes' pictures**: each frame of a mouth chart drawn small —
+    /// the chart (by id and the copy of it drawn), and a texture per frame.
+    /// Redrawn only when another mouth is chosen or the chart is changed.
+    viseme_thumbs: Option<(u64, usize, Vec<egui::TextureHandle>)>,
+    /// **A talk range begun, its end not yet marked**: the frame Talk Range
+    /// was pressed on, and the objects picked on the stage then (whose
+    /// character is ticked when the dialog opens).
+    talk_range_start: Option<(u32, Vec<buzz_scene::ObjectId>)>,
+    /// **What a shelf command said with `alert`**, shown as Animate shows it:
+    /// a window with OK. A command run from its key that only wrote to the
+    /// status line looked like it did nothing. `(command, text)`.
+    script_alert: Option<(String, String)>,
+    /// Lip Sync All Characters, heard and waiting on the Who's who window.
+    who_is_who: Option<WhoIsWho>,
     /// The export presets, built-in and the user's own, for the Export dialog.
     presets: crate::presets::PresetLibrary,
     /// Lighting geometry kept between frames.
@@ -1180,6 +1652,8 @@ pub struct App {
     /// must not appear over a picture that is meant to show the ordinary
     /// chrome.
     pub(crate) recovery: buzz_ui::RecoveryState,
+    /// Properties coming forward when an object is picked on the stage.
+    panel_follow: PanelFollow,
     /// The Ctrl+K command palette's open state and query.
     command_palette: buzz_ui::CommandPaletteState,
     /// Named version snapshots of the document, and whether the list is open.
@@ -1188,6 +1662,8 @@ pub struct App {
     /// View > Pasteboard Colour…'s open state. The colour itself lives in
     /// `Workspace::pasteboard` — this is only whether the dialog is showing.
     show_pasteboard_dialog: bool,
+    /// AI ▸ Generate Image…: prompts to ComfyUI, the picture into the document.
+    generate_image: crate::generate_image::GenerateImage,
     /// The keyboard-shortcut editor's open/capture state.
     shortcut_editor: buzz_ui::ShortcutEditorState,
     /// The camera panel's between-frames state (the angle name being typed).
@@ -1196,6 +1672,8 @@ pub struct App {
     commands: buzz_doc::CommandLibrary,
     /// The revision the crash snapshot was last taken at.
     last_crash_revision: Option<u64>,
+    /// File ▸ Auto-Save's bookkeeping. See [`App::poll_auto_save`].
+    auto_save: AutoSaveState,
     /// A scene being renamed from the edit bar: its index and the text so far.
     scene_rename: Option<(usize, String)>,
     /// An Animate asset import running on its own thread.
@@ -1220,6 +1698,9 @@ pub struct App {
     /// because an asset is a file on disk rather than a symbol in the open
     /// document, so it is keyed and invalidated differently.
     asset_thumbnails: crate::thumbnails::AssetThumbnails,
+    /// The Assets panel's picture size changed this frame or the last:
+    /// the workspace is saved when it stops.
+    asset_size_changed: bool,
     /// **Assets ▸ Arrange by type & style…** (AS2): the preview dialog, the
     /// task building the index and plan (or applying / undoing), and where
     /// that task reports.
@@ -1248,6 +1729,11 @@ pub struct App {
     /// **Window ▸ Storyboard** (STORYBOARD_PLAN S3): the board, its pictures
     /// and the worker that makes and draws them.
     storyboard: crate::storyboard_panel::StoryboardPanel,
+    /// Window ▸ Voices: the take, the voice being designed, who speaks with
+    /// what. See [`crate::voices_panel`].
+    voices: crate::voices_panel::VoicesPanel,
+    /// Window ▸ Commands: the JSFL shelf. See [`crate::commands_panel`].
+    commands_ui: crate::commands_panel::CommandsPanel,
     arrange_rx: Option<crossbeam_channel::Receiver<ArrangeMsg>>,
     /// The open character's loaded document, and the wardrobe and poses derived
     /// from it. Held here rather than re-read from disk every frame: a
@@ -1255,6 +1741,53 @@ pub struct App {
     /// is a walk of the whole thing. Rebuilt when the open character changes or
     /// after a recolour writes it back. See [`Self::cast_panel`].
     cast_sheet: Option<CastSheet>,
+    /// **What each Cast character in a shot looked like when it arrived** —
+    /// cast in, or found when the shot was opened: `(document, scene, folder)`
+    /// → [`crate::cast_pose_edit::lifted_character_print`]. ⌘S writes a
+    /// character back over its Cast asset only when its print has moved, so a
+    /// shot that never touched it cannot undo what another shot saved.
+    cast_prints: std::collections::HashMap<(u64, usize, buzz_scene::LayerId), u64>,
+    /// **The same for a character placed as one symbol**: `(document, scene,
+    /// Cast/<Series>/<Name>)` → [`crate::cast_pose_edit::character_print`] of
+    /// the film's copy when it arrived, or when Update last brought it in.
+    /// Update writes the copy back to the Cast only when this has moved.
+    cast_copy_prints: std::collections::HashMap<(u64, usize, String), u64>,
+    /// The Cast panel's "changed here" set, and the document state it was
+    /// worked out for (uid, scene, revision): recomputed only when that moves.
+    #[allow(clippy::type_complexity)]
+    cast_edited_seen: Option<((u64, usize, u64), std::collections::BTreeSet<std::path::PathBuf>)>,
+    /// A Cast key's asset and main symbol name, read once from its file.
+    cast_main_names: std::collections::HashMap<String, Option<(buzz_doc::Asset, String)>>,
+    /// `(document, symbol name)` already looked up in the Cast by
+    /// [`Self::link_selection_to_cast`], so each is read at most once.
+    cast_pose_links_checked: std::collections::HashSet<(u64, String)>,
+    /// Every Cast character's poses by what they draw, and the files (with
+    /// their modification times) they were read from. See [`Self::cast_looks`].
+    #[allow(clippy::type_complexity)]
+    cast_looks: Option<(Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>, std::sync::Arc<Vec<crate::cast_pose_edit::CastLook>>)>,
+    /// What the Eyedropper's cursor last read under its tip: (pointer,
+    /// drawing revision, frame) and the colour. See [`Self::eyedropper_peek`].
+    #[allow(clippy::type_complexity)]
+    eyedropper_peek: std::cell::RefCell<Option<((egui::Pos2, u64, u32), Option<(peniko::Color, bool)>)>>,
+    /// **A swatch's Pick is under way**: the swatch (by its id) the stage
+    /// eyedropper's next click goes to, and the tool in hand when it was
+    /// asked for. See `handle_stage_input`.
+    dropper_pick: Option<(egui::Id, buzz_ui::ToolId)>,
+    /// The Rig panel's body slots of each timeline worked on, by edit path
+    /// (`rig_slots_path` is the one showing).
+    rig_slots_kept: std::collections::HashMap<Vec<u64>, (usize, Vec<Option<buzz_scene::ObjectId>>)>,
+    rig_slots_path: Option<Vec<u64>>,
+    /// The document the kept slots are of; another one starts them over
+    /// from what `rig_slots.json` kept for it.
+    rig_slots_doc: Option<u64>,
+    /// What `rig_slots.json` was last given: (film, timeline, slots).
+    rig_slots_written: Option<(std::path::PathBuf, String, crate::rig_slots::Kept)>,
+    /// The Rig panel's slots as they were last looked at, so a slot filled
+    /// since renames its layer once (`App::name_tagged_layers`).
+    rig_slots_seen: Vec<Option<buzz_scene::ObjectId>>,
+    /// Documents (and the master set on each) already given the master's
+    /// guide layers (`App::guide_with_master_audio`).
+    master_guided: std::collections::HashSet<(u64, String)>,
     /// The Export dialog's test render. See [`crate::preview`].
     preview: crate::preview::Preview,
     /// The whole film, playing in an overlay — Ctrl+Enter. See
@@ -1350,13 +1883,21 @@ pub struct App {
         crate::editor::TraceJob,
         crossbeam_channel::Receiver<Result<crate::editor::TraceResult, String>>,
     )>,
-    /// Trace Bold + Split into Layers (T16b): the trace in `trace_running` is to
-    /// be followed by Split Picture into Layers on the artwork it makes.
-    split_after_trace: bool,
+    /// Trace (Bold) + Split into Layers (T16b, S19): the trace in `trace_running` is to
+    /// be followed by Split Picture into Layers on the artwork it makes, in this look.
+    split_after_trace: Option<crate::bg_objects::SplitLook>,
     /// The next Split Picture into Layers asks the VLM again instead of reusing the saved
     /// object list (Shift held on the menu command, the agent's `redetect`); the split
     /// that starts takes it.
     pub(crate) split_redetect: bool,
+    /// The next split finds fog and smoke (the Trace + Split dialog's choice; on by default).
+    split_atmosphere: bool,
+    /// The split dialog's choices for the next split (objects, masks, scene); taken by it.
+    split_pending_choice: Option<buzz_ui::SplitChoice>,
+    /// The Trace Picture dialog's Split section, as it was last left.
+    split_choice: buzz_ui::SplitChoice,
+    /// The trace settings last used for Trace Bold + Split and Trace + Split this session.
+    split_trace_remembered: [Option<buzz_scene::TraceOptions>; 2],
     /// The Even Out Lines work running on a task thread (T12): its task, the
     /// generation it answers, and where the result comes.
     /// The Optimize Shapes work running on a task thread (T13), as above.
@@ -1432,9 +1973,35 @@ pub struct App {
     /// were born with. Recording the rects as they are laid out is the only
     /// way to be right about this that does not repeat the layout arithmetic.
     dock_rects: Vec<(buzz_ui::Dock, egui::Rect)>,
+    /// The panel open from the icon strip (`Workspace::icon_strip`), and the
+    /// icon it opened from, which it is drawn beside.
+    strip_flyout: Option<(buzz_ui::PanelId, egui::Rect)>,
+    /// A First Frame being set in Properties: the frame, and every selected
+    /// instance's timing from before — matched inside once the pointer lets go.
+    retime_pending: Option<(u32, Vec<(buzz_scene::ObjectId, u32, buzz_scene::LoopMode)>)>,
+    /// The menus in the macOS menu bar, once built. See `native_menu`.
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::native_menu::NativeMenu>,
+    /// When the Commands menu's scripts were last looked for on disk, for
+    /// the menu bar, which is never "shown" the way the window's menu is.
+    #[cfg(target_os = "macos")]
+    native_jsfl_scan: f64,
+    /// The document tabs and the scene/symbol path were drawn in the title
+    /// row this frame (the menus being in the macOS menu bar), so the strip
+    /// above the stage is not drawn — and what was clicked in them, handled
+    /// where that strip's clicks are.
+    tabs_in_title: Option<Option<TabAction>>,
     /// Every section on screen this frame, for a dragged panel to be dropped
     /// on. Filled as the sections are drawn, like `dock_rects`.
     drop_zones: Vec<DropZone>,
+    /// Strips along the edges of the stage for the sides with nothing docked
+    /// on them, so a dragged panel can still be docked there. Filled with the
+    /// columns, like `drop_zones`.
+    edge_zones: Vec<(buzz_ui::Dock, egui::Rect)>,
+    /// The floating section whose window was being moved by its title bar
+    /// last frame — kept so the frame the button comes up on still knows
+    /// what was being carried.
+    window_carry: Option<Vec<buzz_ui::PanelId>>,
     /// The panel being lit up and how brightly, resolved once per frame from
     /// `Workspace::highlight` and the clock.
     highlight_frame: Option<(buzz_ui::PanelId, f32)>,
@@ -1479,6 +2046,15 @@ pub struct App {
     /// Ctrl+W on a dirty tab, or by Quit with any tab dirty. `None` when
     /// nothing is being asked.
     close_prompt: Option<ClosePrompt>,
+    /// Whose Library the Library panel is showing: `None` for the document
+    /// in front, else another open tab's — Animate's Library dropdown.
+    library_source: Option<usize>,
+    /// The panel's own state while it shows another document's Library, kept
+    /// apart so browsing there never moves this document's selection.
+    foreign_library: buzz_ui::LibraryState,
+    /// A symbol is being dragged out of another document's Library, from
+    /// this tab: dropping it on the stage copies it in first.
+    foreign_drag: Option<usize>,
     /// Sequence ▸ Master Audio Mode was chosen once and its confirm is on
     /// the status line; choosing it again turns the mode on. Disarmed by any
     /// other command (`Self::dispatch`).
@@ -1501,6 +2077,14 @@ struct ClosePrompt {
     /// Index into `App::documents` of the tab being asked about.
     index: usize,
     then: CloseThen,
+}
+
+/// What the document tab strip asked for this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabAction {
+    Switch(usize),
+    Close(usize),
+    New,
 }
 
 /// **D2.** Why a document is being asked about before it goes away.
@@ -1534,11 +2118,18 @@ impl App {
             editor,
             jobs: Arc::clone(&jobs),
             preference,
+            last_export_folder: None,
             font_previews: buzz_ui::FontPreviews::default(),
             proxy: None,
             egui_repaint: None,
+            occluded_retry: None,
+            bring_list: None,
+            bring_files: Vec::new(),
+            bring_loading: None,
             force_poll: std::env::var("BUZZ_POLL").is_ok(),
             stage_stamp: None,
+            perf: Perf::default(),
+            shading_owes_nothing: None,
             last_rig: 0,
             last_stage_area: None,
             progress_hidden: false,
@@ -1549,6 +2140,7 @@ impl App {
             window_maximized: false,
             logo_texture: None,
             last_cursor: None,
+            system_cursor_hidden: false,
             scroll_extent: None,
             bounds_table: None,
             lights_generation: 0,
@@ -1557,8 +2149,18 @@ impl App {
             exports: crate::export_service::ExportQueue::default(),
             export_vram_cap: 2,
             pen_pressure: None,
+            os_pen_moves: Vec::new(),
+            frame_pen_moves: Vec::new(),
+            os_pen_last: None,
             pan_last_screen: None,
             quit_prompt: false,
+            symbol_dialog: None,
+            move_stage: None,
+            talk_range_dialog: None,
+            viseme_thumbs: None,
+            talk_range_start: None,
+            script_alert: None,
+            who_is_who: None,
             presets: crate::presets::PresetLibrary::load(),
             lights: fresh_light_cache(),
             pipeline: crate::encode_ahead::Pipeline::for_app(Arc::clone(&jobs)),
@@ -1570,14 +2172,17 @@ impl App {
             },
             warm_stage: None,
             recovery: buzz_ui::RecoveryState::default(),
+            panel_follow: PanelFollow::default(),
             command_palette: buzz_ui::CommandPaletteState::default(),
             snapshots: buzz_doc::SnapshotLibrary::user(),
             show_snapshots: false,
             show_pasteboard_dialog: false,
+            generate_image: crate::generate_image::GenerateImage::default(),
             shortcut_editor: buzz_ui::ShortcutEditorState::default(),
             camera_panel_state: buzz_ui::CameraPanelState::default(),
             commands: buzz_doc::CommandLibrary::user(),
             last_crash_revision: None,
+            auto_save: AutoSaveState::default(),
             scene_rename: None,
             animate_import: None,
             merging: false,
@@ -1585,6 +2190,7 @@ impl App {
             remove_pick: None,
             thumbnails: crate::thumbnails::Thumbnails::default(),
             asset_thumbnails: crate::thumbnails::AssetThumbnails::default(),
+            asset_size_changed: false,
             arrange: buzz_ui::ArrangeDialogState::default(),
             arrange_task: None,
             produce: buzz_ui::produce_dialog::ProduceDialogState::default(),
@@ -1601,8 +2207,24 @@ impl App {
             episode_task: None,
             episode_parts_rx: None,
             storyboard: crate::storyboard_panel::StoryboardPanel::default(),
+            voices: crate::voices_panel::VoicesPanel::default(),
+            commands_ui: crate::commands_panel::CommandsPanel::default(),
             arrange_rx: None,
             cast_sheet: None,
+            cast_prints: std::collections::HashMap::new(),
+            cast_copy_prints: std::collections::HashMap::new(),
+            cast_edited_seen: None,
+            cast_main_names: std::collections::HashMap::new(),
+            cast_pose_links_checked: std::collections::HashSet::new(),
+            cast_looks: None,
+            eyedropper_peek: std::cell::RefCell::new(None),
+            dropper_pick: None,
+            rig_slots_kept: std::collections::HashMap::new(),
+            rig_slots_path: None,
+            rig_slots_doc: None,
+            rig_slots_written: None,
+            rig_slots_seen: Vec::new(),
+            master_guided: std::collections::HashSet::new(),
             preview: crate::preview::Preview::default(),
             test_movie: None,
             test_movie_retired: Vec::new(),
@@ -1622,8 +2244,12 @@ impl App {
             loading: std::collections::HashMap::new(),
             ai_results: std::collections::HashMap::new(),
             trace_running: None,
-            split_after_trace: false,
+            split_after_trace: None,
             split_redetect: false,
+            split_atmosphere: true,
+            split_pending_choice: None,
+            split_choice: buzz_ui::SplitChoice::default(),
+            split_trace_remembered: [None, None],
             even_lines_running: None,
             optimize_running: None,
             ai_panel: buzz_ui::ai_panel::AiPanelState::default(),
@@ -1647,7 +2273,16 @@ impl App {
             import_batch: None,
             tasks: crate::tasks::TaskRegistry::default(),
             dock_rects: Vec::new(),
+            strip_flyout: None,
+            retime_pending: None,
+            #[cfg(target_os = "macos")]
+            native_menu: None,
+            #[cfg(target_os = "macos")]
+            native_jsfl_scan: f64::NEG_INFINITY,
+            tabs_in_title: None,
             drop_zones: Vec::new(),
+            edge_zones: Vec::new(),
+            window_carry: None,
             highlight_frame: None,
             timeline_tools_slot: None,
             highlight_since: None,
@@ -1661,6 +2296,9 @@ impl App {
             active_document: 0,
             open_queue: std::collections::VecDeque::new(),
             close_prompt: None,
+            library_source: None,
+            foreign_library: buzz_ui::LibraryState::default(),
+            foreign_drag: None,
             master_audio_confirm: false,
         };
         app.recovery = app.find_recoveries();
@@ -1685,6 +2323,20 @@ impl App {
     /// Which of [`Self::wants_frame`]'s reasons hold right now, by name, for
     /// the `BUZZ_FRAME_LOG` line: an idle editor that keeps drawing says why.
     fn redraw_reasons(&self) -> String {
+        let on = self.redraw_flags();
+        let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, std::sync::atomic::Ordering::Relaxed);
+        format!(
+            "{} wakes user {} egui_event {} stale {} rig {}",
+            if on.is_empty() { "-".to_string() } else { on.join(",") },
+            take(&WAKE_USER_EVENT),
+            take(&WAKE_EGUI_EVENT),
+            take(&WAKE_STALE),
+            take(&WAKE_RIG),
+        )
+    }
+
+    /// The names of [`Self::wants_frame`]'s reasons that hold right now.
+    fn redraw_flags(&self) -> Vec<&'static str> {
         let reasons = [
             ("force_poll", self.force_poll),
             ("splash", self.splash.is_open()),
@@ -1707,16 +2359,7 @@ impl App {
             ("tasks", !self.tasks.is_empty()),
             ("egui_repaint", self.egui_repaint.is_some()),
         ];
-        let on: Vec<&str> = reasons.iter().filter(|(_, b)| *b).map(|(n, _)| *n).collect();
-        let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, std::sync::atomic::Ordering::Relaxed);
-        format!(
-            "{} wakes user {} egui_event {} stale {} rig {}",
-            if on.is_empty() { "-".to_string() } else { on.join(",") },
-            take(&WAKE_USER_EVENT),
-            take(&WAKE_EGUI_EVENT),
-            take(&WAKE_STALE),
-            take(&WAKE_RIG),
-        )
+        reasons.iter().filter(|(_, b)| *b).map(|(n, _)| *n).collect()
     }
 
     fn wants_frame(&self) -> Redraw {
@@ -1751,10 +2394,12 @@ impl App {
             return Redraw::Now;
         }
         // Otherwise defer to egui: a timed repaint if it asked for one, else
-        // sleep until woken.
-        match self.egui_repaint {
-            Some(at) => Redraw::At(at),
-            None => Redraw::Idle,
+        // sleep until woken — or the retry of a frame the covered window
+        // could not draw, whichever is first.
+        match (self.egui_repaint, self.occluded_retry) {
+            (Some(a), Some(b)) => Redraw::At(a.min(b)),
+            (Some(at), None) | (None, Some(at)) => Redraw::At(at),
+            (None, None) => Redraw::Idle,
         }
     }
 
@@ -1873,6 +2518,8 @@ impl App {
                 .create_window(attrs)
                 .context("creating the window")?,
         );
+        #[cfg(target_os = "macos")]
+        crate::title_bar::leave_title_double_click_to_the_app();
 
         let gpu = GpuContext::new_blocking(&self.preference)?;
         // P2 (`docs/IMPORT_PERF_PLAN.md`): the budget belongs to this
@@ -1938,6 +2585,8 @@ impl App {
         // The theme itself was settled before the window was created, above;
         // this is where the context is styled from it.
         theme::apply(&egui_ctx);
+        // Hindi typed into the Text tool shows in its box, not as empty boxes.
+        buzz_ui::font_preview::add_hindi_fallback(&egui_ctx);
         // Stage 6, item 4: without this, egui never builds the accesskit
         // tree at all — every widget's role and label (see
         // `buzz_ui::widgets::icon_button`) would exist only for a sighted
@@ -2395,6 +3044,7 @@ fn finish_stage_frame(
     stage_stamp: &mut Option<StageStamp>,
     stage_stale: &mut bool,
     stamp: StageStamp,
+    shading: ShadingOwed<'_>,
 ) {
     *stage_stamp = Some(stamp);
     // Read *after* the draw: it is the draw that discovers what it could not
@@ -2457,6 +3107,28 @@ fn finish_stage_frame(
         });
         window.request_redraw();
     }
+    // Lit, collecting what it could not light, and nothing owed and nothing
+    // building: this frame under this light has no shading to build at all.
+    if shading.queued && shade_build.is_none() && lights.lights.is_empty() {
+        *shading.owes_nothing = Some(shading.key);
+    }
+}
+
+/// What [`finish_stage_frame`] needs to tell a stage with **no shading to
+/// build** from one whose shading is still owed (`cold`).
+///
+/// A lit film whose light builds nothing on a frame (no crescent to cut) kept
+/// an empty light cache for ever, so it was cold for ever, and a cold stage
+/// is never reused: every redraw — a tooltip, the clock, a panel — encoded the
+/// whole stage again, 15 ms a time on alaxmi1, which is the frame time the
+/// readout showed at rest (user 2026-11-18: "the latency increased to 20 ms").
+struct ShadingOwed<'a> {
+    /// The misses were being collected this frame (the light at rest).
+    queued: bool,
+    /// The document revision, frame and lighting fingerprint drawn.
+    key: (u64, u32, u64),
+    /// Where "nothing owed for `key`" is kept; `cold` reads it.
+    owes_nothing: &'a mut Option<(u64, u32, u64)>,
 }
 
 /// One leaf band [`plan_stage_bands`] actually settled on: its own rows in
@@ -2804,27 +3476,43 @@ fn update_bone(
 ///
 /// Consumed before any panel is drawn, so the code editor never sees the
 /// keystroke and cannot insert a newline as well as running the script.
-fn script_shortcuts(ctx: &egui::Context) -> Vec<Command> {
+///
+/// **The keys are the person's**: a keymap that moves Actions, Run Script or
+/// Test Movie to another key is honoured here, as everywhere else — this used
+/// to read only the built-in keys.
+fn script_shortcuts(ctx: &egui::Context, workspace: &buzz_ui::Workspace) -> Vec<Command> {
     let mut out = Vec::new();
-    if let Some(shortcut) = Command::ToggleActionsPanel.shortcut()
-        && ctx.input_mut(|i| i.consume_shortcut(&shortcut))
-    {
-        out.push(Command::ToggleActionsPanel);
+    for shortcut in workspace.shortcuts_for(Command::ToggleActionsPanel) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            out.push(Command::ToggleActionsPanel);
+            break;
+        }
     }
 
     // `RunScript` and `TestMovie` share Ctrl+Enter — which one fires depends
     // on whether the Actions code editor has focus, decided here because the
     // shortcut map has no way to say "unless this text field has focus".
-    // Consumed once regardless of which command that turns out to be.
-    if let Some(shortcut) = Command::RunScript.shortcut()
-        && ctx.input_mut(|i| i.consume_shortcut(&shortcut))
-    {
-        let editor_focused = ctx.memory(|m| m.has_focus(egui::Id::new(buzz_ui::actions_panel::CODE_EDITOR_ID)));
-        out.push(if editor_focused {
-            Command::RunScript
-        } else {
-            Command::TestMovie
-        });
+    // Consumed once regardless of which command that turns out to be. A key
+    // only one of the two has runs that one.
+    let run_keys = workspace.shortcuts_for(Command::RunScript);
+    let test_keys = workspace.shortcuts_for(Command::TestMovie);
+    let mut keys = run_keys.clone();
+    keys.extend(test_keys.iter().copied().filter(|k| !run_keys.contains(k)));
+    // Most modifiers first: egui ignores an extra Shift, so ⌘Enter would
+    // otherwise take ⌘⇧Enter as well.
+    keys.sort_by_key(|k| std::cmp::Reverse(modifier_count(k.modifiers)));
+    for shortcut in keys {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            let editor_focused = ctx.memory(|m| m.has_focus(egui::Id::new(buzz_ui::actions_panel::CODE_EDITOR_ID)));
+            let run = run_keys.contains(&shortcut);
+            let test = test_keys.contains(&shortcut);
+            out.push(if run && (editor_focused || !test) {
+                Command::RunScript
+            } else {
+                Command::TestMovie
+            });
+            break;
+        }
     }
     out
 }
@@ -2844,13 +3532,112 @@ fn script_samples() -> Vec<buzz_ui::SampleEntry> {
         .collect()
 }
 
+/// **The pressure of the pen behind the AppKit event being handled**, `0.0`–`1.0`
+/// — `None` for a mouse, a trackpad, or a pen hovering rather than pressing.
+///
+/// winit 0.30 turns a tablet's drags into plain mouse events and drops the
+/// pressure on the way, so on macOS a pen drew every stroke at full pressure.
+/// The event is still AppKit's *current* event while winit dispatches it, and
+/// a pen's mouse events carry the tablet subtype and its pressure, so it is
+/// read from there. Only events that have a subtype are asked for one: AppKit
+/// raises on any other.
+#[cfg(target_os = "macos")]
+fn tablet_pressure_now() -> Option<f64> {
+    use objc2_app_kit::{NSApplication, NSEventSubtype, NSEventType};
+    let mtm = objc2::MainThreadMarker::new()?;
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    let kind = event.r#type();
+    let pressing = [
+        NSEventType::LeftMouseDown,
+        NSEventType::LeftMouseDragged,
+        NSEventType::RightMouseDown,
+        NSEventType::RightMouseDragged,
+        NSEventType::OtherMouseDown,
+        NSEventType::OtherMouseDragged,
+    ]
+    .contains(&kind);
+    let pen = kind == NSEventType::TabletPoint
+        || (pressing && event.subtype() == NSEventSubtype::TabletPoint);
+    if !pen {
+        return None;
+    }
+    let pressure = f64::from(event.pressure());
+    // A pen that has lifted off reports nothing worth drawing with.
+    (pressure > 0.0).then(|| pressure.clamp(0.0, 1.0))
+}
+
+/// Everywhere else the pen's pressure already arrives on egui's touch events.
+#[cfg(not(target_os = "macos"))]
+fn tablet_pressure_now() -> Option<f64> {
+    None
+}
+
+/// **Give ⌘C, ⌘X and ⌘V back their key press.**
+///
+/// egui-winit turns every press of C, X or V with Command held into a bare
+/// `Copy`, `Cut` or `Paste` event and sends no key at all — whatever else is
+/// held, and for Paste only when the system clipboard has text in it. The
+/// shortcut map matches *keys*, so Copy, Cut, Paste, Paste in Place and the
+/// frame clipboard on ⌘⌥C / ⌘⌥X / ⌘⌥V were all listed against keys that could
+/// never arrive. The clipboard event is left where it is, for a focused text
+/// field; the key is added beside it, carrying the modifiers really held.
+///
+/// The letter is read the way egui-winit reads it — the logical key, falling
+/// back to the physical one — because ⌥C on a Mac types "ç", and it is the
+/// physical key that says C was pressed.
+fn restore_clipboard_key(state: &mut egui_winit::State, event: &WindowEvent) {
+    use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
+    let WindowEvent::KeyboardInput { event, .. } = event else {
+        return;
+    };
+    if event.state != ElementState::Pressed {
+        return;
+    }
+    let modifiers = state.egui_input().modifiers;
+    if !modifiers.command {
+        return;
+    }
+    let logical = match &event.logical_key {
+        WinitKey::Character(c) => match c.to_lowercase().as_str() {
+            "c" => Some(egui::Key::C),
+            "x" => Some(egui::Key::X),
+            "v" => Some(egui::Key::V),
+            _ => None,
+        },
+        _ => None,
+    };
+    let physical = match event.physical_key {
+        PhysicalKey::Code(KeyCode::KeyC) => Some(egui::Key::C),
+        PhysicalKey::Code(KeyCode::KeyX) => Some(egui::Key::X),
+        PhysicalKey::Code(KeyCode::KeyV) => Some(egui::Key::V),
+        _ => None,
+    };
+    let Some(key) = logical.or(physical) else {
+        return;
+    };
+    let events = &mut state.egui_input_mut().events;
+    // Should a later egui-winit send the key itself, do not send it twice.
+    if events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)
+    }) {
+        return;
+    }
+    events.push(egui::Event::Key {
+        key,
+        physical_key: physical,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+}
+
 /// Commands the keyboard raises.
 ///
 /// **This list is what actually binds a key.** A command can have a
 /// shortcut in the command map, printed beside it in a menu, and still do
 /// nothing when pressed — which is exactly what had happened to F8 and
 /// Ctrl+E. `every_shortcut_is_reachable_from_the_keyboard` guards it now.
-const KEYBOARD_COMMANDS: &[Command] = &[
+pub const KEYBOARD_COMMANDS: &[Command] = &[
     // The bracket keys re-weight the selected outlines, which is a thing done
     // repeatedly and by eye and so wants a key rather than a menu.
     Command::ThickenStroke,
@@ -2864,6 +3651,9 @@ const KEYBOARD_COMMANDS: &[Command] = &[
     Command::Close,
     Command::Quit,
     Command::VoicePushToTalk,
+    // The right-click Pose menu names these keys (Option+] / Option+[).
+    Command::NextPose,
+    Command::PreviousPose,
     Command::VoiceMute,
     Command::ImportToStage,
     Command::ImportToLibrary,
@@ -2872,6 +3662,9 @@ const KEYBOARD_COMMANDS: &[Command] = &[
     Command::Cut,
     Command::Copy,
     Command::Paste,
+    Command::PasteInPlace,
+    // Shift+Delete: the selection goes and the hole it leaves is patched.
+    Command::DeleteAndFill,
     Command::Delete,
     Command::SelectAll,
     Command::Deselect,
@@ -2887,6 +3680,8 @@ const KEYBOARD_COMMANDS: &[Command] = &[
     Command::GroupSelection,
     Command::UngroupSelection,
     Command::BreakApart,
+    Command::DistributeToLayers,
+    Command::DistributeToKeyframes,
     Command::BringToFront,
     Command::BringForward,
     Command::SendBackward,
@@ -2895,6 +3690,9 @@ const KEYBOARD_COMMANDS: &[Command] = &[
     // flips to the menu.
     Command::RotateClockwise,
     Command::RotateAnticlockwise,
+    // Modify ▸ Shape: Animate's Advanced Smooth and Advanced Straighten keys.
+    Command::SmoothSelection,
+    Command::StraightenSelection,
     Command::NewLayer,
     Command::NewLayerFolder,
     Command::MoveLayerUp,
@@ -2917,6 +3715,7 @@ const KEYBOARD_COMMANDS: &[Command] = &[
     Command::ToggleLightGizmos,
     Command::ToggleBoneRig,
     Command::ToggleBoneMode,
+    Command::ToggleRotateMode,
     // The user's Animate key for renaming face layers (N2).
     Command::RenameFaceLayers,
     // Timeline. Animators press these constantly, so they must be live.
@@ -2928,34 +3727,168 @@ const KEYBOARD_COMMANDS: &[Command] = &[
     Command::CutFrames,
     Command::CopyFrames,
     Command::PasteFrames,
+    Command::SelectAllFrames,
     Command::ClearFrames,
     Command::ClearKeyframe,
     Command::CreateClassicTween,
     Command::PlayPause,
+    // D2: the document tabs, Ctrl+Tab / Ctrl+Shift+Tab as in Animate.
+    Command::NextDocument,
+    Command::PreviousDocument,
     Command::NextFrame,
     Command::PreviousFrame,
     Command::FirstFrame,
     Command::LastFrame,
+    // Talk ranges: mark one (Shift+T) and clear them, with keys of their own
+    // so many lines can be marked without reaching for the mouse.
+    Command::MarkTalkRange,
+    Command::ClearTalkRanges,
+    // Ctrl+Alt+I opens the AI panel. Printed in the menu, never bound.
+    Command::TogglePanel(buzz_ui::workspace::PanelId::Ai),
 ];
 
-/// Collect commands raised by the keyboard.
-fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> Vec<Command> {
+/// Read by `script_shortcuts` before the panels are drawn, even while a text
+/// field has focus — never by `keyboard_commands`, or a press would run twice.
+const SCRIPT_SHORTCUT_COMMANDS: &[Command] = &[Command::ToggleActionsPanel, Command::RunScript, Command::TestMovie];
+
+/// **Every other command a person can give a key**, by keymap id.
+///
+/// `KEYBOARD_COMMANDS` lists the commands with a built-in key. The Keyboard
+/// Shortcuts editor, and a keymap brought over from Animate, can put a key on
+/// *any* menu command — Flip Horizontal on Z, Duplicate Symbol on D, Onion
+/// Skin on Option+Shift+O — and those keys did nothing (user 2026-12-01:
+/// "flip horizontal shortcut is not working"), because only the built-in list
+/// was ever read. Looked up from the keymap's own entries, so a command no one
+/// bound costs nothing per frame.
+fn bindable_command(id: &str) -> Option<Command> {
+    static TABLE: std::sync::LazyLock<std::collections::HashMap<String, Command>> = std::sync::LazyLock::new(|| {
+        buzz_ui::command::palette_commands()
+            .into_iter()
+            .chain(buzz_ui::workspace::PanelId::ALL.iter().map(|p| Command::TogglePanel(*p)))
+            .filter(|c| !matches!(c, Command::SelectTool(_)))
+            .filter(|c| !KEYBOARD_COMMANDS.contains(c) && !SCRIPT_SHORTCUT_COMMANDS.contains(c))
+            .map(|c| (buzz_ui::workspace::command_id(c), c))
+            .collect()
+    });
+    TABLE.get(id).copied()
+}
+
+/// What a key can be bound to.
+enum Bound {
+    Command(Command),
+    /// A JSFL command on the shelf, by file stem.
+    Script(String),
+}
+
+/// How many modifiers a shortcut holds — the order bindings are tried in.
+fn modifier_count(m: egui::Modifiers) -> usize {
+    [m.command || m.mac_cmd, m.ctrl && !m.command, m.alt, m.shift]
+        .into_iter()
+        .filter(|on| *on)
+        .count()
+}
+
+/// Collect commands raised by the keyboard, and the shelf scripts whose keys
+/// were pressed.
+/// **The system pointer hidden while a drawing tool is over the stage**
+/// (user 2026-11-15: the Brush showed the arrow beside its dot). egui asks
+/// for no cursor and egui-winit passes that on, but on macOS winit hides it
+/// through the view's cursor rects, which the system does not honour here —
+/// the arrow stayed. `NSCursor.hide` is what AppKit itself uses; it counts,
+/// so it is called only when the state changes and always undone. Elsewhere
+/// winit's own hiding is left to do the job.
+fn hide_system_cursor(hidden: &mut bool, hide: bool) {
+    if *hidden == hide {
+        return;
+    }
+    *hidden = hide;
+    #[cfg(target_os = "macos")]
+    {
+        if hide {
+            objc2_app_kit::NSCursor::hide();
+        } else {
+            objc2_app_kit::NSCursor::unhide();
+        }
+    }
+}
+
+fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> (Vec<Command>, Vec<String>) {
     let mut out = Vec::new();
+    let mut scripts = Vec::new();
 
     // A focused text field owns the keyboard; stealing single letters from it
     // would make renaming a layer impossible.
-    if ctx.memory(|m| m.focused().is_some()) {
-        return out;
+    //
+    // **And the key that ends the typing is the field's too** (user
+    // 2026-11-22: "when I rename the swatch, when I press Enter the timeline
+    // starts playing"). Enter, Esc or Tab makes a field let go of the
+    // keyboard on the very frame it is pressed — before this runs — so the
+    // field looked unfocused and Enter went on to Play. A field that had the
+    // keyboard at the last look keeps that frame's keys.
+    let typing_key = egui::Id::new("keyboard-commands-typing");
+    let typing = ctx.memory(|m| m.focused().is_some());
+    let was_typing = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(typing_key), typing));
+    if typing || was_typing {
+        return (out, scripts);
     }
 
-    let all = KEYBOARD_COMMANDS;
-    for &command in all {
+    // **One list: commands, tools and the shelf's scripts, most specific
+    // first.** egui matches a shortcut *logically* — an extra Shift or Alt held
+    // down is ignored — so a bare `1` would also fire on ⌥⌘1, and `R` on
+    // Shift+R, unless the bindings with more modifiers are tried first. A
+    // keymap brought over from Animate is full of exactly those pairs (an eye
+    // on `1` and its reverse on ⌥⌘1), which is why commands, tools and scripts
+    // cannot each be matched in a loop of their own.
+    let plain = ctx.input(|i| !i.modifiers.any());
+    let mut bound: Vec<(egui::KeyboardShortcut, Bound)> = Vec::new();
+    // The person's own commands first: at equal specificity a key they gave a
+    // shelf command beats a built-in default left on the same key.
+    for (name, chords) in &editor.workspace.script_keys {
+        for shortcut in chords.iter().filter_map(buzz_ui::workspace::KeyChord::to_shortcut) {
+            bound.push((shortcut, Bound::Script(name.clone())));
+        }
+    }
+    for &command in KEYBOARD_COMMANDS {
         // The user's keymap override wins over the built-in shortcut; an
-        // unbound command resolves to `None` and matches no key.
-        if let Some(shortcut) = editor.workspace.shortcut_for(command)
-            && ctx.input_mut(|i| i.consume_shortcut(&shortcut))
+        // unbound command has no main key and matches nothing but its extras.
+        for shortcut in editor.workspace.shortcuts_for(command) {
+            bound.push((shortcut, Bound::Command(command)));
+        }
+    }
+    // And every command the person gave a key of their own.
+    let mut own: Vec<Command> = Vec::new();
+    for id in editor.workspace.keymap.keys().chain(editor.workspace.extra_keys.keys()) {
+        if let Some(command) = bindable_command(id)
+            && !own.contains(&command)
         {
-            out.push(command);
+            own.push(command);
+        }
+    }
+    for command in own {
+        for shortcut in editor.workspace.shortcuts_for(command) {
+            bound.push((shortcut, Bound::Command(command)));
+        }
+    }
+    for tool in tool_catalogue::all_tools() {
+        for shortcut in editor.workspace.shortcuts_for(Command::SelectTool(tool)) {
+            bound.push((shortcut, Bound::Command(Command::SelectTool(tool))));
+        }
+    }
+    bound.sort_by_key(|(shortcut, _)| std::cmp::Reverse(modifier_count(shortcut.modifiers)));
+    for (shortcut, target) in bound {
+        // Bare letters select tools only when no modifier is held at all, as
+        // they always have.
+        if matches!(target, Bound::Command(Command::SelectTool(_)))
+            && shortcut.modifiers.is_none()
+            && !plain
+        {
+            continue;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            match target {
+                Bound::Command(command) => out.push(command),
+                Bound::Script(name) => scripts.push(name),
+            }
         }
     }
 
@@ -3018,24 +3951,59 @@ fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> Vec<Command> {
         }
     }
 
-    // Bare letters select tools, but only without modifiers.
-    let plain = ctx.input(|i| !i.modifiers.any());
-    if plain {
-        for tool in tool_catalogue::all_tools() {
-            if let Some(key) = tool.shortcut()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
-            {
-                out.push(Command::SelectTool(tool));
-            }
-        }
-        // `J` toggles the current tool's object drawing, as in Animate.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J)) {
-            // Handled directly; there is no menu command for it.
-            editor.toggle_drawing_mode();
-        }
+    // `J` toggles the current tool's object drawing, as in Animate. Tool
+    // letters were matched above, with everything else.
+    if plain && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J)) {
+        // Handled directly; there is no menu command for it.
+        editor.toggle_drawing_mode();
     }
 
-    out
+    (out, scripts)
+}
+
+/// Is an instance of `symbol` on a layer called `layer_name` a **mouth**: a
+/// symbol or layer named for a mouth or lips, or a chart with a frame per mouth
+/// shape — but never something that *holds* a mouth (a head, whose thousands
+/// of frames would otherwise pass for a chart).
+fn is_mouth(scene: &buzz_scene::Scene, symbol: buzz_scene::SymbolId, layer_name: &str) -> bool {
+    let Some(s) = scene.library().get(symbol) else {
+        return false;
+    };
+    if mouth_holder(scene, s).is_some() {
+        return false;
+    }
+    mouthy(&s.name) || mouthy(layer_name) || (s.length() >= buzz_audio::Viseme::COUNT && s.length() <= 120)
+}
+
+fn mouthy(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("mouth") || n.contains("lip")
+}
+
+/// The layer of `symbol` its mouth is on — directly, or inside a head on that
+/// layer — when it holds one.
+fn mouth_holder(scene: &buzz_scene::Scene, symbol: &buzz_scene::Symbol) -> Option<buzz_scene::LayerId> {
+    fn holds(scene: &buzz_scene::Scene, symbol: &buzz_scene::Symbol, depth: usize) -> Option<buzz_scene::LayerId> {
+        if depth > 4 {
+            return None;
+        }
+        // A mouth here first, then a head that has one.
+        let direct = symbol.layers.iter().find(|l| {
+            l.all_objects().any(|o| {
+                o.instance().and_then(|i| scene.library().get(i.symbol)).is_some_and(|inner| mouthy(&l.name) || mouthy(&inner.name))
+            })
+        });
+        if let Some(l) = direct {
+            return Some(l.id);
+        }
+        symbol.layers.iter().find_map(|l| {
+            l.all_objects().find_map(|o| {
+                let inner = scene.library().get(o.instance()?.symbol)?;
+                (inner.id != symbol.id && holds(scene, inner, depth + 1).is_some()).then_some(l.id)
+            })
+        })
+    }
+    holds(scene, symbol, 0)
 }
 
 /// One `VectorPartCandidate` per non-empty layer of `symbol`, covering
@@ -3539,9 +4507,87 @@ impl App {
     /// `ui_snapshot.rs` can drive the identical panel layout the real window
     /// draws, the same way the headless `dock_drag_tests::Drive` harness below
     /// already does from within this module.
+    /// **Picking an object shows its properties.** When the selection
+    /// changes to objects picked on the stage, Properties comes to the front
+    /// of its section and unrolls, and the Layers panel above it in the same
+    /// column rolls up out of the way; the layers come back when nothing is
+    /// selected. Opening Layers yourself while something is selected keeps it
+    /// open from then on — the panel is moved for you only until you say
+    /// otherwise. A frame clicked in the timeline (which selects that frame's
+    /// artwork too) leaves the panels as they are. A Properties panel that
+    /// was closed is reopened in its default place.
+    fn follow_selection_with_panels(&mut self) {
+        use buzz_ui::PanelId;
+        let picking = matches!(self.editor.tool(), buzz_ui::ToolId::Selection | buzz_ui::ToolId::Subselection);
+        let camera_selected = self.editor.camera_selected;
+        let follow = &mut self.panel_follow;
+        let workspace = &mut self.editor.workspace;
+        let selection = &self.editor.selection;
+        // Rolled up for you, then opened again by hand: that is an answer.
+        if follow.layers_rolled_up && !workspace.is_collapsed(PanelId::Layers) {
+            follow.layers_rolled_up = false;
+            follow.keep_layers_open = true;
+        }
+        let mut picked = selection.ids();
+        picked.sort_unstable();
+        if picked == follow.last {
+            return;
+        }
+        follow.last = picked;
+        if follow.last.is_empty() {
+            if follow.layers_rolled_up {
+                workspace.set_collapsed(PanelId::Layers, false);
+                follow.layers_rolled_up = false;
+            }
+            return;
+        }
+        // A frame clicked in the timeline selects its artwork too; the row is
+        // already where it was clicked.
+        if selection.timeline().is_some() || camera_selected {
+            return;
+        }
+        // **Its layer, brought to the middle of the timeline** — with any
+        // tool that picks on the stage.
+        follow.reveal = follow.last.first().and_then(|id| self.editor.doc.scene().find_object(*id)).map(|(layer, _)| layer);
+        // Picked with the Selection tools only: the Bone tool, Free
+        // Transform and the rest keep their own options (the Tool tab) in
+        // front, which is what they are being used for.
+        if !picking {
+            return;
+        }
+        // Closed altogether: put it back where the default arrangement has
+        // it, so picking a symbol always shows its Looping, First frame and
+        // Frame Picker without a trip to the Window menu.
+        if !workspace.is_open(PanelId::Properties) {
+            workspace.restore_default_place(PanelId::Properties);
+            if !workspace.is_open(PanelId::Properties) {
+                return;
+            }
+        }
+        workspace.select_tab(PanelId::Properties);
+        workspace.set_collapsed(PanelId::Properties, false);
+        let beside = |a: PanelId, b: PanelId| {
+            matches!((workspace.slot(a), workspace.slot(b)), (Some(x), Some(y))
+                if x.dock == y.dock && x.group != y.group && x.dock != buzz_ui::Dock::Hidden && x.dock != buzz_ui::Dock::Float)
+        };
+        if !follow.keep_layers_open
+            && beside(PanelId::Layers, PanelId::Properties)
+            && !workspace.is_collapsed(PanelId::Layers)
+        {
+            workspace.set_collapsed(PanelId::Layers, true);
+            follow.layers_rolled_up = true;
+        }
+    }
+
     pub(crate) fn build_ui(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+        // A drag from another document's Library that ended anywhere but the
+        // stage leaves nothing behind to mislabel the next drag.
+        if !egui::DragAndDrop::has_payload_of_type::<buzz_ui::library_panel::DraggedSymbol>(ui.ctx()) {
+            self.foreign_drag = None;
+        }
         let mut commands: Vec<Command> = Vec::new();
         self.editor.forget_bone_if_deselected();
+        self.follow_selection_with_panels();
         // L3: Focus selection, when the active layer has changed.
         self.editor.focus_folders_if_changed();
         // K2: Protect Other Keyframes status lines and held Auto Keyframe.
@@ -3604,7 +4650,7 @@ impl App {
         self.thumbnails.invalidate_stale(&scene);
         // Taken before the panels are built, so the code editor never sees the
         // keystroke that ran it.
-        commands.extend(script_shortcuts(&ctx));
+        commands.extend(script_shortcuts(&ctx, &self.editor.workspace));
 
         let stage_area = {
             // egui 0.35 unified the panel types into `Panel::top/bottom/left/right`.
@@ -3630,6 +4676,7 @@ impl App {
             let locked = workspace.locked;
             self.dock_rects.clear();
             self.drop_zones.clear();
+            self.edge_zones.clear();
 
             // Every visible section's front panel, on every dock — built once
             // and handed to every `section_header` call, so "Group With" can
@@ -3791,6 +4838,16 @@ impl App {
                 if sections.is_empty() {
                     continue;
                 }
+                // **The Far Right column as Animate's icon strip.**
+                if dock == buzz_ui::Dock::RightOuter && workspace.icon_strip {
+                    let response = egui::Panel::right(id_name)
+                        .resizable(false)
+                        .exact_size(width)
+                        .show(ui, |ui| self.draw_icon_strip(ui, &workspace, &mut requests));
+                    self.dock_rects
+                        .push((dock, response.response.rect.intersect(window_rect)));
+                    continue;
+                }
                 let response = egui::Panel::right(id_name)
                     .resizable(false)
                     .exact_size(width)
@@ -3810,11 +4867,60 @@ impl App {
                     .push((dock, response.response.rect.intersect(window_rect)));
             }
 
+            // The panel opened from the icon strip, over everything else.
+            let ctx = ui.ctx().clone();
+            self.draw_strip_flyout(&ctx, &workspace, &mut commands);
+            // Every text editor drawn this frame has asked for the keyboard
+            // for a text just placed; the last of them has it.
+            self.editor.text_to_focus = None;
+
+            // **Somewhere to dock on an empty side.** A side with nothing on it
+            // draws no column, and with no column there was nothing to drop a
+            // panel onto — the Far Right column is empty by default, so it
+            // could never be docked to by hand. A strip along that edge of the
+            // stage stands in for it while a panel is carried.
+            {
+                const EDGE: f32 = 24.0;
+                let stage = ui.available_rect_before_wrap();
+                let empty = |dock| workspace.sections(dock).is_empty();
+                let left = egui::Rect::from_min_max(
+                    stage.left_top(),
+                    egui::pos2(stage.left() + EDGE, stage.bottom()),
+                );
+                let right = egui::Rect::from_min_max(
+                    egui::pos2(stage.right() - EDGE, stage.top()),
+                    stage.right_bottom(),
+                );
+                // The far-right column is drawn outside the inner one, so its
+                // strip is the window's own right edge, over the inner column.
+                let far_right = egui::Rect::from_min_max(
+                    egui::pos2(window_rect.right() - EDGE, stage.top()),
+                    egui::pos2(window_rect.right(), stage.bottom()),
+                );
+                let bottom = egui::Rect::from_min_max(
+                    egui::pos2(stage.left(), stage.bottom() - EDGE),
+                    stage.right_bottom(),
+                );
+                if empty(buzz_ui::Dock::Left) {
+                    self.edge_zones.push((buzz_ui::Dock::Left, left));
+                }
+                if empty(buzz_ui::Dock::Right) {
+                    self.edge_zones.push((buzz_ui::Dock::Right, right));
+                } else if empty(buzz_ui::Dock::RightOuter) {
+                    self.edge_zones.push((buzz_ui::Dock::RightOuter, far_right));
+                }
+                if empty(buzz_ui::Dock::Bottom) {
+                    self.edge_zones.push((buzz_ui::Dock::Bottom, bottom));
+                }
+            }
+
             // Floating sections are windows over the stage, movable and
             // resizable unless the layout is locked. A grouped section floats
             // as **one** window with its tabs, which is what "undock these two
             // together" has to mean if grouping is to survive being undocked.
             let floating = workspace.sections(buzz_ui::Dock::Float);
+            // The floating section being moved by its window's title bar.
+            let mut carrying_window: Option<Vec<buzz_ui::PanelId>> = None;
             for section in floating {
                 let slot = workspace.slot(section.front).copied();
                 let mut open = true;
@@ -3872,6 +4978,18 @@ impl App {
                                 .show(ui, |ui| self.draw_panel(ui, section.front, &mut commands));
                         });
                 });
+                // **Moved by its own title bar, a floating window can dock.**
+                // That bar is the handle everyone reaches for, and egui only
+                // ever moved the window with it: carried over a column or a
+                // section it never lit up, and let go there it stayed afloat.
+                // `__title_click` is the id egui gives a window's title bar.
+                if !locked
+                    && ui.ctx().is_being_dragged(
+                        egui::Id::new(("float", section.group)).with("__title_click"),
+                    )
+                {
+                    carrying_window = Some(section.panels.clone());
+                }
                 if let Some(response) = response {
                     let rect = response.response.rect;
                     // Written to every tab in the section, so the window keeps
@@ -3908,7 +5026,16 @@ impl App {
             // section of its own; anywhere else, it floats at that point.
             // The target is outlined while the drag is in progress, so the
             // drop is never a guess.
-            self.drag_docking(ui.ctx(), &mut requests);
+            //
+            // A floating window moved by its title bar is carried the same
+            // way. Its drag has already ended by the frame the button comes
+            // up on, so last frame's carry is what lands.
+            let released = ui.input(|i| i.pointer.any_released());
+            let window_carry = carrying_window
+                .clone()
+                .or_else(|| released.then(|| self.window_carry.take()).flatten());
+            self.window_carry = carrying_window;
+            self.drag_docking(ui.ctx(), window_carry.as_deref(), &mut requests);
 
             let floated: Vec<(buzz_ui::PanelId, (f32, f32))> = requests.floats.clone();
             requests.apply(&mut self.editor.workspace);
@@ -3933,14 +5060,33 @@ impl App {
             // Not collapsible: egui's collapsible panel binds a `&mut bool`
             // the user can also flip, which would let them hide their only way
             // out of a symbol.
+            //
+            // **The document tabs** (D2) lead the same strip: one per open
+            // file, as Animate's tabs sit above its stage. Click to switch, ×
+            // or a middle-click to close, + for a new document. On this row
+            // rather than one of their own, so opening files costs the stage
+            // no height.
             {
-                egui::Panel::top("breadcrumb")
-                    .frame(egui::Frame::new().fill(Palette::bg()).inner_margin(3))
-                    .show(ui, |ui| {
-                        if let Some(command) = self.breadcrumb(ui) {
-                            commands.push(command);
-                        }
-                    });
+                let mut tab_action = None;
+                match self.tabs_in_title.take() {
+                    // Already on the top line this frame.
+                    Some(action) => tab_action = action,
+                    None => {
+                        egui::Panel::top("breadcrumb")
+                            .frame(egui::Frame::new().fill(Palette::bg()).inner_margin(3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    tab_action = self.breadcrumb_then_tabs(ui, &mut commands, false);
+                                });
+                            });
+                    }
+                }
+                match tab_action {
+                    Some(TabAction::Switch(i)) => self.switch_to_tab(i),
+                    Some(TabAction::Close(i)) => self.request_close_tab(i),
+                    Some(TabAction::New) => commands.push(Command::New),
+                    None => {}
+                }
             }
 
             // Whatever is left is the stage.
@@ -3980,9 +5126,15 @@ impl App {
                     // Over the artwork, after the chrome, so it is never drawn
                     // under a ruler or a selection outline.
                     self.stage_scrollbars(ui, area);
-                    self.stage_zoom_overlay(ui, area);
                     self.stage_camera_controls(ui, area);
                     if self.doc_available() {
+                        // The Eyedropper's chip reads what a click would take.
+                        if (self.editor.tool() == buzz_ui::ToolId::Eyedropper || self.dropper_pick.is_some())
+                            && let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos())
+                            && area.contains(pos)
+                        {
+                            self.refresh_eyedropper_peek(area, pos);
+                        }
                         self.draw_tool_cursor(ui, area);
                     }
                     area
@@ -4020,6 +5172,7 @@ impl App {
         self.poll_even_lines();
         self.poll_optimize();
         self.poll_tasks();
+        self.link_selection_to_cast();
         self.voice_tick(&ctx);
         // The Assistant's tool calls run here, on the UI thread, one frame at a time.
         if self.agent_pump() {
@@ -4054,6 +5207,14 @@ impl App {
         }
         self.script_dialogs.show(&ctx);
         self.quit_prompt_dialog(&ctx);
+        self.close_prompt_dialog(&ctx);
+        self.symbol_dialog_ui(&ctx);
+        self.move_stage_frames_dialog(&ctx);
+        self.bring_character_dialog(&ctx);
+        self.talk_range_dialog_ui(&ctx);
+        self.script_alert_ui(&ctx);
+        self.cast_windows_ui(&ctx);
+        self.who_is_who_dialog(&ctx);
         self.export_dialog(&ctx);
         self.lip_sync_dialog(&ctx);
         self.staging_dialog(&ctx);
@@ -4073,6 +5234,12 @@ impl App {
         self.snapshots_dialog(&ctx);
         self.estate_dialog(&ctx);
         self.pasteboard_colour_dialog(&ctx);
+        if let Some(crate::generate_image::Action::BrowseWorkflow) = self.generate_image.show(&ctx, &mut self.editor) {
+            self.ask_for_path(
+                crate::dialogs::Request::open_file().filter("ComfyUI workflow", &["json"]),
+                Pick::GenerateWorkflow,
+            );
+        }
         // The shortcut editor writes straight into the workspace keymap; save it
         // when it reports a change, the way every other preference is saved.
         if buzz_ui::shortcut_editor(&ctx, &mut self.shortcut_editor, &mut self.editor.workspace) {
@@ -4161,7 +5328,17 @@ impl App {
         // File ▸ New asks before it acts, and the answer is remembered.
         let new_document = buzz_ui::new_document_dialog(&ctx, &mut self.editor.new_document);
         if let Some(setup) = new_document.create {
-            self.editor.create_document(setup);
+            // **A new tab** (D2): File ▸ New opens beside what is already
+            // open — replacing the document in front threw its work away.
+            let setup = setup.sane();
+            self.open_document_in_new_tab(crate::editor::Editor::build_new_document(&setup));
+            self.editor.zoom_fit();
+            self.editor.workspace.new_document = setup;
+            self.editor.workspace.save();
+            self.editor.status = Some(format!(
+                "New document \u{2014} {:.0} \u{00D7} {:.0} at {:.0} fps",
+                setup.width, setup.height, setup.frame_rate
+            ));
         }
         // Insert > Title Card: one undo step, at the playhead.
         let title_card = buzz_ui::title_card_dialog(&ctx, &mut self.editor.title_card);
@@ -4301,10 +5478,27 @@ impl App {
             self.editor.paste_performance_special_open = open && !paste && !cancel;
         }
 
+        // **+ Swatches in a colour picker**: the colour it asked to keep goes
+        // into the palette here, as one undo step, ready to be named in the
+        // Swatches panel.
+        if let Some(colour) = buzz_ui::swatch_panel::take_add_request(&ctx) {
+            let editor = &mut self.editor;
+            let state = &mut editor.swatch_panel;
+            let mut name = String::new();
+            editor.doc.edit("Add Swatch", |scene| {
+                let id = state.add_colour(scene, colour);
+                name = scene.swatches().get(id).map(|s| s.name.clone()).unwrap_or_default();
+            });
+            let [r, g, b, _] = colour.to_rgba8().to_u8_array();
+            editor.status = Some(format!("Added #{r:02X}{g:02X}{b:02X} to Swatches as \u{201c}{name}\u{201d} \u{2014} name it there"));
+        }
+
         // Ctrl+K opens the command palette, a search box over every command;
         // it runs whatever the list has highlighted. Handled here, ahead of the
         // per-command keymap, so it opens even from a focused field.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+        // Not with Shift: egui ignores an extra Shift, and Ctrl+Shift+K is
+        // Distribute to Keyframes.
+        if ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             self.command_palette.toggle();
         }
         let has_selection = !self.editor.selection.is_empty();
@@ -4317,11 +5511,15 @@ impl App {
         // The user's Animate commands first: their keys win over a BuzzAnimate
         // command on the same key.
         self.jsfl_frame(&ctx);
-        commands.extend(keyboard_commands(&ctx, &mut self.editor));
+        let (keyed, keyed_scripts) = keyboard_commands(&ctx, &mut self.editor);
+        commands.extend(keyed);
         // While a script owns the document — or an import is being merged —
         // nothing else may touch it, keyboard shortcuts included, which the
         // modal backdrop does not catch. The one thing still live is the
         // overlay's own Stop button.
+        if let Some(action) = self.commands_ui.dialog(&ctx) {
+            self.commands_action(action);
+        }
         if self.doc_available() {
             for command in commands {
                 if self.user_command_allowed(command) {
@@ -4331,6 +5529,9 @@ impl App {
                     }
                     self.dispatch(command);
                 }
+            }
+            for name in keyed_scripts {
+                self.run_shelf_command(&name, None);
             }
         }
         if self.scripting.is_some() {
@@ -4434,6 +5635,7 @@ impl App {
         // Load the open character's sheet if it changed since the last frame.
         let open = self.editor.cast_panel.open.clone();
         self.ensure_cast_sheet(open.as_deref());
+        let edited = self.cast_edited_here();
         let (palette, poses): (&[(peniko::Color, usize)], &[String]) = match &self.cast_sheet {
             Some(sheet) => (&sheet.palette, &sheet.poses),
             None => (&[], &[]),
@@ -4442,9 +5644,25 @@ impl App {
         let mut state = std::mem::take(&mut self.editor.cast_panel);
         // What the sheet's pose list, Add Pose and Save changes need from the shell.
         state.library_symbols = self.editor.doc.scene().library().iter().map(|s| s.name.clone()).collect();
+        state.selected_symbol = {
+            let scene = self.editor.doc.scene();
+            self.editor.selection.iter().find_map(|id| {
+                let (layer, object) = scene.find_object(id)?;
+                // A part of a character unpacked onto the stage is not a pose.
+                if buzz_act::pose::character_folder_of(scene, layer).is_some() {
+                    return None;
+                }
+                match &object.kind {
+                    buzz_scene::ObjectKind::Instance(i) => scene.library().get(i.symbol).map(|s| s.name.clone()),
+                    _ => None,
+                }
+            })
+        };
         state.character_poses = self.cast_sheet.as_ref().map(|s| crate::cast_pose_edit::pose_names(&s.scene)).unwrap_or_default();
+        state.character_tags = self.cast_sheet.as_ref().map(|s| crate::cast_pose_edit::extra_tags(&s.scene)).unwrap_or_default();
         state.save_target =
             crate::cast_pose_edit::source_of(self.editor.doc.scene(), &self.editor.assets, self.editor.selection.iter().next());
+        state.edited = edited;
         let thumbs = &mut self.asset_thumbnails;
         let action = buzz_ui::cast_panel(
             ui,
@@ -4462,9 +5680,74 @@ impl App {
         }
     }
 
+    /// The Cast panel's windows (Start Fresh, Delete characters, Add Pose), at
+    /// the top level with the other dialogs — see [`buzz_ui::cast_windows`].
+    fn cast_windows_ui(&mut self, ctx: &egui::Context) {
+        if self.editor.cast_panel.add_pose.is_some() {
+            // Add Pose lists the open document's symbols, current even when
+            // the Cast tab is out of sight.
+            self.editor.cast_panel.library_symbols = self.editor.doc.scene().library().iter().map(|s| s.name.clone()).collect();
+        }
+        if let Some(action) = buzz_ui::cast_windows(ctx, &mut self.editor.cast_panel) {
+            self.apply_cast_action(action);
+        }
+    }
+
     /// **Cast into the shot** for a combined Cast character (E2): [`crate::scene_life::cast_into_shot`] in
     /// one undo step, the character arriving selected; with "Add breath + blinks" ticked it breathes and
     /// blinks from the playhead to the scene's end.
+    /// **A character with poses, just placed as one symbol**: its poses, in
+    /// this film's copy, made as tall as its main pose and stood on its feet
+    /// (`cast_combine::normalise_poses`), so a switch does not make it jump or
+    /// shrink. Folded into the placing's undo step.
+    fn line_up_placed_poses(&mut self, asset: &buzz_doc::Asset) {
+        let scene = self.editor.doc.scene();
+        let main = self
+            .editor
+            .selection
+            .iter()
+            .find_map(|id| scene.find_object(id)?.1.instance().map(|i| i.symbol))
+            .filter(|s| scene.library().symbol_set(*s).len() > 1);
+        let Some(main) = main else { return };
+        self.editor.doc.edit("Place Asset", |scene| {
+            crate::cast_combine::normalise_poses(scene, main);
+        });
+        self.editor.status = Some(format!(
+            "Cast {} as one symbol: right-click \u{25b8} Pose (or Option+] / Option+[) switches the pose from the playhead; double-click it to edit a pose's layers",
+            asset.name
+        ));
+    }
+
+    /// **A Cast character placed as one symbol breathes** (user 2026-11-29:
+    /// "all the cast and poses shall have breath enabled by default"): the
+    /// placed instance gets a live Breathe modifier on every keyframe, so it
+    /// keeps breathing whichever pose it is switched to — a pose switch keeps
+    /// the object and changes only its symbol. The Cast panel's "Add breath +
+    /// blinks" (ticked by default) turns it off. Folded into the placing's
+    /// undo step; an instance already breathing is left as it is.
+    fn breathe_placed_cast(&mut self) {
+        let ids: Vec<buzz_scene::ObjectId> = self.editor.selection.iter().collect();
+        let mut breathing = 0;
+        self.editor.doc.edit("Place Asset", |scene| {
+            for id in ids {
+                if !scene.find_object(id).is_some_and(|(_, o)| o.instance().is_some()) {
+                    continue;
+                }
+                breathing += 1;
+                scene.update_object_across(0, u32::MAX, id, |o| {
+                    if !o.modifiers.iter().any(|m| matches!(m, buzz_scene::Modifier::Breathe { .. })) {
+                        o.modifiers.push(buzz_scene::Modifier::Breathe { rate: CAST_BREATHS_PER_MINUTE, depth: 1.0 });
+                    }
+                });
+            }
+        });
+        if breathing > 0
+            && let Some(status) = self.editor.status.as_mut()
+        {
+            status.push_str(" \u{2014} breathing");
+        }
+    }
+
     fn cast_into_shot(&mut self, asset: buzz_doc::Asset) {
         let library = self.editor.assets.clone();
         let life = !self.editor.cast_panel.life_off;
@@ -4494,6 +5777,9 @@ impl App {
                 } else {
                     format!("Cast {} into the shot, breathing and blinking from frame {frame}", asset.name)
                 });
+                // Every pose and head of the character just cast gets the
+                // master's guide layer at once.
+                self.editor.guide_new_characters();
             }
             Some(Err(e)) => {
                 self.editor.doc.undo();
@@ -4544,26 +5830,67 @@ impl App {
     /// does. The wardrobe and the add are the panel's own.
     fn apply_cast_action(&mut self, action: buzz_ui::CastAction) {
         use buzz_ui::CastAction::*;
+        // A character whose main pose only wraps its drawing is unwrapped
+        // first, so Update never writes the one-layer wrapper back to the Cast.
+        if !matches!(action, Open(_)) && crate::cast_combine::has_wrapped_characters(self.editor.doc.scene()) {
+            self.editor.doc.edit("Unwrap Characters", |scene| {
+                crate::cast_combine::unwrap_characters(scene);
+            });
+        }
         match action {
             // The panel already recorded which character is open in its own
             // state; the sheet loads on the next frame.
             Open(_) => {}
+            ResetHere(asset) => self.reset_cast_here(asset),
+            RestorePrevious(asset) => self.restore_previous_cast(asset),
             Cast(asset) => {
-                // A combined character (a set of poses) is unpacked as a layer rig with its own head and
-                // given breath and blinks (E2); any other asset is placed as it always was.
+                // A combined character (a set of poses) is placed as one symbol whose poses
+                // switch from the playhead and are edited inside it (user 2026-11-16); any
+                // other asset is placed as it always was.
                 let combined = self.editor.assets.load(&asset).ok().and_then(|s| crate::cast_combine::main_symbol(&s)).is_some();
+                self.apply_asset_action(buzz_ui::AssetAction::Place(asset.clone()));
                 if combined {
-                    self.cast_into_shot(asset);
-                } else {
-                    self.apply_asset_action(buzz_ui::AssetAction::Place(asset));
+                    self.line_up_placed_poses(&asset);
+                }
+                if !self.editor.cast_panel.life_off {
+                    self.breathe_placed_cast();
                 }
             }
+            // Unpacked as a layer rig with its own head, given breath and blinks (E2).
+            CastLayers(asset) => self.cast_into_shot(asset),
             AddSelection => self.add_to_cast(),
-            AddPose { asset, label, source } => self.cast_add_pose(asset, label, source),
+            AddPose { asset, label, source } => {
+                self.cast_add_pose(asset, label, source);
+            }
+            TagPose { asset, label, from } => self.cast_tag_pose(asset, label, from),
+            AddTag { asset, label } => {
+                let stamp = crate::cast_fresh::backup_stamp();
+                let six: Vec<&str> = buzz_ui::POSE_SLOTS.iter().flat_map(|(shown, label)| [*shown, *label]).collect();
+                self.editor.status = Some(match crate::cast_pose_edit::add_extra_tag(&mut self.editor.assets, &asset, &label, &six, &stamp) {
+                    Ok(label) => format!(
+                        "{} has a {label} tag \u{2014} fill it with Tag Selected, Pose \u{25b8} or Add\u{2026} in Extra poses",
+                        asset.name
+                    ),
+                    Err(e) => format!("Could not add the tag: {e}"),
+                });
+                self.cast_pose_edited();
+            }
+            RemoveTag { asset, label } => {
+                let stamp = crate::cast_fresh::backup_stamp();
+                self.editor.status = Some(match crate::cast_pose_edit::remove_extra_tag(&mut self.editor.assets, &asset, &label, &stamp) {
+                    Ok(()) => format!("Took the {label} tag away from {} (its pose is kept)", asset.name),
+                    Err(e) => format!("Could not take the tag away: {e}"),
+                });
+                self.cast_pose_edited();
+            }
             RemovePose { asset, pose } => {
                 let stamp = crate::cast_fresh::backup_stamp();
                 let status = match crate::cast_pose_edit::remove_pose(&mut self.editor.assets, &asset, &pose, &stamp) {
-                    Ok(()) => format!("Removed pose {pose} from {} (the old file is in _cast_backup)", asset.name),
+                    Ok(()) => format!(
+                        "Removed pose {pose} from {}{} (the old file is in _cast_backup)",
+                        asset.name,
+                        if self.sync_shot_with_cast(&asset, None) { ", and from this shot's Pose menu" } else { "" }
+                    ),
                     Err(e) => format!("Could not remove the pose: {e}"),
                 };
                 self.cast_pose_edited();
@@ -4572,11 +5899,29 @@ impl App {
             RenamePose { asset, pose, label } => {
                 let stamp = crate::cast_fresh::backup_stamp();
                 let status = match crate::cast_pose_edit::rename_pose(&mut self.editor.assets, &asset, &pose, &label, &stamp) {
-                    Ok(full) => format!("Renamed {pose} to {full}"),
+                    Ok(full) => format!(
+                        "Renamed {pose} to {full}{}",
+                        if self.sync_shot_with_cast(&asset, Some((&pose, &full))) { ", here in the shot too" } else { "" }
+                    ),
                     Err(e) => format!("Could not rename the pose: {e}"),
                 };
                 self.cast_pose_edited();
                 self.editor.status = Some(status);
+            }
+            Update(asset) => self.update_cast(asset, false),
+            Duplicate(asset) => self.duplicate_cast(asset),
+            Edit(asset) => {
+                // Opened in the background; Save there writes the Cast file.
+                let path = asset.path.clone();
+                self.open_path(&path);
+                self.editor.status = Some(format!(
+                    "Opening {}'s Cast file \u{2014} change it, save (\u{2318}S), then Cast \u{25b8} Update puts it in your films",
+                    asset.name
+                ));
+            }
+            // Placed as one symbol: that copy goes back, and out to every open film.
+            SaveChanges(asset) if self.placed_copy_print(self.editor.doc.scene(), &format!("{}/{}", asset.folder, asset.name)).is_some() => {
+                self.update_cast(asset, true);
             }
             SaveChanges(asset) => {
                 let stamp = crate::cast_fresh::backup_stamp();
@@ -4588,15 +5933,33 @@ impl App {
                 self.editor.status = Some(status);
             }
             Rename { asset, name } => {
-                if let Err(e) = self.editor.assets.rename(&asset, &name) {
-                    self.editor.status = Some(format!("Could not rename: {e}"));
-                } else {
-                    // The file moved, so the path the sheet was keyed on is
-                    // gone; the list still shows the character under its new
-                    // name.
-                    self.editor.cast_panel.open = None;
-                    self.cast_sheet = None;
-                    self.asset_thumbnails.forget();
+                let stamp = crate::cast_fresh::backup_stamp();
+                match crate::cast_pose_edit::rename_character(&mut self.editor.assets, &asset, &name, &stamp) {
+                    Err(e) => self.editor.status = Some(format!("Could not rename {}: {e}", asset.name)),
+                    Ok(new) if new == asset.name => {}
+                    Ok(new) => {
+                        // The open film too, so a character already placed
+                        // keeps its poses and its link to the Cast file.
+                        let (folder, old) = (asset.folder.clone(), asset.name.clone());
+                        let mut placed = false;
+                        if self.editor.doc.scene().layers().iter().any(|l| {
+                            l.cast_source.as_deref().is_some_and(|s| s == format!("{folder}/{old}") || s.starts_with(&format!("{folder}/{old}|")))
+                        }) {
+                            self.editor.doc.edit("Rename Character", |scene| {
+                                placed = crate::cast_pose_edit::rename_character_in(scene, &folder, &old, &new);
+                            });
+                        }
+                        // The file moved, so the path the sheet was keyed on is
+                        // gone; the list still shows the character under its new
+                        // name.
+                        self.editor.cast_panel.open = None;
+                        self.cast_sheet = None;
+                        self.asset_thumbnails.forget();
+                        self.editor.status = Some(format!(
+                            "Renamed {old} to {new}{} (the old file is in _cast_backup)",
+                            if placed { ", here in the film too" } else { "" }
+                        ));
+                    }
                 }
             }
             Delete(asset) => self.delete_from_cast(asset),
@@ -4698,11 +6061,635 @@ impl App {
     fn cast_pose_edited(&mut self) {
         self.cast_sheet = None;
         self.asset_thumbnails.forget();
+        // The film's own copies follow the Cast the next time they are picked.
+        self.cast_pose_links_checked.clear();
+    }
+
+    /// **A shot follows its Cast.** After a pose is added, removed or renamed
+    /// in the Cast panel, the copy of that character placed in the open shot
+    /// is brought into line — the Pose menu and Next/Previous Pose read the
+    /// Cast's poses under the Cast's names — as one undo step. `renamed` is
+    /// a pose renamed there, `(old, new)` by full name.
+    fn sync_shot_with_cast(&mut self, asset: &buzz_doc::Asset, renamed: Option<(&str, &str)>) -> bool {
+        let renames: Vec<(String, String)> = renamed.map(|(old, new)| (old.to_string(), new.to_string())).into_iter().collect();
+        self.sync_shot_with_cast_renaming(asset, &renames)
+    }
+
+    /// The open timelines `path` (symbol ids) as `rig_slots.json` names them:
+    /// the symbols' names joined by `/`, `""` for the stage.
+    fn rig_timeline_key(&self, path: &[u64]) -> String {
+        let library = self.editor.doc.scene().library();
+        path.iter()
+            .map(|id| library.get(buzz_scene::SymbolId(*id)).map(|s| s.name.clone()).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// The slots `rig_slots.json` kept for timeline `path` of this film,
+    /// each drawing still in it (one gone since is an empty slot).
+    fn saved_rig_slots(&self, path: &[u64]) -> Option<(usize, Vec<Option<buzz_scene::ObjectId>>)> {
+        let film = self.editor.doc.path()?.to_path_buf();
+        let kept = crate::rig_slots::get(&film, &self.rig_timeline_key(path))?;
+        if kept.pattern >= buzz_rig::RigPattern::builtin().len() {
+            return None;
+        }
+        let scene = self.editor.doc.scene();
+        let exists = |id: buzz_scene::ObjectId| {
+            scene.stage_layers().iter().any(|l| l.find_object(id).is_some())
+                || scene.library().iter().any(|s| s.layers.iter().any(|l| l.find_object(id).is_some()))
+        };
+        let slots: Vec<Option<buzz_scene::ObjectId>> =
+            kept.slots.iter().map(|s| s.map(buzz_scene::ObjectId).filter(|id| exists(*id))).collect();
+        slots.iter().any(Option::is_some).then_some((kept.pattern, slots))
+    }
+
+    /// Write the slots showing to `rig_slots.json` when they changed, for the
+    /// timeline they were filled on, so they are there after a restart.
+    fn keep_rig_slots(&mut self) {
+        let (Some(film), Some(path)) = (self.editor.doc.path().map(|p| p.to_path_buf()), self.rig_slots_path.clone()) else {
+            return;
+        };
+        let timeline = self.rig_timeline_key(&path);
+        let state = &self.editor.rig_panel;
+        let kept = crate::rig_slots::Kept { pattern: state.pattern, slots: state.slots.iter().map(|s| s.map(|id| id.0)).collect() };
+        let now = (film, timeline, kept);
+        if self.rig_slots_written.as_ref() == Some(&now) {
+            return;
+        }
+        // Nothing filled on a timeline never kept: no file to write.
+        let first = self.rig_slots_written.is_none();
+        let (film, timeline, kept) = &now;
+        if !(first && kept.slots.iter().all(Option::is_none) && crate::rig_slots::get(film, timeline).is_none()) {
+            if let Err(e) = crate::rig_slots::put(film, timeline, Some(kept)) {
+                tracing::warn!("could not keep the Rig slots: {e}");
+            }
+        }
+        self.rig_slots_written = Some(now);
+    }
+
+    /// Every Cast character with poses, by what they draw
+    /// ([`crate::cast_pose_edit::CastLook`]), read again only when a Cast
+    /// file is added, removed or saved.
+    fn cast_looks(&mut self) -> std::sync::Arc<Vec<crate::cast_pose_edit::CastLook>> {
+        let cast = crate::cast_fresh::cast_characters(&self.editor.assets);
+        let stamps: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)> = cast
+            .iter()
+            .map(|a| (a.path.clone(), std::fs::metadata(&a.path).and_then(|m| m.modified()).ok()))
+            .collect();
+        if let Some((seen, looks)) = &self.cast_looks
+            && *seen == stamps
+        {
+            return looks.clone();
+        }
+        let looks: Vec<_> = cast
+            .iter()
+            .filter_map(|asset| {
+                let scene = self.editor.assets.load(asset).ok()?;
+                crate::cast_pose_edit::cast_look(asset, &scene)
+            })
+            .collect();
+        let looks = std::sync::Arc::new(looks);
+        self.cast_looks = Some((stamps, looks.clone()));
+        looks
+    }
+
+    /// **A selected character takes its poses from the Cast.** One symbol
+    /// instance selected that is a copy of a Cast character with poses —
+    /// named like it (the film's own `bhushan`, imported with the FLA, and
+    /// `Cast/bhushan` posed in the Cast panel), or drawing the same parts as
+    /// one of its poses under another name (the film's `shirtFront 3` is
+    /// `Cast/DeepakFront`'s front pose): the Cast's poses are copied in and
+    /// linked, as one undo step, so right-click ▸ Pose, Properties ▸ Pose and
+    /// Next/Previous Pose offer them. Poses added in the Cast since arrive
+    /// the same way. Each symbol name is looked up once per document, again
+    /// after a Cast edit.
+    fn link_selection_to_cast(&mut self) {
+        if self.agent_active() || self.editor.selection.len() != 1 {
+            return;
+        }
+        let frame = self.editor.edit_at().frame;
+        let selected = self.editor.selection.iter().next();
+        let scene = self.editor.doc.scene();
+        let Some(shown) = crate::cast_combine::pose_symbol(scene, selected, frame) else {
+            return;
+        };
+        let Some(name) = scene.library().get(shown).map(|s| s.name.clone()) else {
+            return;
+        };
+        let key = (self.editor.doc.uid(), name.clone());
+        if self.cast_pose_links_checked.contains(&key) {
+            return;
+        }
+        self.cast_pose_links_checked.insert(key);
+        // Placed from the Cast: lined up when it was placed, and kept by the Cast.
+        let from_cast = scene
+            .find_object(selected.expect("one selected"))
+            .and_then(|(layer, _)| scene.layers().get(layer))
+            .is_some_and(|l| l.cast_source.is_some());
+        if from_cast {
+            return;
+        }
+        // A pose of a set (not its main) is that character's; the main is the one to link.
+        let owner = scene.library().symbol_set(shown).first().copied().unwrap_or(shown);
+        if owner != shown {
+            return;
+        }
+        let looks = self.cast_looks();
+        let scene = self.editor.doc.scene();
+        let Some((look, stands_for)) = crate::cast_pose_edit::cast_match(scene, shown, &looks) else {
+            return;
+        };
+        let asset = look.asset.clone();
+        let Ok(cast) = self.editor.assets.load(&asset) else {
+            return;
+        };
+        // Poses linked by hand, not from this Cast character, are left alone.
+        if !scene.library().symbol_set(shown).is_empty() && !crate::cast_pose_edit::linked_from_cast(scene, &cast, &name) {
+            return;
+        }
+        let stands = if stands_for == look.main {
+            crate::cast_pose_edit::StandsFor::Main
+        } else {
+            crate::cast_pose_edit::StandsFor::Pose(&stands_for)
+        };
+        let mut probe = scene.clone();
+        if !crate::cast_pose_edit::link_cast_poses_as(&mut probe, &cast, &name, stands) {
+            return;
+        }
+        self.editor.doc.edit("Poses from the Cast", |scene| {
+            crate::cast_pose_edit::link_cast_poses_as(scene, &cast, &name, stands);
+        });
+        let count = self.editor.doc.scene().library().symbol_set(shown).len();
+        self.editor.status = Some(format!(
+            "{name}: {count} poses of {} linked from the Cast \u{b7} right-click \u{25b8} Pose or Properties \u{25b8} Pose",
+            asset.name
+        ));
+    }
+
+    /// **Every pose of a Cast character stands where its main pose does, as
+    /// tall** (user 2026-11-24: "all poses shall be placed in same spot and
+    /// same size, it broke"). Poses copied in under a taken name
+    /// (`DeepakFront deepakSide 1`, `bhushan Walk Front 1`) were skipped by the
+    /// line-up and stood hundreds of pixels off at nearly twice the size.
+    ///
+    /// **Only the character being posed, only when a pose is picked** —
+    /// right-click ▸ Pose, Next / Previous Pose — as its own undo step. It
+    /// used to run over every character the moment a film was opened, so
+    /// opening a file changed it (user 2026-11-24: "in same file the
+    /// character rig changed why?").
+    fn line_up_selected_cast_poses(&mut self) {
+        if self.agent_active() || self.editor.selection.len() != 1 {
+            return;
+        }
+        let frame = self.editor.edit_at().frame;
+        let scene = self.editor.doc.scene();
+        let Some(shown) = crate::cast_combine::pose_symbol(scene, self.editor.selection.iter().next(), frame) else {
+            return;
+        };
+        let owner = scene.library().symbol_set(shown).first().copied().unwrap_or(shown);
+        if scene.library().symbol_set(owner).is_empty() {
+            return;
+        }
+        let looks = self.cast_looks();
+        let scene = self.editor.doc.scene();
+        let Some(name) = scene.library().get(owner).map(|s| s.name.clone()) else {
+            return;
+        };
+        let Some((look, _)) = crate::cast_pose_edit::cast_match(scene, owner, &looks) else {
+            return;
+        };
+        let asset = look.asset.clone();
+        let Ok(cast) = self.editor.assets.load(&asset) else {
+            return;
+        };
+        if !crate::cast_pose_edit::linked_from_cast(self.editor.doc.scene(), &cast, &name) {
+            return;
+        }
+        let mut probe = self.editor.doc.scene().clone();
+        if !crate::cast_pose_edit::line_up_linked_poses(&mut probe, &cast, &name) {
+            return;
+        }
+        self.editor.doc.edit("Line Up Poses", |scene| *scene = probe);
+    }
+
+    /// **Right-click ▸ Pose ▸ Poses from the Cast ▸ `<character>`**: the film's
+    /// symbol `shown` takes that Cast character's poses, in place of any it
+    /// had, as one undo step. The pose it is a copy of, if any, is not copied
+    /// in again.
+    fn link_poses_from_cast(&mut self, shown: buzz_scene::SymbolId, asset: &buzz_doc::Asset) {
+        let Some(name) = self.editor.doc.scene().library().get(shown).map(|s| s.name.clone()) else {
+            return;
+        };
+        let Ok(cast) = self.editor.assets.load(asset) else {
+            self.editor.status = Some(format!("Could not read {} from the Cast", asset.name));
+            return;
+        };
+        let Some(look) = crate::cast_pose_edit::cast_look(asset, &cast) else {
+            self.editor.status = Some(format!("{} has no poses in the Cast yet \u{2014} add them in the Cast panel", asset.name));
+            return;
+        };
+        let stands_for = crate::cast_pose_edit::match_cast_pose(self.editor.doc.scene(), shown, &look).map(|(pose, _)| pose);
+        let stands = match &stands_for {
+            Some(pose) if *pose == look.main => crate::cast_pose_edit::StandsFor::Main,
+            Some(pose) => crate::cast_pose_edit::StandsFor::Pose(pose),
+            None => crate::cast_pose_edit::StandsFor::Nothing,
+        };
+        let mut linked = false;
+        self.editor.doc.edit("Poses from the Cast", |scene| {
+            linked = crate::cast_pose_edit::link_cast_poses_as(scene, &cast, &name, stands);
+        });
+        let count = self.editor.doc.scene().library().symbol_set(shown).len();
+        self.editor.status = Some(if count >= 2 {
+            format!("{name}: {count} poses of {} from the Cast \u{b7} right-click \u{25b8} Pose", asset.name)
+        } else if linked {
+            format!("{name}: linked to {}", asset.name)
+        } else {
+            format!("Could not link {}'s poses to {name}", asset.name)
+        });
+    }
+
+    /// [`Self::sync_shot_with_cast`] after poses renamed in the Cast, `(old,
+    /// new)` by full name, made here in that order.
+    fn sync_shot_with_cast_renaming(&mut self, asset: &buzz_doc::Asset, renames: &[(String, String)]) -> bool {
+        // Placed from the Cast, or the film's own copy whose poses were
+        // linked from it (`link_selection_to_cast`).
+        let scene = self.editor.doc.scene();
+        let linked = scene.library().find_by_name(&asset.name).is_some_and(|s| !s.set.is_empty());
+        if !linked && !crate::cast_pose_edit::is_placed(scene, &asset.folder, &asset.name) {
+            return false;
+        }
+        let Some(fresh) = self.editor.assets.assets().iter().find(|a| a.folder == asset.folder && a.name == asset.name).cloned() else {
+            return false;
+        };
+        let Ok(cast) = self.editor.assets.load(&fresh) else {
+            return false;
+        };
+        let (folder, name) = (asset.folder.clone(), asset.name.clone());
+        let sync = |scene: &mut buzz_scene::Scene| {
+            let mut changed = false;
+            for (old, new) in renames {
+                changed |= crate::cast_pose_edit::rename_placed_pose(scene, &folder, &name, old, new);
+            }
+            crate::cast_pose_edit::sync_placed_character(scene, &cast, &folder, &name, None) | changed
+        };
+        let mut probe = self.editor.doc.scene().clone();
+        if !sync(&mut probe) {
+            return false;
+        }
+        self.editor.doc.edit("Poses from the Cast", |scene| {
+            sync(scene);
+        });
+        true
+    }
+
+    /// **Tag a pose** as one of the Cast panel's six (`label`, e.g. `Walk
+    /// Back`): one of the character's poses — picked from the menu, or
+    /// selected on the stage — is renamed to it; any other symbol selected on
+    /// the stage is added as that pose. The pose tagged there before is let go
+    /// as `<label> old` — and, once a new one from the stage is in, removed
+    /// (backed up), so a failed add never leaves the slot empty. The shot's
+    /// copy follows.
+    fn cast_tag_pose(&mut self, asset: buzz_doc::Asset, label: String, from: buzz_ui::TagFrom) {
+        let shown = buzz_ui::POSE_SLOTS.iter().find(|(_, l)| *l == label).map_or(label.as_str(), |(s, _)| *s).to_string();
+        let poses = self.editor.assets.load(&asset).map(|s| crate::cast_pose_edit::pose_names(&s)).unwrap_or_default();
+        let (pose, symbol) = match from {
+            buzz_ui::TagFrom::Pose(pose) => (Some(pose), None),
+            buzz_ui::TagFrom::Selected(symbol) if poses.contains(&symbol) => (Some(symbol), None),
+            buzz_ui::TagFrom::Selected(symbol) => (None, Some(symbol)),
+        };
+        let stamp = crate::cast_fresh::backup_stamp();
+        if let Some(pose) = pose {
+            let status = match crate::cast_pose_edit::tag_pose(&mut self.editor.assets, &asset, &label, &pose, &stamp) {
+                Ok((full, renames)) => {
+                    let here = self.sync_shot_with_cast_renaming(&asset, &renames);
+                    let let_go = renames.first().filter(|_| renames.len() == 2).map(|(taken, old)| format!("; {taken} is kept as {old}")).unwrap_or_default();
+                    format!("Tagged {pose} as {}'s {shown}: {full}{let_go}{}", asset.name, if here { ", in this shot too" } else { "" })
+                }
+                Err(e) => format!("Could not tag the pose: {e}"),
+            };
+            self.cast_pose_edited();
+            self.editor.status = Some(status);
+            return;
+        }
+        let Some(symbol) = symbol else { return };
+        let old = match crate::cast_pose_edit::untag_pose(&mut self.editor.assets, &asset, &label, &stamp) {
+            Ok(old) => old,
+            Err(e) => {
+                self.editor.status = Some(format!("Could not tag {symbol}: {e}"));
+                return;
+            }
+        };
+        if let Some((was, now)) = &old {
+            self.sync_shot_with_cast(&asset, Some((was, now)));
+        }
+        let added = self.cast_add_pose(asset.clone(), label, buzz_ui::PoseSource::LibrarySymbol(symbol));
+        let Some((was, now)) = old else { return };
+        if !added {
+            let failed = self.editor.status.take().unwrap_or_default();
+            self.editor.status = Some(format!("{failed} \u{2014} {was} is kept as {now}"));
+            return;
+        }
+        // The new pose is in: the old one goes (its file is in _cast_backup).
+        let added = self.editor.status.take().unwrap_or_default();
+        let asset = self.editor.assets.assets().iter().find(|a| a.path == asset.path).cloned().unwrap_or(asset);
+        self.editor.status = Some(match crate::cast_pose_edit::remove_pose(&mut self.editor.assets, &asset, &now, &stamp) {
+            Ok(()) => {
+                self.sync_shot_with_cast(&asset, None);
+                format!("{added}; it replaces the last one")
+            }
+            Err(e) => format!("{added}; the last one is kept as {now} ({e})"),
+        });
+        self.cast_pose_edited();
+    }
+
+    /// **Update** (the Cast panel; user 2026-11-17: "a universal cast area
+    /// ... update is done there"). The Cast file is where a character lives:
+    ///
+    /// 1. its own tab (Cast panel ▸ Edit), if it has unsaved changes, is saved;
+    /// 2. a copy changed in the open film since it arrived — or since the
+    ///    last Update — is written back over the Cast file (backup first), or
+    ///    `from_here` writes it whatever its print says (Save changes);
+    /// 3. every scene of every film open here takes the character as the Cast
+    ///    now draws it ([`crate::cast_pose_edit::refresh_placed_character`]),
+    ///    one undo step per scene, its placements and animation kept.
+    ///
+    /// A film on disk that is not open takes it the next time it is opened
+    /// and updated.
+    fn update_cast(&mut self, asset: buzz_doc::Asset, from_here: bool) {
+        let key = format!("{}/{}", asset.folder, asset.name);
+        let stamp = crate::cast_fresh::backup_stamp();
+        let mut notes: Vec<String> = Vec::new();
+
+        if let Some(i) = (0..self.documents.len()).find(|&i| self.tab_document(i).path() == Some(asset.path.as_path()))
+            && self.tab_document(i).is_dirty()
+        {
+            let saved = if i == self.active_document { self.editor.doc.save() } else { self.documents[i].doc.save() };
+            if let Err(e) = saved {
+                self.editor.status = Some(format!("Could not save {}'s Cast tab: {e}", asset.name));
+                return;
+            }
+            self.editor.assets.rescan();
+            notes.push("its Cast tab saved".into());
+        }
+
+        // The open film's own edits go into the Cast before the Cast goes out.
+        let uid = self.editor.doc.uid();
+        let index = self.editor.doc.active_scene();
+        let is_cast_tab = self.editor.doc.path() == Some(asset.path.as_path());
+        if !is_cast_tab {
+            let scene = self.editor.doc.scene();
+            let baseline = self.cast_copy_prints.get(&(uid, index, key.clone())).copied().unwrap_or(0);
+            let now = self.placed_copy_print(scene, &key);
+            let edited = now.is_some_and(|now| from_here || (baseline != 0 && now != baseline));
+            if edited {
+                let scene = scene.clone();
+                match crate::cast_pose_edit::save_placed_character(&mut self.editor.assets, &scene, &asset, &stamp) {
+                    Ok(()) => notes.push("this film's changes saved into the Cast".into()),
+                    Err(e) => {
+                        self.editor.status = Some(format!("Could not update {}: {e}", asset.name));
+                        return;
+                    }
+                }
+            }
+            // A character lifted into layers: as ⌘S would write it.
+            let scene = self.editor.doc.scene().clone();
+            for (folder, _) in Self::lifted_characters(&scene).into_iter().filter(|(_, k)| *k == key) {
+                let before = self.cast_prints.get(&(uid, index, folder)).copied().unwrap_or(0);
+                let Some((_, main)) = self.cast_main_name(&key) else { continue };
+                let now = crate::cast_pose_edit::lifted_character_print(&scene, folder, &main);
+                if before != 0 && now.is_some_and(|now| now != before) {
+                    match crate::cast_pose_edit::save_lifted_character(&mut self.editor.assets, &scene, folder, &asset, &stamp) {
+                        Ok(()) => notes.push("this film's changes saved into the Cast".into()),
+                        Err(e) => notes.push(format!("this film's layers were not saved: {e}")),
+                    }
+                }
+            }
+        }
+
+        let asset = self.editor.assets.assets().iter().find(|a| a.path == asset.path).cloned().unwrap_or(asset);
+        let films = match self.push_cast_to_open_films(&asset) {
+            Ok(films) => films,
+            Err(e) => {
+                self.editor.status = Some(e);
+                return;
+            }
+        };
+        self.note_cast_prints();
+        self.cast_pose_edited();
+
+        let mut said = format!("Updated {}", asset.name);
+        if !notes.is_empty() {
+            said.push_str(&format!(" \u{2014} {}", notes.join(", ")));
+        }
+        said.push_str(&if films.is_empty() {
+            "; no open film needed it".to_string()
+        } else {
+            format!("; now in {} (\u{2318}Z undoes it in a film)", films.join(", "))
+        });
+        self.editor.status = Some(said);
+    }
+
+    /// **The Cast characters changed in the open film**: their copy here
+    /// differs from the print taken when it arrived (or at the last Update),
+    /// as one symbol or lifted into layers. Worked out again only when the
+    /// document moves on; each character's Cast file is read once.
+    fn cast_edited_here(&mut self) -> std::collections::BTreeSet<std::path::PathBuf> {
+        let uid = self.editor.doc.uid();
+        let index = self.editor.doc.active_scene();
+        let state = (uid, index, self.editor.doc.scene().revision());
+        if let Some((seen, set)) = &self.cast_edited_seen
+            && *seen == state
+        {
+            return set.clone();
+        }
+        let scene = self.editor.doc.scene().clone();
+        let mut edited = std::collections::BTreeSet::new();
+        for key in Self::symbol_characters(&scene) {
+            let baseline = self.cast_copy_prints.get(&(uid, index, key.clone())).copied().unwrap_or(0);
+            if baseline == 0 {
+                continue;
+            }
+            let Some((asset, main)) = self.cast_main_cached(&key) else { continue };
+            let Some(here) = scene.library().find_by_name(&main).filter(|s| !s.set.is_empty()).map(|s| s.id) else { continue };
+            if crate::cast_pose_edit::character_print(&scene, here) != baseline {
+                edited.insert(asset.path);
+            }
+        }
+        for (folder, key) in Self::lifted_characters(&scene) {
+            let baseline = self.cast_prints.get(&(uid, index, folder)).copied().unwrap_or(0);
+            if baseline == 0 {
+                continue;
+            }
+            let Some((asset, main)) = self.cast_main_cached(&key) else { continue };
+            if crate::cast_pose_edit::lifted_character_print(&scene, folder, &main).is_some_and(|now| now != baseline) {
+                edited.insert(asset.path);
+            }
+        }
+        self.cast_edited_seen = Some((state, edited.clone()));
+        edited
+    }
+
+    /// [`Self::cast_main_name`], remembered per key.
+    fn cast_main_cached(&mut self, key: &str) -> Option<(buzz_doc::Asset, String)> {
+        if let Some(known) = self.cast_main_names.get(key) {
+            return known.clone();
+        }
+        let found = self.cast_main_name(key);
+        self.cast_main_names.insert(key.to_string(), found.clone());
+        found
+    }
+
+    /// **Reset** (Cast panel): the character in the open film taken back to
+    /// the Cast's version — its changes here thrown away, where it stands
+    /// and its animation kept. One undo step; the Cast file is not touched.
+    fn reset_cast_here(&mut self, asset: buzz_doc::Asset) {
+        let cast = match self.editor.assets.load(&asset) {
+            Ok(cast) => cast,
+            Err(e) => {
+                self.editor.status = Some(format!("Could not read {}: {e}", asset.name));
+                return;
+            }
+        };
+        let mut touched = false;
+        self.editor.doc.edit("Reset to Cast", |scene| {
+            touched = crate::cast_pose_edit::refresh_placed_character(scene, &cast, &asset.folder, &asset.name);
+        });
+        // What the film now holds is the Cast's: the new starting point.
+        let (uid, index) = (self.editor.doc.uid(), self.editor.doc.active_scene());
+        let key = format!("{}/{}", asset.folder, asset.name);
+        self.cast_copy_prints.remove(&(uid, index, key.clone()));
+        let lifted: Vec<buzz_scene::LayerId> =
+            Self::lifted_characters(self.editor.doc.scene()).into_iter().filter(|(_, k)| *k == key).map(|(f, _)| f).collect();
+        self.cast_prints.retain(|(u, s, f), _| !(*u == uid && *s == index && lifted.contains(f)));
+        self.master_guided.retain(|(u, _)| *u != uid);
+        self.note_cast_prints();
+        self.cast_edited_seen = None;
+        self.editor.status = Some(if touched {
+            format!("{} is back to the Cast's version here (\u{2318}Z undoes it)", asset.name)
+        } else {
+            format!("{} here already matches the Cast", asset.name)
+        });
+    }
+
+    /// **Restore Previous Version** (Cast panel): the newest copy of the
+    /// character's file in `_cast_backup` put back over it — the file being
+    /// replaced backed up first, so this too can be undone the same way —
+    /// and every open film updated to it.
+    fn restore_previous_cast(&mut self, asset: buzz_doc::Asset) {
+        let Some(root) = self.editor.assets.root().map(std::path::Path::to_path_buf) else {
+            self.editor.status = Some("There is no assets folder on this machine".into());
+            return;
+        };
+        let Some(previous) = crate::cast_fresh::newest_backup(&root, &asset) else {
+            self.editor.status = Some(format!("{} has no earlier version kept", asset.name));
+            return;
+        };
+        let stamp = crate::cast_fresh::backup_stamp();
+        if let Err(e) = crate::cast_pose_edit::backup_asset(&root, &asset, &stamp, "restore") {
+            self.editor.status = Some(format!("Could not restore {}: {e}", asset.name));
+            return;
+        }
+        if let Err(e) = std::fs::copy(&previous, &asset.path) {
+            self.editor.status = Some(format!("Could not restore {}: {e}", asset.name));
+            return;
+        }
+        self.editor.assets.rescan();
+        self.cast_main_names.clear();
+        let asset = self.editor.assets.assets().iter().find(|a| a.path == asset.path).cloned().unwrap_or(asset);
+        let films = match self.push_cast_to_open_films(&asset) {
+            Ok(films) => films,
+            Err(e) => {
+                self.editor.status = Some(e);
+                return;
+            }
+        };
+        self.cast_pose_edited();
+        let when = previous
+            .ancestors()
+            .find(|p| p.parent().is_some_and(|d| d.file_name() == Some(std::ffi::OsStr::new(crate::cast_fresh::BACKUP_FOLDER))))
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.editor.status = Some(format!(
+            "{} restored to the version kept at {when}{}",
+            asset.name,
+            if films.is_empty() { String::new() } else { format!("; now in {}", films.join(", ")) }
+        ));
+    }
+
+    /// Every scene of every film open here takes `asset` as the Cast now
+    /// draws it (one undo step per scene, placements and animation kept),
+    /// and what they hold becomes the new starting point for "changed
+    /// here". The films that changed, by name.
+    fn push_cast_to_open_films(&mut self, asset: &buzz_doc::Asset) -> Result<Vec<String>, String> {
+        let key = format!("{}/{}", asset.folder, asset.name);
+        let cast = self.editor.assets.load(asset).map_err(|e| format!("Could not read {}: {e}", asset.name))?;
+        let mut films: Vec<String> = Vec::new();
+        for i in 0..self.documents.len() {
+            let doc = if i == self.active_document { &mut self.editor.doc } else { &mut self.documents[i].doc };
+            if doc.path() == Some(asset.path.as_path()) {
+                continue;
+            }
+            let mut touched = false;
+            for s in 0..doc.scene_names().len() {
+                doc.edit_scene_at(s, "Update Cast", |scene| {
+                    touched |= crate::cast_pose_edit::refresh_placed_character(scene, &cast, &asset.folder, &asset.name);
+                });
+            }
+            if touched {
+                films.push(doc.display_name());
+            }
+            // What the films now hold is the new starting point.
+            let doc_uid = doc.uid();
+            let lifted: Vec<(usize, buzz_scene::LayerId)> = doc
+                .film()
+                .iter()
+                .enumerate()
+                .flat_map(|(s, scene)| Self::lifted_characters(scene).into_iter().filter(|(_, k)| *k == key).map(move |(f, _)| (s, f)))
+                .collect();
+            self.cast_copy_prints.retain(|(u, _, k), _| !(*u == doc_uid && *k == key));
+            self.cast_prints.retain(|(u, s, f), _| !(*u == doc_uid && lifted.contains(&(*s, *f))));
+            // Redrawn symbols lose the master-audio guide; it is put back.
+            self.master_guided.retain(|(u, _)| *u != doc_uid);
+        }
+        self.note_cast_prints();
+        self.cast_edited_seen = None;
+        Ok(films)
+    }
+
+    /// **Duplicate** a Cast character as `<Name> copy`, its sheet opened.
+    fn duplicate_cast(&mut self, asset: buzz_doc::Asset) {
+        match crate::cast_pose_edit::duplicate_character(&mut self.editor.assets, &asset) {
+            Ok(copy) => {
+                self.editor.cast_panel.open = Some(copy.path.clone());
+                self.cast_pose_edited();
+                self.editor.status = Some(format!(
+                    "Duplicated {} as {} in the Cast \u{2014} double-click its name to rename it",
+                    asset.name, copy.name
+                ));
+            }
+            Err(e) => self.editor.status = Some(format!("Could not duplicate {}: {e}", asset.name)),
+        }
+    }
+
+    /// Every Cast character placed in the document just opened, brought up to
+    /// date with its Cast file: poses set in the Cast panel since the shot was
+    /// last open appear in its Pose menu. The names synced, for the status.
+    fn sync_opened_with_cast(&mut self) -> Vec<String> {
+        let cast = crate::cast_fresh::cast_characters(&self.editor.assets);
+        let mut synced = Vec::new();
+        for asset in cast {
+            if self.sync_shot_with_cast(&asset, None) {
+                synced.push(asset.name.clone());
+            }
+        }
+        synced
     }
 
     /// **Add Pose** (CAST_POSES_PLAN C2 e1): build the pose from its source, add it
-    /// to the character's set and save the asset back, backup first.
-    fn cast_add_pose(&mut self, asset: buzz_doc::Asset, label: String, source: buzz_ui::PoseSource) {
+    /// to the character's set and save the asset back, backup first. Whether
+    /// it was added.
+    fn cast_add_pose(&mut self, asset: buzz_doc::Asset, label: String, source: buzz_ui::PoseSource) -> bool {
         let stamp = crate::cast_fresh::backup_stamp();
         let doc = self.editor.doc.scene().clone();
         let result = match &source {
@@ -4725,11 +6712,18 @@ impl App {
                 crate::cast_pose_edit::add_pose(&mut self.editor.assets, &asset, &label, crate::cast_pose_edit::PoseInput::Rig(rig), &stamp)
             }),
         };
+        let here = result.is_ok() && self.sync_shot_with_cast(&asset, None);
+        let added = result.is_ok();
         self.cast_pose_edited();
         self.editor.status = Some(match result {
-            Ok(full) => format!("Added pose {full} to {} (the old file is in _cast_backup)", asset.name),
+            Ok(full) => format!(
+                "Added pose {full} to {}{} (the old file is in _cast_backup)",
+                asset.name,
+                if here { ", and to this shot's Pose menu" } else { "" }
+            ),
             Err(e) => format!("Could not add the pose: {e}"),
         });
+        added
     }
 
     fn add_to_cast(&mut self) {
@@ -4905,6 +6899,16 @@ impl App {
             });
         }
 
+        if let Some(on) = response.auto_depth {
+            // Turned on, the depths are set in this same step (see `Document::edit`).
+            self.editor.doc.edit("Auto Depth", |scene| {
+                scene.stage_mut().auto_depth = on;
+            });
+            if on {
+                self.editor.status = Some("Auto Depth on: each layer's depth now follows its name and its place in the timeline".into());
+            }
+        }
+
         if response.distribute {
             let scene = self.editor.doc.scene();
             let ids: Vec<_> = scene.layers().iter().map(|l| l.id).collect();
@@ -5019,7 +7023,7 @@ impl App {
     /// alone would claim the entire row and the drag zone would never get a
     /// point of it.
     fn bounded_menu(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         commands: &mut Vec<Command>,
         template_names: &[String],
@@ -5032,6 +7036,20 @@ impl App {
         /// name.
         const DRAG_ZONE_MIN: f32 = 160.0;
 
+        // **On macOS the menus are in the menu bar at the top of the
+        // screen**, as Animate's are; the window keeps only the rest of
+        // this row. See `native_menu`.
+        #[cfg(target_os = "macos")]
+        if self.native_menus(ui.ctx(), commands, template_names, sequence_menu, can_undo, can_redo) {
+            // **And the document tabs, the scene and the symbol path take
+            // its place** on the top line, beside Zoom and Presets, as
+            // Animate's do — the strip they had above the stage is not
+            // drawn, and the stage has its height back.
+            let tabs = self.breadcrumb_then_tabs(ui, commands, true);
+            self.tabs_in_title = Some(tabs);
+            return;
+        }
+
         let menu_width = (ui.available_width() - DRAG_ZONE_MIN).max(0.0);
         let menu_rect =
             egui::Rect::from_min_size(ui.cursor().min, egui::vec2(menu_width, ui.available_height()));
@@ -5039,6 +7057,54 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
             commands.extend(panels::menu_bar(ui, &state));
         });
+    }
+
+    /// The menus in the macOS menu bar: built (or built again, when anything
+    /// in them changed) from the same description the window's menu row is
+    /// drawn from, and what was chosen in them since the last frame raised
+    /// as commands. `false` when AppKit could not be reached, and the menus
+    /// are drawn in the window instead.
+    #[cfg(target_os = "macos")]
+    fn native_menus(
+        &mut self,
+        ctx: &egui::Context,
+        commands: &mut Vec<Command>,
+        template_names: &[String],
+        sequence_menu: &panels::SequenceMenuInfo,
+        can_undo: bool,
+        can_redo: bool,
+    ) -> bool {
+        if self.native_menu.is_none() {
+            self.native_menu = crate::native_menu::NativeMenu::new(ctx);
+        }
+        if self.native_menu.is_none() {
+            return false;
+        }
+        // The scripts folder, looked at every few seconds rather than when a
+        // menu opens — the menu bar opens without the window knowing.
+        let now = ctx.input(|i| i.time);
+        if now - self.native_jsfl_scan > 3.0 {
+            self.native_jsfl_scan = now;
+            buzz_ui::jsfl_menu::mark_shown(ctx);
+        }
+        let jsfl = buzz_ui::jsfl_menu::published(ctx);
+        let rebuild = {
+            let state = self.menu_state(template_names, sequence_menu, can_undo, can_redo);
+            let shape = panels::menu_shape(&state, &jsfl);
+            let current = self.native_menu.as_ref().is_some_and(|m| m.is_current(&shape));
+            (!current).then(|| (shape, panels::menu_model(&state, &jsfl)))
+        };
+        let Some(menu) = self.native_menu.as_mut() else { return false };
+        if let Some((shape, model)) = rebuild {
+            menu.install(shape, &model);
+        }
+        for action in menu.take_chosen() {
+            match action {
+                buzz_ui::menu_ui::MenuAction::Command(command) => commands.push(command),
+                buzz_ui::menu_ui::MenuAction::Jsfl(action) => buzz_ui::jsfl_menu::raise(ctx, action),
+            }
+        }
+        true
     }
 
     /// The state `panels::menu_bar` reads, gathered from the editor. A
@@ -5063,6 +7129,7 @@ impl App {
             templates: template_names,
             sequence: sequence_menu,
             library_symbol: self.editor.library.selected.is_some(),
+            rotate_mode: self.editor.machine.rotate_mode(),
         }
     }
 
@@ -5089,19 +7156,105 @@ impl App {
     fn title_drag_zone(&mut self, ui: &mut egui::Ui) {
         let rest = ui.available_size();
         if rest.x <= 0.0 {
-            self.title_rects.drag = None;
+            // The tabs on this line keep the gap before them as the zone.
+            if self.tabs_in_title.is_none() {
+                self.title_rects.drag = None;
+            }
             return;
         }
         let (rect, response) = ui.allocate_exact_size(rest, egui::Sense::click_and_drag());
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            self.editor.doc.display_name(),
-            egui::FontId::proportional(13.0),
-            Palette::text_dim(),
-        );
+        // The name, unless the document tabs are on this line already.
+        if self.tabs_in_title.is_none() {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                self.editor.doc.display_name(),
+                egui::FontId::proportional(13.0),
+                Palette::text_dim(),
+            );
+        }
         self.title_rects.drag = Some(rect);
         self.queue_title_drag(&response);
+    }
+
+    /// **The scene and symbol path, then the file name at the far right**
+    /// (user 2026-11-21: "the file name shall be on the most right, the scene
+    /// and symbol names before it"). The document tabs are measured first in
+    /// an invisible sizing pass, so they land at the end of the row on the
+    /// very frame they are drawn; on the title bar (`title`) the gap before
+    /// them drags the window.
+    fn breadcrumb_then_tabs(&mut self, ui: &mut egui::Ui, commands: &mut Vec<Command>, title: bool) -> Option<TabAction> {
+        // **Both kept to the room there is** (user 2026-11-21: "when I am
+        // inside a symbol and zoom in with multiple files the zoom level ...
+        // gets hidden, overlapped"). A deep symbol path and several file tabs
+        // ran on past the end of the row, over the zoom controls beside it.
+        // Measured first, unseen; when they do not fit, the tabs take up to
+        // about half and scroll, and the path takes the rest and scrolls,
+        // kept at its end — the symbol open now.
+        let measure = |app: &mut Self, ui: &mut egui::Ui, salt: &str, crumb: bool| -> f32 {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((salt, title))
+                    .max_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(100_000.0, ui.available_height().max(1.0))))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .sizing_pass()
+                    .invisible(),
+            );
+            if crumb {
+                let _ = app.breadcrumb(&mut child);
+            } else {
+                let _ = app.document_tabs(&mut child);
+            }
+            child.min_rect().width()
+        };
+        let crumb_w = measure(self, ui, "breadcrumb-measure", true);
+        let tabs_w = measure(self, ui, "document-tabs-measure", false);
+        let room = ui.available_width();
+        let spacing = ui.spacing().item_spacing.x;
+        let height = ui.available_height().max(1.0);
+        // Path, spacing, the gap (at least a spacing wide), spacing, tabs.
+        let between = 3.0 * spacing + 2.0;
+        let fits = crumb_w + tabs_w + between <= room;
+        let tabs_max = if fits { tabs_w } else { tabs_w.min((room * 0.45).max(120.0)) };
+        let crumb_max = if fits { crumb_w } else { (room - tabs_max - between).max(40.0) };
+
+        // The path, scrolled to its end when it is cut short.
+        ui.allocate_ui_with_layout(egui::vec2(crumb_max, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_max_width(crumb_max);
+            egui::ScrollArea::horizontal()
+                .id_salt(("breadcrumb-scroll", title))
+                .max_width(crumb_max)
+                .stick_to_right(true)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(command) = self.breadcrumb(ui) {
+                            commands.push(command);
+                        }
+                    });
+                });
+        });
+        // Less the spacing egui puts between the gap and the tabs after it.
+        let gap = (ui.available_width() - tabs_max - spacing - 2.0).max(spacing);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(gap, height), egui::Sense::click_and_drag());
+        if title {
+            self.title_rects.drag = Some(rect);
+            self.queue_title_drag(&response);
+        }
+        // The file tabs, at the far right, scrolling when there are more
+        // than fit.
+        let mut tabs = None;
+        ui.allocate_ui_with_layout(egui::vec2(tabs_max, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_max_width(tabs_max);
+            egui::ScrollArea::horizontal()
+                .id_salt(("document-tabs-scroll", title))
+                .max_width(tabs_max)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    tabs = self.document_tabs(ui);
+                });
+        });
+        tabs
     }
 
     /// Dragging a piece of the title bar moves the window; double-clicking
@@ -5185,6 +7338,129 @@ impl App {
     /// A section holding several panels draws one header and one body: the
     /// tabs across the top, the front tab's contents below. That is the whole
     /// point of grouping — five occasional panels cost the height of one.
+    /// **The icon strip**: one icon per panel in the Far Right column, top to
+    /// bottom; a click opens that panel beside the strip (and closes it), a
+    /// right-click offers to put it back in a column. See
+    /// [`Self::draw_strip_flyout`].
+    fn draw_icon_strip(&mut self, ui: &mut egui::Ui, workspace: &buzz_ui::Workspace, requests: &mut DockRequests) {
+        let icon = buzz_ui::workspace::ICON_STRIP_WIDTH - 8.0;
+        ui.vertical_centered(|ui| {
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for id in workspace.on(buzz_ui::Dock::RightOuter) {
+                // Asked for from a menu (`Workspace::reveal`): open it.
+                let revealed = self.editor.workspace.scroll_to == Some(id);
+                if revealed {
+                    self.editor.workspace.scroll_to = None;
+                }
+                let open = self.strip_flyout.is_some_and(|(f, _)| f == id) || revealed;
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(icon, icon), egui::Sense::click());
+                if open {
+                    ui.painter().rect_filled(rect, 4.0, buzz_ui::theme::Palette::active());
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                }
+                buzz_ui::icons::panel_icon(ui.painter(), rect.shrink(3.0), id, buzz_ui::theme::Palette::text());
+                let response = response.on_hover_text(id.title());
+                if response.clicked() {
+                    self.strip_flyout = if open { None } else { Some((id, rect)) };
+                } else if open || revealed {
+                    // Follows its icon should the strip scroll or the window resize.
+                    self.strip_flyout = Some((id, rect));
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Move to the Right Column").clicked() {
+                        requests.moves.push((id, buzz_ui::Dock::Right));
+                        ui.close();
+                    }
+                    if ui.button("Close Panel").clicked() {
+                        requests.moves.push((id, buzz_ui::Dock::Hidden));
+                        ui.close();
+                    }
+                });
+            }
+        });
+    }
+
+    /// The panel opened from the icon strip, as a window to the strip's left,
+    /// level with its icon, as Animate opens Color or Swatches from its strip.
+    /// **Resizable from any edge** — anchored by its top-right corner, so its
+    /// left edge drags out away from the strip — and the size it is left at
+    /// is kept for next time. Its header docks it into the right column or
+    /// floats it free. Only its Close button or its icon again closes it — a
+    /// click on the stage or Esc leaves it open.
+    fn draw_strip_flyout(&mut self, ctx: &egui::Context, workspace: &buzz_ui::Workspace, commands: &mut Vec<Command>) {
+        let Some((id, anchor)) = self.strip_flyout else {
+            return;
+        };
+        if !workspace.icon_strip || workspace.dock_of(id) != buzz_ui::Dock::RightOuter {
+            self.strip_flyout = None;
+            return;
+        }
+        let screen = ctx.content_rect();
+        const MIN: egui::Vec2 = egui::vec2(220.0, 160.0);
+        let remembered = workspace.slot(id).map(|s| egui::vec2(s.float_size.0, s.float_size.1));
+        let size = remembered
+            .filter(|v| v.x >= MIN.x && v.y >= MIN.y)
+            .unwrap_or(egui::vec2(300.0, 440.0))
+            .min(screen.size() - egui::vec2(80.0, 80.0));
+        let offset = egui::vec2(anchor.left() - 6.0 - screen.right(), (anchor.top() - screen.top()).clamp(30.0, (screen.height() - size.y - 30.0).max(30.0)));
+        let mut close = false;
+        let mut dock = false;
+        let mut float = false;
+        let window = egui::Window::new(id.title())
+            .id(egui::Id::new(("icon-strip-flyout", id)))
+            .anchor(egui::Align2::RIGHT_TOP, offset)
+            .default_size(size)
+            .min_size(MIN)
+            .resizable(true)
+            .collapsible(false)
+            .title_bar(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(id.title());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close |= ui.small_button("Close").clicked();
+                        float |= ui.small_button("Float").on_hover_text("A window of its own, anywhere").clicked();
+                        dock |= ui.small_button("Dock").on_hover_text("Into the right column, beside Properties").clicked();
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.draw_panel(ui, id, commands));
+            });
+        let Some(window) = window else { return };
+        let rect = window.response.rect;
+        // Keep the size it was dragged to.
+        if let Some(slot) = self.editor.workspace.slot_mut(id)
+            && ((slot.float_size.0 - rect.width()).abs() > 1.0 || (slot.float_size.1 - rect.height()).abs() > 1.0)
+        {
+            slot.float_size = (rect.width(), rect.height());
+        }
+        if dock {
+            self.editor.workspace.move_to(id, buzz_ui::Dock::Right);
+            self.editor.workspace.reveal(id);
+            close = true;
+        } else if float {
+            self.editor.workspace.float_at(id, (rect.left(), rect.top()));
+            close = true;
+        }
+        // **Every pop-out stays open until it is closed** — its Close
+        // button, or its icon in the strip again. A click on the stage, in
+        // another panel, or Esc (which the tools use) leaves it: each is
+        // opened to be used beside the stage. Tool Options while drawing
+        // (user 2026-11-15), Cast while a pose is picked on the stage
+        // (2026-11-16), Color while the Eyedropper picks (2026-11-17), and
+        // Rigging while a slot is filled by clicking the part on the stage —
+        // which closed it under the click — so, all of them (user 2026-11-17:
+        // "all the left hand menu items shall be in keep on list").
+        if close {
+            self.strip_flyout = None;
+        }
+    }
+
     fn draw_column(
         &mut self,
         ui: &mut egui::Ui,
@@ -5304,6 +7580,7 @@ impl App {
                 | ZoomShowFrame
                 | ZoomShowAll
                 | ToggleRulers
+                | ToggleAutoSave
                 | ToggleGrid
                 | ToggleGuides
                 | ToggleSnapping
@@ -5322,17 +7599,372 @@ impl App {
                 | SaveWorkspace
                 | ShortcutEditor
                 | AiModels
+                | AiGenerateImage
                 | VoicePushToTalk
                 | VoiceMute
                 | PlayPause
         )
     }
 
+    /// **The text editor**: the words, size, font (Hindi faces marked अ),
+    /// bold and italic, the colour of selected characters, and alignment, for
+    /// the selected text object. Drawn in Properties, and in Tool Options with
+    /// the Text tool in hand — where it is reached when Tool Options opens
+    /// over the right-hand column (user 2026-11-17: "the text tool is not
+    /// working, I am not able to add or delete text or change font or size or
+    /// colour"). `salt` keeps the two copies' widgets apart.
+    fn text_editor(&mut self, ui: &mut egui::Ui, salt: &str) {
+        // A text object gets a content/size editor here — regenerating
+        // the glyph outlines needs the font, which lives in the editor.
+        // The current values are pulled out first so the scene borrow is
+        // done before `set_text` takes a mutable one.
+        let text_of = self
+            .editor
+            .selection
+            .iter()
+            .next()
+            .and_then(|id| self.editor.text_of(id).map(|t| (id, t)));
+        if let Some((id, text)) = text_of {
+            let mut content = text.content.clone();
+            let mut size = text.size;
+            let mut font = text.font.clone();
+            let mut style = text.style;
+            let mut align = text.align;
+            let char_len = text.content.chars().count();
+
+            ui.separator();
+            ui.label("Text");
+            let box_id = egui::Id::new("text-props-edit").with(salt).with(id.0);
+            // **A text just placed or clicked takes the keyboard**, its words
+            // selected so typing replaces them. Asked of every copy drawn this
+            // frame; the last drawn — Tool Options, over the column — keeps
+            // it, and the request is spent once the frame is drawn.
+            let focus = self.editor.text_to_focus == Some(id);
+            if focus {
+                let mut state = egui::text_edit::TextEditState::load(ui.ctx(), box_id).unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(char_len),
+                )));
+                state.store(ui.ctx(), box_id);
+            }
+            let output = egui::TextEdit::multiline(&mut content)
+                .id(box_id)
+                .desired_rows(2)
+                .hint_text("Type here \u{2014} Hindi too")
+                .show(ui);
+            if focus {
+                output.response.request_focus();
+            }
+            let mut changed = output.response.changed();
+
+            // **Remember the last non-empty selection across frames.**
+            // Clicking a style button below steals focus from the text
+            // box, which would otherwise drop `cursor_range` at the very
+            // moment it is needed to know which characters the click was
+            // about. Keyed by object id, so switching to another text
+            // object starts fresh rather than reusing a stale range.
+            let selection_key = egui::Id::new("text-props-selection").with(id.0);
+            if let Some(range) = output.cursor_range {
+                let range = range.as_sorted_char_range();
+                if !range.is_empty() {
+                    ui.data_mut(|d| d.insert_temp(selection_key, range));
+                } else if output.response.has_focus() {
+                    // Typing in the box (the caret, nothing selected) means
+                    // the next size or font is for the whole text, not for
+                    // characters selected before — or the words "Text" a
+                    // new text started with.
+                    ui.data_mut(|d| d.remove::<std::ops::Range<usize>>(selection_key));
+                }
+            }
+            let selection: Option<std::ops::Range<usize>> = ui
+                .data_mut(|d| d.get_temp::<std::ops::Range<usize>>(selection_key))
+                .filter(|r| r.start < r.end && r.end <= char_len);
+
+            // What a run covering the selection's first character
+            // already says — enough to show a style button's state and
+            // decide which way a click toggles it; a selection spanning
+            // more than one style is rare, and this is only ever what a
+            // button *shows*, never what it silently overwrites outside
+            // the chosen range.
+            let run_at_selection = selection
+                .as_ref()
+                .and_then(|r| text.runs.iter().find(|run| run.start <= r.start && r.start < run.end));
+            let effective_bold = run_at_selection.and_then(|r| r.bold).unwrap_or(style.bold);
+            let effective_italic =
+                run_at_selection.and_then(|r| r.italic).unwrap_or(style.italic);
+            let effective_font = run_at_selection
+                .and_then(|r| r.font.clone())
+                .or_else(|| font.clone());
+            let mut display_size = run_at_selection.and_then(|r| r.size).unwrap_or(size);
+            let display_color = run_at_selection
+                .and_then(|r| r.color)
+                .unwrap_or_else(|| self.editor.text_base_color(id));
+
+            // **Apply one style change to the selection**, merging it
+            // into `runs` and rebuilding immediately — bypassing the
+            // whole-text `set_text_styled` path below entirely, since a
+            // ranged edit must never touch the base look.
+            let restyle = |editor: &mut Editor, mutate: &dyn Fn(&mut buzz_scene::TextRun)| {
+                if let Some(range) = &selection {
+                    let runs =
+                        buzz_scene::restyle_runs(&text.runs, char_len, range.start, range.end, mutate);
+                    editor.set_text_runs(
+                        id,
+                        buzz_scene::TextData {
+                            runs,
+                            ..text.clone()
+                        },
+                    );
+                }
+            };
+
+            let size_changed = ui
+                .add(
+                    egui::DragValue::new(&mut display_size)
+                        .range(4.0..=400.0)
+                        .prefix("size "),
+                )
+                .changed();
+            if size_changed {
+                if selection.is_some() {
+                    restyle(&mut self.editor, &|r| r.size = Some(display_size));
+                } else {
+                    size = display_size;
+                    changed = true;
+                }
+            }
+
+            // Font picker: "Default" plus every family installed on the
+            // system (Hindi ones flagged), each row **set in its own
+            // face** — a list of names in the interface's own font
+            // answers the one question nobody is asking while scrolling.
+            let current = effective_font.clone().unwrap_or_else(|| "Default".to_string());
+            let previews = &mut self.font_previews;
+            let mut font_pick: Option<Option<String>> = None;
+            egui::ComboBox::from_id_salt(("text-font", salt))
+                .selected_text(current)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            if ui
+                                .selectable_label(effective_font.is_none(), "Default")
+                                .clicked()
+                            {
+                                font_pick = Some(None);
+                            }
+                            for family in buzz_text::font_families() {
+                                let suffix =
+                                    if family.devanagari { "\u{0905}" } else { "" };
+                                let selected =
+                                    effective_font.as_deref() == Some(family.name.as_str());
+                                // Previewed in the cut being edited, so
+                                // choosing a family while bold is on shows
+                                // that family's bold.
+                                let cut = if family.has(style) {
+                                    style
+                                } else {
+                                    buzz_scene::FontStyle::REGULAR
+                                };
+                                if previews
+                                    .row(ui, &family.name, cut, selected, suffix)
+                                    .clicked()
+                                {
+                                    font_pick = Some(Some(family.name.clone()));
+                                }
+                            }
+                        });
+                });
+            if let Some(picked) = font_pick {
+                if selection.is_some() {
+                    restyle(&mut self.editor, &|r| r.font = picked.clone());
+                } else {
+                    font = picked;
+                    changed = true;
+                }
+            }
+
+            // **Bold and italic are offered only where they exist.** A
+            // family installed without an italic has nothing to draw one
+            // with, and a toggle that changes nothing is worse than no
+            // toggle at all.
+            let family = effective_font.as_deref().and_then(buzz_text::family);
+            let has_bold = family.is_none_or(|f| f.has_bold());
+            let has_italic = family.is_none_or(|f| f.has_italic());
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        has_bold,
+                        egui::Button::new(egui::RichText::new("B").strong())
+                            .small()
+                            .selected(effective_bold),
+                    )
+                    .on_hover_text("Bold")
+                    .on_disabled_hover_text("This family has no bold")
+                    .clicked()
+                {
+                    let next = !effective_bold;
+                    if selection.is_some() {
+                        restyle(&mut self.editor, &move |r| r.bold = Some(next));
+                    } else {
+                        style.bold = next;
+                        changed = true;
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        has_italic,
+                        egui::Button::new(egui::RichText::new("I").italics())
+                            .small()
+                            .selected(effective_italic),
+                    )
+                    .on_hover_text("Italic")
+                    .on_disabled_hover_text("This family has no italic")
+                    .clicked()
+                {
+                    let next = !effective_italic;
+                    if selection.is_some() {
+                        restyle(&mut self.editor, &move |r| r.italic = Some(next));
+                    } else {
+                        style.italic = next;
+                        changed = true;
+                    }
+                }
+
+                // **The colour**: of the selected characters, or with none
+                // selected of the whole text (user 2026-11-17: "not able to
+                // … change … colour"). It used to do nothing without a
+                // selection, leaving the Color panel the only way.
+                let [r, g, b, a] = display_color.to_rgba8().to_u8_array();
+                let mut color32 = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+                let color_response = buzz_ui::widgets::color_button(ui, &mut color32).on_hover_text(
+                    if selection.is_some() { "Colour of the selected characters" } else { "Colour of the whole text" },
+                );
+                if color_response.changed() {
+                    let picked = peniko::Color::from_rgba8(
+                        color32.r(),
+                        color32.g(),
+                        color32.b(),
+                        color32.a(),
+                    );
+                    if selection.is_some() {
+                        restyle(&mut self.editor, &move |r| r.color = Some(picked));
+                    } else {
+                        self.editor.set_text_color(id, picked);
+                    }
+                }
+
+                ui.separator();
+                for option in buzz_scene::TextAlign::ALL {
+                    if ui
+                        .add(
+                            egui::Button::new(option.label())
+                                .small()
+                                .selected(align == option),
+                        )
+                        .on_hover_text("How the lines line up with each other")
+                        .clicked()
+                    {
+                        align = option;
+                        changed = true;
+                    }
+                }
+            });
+
+            if changed {
+                self.editor
+                    .set_text_styled(id, content, size, font, style, align);
+            }
+        } else if salt == "tool" {
+            self.next_text_options(ui);
+        }
+    }
+
+    /// **The Text tool before a click**: how the next text will be set — its
+    /// family (Hindi faces marked अ), size, cut, alignment and colour (the
+    /// fill colour) — so it comes out right first time instead of as 48-point
+    /// "Text" to be fixed afterwards.
+    fn next_text_options(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("Click the stage to add text, or click a text to edit it. Typing Hindi needs a Hindi keyboard (macOS: System Settings \u{25b8} Keyboard \u{25b8} Input Sources).")
+                .small()
+                .weak(),
+        );
+        let next = &mut self.editor.text_next;
+        let current = next.font.clone().unwrap_or_else(|| "Default".to_string());
+        let previews = &mut self.font_previews;
+        let mut font_pick: Option<Option<String>> = None;
+        ui.horizontal(|ui| {
+            ui.label("Font");
+            egui::ComboBox::from_id_salt("next-text-font")
+                .selected_text(current)
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        if ui.selectable_label(next.font.is_none(), "Default").clicked() {
+                            font_pick = Some(None);
+                        }
+                        for family in buzz_text::font_families() {
+                            let suffix = if family.devanagari { "\u{0905}" } else { "" };
+                            let selected = next.font.as_deref() == Some(family.name.as_str());
+                            if previews.row(ui, &family.name, buzz_scene::FontStyle::REGULAR, selected, suffix).clicked() {
+                                font_pick = Some(Some(family.name.clone()));
+                            }
+                        }
+                    });
+                });
+        });
+        if let Some(picked) = font_pick {
+            next.font = picked;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Size");
+            ui.add(egui::DragValue::new(&mut next.size).range(4.0..=400.0));
+            let family = next.font.as_deref().and_then(buzz_text::family);
+            if ui
+                .add_enabled(family.is_none_or(|f| f.has_bold()), egui::Button::new(egui::RichText::new("B").strong()).small().selected(next.style.bold))
+                .on_hover_text("Bold")
+                .clicked()
+            {
+                next.style.bold = !next.style.bold;
+            }
+            if ui
+                .add_enabled(family.is_none_or(|f| f.has_italic()), egui::Button::new(egui::RichText::new("I").italics()).small().selected(next.style.italic))
+                .on_hover_text("Italic")
+                .clicked()
+            {
+                next.style.italic = !next.style.italic;
+            }
+            for option in buzz_scene::TextAlign::ALL {
+                if ui.add(egui::Button::new(option.label()).small().selected(next.align == option)).clicked() {
+                    next.align = option;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Colour");
+            let mut c = self.editor.style.fill_color;
+            if buzz_ui::panels::color_row(ui, "next-text", &mut c) {
+                self.editor.style.fill_color = c;
+                self.editor.style.remember(c);
+            }
+        });
+    }
+
     fn draw_panel_inner(&mut self, ui: &mut egui::Ui, id: buzz_ui::PanelId, commands: &mut Vec<Command>) {
         use buzz_ui::PanelId::*;
         match id {
             Tools => {
-                if let Some(tool) = panels::tool_bar(ui, self.editor.tool(), &mut self.editor.style)
+                // The keys each tool really has (the user's keymap), for its tooltip.
+                let active = self.editor.tool();
+                let workspace = &self.editor.workspace;
+                let ctx = ui.ctx().clone();
+                let keys = |tool: buzz_ui::ToolId| -> Vec<String> {
+                    workspace.shortcuts_for(Command::SelectTool(tool)).iter().map(|s| ctx.format_shortcut(s)).collect()
+                };
+                if let Some(tool) = panels::tool_bar_with_keys(ui, active, &mut self.editor.style, &keys)
                 {
                     commands.push(Command::SelectTool(tool));
                 }
@@ -5351,16 +7983,70 @@ impl App {
                     &mut editor.workspace.rig,
                     &mut editor.workspace.pan_speed,
                 );
+                // **Smooth, Straighten and Curvier** with the Selection tool,
+                // as Animate has them: raised as the commands, so the buttons,
+                // Modify ▸ Shape and the keys are one thing.
+                let strength_before = self.editor.workspace.reshape_strength;
+                if matches!(tool, buzz_ui::ToolId::Selection | buzz_ui::ToolId::Subselection) {
+                    let mut strength = strength_before;
+                    let has_selection = !self.editor.selection.is_empty();
+                    let workspace = &self.editor.workspace;
+                    let ctx = ui.ctx().clone();
+                    let keys = |c: Command| -> String {
+                        workspace.shortcuts_for(c).iter().map(|s| ctx.format_shortcut(s)).collect::<Vec<_>>().join(", ")
+                    };
+                    ui.add_space(6.0);
+                    if let Some(c) = panels::reshape_properties(ui, &mut strength, has_selection, &keys) {
+                        commands.push(c);
+                    }
+                    self.editor.workspace.reshape_strength = strength;
+                }
                 let modes_changed = self.editor.remember_drawing_modes();
                 if self.editor.remember_brush_tips()
                     || modes_changed
                     || self.editor.workspace.pan_speed != pan_speed_before
                     || self.editor.workspace.rig != rig_before
+                    || self.editor.workspace.reshape_strength != strength_before
                 {
                     self.editor.workspace.save();
                 }
                 if tool == buzz_ui::ToolId::Bone {
                     self.bone_tool_joint_options(ui);
+                }
+                // **The text editor, with the Text tool in hand** — where it
+                // can be reached: Tool Options opens over the column that
+                // holds Properties, and the editor there was underneath it.
+                if tool == buzz_ui::ToolId::Text {
+                    self.text_editor(ui, "tool");
+                }
+                if tool == buzz_ui::ToolId::FreeTransform {
+                    // **Rotate Mode**, as a button beside the tool it changes.
+                    // Raised as the command, so the button, Shift+Q and the
+                    // Modify menu are one switch.
+                    let on = self.editor.machine.rotate_mode();
+                    let shortcut = buzz_ui::command::shortcut_text(ui.ctx(), Command::ToggleRotateMode);
+                    if ui
+                        .selectable_label(on, "\u{21bb} Rotate only")
+                        .on_hover_text(format!(
+                            "Drag anywhere on the selection to turn it about its \
+                             transformation point. Scaling, skewing and moving are \
+                             switched off, so a limb can be posed about its joint \
+                             without being stretched or shifted. ({shortcut})"
+                        ))
+                        .clicked()
+                    {
+                        commands.push(Command::ToggleRotateMode);
+                    }
+                    if on {
+                        ui.label(
+                            egui::RichText::new(
+                                "Press a part and drag to rotate it. Drag the white circle \
+                                 to put the pivot on the joint first.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    }
                 }
                 if tool == buzz_ui::ToolId::FreeTransform && self.selection_has_followers() {
                     ui.separator();
@@ -5377,12 +8063,21 @@ impl App {
                 let selection = &mut editor.selection;
                 let frame = editor.current_frame;
                 let mut raised = None;
+                let before = selection.ids();
                 editor.doc.edit("Layer Properties", |scene| {
                     raised =
                         panels::layers_panel_filtered(ui, scene, selection, frame, &row_filter);
                 });
                 if let Some(command) = raised {
                     commands.push(command);
+                }
+                // A layer clicked here is not an object picked on the stage:
+                // the panels stay as they are (`follow_selection_with_panels`
+                // is for stage picks). Rolling this panel up for the first
+                // click of a double-click on a name took the name out from
+                // under the second.
+                if self.editor.selection.ids() != before {
+                    self.panel_follow.settle(self.editor.selection.ids());
                 }
             }
 
@@ -5394,270 +8089,60 @@ impl App {
                     self.camera_panel(ui);
                     return;
                 }
+                // And the Shadow row's: every object's shadow.
+                if self.editor.shadow_selected && self.editor.doc.scene().shadow_layer().enabled {
+                    self.shadow_panel(ui);
+                    return;
+                }
 
                 let editor = &mut self.editor;
                 let at = editor.edit_at();
                 let selection = &editor.selection;
                 let style = &mut editor.style;
                 let view = &mut editor.view;
+                let thumbnails = &mut self.thumbnails;
+                let timing = crate::editor::timing_of(editor.doc.scene(), at.frame, &selection.ids());
                 editor.doc.edit("Document Properties", |scene| {
-                    panels::properties_panel(ui, scene, selection, style, view, at);
-                });
-
-                // A text object gets a content/size editor here — regenerating
-                // the glyph outlines needs the font, which lives in the editor.
-                // The current values are pulled out first so the scene borrow is
-                // done before `set_text` takes a mutable one.
-                let text_of = self
-                    .editor
-                    .selection
-                    .iter()
-                    .next()
-                    .and_then(|id| self.editor.text_of(id).map(|t| (id, t)));
-                if let Some((id, text)) = text_of {
-                    let mut content = text.content.clone();
-                    let mut size = text.size;
-                    let mut font = text.font.clone();
-                    let mut style = text.style;
-                    let mut align = text.align;
-                    let char_len = text.content.chars().count();
-
-                    ui.separator();
-                    ui.label("Text");
-                    let output = egui::TextEdit::multiline(&mut content)
-                        .id(egui::Id::new("text-props-edit").with(id.0))
-                        .show(ui);
-                    let mut changed = output.response.changed();
-
-                    // **Remember the last non-empty selection across frames.**
-                    // Clicking a style button below steals focus from the text
-                    // box, which would otherwise drop `cursor_range` at the very
-                    // moment it is needed to know which characters the click was
-                    // about. Keyed by object id, so switching to another text
-                    // object starts fresh rather than reusing a stale range.
-                    let selection_key = egui::Id::new("text-props-selection").with(id.0);
-                    if let Some(range) = output.cursor_range {
-                        let range = range.as_sorted_char_range();
-                        if !range.is_empty() {
-                            ui.data_mut(|d| d.insert_temp(selection_key, range));
-                        }
-                    }
-                    let selection: Option<std::ops::Range<usize>> = ui
-                        .data_mut(|d| d.get_temp::<std::ops::Range<usize>>(selection_key))
-                        .filter(|r| r.start < r.end && r.end <= char_len);
-
-                    // What a run covering the selection's first character
-                    // already says — enough to show a style button's state and
-                    // decide which way a click toggles it; a selection spanning
-                    // more than one style is rare, and this is only ever what a
-                    // button *shows*, never what it silently overwrites outside
-                    // the chosen range.
-                    let run_at_selection = selection
-                        .as_ref()
-                        .and_then(|r| text.runs.iter().find(|run| run.start <= r.start && r.start < run.end));
-                    let effective_bold = run_at_selection.and_then(|r| r.bold).unwrap_or(style.bold);
-                    let effective_italic =
-                        run_at_selection.and_then(|r| r.italic).unwrap_or(style.italic);
-                    let effective_font = run_at_selection
-                        .and_then(|r| r.font.clone())
-                        .or_else(|| font.clone());
-                    let mut display_size = run_at_selection.and_then(|r| r.size).unwrap_or(size);
-                    let display_color = run_at_selection
-                        .and_then(|r| r.color)
-                        .unwrap_or_else(|| self.editor.text_base_color(id));
-
-                    // **Apply one style change to the selection**, merging it
-                    // into `runs` and rebuilding immediately — bypassing the
-                    // whole-text `set_text_styled` path below entirely, since a
-                    // ranged edit must never touch the base look.
-                    let restyle = |editor: &mut Editor, mutate: &dyn Fn(&mut buzz_scene::TextRun)| {
-                        if let Some(range) = &selection {
-                            let runs =
-                                buzz_scene::restyle_runs(&text.runs, char_len, range.start, range.end, mutate);
-                            editor.set_text_runs(
-                                id,
-                                buzz_scene::TextData {
-                                    runs,
-                                    ..text.clone()
-                                },
-                            );
-                        }
-                    };
-
-                    let size_changed = ui
-                        .add(
-                            egui::DragValue::new(&mut display_size)
-                                .range(4.0..=400.0)
-                                .prefix("size "),
-                        )
-                        .changed();
-                    if size_changed {
-                        if selection.is_some() {
-                            restyle(&mut self.editor, &|r| r.size = Some(display_size));
-                        } else {
-                            size = display_size;
-                            changed = true;
-                        }
-                    }
-
-                    // Font picker: "Default" plus every family installed on the
-                    // system (Hindi ones flagged), each row **set in its own
-                    // face** — a list of names in the interface's own font
-                    // answers the one question nobody is asking while scrolling.
-                    let current = effective_font.clone().unwrap_or_else(|| "Default".to_string());
-                    let previews = &mut self.font_previews;
-                    let mut font_pick: Option<Option<String>> = None;
-                    egui::ComboBox::from_id_salt("text-font")
-                        .selected_text(current)
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .max_height(320.0)
-                                .show(ui, |ui| {
-                                    if ui
-                                        .selectable_label(effective_font.is_none(), "Default")
-                                        .clicked()
-                                    {
-                                        font_pick = Some(None);
-                                    }
-                                    for family in buzz_text::font_families() {
-                                        let suffix =
-                                            if family.devanagari { "\u{0905}" } else { "" };
-                                        let selected =
-                                            effective_font.as_deref() == Some(family.name.as_str());
-                                        // Previewed in the cut being edited, so
-                                        // choosing a family while bold is on shows
-                                        // that family's bold.
-                                        let cut = if family.has(style) {
-                                            style
-                                        } else {
-                                            buzz_scene::FontStyle::REGULAR
-                                        };
-                                        if previews
-                                            .row(ui, &family.name, cut, selected, suffix)
-                                            .clicked()
-                                        {
-                                            font_pick = Some(Some(family.name.clone()));
-                                        }
-                                    }
-                                });
-                        });
-                    if let Some(picked) = font_pick {
-                        if selection.is_some() {
-                            restyle(&mut self.editor, &|r| r.font = picked.clone());
-                        } else {
-                            font = picked;
-                            changed = true;
-                        }
-                    }
-
-                    // **Bold and italic are offered only where they exist.** A
-                    // family installed without an italic has nothing to draw one
-                    // with, and a toggle that changes nothing is worse than no
-                    // toggle at all.
-                    let family = effective_font.as_deref().and_then(buzz_text::family);
-                    let has_bold = family.is_none_or(|f| f.has_bold());
-                    let has_italic = family.is_none_or(|f| f.has_italic());
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                has_bold,
-                                egui::Button::new(egui::RichText::new("B").strong())
-                                    .small()
-                                    .selected(effective_bold),
-                            )
-                            .on_hover_text("Bold")
-                            .on_disabled_hover_text("This family has no bold")
-                            .clicked()
-                        {
-                            let next = !effective_bold;
-                            if selection.is_some() {
-                                restyle(&mut self.editor, &move |r| r.bold = Some(next));
-                            } else {
-                                style.bold = next;
-                                changed = true;
-                            }
-                        }
-                        if ui
-                            .add_enabled(
-                                has_italic,
-                                egui::Button::new(egui::RichText::new("I").italics())
-                                    .small()
-                                    .selected(effective_italic),
-                            )
-                            .on_hover_text("Italic")
-                            .on_disabled_hover_text("This family has no italic")
-                            .clicked()
-                        {
-                            let next = !effective_italic;
-                            if selection.is_some() {
-                                restyle(&mut self.editor, &move |r| r.italic = Some(next));
-                            } else {
-                                style.italic = next;
-                                changed = true;
-                            }
-                        }
-
-                        // The colour of the selected characters — only
-                        // meaningful with a selection, since a text object has
-                        // no colour of its own outside one (its fill, or the
-                        // Color panel, already sets that for the whole text).
-                        let [r, g, b, a] = display_color.to_rgba8().to_u8_array();
-                        let mut color32 = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
-                        let color_response = ui
-                            .add_enabled_ui(selection.is_some(), |ui| {
-                                ui.color_edit_button_srgba(&mut color32)
-                            })
-                            .inner
-                            .on_hover_text("Colour")
-                            .on_disabled_hover_text("Select some characters first");
-                        if color_response.changed() {
-                            let picked = peniko::Color::from_rgba8(
-                                color32.r(),
-                                color32.g(),
-                                color32.b(),
-                                color32.a(),
-                            );
-                            restyle(&mut self.editor, &move |r| r.color = Some(picked));
-                        }
-
-                        ui.separator();
-                        for option in buzz_scene::TextAlign::ALL {
-                            if ui
-                                .add(
-                                    egui::Button::new(option.label())
-                                        .small()
-                                        .selected(align == option),
-                                )
-                                .on_hover_text("How the lines line up with each other")
-                                .clicked()
-                            {
-                                align = option;
-                                changed = true;
-                            }
-                        }
+                    panels::properties_panel_with(ui, scene, selection, style, view, at, &mut |symbol, frame| {
+                        thumbnails.get_frame(symbol, frame)
                     });
-
-                    if changed {
-                        self.editor
-                            .set_text_styled(id, content, size, font, style, align);
+                });
+                // **A First Frame set here carries into the symbols inside**
+                // (user 2026-11-22), once it is set: dragging the number runs
+                // through every frame on the way, which must not each key the
+                // symbols inside. The timing from before the edit is kept
+                // until the pointer lets go, then compared.
+                let now = crate::editor::timing_of(editor.doc.scene(), at.frame, &editor.selection.ids());
+                if now != timing && self.retime_pending.is_none() {
+                    self.retime_pending = Some((at.frame, timing));
+                }
+                if !ui.input(|i| i.pointer.any_down())
+                    && let Some((frame, before)) = self.retime_pending.take()
+                    && frame == at.frame
+                {
+                    let editor = &mut self.editor;
+                    let mut matched = 0;
+                    editor.doc.edit("Match Frames Inside", |scene| {
+                        matched = crate::editor::match_inside_retimed(scene, frame, &before);
+                    });
+                    if matched > 0 {
+                        editor.status = Some(format!("{matched} symbol(s) inside set to the same frame"));
                     }
                 }
+
+                // A text object gets its editor here — and in Tool Options with
+                // the Text tool in hand: see `text_editor`.
+                self.text_editor(ui, "props");
             }
 
-            Color => {
-                let editor = &mut self.editor;
-                panels::color_panel(ui, editor.doc.scene(), &mut editor.style);
-                // Choosing the Texture fill needs a tile in the document to
-                // paint with; this bakes one the first time and then does
-                // nothing until the recipe changes.
-                editor.ensure_fill_texture();
-
+            // **Window ▸ Textures**: its own panel, so it can be rolled up,
+            // docked anywhere or closed like the rest — it used to sit at the
+            // foot of Color, where it could be none of those.
+            Textures => {
+                self.editor.ensure_fill_texture();
                 // Textures fill the selected shapes: procedural tiles baked from
                 // the fill (foreground) and stroke (background) colours, plus any
                 // image used as a fill. Applied to the selection, so it needs one.
-                ui.separator();
-                ui.label("Texture");
                 let has_shape = self.editor.selection.iter().next().is_some();
                 ui.add_enabled_ui(has_shape, |ui| {
                     // **Under family headings, not in one wrapped wall.** There
@@ -5853,6 +8338,15 @@ impl App {
                         self.editor.retexture(edited, Some(placement));
                     }
                 }
+            }
+
+            Color => {
+                let editor = &mut self.editor;
+                panels::color_panel(ui, editor.doc.scene(), &mut editor.style);
+                // Choosing the Texture fill needs a tile in the document to
+                // paint with; this bakes one the first time and then does
+                // nothing until the recipe changes.
+                editor.ensure_fill_texture();
 
                 // Perspective guides: a horizon + rays to 1–3 vanishing points.
                 ui.separator();
@@ -5880,8 +8374,8 @@ impl App {
                 // and in the panel state so the panel can change it. Carried
                 // across either way round each frame, which is what keeps one
                 // the copy and the other the record.
-                self.editor.assets_panel.thumbnail_size =
-                    self.editor.workspace.asset_thumbnail_size;
+                self.editor.assets_panel.thumbnail_edge =
+                    self.editor.workspace.asset_thumbnail_edge;
                 let thumbs = &mut self.asset_thumbnails;
                 let action = buzz_ui::assets_panel(
                     ui,
@@ -5890,11 +8384,15 @@ impl App {
                     can_add,
                     &mut |path| thumbs.get(path),
                 );
-                if self.editor.assets_panel.thumbnail_size
-                    != self.editor.workspace.asset_thumbnail_size
+                if self.editor.assets_panel.thumbnail_edge
+                    != self.editor.workspace.asset_thumbnail_edge
                 {
-                    self.editor.workspace.asset_thumbnail_size =
-                        self.editor.assets_panel.thumbnail_size;
+                    // Saved once the resizing stops, not on every step of
+                    // a Cmd+scroll.
+                    self.editor.workspace.asset_thumbnail_edge =
+                        self.editor.assets_panel.thumbnail_edge;
+                    self.asset_size_changed = true;
+                } else if std::mem::take(&mut self.asset_size_changed) {
                     self.editor.workspace.save();
                 }
                 if let Some(action) = action {
@@ -5937,19 +8435,57 @@ impl App {
                     let scene = self.editor.doc.scene().clone();
                     let (send, receive) = crossbeam_channel::bounded(1);
                     self.jobs.spawn(Pool::Background, move || {
-                        let _ = send.send(scene.symbol_usage());
+                        let _ = send.send((scene.symbol_usage(), (scene.image_usage(), scene.sound_usage())));
                     });
                     self.usage_cache.spawned(revision, receive);
                 }
 
+                // **Animate's Library dropdown**: with more than one document
+                // open, any of their Libraries can be shown here, and its
+                // symbols dragged onto this stage or copied in.
+                if self.library_source.is_some_and(|i| i >= self.documents.len() || i == self.active_document) {
+                    self.library_source = None;
+                }
+                if self.documents.len() > 1 {
+                    let current = self.library_source;
+                    let name_of = |app: &App, i: Option<usize>| match i {
+                        None => format!("{} (this document)", app.tab_label(app.active_document).trim_end_matches('*')),
+                        Some(i) => app.tab_label(i).trim_end_matches('*').to_string(),
+                    };
+                    let mut chosen = current;
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Library of").small().weak());
+                        egui::ComboBox::from_id_salt("library-source")
+                            .selected_text(name_of(self, current))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut chosen, None, name_of(self, None));
+                                for i in (0..self.documents.len()).filter(|&i| i != self.active_document) {
+                                    ui.selectable_value(&mut chosen, Some(i), name_of(self, Some(i)));
+                                }
+                            });
+                    });
+                    if chosen != current {
+                        self.library_source = chosen;
+                        self.foreign_library = buzz_ui::LibraryState::default();
+                    }
+                }
+                if let Some(source) = self.library_source {
+                    self.foreign_library_panel(ui, source);
+                    return;
+                }
+
                 let editor = &mut self.editor;
                 let library = &mut editor.library;
+                (library.image_uses, library.sound_uses) = self.usage_cache.media.clone();
                 let thumbnails = &mut self.thumbnails;
                 let usage = self.usage_cache.counts();
                 let mut raised = None;
                 editor.doc.edit("Library", |scene| {
-                    raised = buzz_ui::library_panel(ui, scene, library, usage, &mut |id| {
-                        thumbnails.get(id)
+                    raised = buzz_ui::library_panel(ui, scene, library, usage, &mut |id, size| {
+                        match size {
+                            buzz_ui::ThumbnailSize::Row => thumbnails.get(id),
+                            buzz_ui::ThumbnailSize::Preview => thumbnails.get_preview(id),
+                        }
                     });
                 });
                 if let Some(command) = raised {
@@ -5970,7 +8506,18 @@ impl App {
                     range_anchor: self.editor.selection.range_anchor(),
                     timeline_selection: self.editor.selection.timeline().cloned(),
                     camera_selected: self.editor.camera_selected,
+                    shadow_selected: self.editor.shadow_selected,
+                    show_options: self.editor.workspace.timeline_options,
+                    master_audio_layer: self
+                        .editor
+                        .doc
+                        .master_audio()
+                        .filter(|(key, _)| self.editor.doc.scene_key(self.editor.doc.active_scene()) == Some(*key))
+                        .map(|(_, layer)| layer),
+                    reveal_layer: self.panel_follow.reveal.take(),
                     selected_light: self.editor.light_panel.selected,
+                    light_row_selected: self.editor.light_row_selected,
+                    light_cells: self.editor.light_frames,
                     playing: self.editor.playback.playing,
                     onion_enabled: self.editor.onion.enabled,
                     auto_keyframe: self.editor.auto_keyframe,
@@ -5982,6 +8529,15 @@ impl App {
                     compact: self.editor.workspace.row_scale_before_compact.is_some(),
                     focus_folders: self.editor.workspace.focus_folders,
                     protect_keyframes: self.editor.workspace.protect_scope(),
+                    frames_on_locked_layers: self.editor.workspace.frames_on_locked_layers,
+                    key_names: {
+                        use Command::*;
+                        let ctx = ui.ctx();
+                        [FirstFrame, PreviousFrame, PlayPause, NextFrame, LastFrame, ToggleOnionSkin, ToggleAutoKeyframe, ToggleEditMultipleFrames, MarkTalkRange]
+                            .into_iter()
+                            .map(|c| (c, self.editor.workspace.shortcuts_for(c).iter().map(|s| ctx.format_shortcut(s)).collect::<Vec<_>>().join(" or ")))
+                            .collect()
+                    },
                     layer_filter: self.editor.workspace.layer_filter,
                     layer_search: self.editor.layer_search.clone(),
                     row_filter,
@@ -5992,6 +8548,9 @@ impl App {
                     waveforms: self.editor.waveforms(),
                     beats: self.editor.ruler_marks.clone(),
                     shot_end: self.editor.shot_end_marker(),
+                    stage_copied: self.editor.stage_clip.as_ref().map(|c| c.0),
+                    talk_ranges: self.talk_range_bands(),
+                    talk_range_marking: self.talk_range_marking(),
                 };
                 let response = buzz_ui::timeline_panel_with_tools_slot(
                     ui,
@@ -6039,6 +8598,8 @@ impl App {
             }
             MotionEditor => self.motion_editor_panel(ui),
             Sequence => self.sequence_panel(ui),
+            Voices => self.voices_panel(ui),
+            Commands => self.commands_panel(ui),
         }
     }
 
@@ -6080,6 +8641,49 @@ impl App {
     /// Every control keys the camera at the playhead — the same rule the
     /// Camera tool follows when it is dragged, so aiming the camera by hand
     /// and typing a number into a box do the same thing.
+    /// **The Shadow row's properties** ([`buzz_ui::shadow_panel`]): every
+    /// object on the main timeline at the playhead, each with its shadow.
+    fn shadow_panel(&mut self, ui: &mut egui::Ui) {
+        let frame = self.editor.current_frame;
+        let scene = self.editor.doc.scene();
+        let state = scene.shadow_state_at(frame);
+        let master = self.editor.doc.master_audio().map(|(_, layer)| layer);
+        let mut entries = Vec::new();
+        for layer in scene.stage_layers().iter() {
+            if !layer.kind.holds_artwork() || Some(layer.id) == master || layer.audio_guide {
+                continue;
+            }
+            for object in layer.objects_at(frame).iter() {
+                let name = object
+                    .instance()
+                    .and_then(|i| scene.library().get(i.symbol))
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| layer.name.clone());
+                entries.push(buzz_ui::shadow_panel::ShadowEntry { object: object.id, name, shadow: state.get(&object.id).copied() });
+            }
+        }
+        let shadows = scene.shadow_layer();
+        let (locked, keyed) = (shadows.locked, shadows.has_key_at(frame));
+        let auto = self.editor.auto_keyframe;
+        let Some(edit) = egui::ScrollArea::vertical()
+            .id_salt("shadow-panel")
+            .show(ui, |ui| buzz_ui::shadow_panel::shadow_panel(ui, &entries, locked, keyed, auto))
+            .inner
+        else {
+            return;
+        };
+        match edit {
+            buzz_ui::shadow_panel::ShadowEdit::Set(object, shadow) => self.editor.set_object_shadow(object, shadow),
+            buzz_ui::shadow_panel::ShadowEdit::All(on) => {
+                for entry in &entries {
+                    let shadow = entry.shadow.unwrap_or_default();
+                    self.editor.set_object_shadow(entry.object, buzz_scene::ObjectShadow { on, ..shadow });
+                }
+                self.editor.doc.end_gesture();
+            }
+        }
+    }
+
     fn camera_panel(&mut self, ui: &mut egui::Ui) {
         let frame = self.editor.current_frame;
         let response = buzz_ui::camera_panel(
@@ -6134,7 +8738,13 @@ impl App {
             self.editor.run(Command::ToggleCamera);
         }
 
-        if let Some(key) = response.set {
+        // C1: a locked camera refuses a typed or dragged shot, and a cut to
+        // an angle, the same as it refuses the Camera tool and F6.
+        let locked = self.editor.scene().camera().locked;
+        if locked && (response.set.is_some() || response.cut_angle.is_some()) {
+            self.editor.status = Some(crate::editor::CAMERA_LOCKED.into());
+        }
+        if let Some(key) = response.set.filter(|_| !locked) {
             self.editor.doc.edit("Camera", |scene| {
                 scene.camera_mut().enabled = true;
                 scene.camera_mut().set_key(key.clamped());
@@ -6180,7 +8790,7 @@ impl App {
             self.editor.doc.end_gesture();
             self.editor.status = Some("Angle saved".into());
         }
-        if let Some(i) = response.cut_angle {
+        if let Some(i) = response.cut_angle.filter(|_| !locked) {
             // Cut to a saved angle: key the camera to its state at the playhead,
             // so the shot jumps to that viewpoint here.
             self.editor.doc.edit("Cut to Angle", |scene| {
@@ -6209,6 +8819,8 @@ impl App {
     /// are two decisions, and an animator who regrets one should not lose both.
     fn filter_panel(&mut self, ui: &mut egui::Ui) {
         let editor = &mut self.editor;
+        // Layer opacity and brightness are read and set at the playhead.
+        let frame = editor.current_frame;
 
         // What the panel is editing: the selected object, or the active layer.
         let object = editor.selection.iter().next();
@@ -6232,9 +8844,12 @@ impl App {
                 (
                     found.map(|l| l.filters.clone()).unwrap_or_default(),
                     found.map(|l| l.blend),
+                    // Opacity and brightness as they are at the playhead:
+                        // they are set from this frame on, per keyframe.
                     found.map(|l| buzz_ui::LayerEffects {
-                        alpha: l.alpha,
-                        brightness: l.brightness,
+                        alpha: f64::from(l.frames.alpha_at(frame)),
+                        whole_layer_alpha: l.alpha,
+                        brightness: l.frames.color_at(frame).brightness_part(),
                         tint: l.tint,
                         tint_amount: l.tint_amount,
                         blend: l.blend,
@@ -6347,18 +8962,26 @@ impl App {
                 }
             }
         }
-        if let Some(alpha) = response.set_layer_alpha
+        if response.reset_whole_layer_alpha
             && let Some(id) = layer
         {
             editor.doc.edit("Layer Opacity", |scene| {
-                scene.update_layer(id, |l| l.alpha = alpha);
+                scene.update_layer(id, |l| l.alpha = 1.0);
+            });
+        }
+        if let Some(alpha) = response.set_layer_alpha
+            && let Some(id) = layer
+        {
+            // From this frame on: the frames before keep their opacity.
+            editor.doc.edit("Layer Opacity", |scene| {
+                scene.set_layer_alpha_from(id, frame, alpha as f32);
             });
         }
         if let Some(brightness) = response.set_layer_brightness
             && let Some(id) = layer
         {
             editor.doc.edit("Layer Brightness", |scene| {
-                scene.update_layer(id, |l| l.brightness = brightness);
+                scene.set_layer_brightness_from(id, frame, brightness);
             });
         }
         if let Some((tint, amount)) = response.set_layer_tint
@@ -6464,7 +9087,598 @@ impl App {
         }
     }
 
+    /// **Window ▸ Voices.** The panel draws itself and asks for two things:
+    /// a file for the take, and putting the take on the timeline as one
+    /// character's line — re-voiced, on that character's `Voice:` layer at
+    /// the playhead, and only that character's mouth lip-synced over it, as
+    /// one undo step.
+    fn voices_panel(&mut self, ui: &mut egui::Ui) {
+        let root = self.editor.assets.root().map(std::path::Path::to_path_buf);
+        let frame = self.editor.current_frame;
+        let (cast, selected) = {
+            let scene = self.editor.doc.scene();
+            let cast = crate::voices::stage_characters(scene, frame);
+            let selected = self
+                .editor
+                .selection
+                .ids()
+                .into_iter()
+                .find_map(|id| crate::voices::character_of(scene, id));
+            (cast, selected)
+        };
+        let action = self.voices.ui(ui, root.as_deref(), &cast, selected.as_ref(), frame);
+        match action {
+            Some(crate::voices_panel::VoicesAction::ImportTake) => {
+                self.ask_for_path(
+                    crate::dialogs::Request::open_file()
+                        .title("Take for the Voices panel")
+                        .filter("Sound", &["wav", "mp3", "ogg", "flac", "m4a", "aac", "aiff", "aif"]),
+                    Pick::VoiceTake,
+                );
+            }
+            Some(crate::voices_panel::VoicesAction::PlaceLine { character, voice, emotion, intensity }) => {
+                let (Some(who), Some(take)) = (cast.iter().find(|c| c.name == character).cloned(), self.voices.take.clone())
+                else {
+                    return;
+                };
+                let mut outcome = None;
+                self.editor.doc.edit("Voice Line", |scene| {
+                    outcome = Some(crate::voices::place_line(scene, &who, &take, voice.as_ref(), emotion, intensity, frame));
+                });
+                self.editor.doc.end_gesture();
+                let scene = self.editor.doc.scene().clone();
+                self.editor.sound.refresh(&scene);
+                self.voices.status = match outcome {
+                    Some(Ok(placed)) => {
+                        let mouth = match placed.mouth_keys {
+                            Some(n) => format!("{n} mouth keys on {}", who.name),
+                            None => format!("{} has no mouth to sync", who.name),
+                        };
+                        format!(
+                            "{}'s line at frames {}\u{2013}{}{}; {mouth}",
+                            who.name,
+                            placed.frames.start + 1,
+                            placed.frames.end,
+                            if placed.voiced { "" } else { " (as recorded)" }
+                        )
+                    }
+                    Some(Err(e)) => format!("Could not put the line on: {e}"),
+                    None => String::new(),
+                };
+            }
+            None => {}
+        }
+    }
+
+    /// **Window ▸ Commands**: the JSFL shelf.
+    fn commands_panel(&mut self, ui: &mut egui::Ui) {
+        let config = buzz_script::default_config_dir();
+        let keys: std::collections::BTreeMap<String, Vec<String>> = self
+            .editor
+            .workspace
+            .script_keys
+            .iter()
+            .map(|(name, chords)| (name.clone(), chords.iter().map(buzz_ui::workspace::KeyChord::label).collect()))
+            .collect();
+        if let Some(action) = self.commands_ui.ui(ui, config.as_deref(), &keys) {
+            self.commands_action(action);
+        }
+    }
+
+    fn commands_action(&mut self, action: crate::commands_panel::CommandsAction) {
+        use crate::commands_panel::CommandsAction;
+        match action {
+            CommandsAction::Run { name, answers } => self.run_shelf_command(&name, answers),
+            CommandsAction::ImportKeymap(path) => self.import_animate_keymap(&path),
+            CommandsAction::PickKeymap => self.ask_for_path(
+                crate::dialogs::Request::open_file()
+                    .title("Animate keyboard shortcuts")
+                    .filter("Animate keymap", &["xml"]),
+                Pick::AnimateKeymap,
+            ),
+        }
+    }
+
+    /// **Run a JSFL command from the shelf** — from its key, its button, or
+    /// its questions dialog — as one undo step. A command that asks questions
+    /// is asked first (`answers: None`), then run with the answers given.
+    fn run_shelf_command(&mut self, name: &str, answers: Option<Vec<String>>) {
+        let config = buzz_script::default_config_dir();
+        self.commands_ui.ensure(config.as_deref());
+        let Some(command) = self.commands_ui.find(name).cloned() else {
+            self.editor.status = Some(format!("No command called {name} on the shelf"));
+            return;
+        };
+        let source = match std::fs::read_to_string(&command.path) {
+            Ok(s) => s,
+            Err(e) => {
+                self.editor.status = Some(format!("Could not read {}: {e}", command.path.display()));
+                return;
+            }
+        };
+        // Talk ranges marked: a command that asks for its end frame runs over
+        // each of them, for each character marked, instead of once here.
+        if answers.is_none() && asks_for_end_frame(&source) && !self.editor.talk_ranges_here().is_empty() {
+            self.talk_ranges_start(name, source);
+            return;
+        }
+        let asked = answers.is_some();
+        let outcome = self.editor.run_script_source(name, &source, answers.unwrap_or_default(), true);
+        if !asked && !outcome.prompts.is_empty() && outcome.error.is_none() {
+            self.commands_ui.ask(name, outcome.prompts.clone());
+            return;
+        }
+        // The editor's status is the summary plus anything it did on top, such
+        // as carrying a matched frame down into the head.
+        let summary = self.editor.status.clone().unwrap_or_else(|| outcome.summary());
+        let mut status = format!("{name}: {summary}");
+        if let Some(alert) = outcome.alerts.first() {
+            status.push_str(&format!(" \u{2014} {alert}"));
+        }
+        if !outcome.alerts.is_empty() {
+            self.script_alert = Some((name.to_string(), outcome.alerts.join("\n\n")));
+        }
+        if let Some(error) = &outcome.error {
+            status = format!("{name} stopped: {}", error.lines().next().unwrap_or(error));
+        }
+        self.commands_ui.status = status.clone();
+        self.editor.status = Some(status);
+
+        // The lip sync it asked for (`fl.buzzAnimate.lipSync`), on the mouth
+        // it left selected: what its Animate twin leaves to the Lip Syncing
+        // button.
+        if let Some((start, end)) = outcome.context.lip_sync
+            && outcome.error.is_none()
+        {
+            self.lip_sync_range(start, end);
+        }
+    }
+
+    /// The talk ranges as the ruler draws them: on the scene's main timeline
+    /// only, whose frames they count.
+    fn talk_range_bands(&self) -> Vec<buzz_ui::TalkRangeBand> {
+        if !self.editor.doc.scene().edit_path().is_empty() {
+            return Vec::new();
+        }
+        self.editor
+            .talk_ranges_here()
+            .into_iter()
+            .map(|(_, r)| buzz_ui::TalkRangeBand {
+                start: r.start,
+                end: r.end,
+                label: match &r.talks_to {
+                    Some(to) => format!("{} \u{2192} {to}", r.who.join(", ")),
+                    None => r.who.join(", "),
+                },
+            })
+            .collect()
+    }
+
+    /// **The Talk Range button (Shift+T)**, marked by hand: the first press
+    /// marks the start on the playhead, and nothing else; the next, after
+    /// moving the playhead forward, marks the end there and opens the dialog
+    /// to pick who talks. Pressed again without moving, the end is taken for
+    /// it — where the line spoken there ends. While the dialog is open a
+    /// press moves its end to the playhead.
+    ///
+    /// The first press used to open the dialog at once with an end already
+    /// worked out, and took a frame selection left on the timeline as the
+    /// whole range, so neither end could be marked by hand.
+    fn talk_range_button(&mut self) {
+        if let Some(state) = self.talk_range_dialog.as_mut() {
+            state.last = self.editor.current_frame + 1;
+            let (first, last) = (state.first.min(state.last), state.first.max(state.last));
+            self.editor.status = Some(format!("Talk range: frames {first}\u{2013}{last} \u{2014} tick who talks and press Mark"));
+            return;
+        }
+        // The frames count on the main timeline.
+        if !self.editor.doc.scene().edit_path().is_empty() {
+            self.editor.doc.edit_view(|scene| scene.edit_document());
+            self.editor.after_context_change();
+        }
+        let frame = self.editor.current_frame;
+        let Some((start, picked)) = self.talk_range_start.take() else {
+            if crate::scene_life::talkers(self.editor.doc.scene()).is_empty() {
+                self.editor.status = Some("Mark Talk Range: there is no character on the stage".into());
+                return;
+            }
+            self.talk_range_start = Some((frame, self.editor.selection.ids()));
+            self.editor.status = Some(format!(
+                "Talk range starts on frame {} \u{2014} move the playhead to its last frame and press End Range",
+                frame + 1
+            ));
+            return;
+        };
+        let end = if frame == start {
+            self.editor.spoken_line_end(start).filter(|e| *e > start).unwrap_or(start + 48)
+        } else {
+            frame
+        };
+        self.open_talk_range_dialog(start, end, &picked);
+    }
+
+    /// **The talk range being marked, put right**: `again` starts it over on
+    /// the playhead, its end still to mark; otherwise it is let go of,
+    /// nothing marked. Once begun there was no way to move its start or drop
+    /// it.
+    fn restart_talk_range(&mut self, again: bool) {
+        let picked = match (self.talk_range_start.take(), self.talk_range_dialog.take()) {
+            (Some((_, picked)), _) => picked,
+            (None, Some(_)) => self.editor.selection.ids(),
+            (None, None) => return,
+        };
+        if again {
+            let frame = self.editor.current_frame;
+            self.talk_range_start = Some((frame, picked));
+            self.editor.status = Some(format!(
+                "Talk range starts on frame {} \u{2014} move the playhead to its last frame and press End Range",
+                frame + 1
+            ));
+        } else {
+            self.editor.status = Some("Talk range let go of".into());
+        }
+    }
+
+    /// The talk range being marked, as the ruler and the button show it:
+    /// from its start to its end, or — its end not marked yet — to the
+    /// playhead.
+    fn talk_range_marking(&self) -> Option<(u32, u32)> {
+        if let Some(d) = &self.talk_range_dialog {
+            return Some((d.first.max(1) - 1, d.last.max(1) - 1));
+        }
+        self.talk_range_start.as_ref().map(|(start, _)| (*start, self.editor.current_frame))
+    }
+
+    /// **Mark Talk Range…** over frames `first..=last` of the main timeline:
+    /// who talks in them to pick — the character of an object in `picked`
+    /// ticked, or the only one there is.
+    fn open_talk_range_dialog(&mut self, first: u32, last: u32, picked: &[buzz_scene::ObjectId]) {
+        let scene = self.editor.doc.scene();
+        let talkers = crate::scene_life::talkers(scene);
+        if talkers.is_empty() {
+            self.editor.status = Some("Mark Talk Range: there is no character on the stage".into());
+            return;
+        }
+        let (first, last) = (first.min(last), first.max(last));
+        // Only who stands on the stage where the range starts: a character
+        // placed three times was offered as DeepakFront, (2) and (3), and
+        // the plain name, ticked, was not the one there (user 2026-11-29).
+        let here: Vec<&crate::scene_life::Talker> =
+            talkers.iter().filter(|t| crate::scene_life::character_instance_at(scene, t, first).is_some()).collect();
+        let offered: Vec<&crate::scene_life::Talker> = if here.is_empty() { talkers.iter().collect() } else { here };
+        let who = offered
+            .iter()
+            .map(|t| {
+                let on = offered.len() == 1 || crate::scene_life::character_instance_at(scene, t, first).is_some_and(|id| picked.contains(&id));
+                (t.name.clone(), on)
+            })
+            .collect();
+        self.talk_range_dialog = Some(TalkRangeDialog { first: first + 1, last: last + 1, who, talks_to: None });
+        self.editor.status = Some(format!("Talk range: frames {}\u{2013}{} \u{2014} tick who talks and press Mark", first + 1, last + 1));
+    }
+
+    /// Draw Mark Talk Range…, and mark the range once it is accepted.
+    fn talk_range_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.talk_range_dialog.take() else {
+            return;
+        };
+        let end = self.editor.doc.scene().frame_count().max(1);
+        let playhead = self.editor.current_frame + 1;
+        let mut open = true;
+        let (mut mark, mut cancel) = (false, false);
+        egui::Window::new("Mark Talk Range")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("The frames a talking command (Shift+A) runs over, and who talks in them.");
+                // **Start and end, each its own**: typed, dragged, or taken
+                // from the playhead — move the playhead on the timeline with
+                // this open and press the button beside the end it marks.
+                egui::Grid::new("talk-range-grid").num_columns(3).show(ui, |ui| {
+                    ui.label("Start frame");
+                    ui.add(egui::DragValue::new(&mut state.first).range(1..=end));
+                    if ui.small_button("Playhead").on_hover_text("Start the range on the frame the playhead is on").clicked() {
+                        state.first = playhead;
+                    }
+                    ui.end_row();
+                    ui.label("End frame");
+                    ui.add(egui::DragValue::new(&mut state.last).range(1..=end));
+                    if ui.small_button("Playhead").on_hover_text("End the range on the frame the playhead is on").clicked() {
+                        state.last = playhead;
+                    }
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.label("Who:");
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for (name, on) in &mut state.who {
+                        ui.checkbox(on, name.as_str());
+                    }
+                });
+                // **Talks to**: who the talkers' eyes rest on. The nearest
+                // character unless one is picked.
+                ui.horizontal(|ui| {
+                    ui.label("Talks to:");
+                    let shown = state.talks_to.clone().unwrap_or_else(|| "Nearest character".into());
+                    egui::ComboBox::from_id_salt("talk-range-talks-to")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut state.talks_to, None, "Nearest character");
+                            for (name, _) in &state.who {
+                                ui.selectable_value(&mut state.talks_to, Some(name.clone()), name.as_str());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Who the talkers look at while they talk (Shift+A). Nearest character: the one standing closest to each of them.");
+                });
+                let any = state.who.iter().any(|(_, on)| *on);
+                // Mark waits for someone to be ticked; say so, rather than
+                // leave a greyed button to puzzle over.
+                if !any {
+                    ui.colored_label(ui.visuals().warn_fg_color, "Tick who talks in these frames to mark them.");
+                }
+                ui.label(
+                    egui::RichText::new("Not saved with the document. Right-click the ruler to remove one, or Clear Talk Ranges.")
+                        .small()
+                        .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(any, egui::Button::new("Mark")).clicked() || (any && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        mark = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+        if mark {
+            let who: Vec<String> = state.who.into_iter().filter(|(_, on)| *on).map(|(name, _)| name).collect();
+            // Either way round: the earlier frame starts it.
+            self.editor.mark_talk_range_to(state.first.max(1) - 1, state.last.max(1) - 1, who, state.talks_to);
+        } else if open && !cancel {
+            self.talk_range_dialog = Some(state);
+        }
+    }
+
+    /// A shelf command's `alert`, until OK.
+    fn script_alert_ui(&mut self, ctx: &egui::Context) {
+        let Some((name, text)) = self.script_alert.as_ref() else {
+            return;
+        };
+        let mut open = true;
+        let mut ok = false;
+        egui::Window::new(name.as_str())
+            .id(egui::Id::new("script-alert"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(text.as_str());
+                ui.add_space(6.0);
+                if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)) {
+                    ok = true;
+                }
+            });
+        if ok || !open {
+            self.script_alert = None;
+        }
+    }
+
+    /// **A talking command over the talk ranges**: the dialogue under them is
+    /// heard by Rhubarb first, off the UI thread, then
+    /// [`Self::talk_ranges_run`] runs the command on each. With no Rhubarb or
+    /// no dialogue it runs at once, without the lip sync.
+    fn talk_ranges_start(&mut self, name: &str, source: String) {
+        if !self.editor.doc.scene().edit_path().is_empty() {
+            self.editor.doc.edit_view(|scene| scene.edit_document());
+            self.editor.after_context_change();
+        }
+        let ranges: Vec<crate::editor::TalkRange> = self.editor.talk_ranges_here().into_iter().map(|(_, r)| r.clone()).collect();
+        let mut pending = PendingTalkRanges { name: name.to_string(), source, ranges, note: None };
+        let track = self.editor.sound.stage_track_trimmed(self.editor.doc.scene());
+        let Some((_, sound_start, clip)) = track else {
+            pending.note = Some("no lip sync: there is no sound on the main timeline".into());
+            self.talk_ranges_run(pending, None, None);
+            return;
+        };
+        if !crate::mouths::available() {
+            pending.note = Some("no lip sync: neither the speech-sound model nor Rhubarb is installed".into());
+            self.talk_ranges_run(pending, None, None);
+            return;
+        }
+        // Heard once, over every range at once; each range takes its slice.
+        let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
+        let from = pending.ranges.iter().map(|r| r.start).min().unwrap_or(0).max(sound_start);
+        let to = pending.ranges.iter().map(|r| r.end + 1).max().unwrap_or(0);
+        if to <= from {
+            pending.note = Some("no lip sync: the ranges are before the sound starts".into());
+            self.talk_ranges_run(pending, None, None);
+            return;
+        }
+        let seconds = |frame: u32| ((frame - sound_start) as f64 / fps) as f32;
+        let clip = std::sync::Arc::new(clip.trimmed(seconds(from), Some(seconds(to))));
+        let (send, receive) = crossbeam_channel::bounded(1);
+        let id = self.tasks.spawn_thread(crate::tasks::TaskKind::Ai, "Talk Ranges (lip sync)", move |ctx| {
+            let cancel = ctx.cancel.clone();
+            let began = std::time::Instant::now();
+            match crate::mouths::heard_keys(&clip, fps, &|| cancel.is_cancelled()) {
+                Ok(keys) => {
+                    let secs = began.elapsed().as_secs_f64();
+                    let _ = send.send(AiResult::TalkRangesHeard { pending, keys, start: from, secs });
+                    crate::tasks::TaskOutcome::Finished(String::new())
+                }
+                Err(e) => crate::tasks::TaskOutcome::Failed(format!("Talk Ranges: {e}")),
+            }
+        });
+        self.track_ai(id, receive);
+        self.editor.status = Some(format!("{name}: listening to the dialogue under the talk ranges with {}\u{2026}", crate::mouths::ear()));
+    }
+
+    /// **The command, run over every talk range** for each character marked
+    /// on it — the playhead on the range's first frame, the character
+    /// picked, the end frame its question asks for answered with the range's
+    /// last — and the mouth lip-synced over the same frames from what Rhubarb
+    /// heard (`heard`: keys and the frame they count from). One undo step.
+    fn talk_ranges_run(&mut self, pending: PendingTalkRanges, heard: Option<(Vec<(u32, usize)>, u32)>, secs: Option<f64>) {
+        let PendingTalkRanges { name, source, ranges, note } = pending;
+        let to_main = |app: &mut Self| {
+            if !app.editor.doc.scene().edit_path().is_empty() {
+                app.editor.doc.edit_view(|scene| scene.edit_document());
+                app.editor.after_context_change();
+            }
+        };
+        to_main(self);
+        let talkers = crate::scene_life::talkers(self.editor.doc.scene());
+        let frame = self.editor.current_frame;
+        let checkpoint = self.editor.doc.run_checkpoint();
+        let mut warnings: Vec<String> = note.into_iter().collect();
+        let (mut runs, mut mouthed) = (0usize, 0usize);
+        for range in &ranges {
+            for who in &range.who {
+                let at = format!("{who}, frames {}\u{2013}{}", range.start + 1, range.end + 1);
+                if !talkers.iter().any(|t| &t.name == who) {
+                    warnings.push(format!("{at}: not on the stage any more"));
+                    continue;
+                }
+                to_main(self);
+                self.editor.set_frame(range.start);
+                // Another placing of the same character, when the one
+                // picked is not standing there then; and from the first
+                // frame of the range it stands on, when it comes on later.
+                let found = (range.start..=range.end)
+                    .find_map(|f| crate::scene_life::talker_at(self.editor.doc.scene(), &talkers, who, f).map(|(_, id)| (f, id)));
+                let Some((start, id)) = found else {
+                    warnings.push(format!("{at}: not on the stage in these frames"));
+                    continue;
+                };
+                if start != range.start {
+                    self.editor.set_frame(start);
+                }
+                self.editor.selection.set([id]);
+                // Who this one looks at: the range's Talks to (not itself),
+                // else the nearest character.
+                self.editor.script_listener = range
+                    .talks_to
+                    .as_ref()
+                    .filter(|to| *to != who)
+                    .and_then(|to| talkers.iter().find(|t| &t.name == to))
+                    .and_then(|t| crate::scene_life::character_instance_at(self.editor.doc.scene(), t, start));
+                let outcome = self.editor.run_script_source(&name, &source, vec![range.end.to_string()], false);
+                self.editor.script_listener = None;
+                if let Some(e) = &outcome.error {
+                    warnings.push(format!("{at}: {name} stopped: {}", e.lines().next().unwrap_or(e)));
+                    continue;
+                }
+                if !outcome.changed {
+                    let why = outcome.alerts.first().map(|a| format!(": {}", a.lines().next().unwrap_or(a))).unwrap_or_default();
+                    warnings.push(format!("{at}: {name} changed nothing{why}"));
+                    continue;
+                }
+                runs += 1;
+                // The mouth, on this range only: where the command left it,
+                // else reached from the character picked.
+                let Some((keys, heard_from)) = &heard else { continue };
+                let (from, to) = outcome.context.lip_sync.unwrap_or((start, range.end));
+                if outcome.context.lip_sync.is_none() {
+                    to_main(self);
+                    self.editor.set_frame(start);
+                    self.editor.selection.set([id]);
+                }
+                let open = self.editor.lip_sync.open;
+                self.open_lip_sync();
+                self.editor.lip_sync.open = open;
+                match self.editor.lip_sync_inputs() {
+                    Some((_, _, mouth, layer, placement)) => {
+                        let slice = crate::scene_life::rhubarb_slice(keys, *heard_from, from, to);
+                        self.lip_sync_keys(&slice, to.saturating_sub(from), from, mouth, layer, placement);
+                        mouthed += 1;
+                    }
+                    None => warnings.push(format!("{at}: no mouth found, so it is not lip-synced")),
+                }
+            }
+        }
+        to_main(self);
+        self.editor.doc.collapse_run(checkpoint, format!("{name} over talk ranges"));
+        self.editor.set_frame(frame);
+        self.editor.selection.clear();
+
+        let mut say = format!("{name}: ran {runs} time{} over {} talk range{}", if runs == 1 { "" } else { "s" }, ranges.len(), if ranges.len() == 1 { "" } else { "s" });
+        if heard.is_some() {
+            say.push_str(&format!(", {mouthed} lip-synced"));
+        }
+        if let Some(secs) = secs {
+            say.push_str(&format!(" (heard by {} in {secs:.1} s)", crate::mouths::ear()));
+        }
+        if !warnings.is_empty() {
+            say.push_str(&format!(" \u{2014} {}", warnings.join("; ")));
+        }
+        self.commands_ui.status = say.clone();
+        self.editor.status = Some(say);
+    }
+
+    /// **The lip sync a command asked for**: the mouth it left selected (or
+    /// the "mouth" layer of the timeline it left open), from `start` to `end`
+    /// only, heard by Rhubarb — without opening the Lip Sync window.
+    fn lip_sync_range(&mut self, start: u32, end: u32) {
+        let open = self.editor.lip_sync.open;
+        self.open_lip_sync();
+        self.editor.lip_sync.open = open;
+        if !crate::mouths::available() {
+            self.editor.status = Some("Lip sync skipped: neither the speech-sound model nor Rhubarb is installed".into());
+            return;
+        }
+        self.lip_sync_with_rhubarb_over(Some((start, end)));
+    }
+
+    /// Bring an Animate keymap over: its keys for menus and tools, and for the
+    /// shelf's commands. Saved at once, like every other shortcut change.
+    fn import_animate_keymap(&mut self, path: &std::path::Path) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.commands_ui.status = format!("Could not read {}: {e}", path.display());
+                return;
+            }
+        };
+        let bindings = buzz_ui::animate_keys::parse(&text);
+        let report = buzz_ui::animate_keys::apply(&mut self.editor.workspace, &bindings, KEYBOARD_COMMANDS);
+        self.editor.workspace.save();
+        let mut status = format!(
+            "Imported {}: {} command and tool keys, {} shelf commands",
+            path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+            report.commands,
+            report.scripts
+        );
+        if !report.unbound.is_empty() {
+            status.push_str(&format!(". Moved off their keys: {}", report.unbound.join(", ")));
+        }
+        if !report.conflicts.is_empty() {
+            status.push_str(&format!(". Keys given twice: {}", report.conflicts.join("; ")));
+        }
+        self.commands_ui.status = status.clone();
+        self.editor.status = Some(status);
+    }
+
     fn light_panel(&mut self, ui: &mut egui::Ui) {
+        // Lights are the main timeline's alone (`Editor::lights_at_root`):
+        // inside a symbol the panel says so and offers the way back.
+        if !self.editor.scene().edit_path().is_empty() {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Lights are on the main timeline only.").strong());
+            ui.label(
+                egui::RichText::new("They light the whole stage and are keyed on its frames, so they are added and changed outside any symbol.")
+                    .weak(),
+            );
+            ui.add_space(4.0);
+            if ui.button("Back to the main timeline").clicked() {
+                self.dispatch(Command::EditDocument);
+            }
+            return;
+        }
         // What the last stage encode had to leave out, so the panel can say so
         // rather than leaving the animator to wonder why a lamp models nothing.
         // See `buzz_render::document::LightDetail`.
@@ -6564,6 +9778,27 @@ impl App {
             });
         }
 
+        if let Some(on) = response.set_character_shadows {
+            editor.doc.edit("Character Shadows", |scene| {
+                scene.lights_mut().no_character_shadows = !on;
+            });
+        }
+        if let Some(light) = response.set_character_light {
+            editor.doc.edit("Character Shadow Settings", |scene| {
+                scene.lights_mut().character_light = Some(light);
+            });
+        }
+        if let Some(only) = response.set_shadows_only {
+            editor.doc.edit("Shadows Only", |scene| {
+                scene.lights_mut().shadows_only = only;
+            });
+        }
+        if let Some(painted) = response.set_painted_colours {
+            editor.doc.edit("Keep Painted Colours", |scene| {
+                scene.lights_mut().painted_colours = painted;
+            });
+        }
+
         if let Some(edges) = response.set_edges {
             editor.doc.edit("Light Edges", |scene| {
                 scene.lights_mut().edges = edges;
@@ -6603,7 +9838,128 @@ impl App {
         // Everything on the stage that could still become a limb, and — for a
         // character that has already been rigged from a pattern — what is
         // standing in each of its slots.
+        self.name_tagged_layers();
         let parts = rigging::loose_parts(self.editor.scene(), self.editor.frame());
+        // **The slots belong to the timeline they were filled on**: opening
+        // the head (or any symbol) puts the body's slots aside, and coming
+        // back out brings them back, instead of the parts list of the head
+        // emptying them.
+        //
+        // **Going deeper keeps them.** Opening the head *inside* the body is
+        // working on part of the same character, and the body list going
+        // empty the moment the head was opened read as the body rig being
+        // lost. Only a timeline that is not inside the one the slots were
+        // filled on (out to the stage, or another symbol) puts them aside.
+        //
+        // **Except into a head** (user 2026-11-18: "in the head symbol of
+        // Mishra, the layers which I have shall be the same rigs inside the
+        // head"): a head open gets a list of its own on the **Head** template,
+        // its own layers' slots, and the body's waits for the way back out.
+        let path: Vec<u64> = self.editor.scene().edit_path().iter().map(|s| s.0).collect();
+        // Another document (or this one opened again): its own slots.
+        let uid = self.editor.doc.uid();
+        if self.rig_slots_doc != Some(uid) {
+            if self.rig_slots_doc.is_some() {
+                self.rig_slots_kept.clear();
+                self.rig_slots_path = None;
+                self.editor.rig_panel.slots.clear();
+                self.editor.rig_panel.armed = None;
+            }
+            self.rig_slots_doc = Some(uid);
+            self.rig_slots_written = None;
+        }
+        let open_head = {
+            let scene = self.editor.scene();
+            scene.editing_symbol().is_some_and(|s| crate::rigging::head_symbol_for(scene, s) == Some(s))
+        };
+        // **A timeline with a rig of its own always shows it** (user
+        // 2026-11-21, the shirt character: "all my rig vanished and was
+        // reset"). The stage is "outside" every symbol, so opening any
+        // character from the stage counted as going deeper and kept the
+        // stage's empty list on show — the character's own slots never came
+        // back, and what was filled then was kept as the stage's. A list is
+        // carried deeper only when it has something in it and the timeline
+        // opened has nothing of its own.
+        let has_own = self.rig_slots_path.as_ref() != Some(&path)
+            && (self.rig_slots_kept.get(&path).is_some_and(|(_, slots)| slots.iter().any(Option::is_some))
+                || self.saved_rig_slots(&path).is_some());
+        let showing = self.editor.rig_panel.slots.iter().any(Option::is_some);
+        let deeper = !open_head
+            && !has_own
+            && showing
+            && self.rig_slots_path.as_ref().is_some_and(|filled| path.starts_with(filled));
+        if self.rig_slots_path.as_ref() != Some(&path) && !deeper {
+            let head = buzz_ui::rig_panel::head_pattern();
+            let current = self.editor.rig_panel.pattern;
+            // A timeline met for the first time starts on the template for
+            // what it is: Head in a head, else what the panel was showing
+            // (Biped Full, unless the user chose another), never Head.
+            let fresh = if open_head {
+                head
+            } else if current == head {
+                buzz_ui::rig_panel::default_pattern()
+            } else {
+                current
+            };
+            match self.rig_slots_path.take() {
+                Some(old) => {
+                    let state = &self.editor.rig_panel;
+                    self.rig_slots_kept.insert(old, (state.pattern, state.slots.clone()));
+                    let (pattern, slots) =
+                        self.rig_slots_kept.remove(&path).or_else(|| self.saved_rig_slots(&path)).unwrap_or((fresh, Vec::new()));
+                    self.editor.rig_panel.pattern = pattern;
+                    self.editor.rig_panel.slots = slots;
+                    self.editor.rig_panel.armed = None;
+                }
+                None if let Some((pattern, slots)) = self.saved_rig_slots(&path) => {
+                    self.editor.rig_panel.pattern = pattern;
+                    self.editor.rig_panel.slots = slots;
+                    self.editor.rig_panel.armed = None;
+                }
+                None if fresh != current => {
+                    self.editor.rig_panel.pattern = fresh;
+                    self.editor.rig_panel.slots.clear();
+                    self.editor.rig_panel.armed = None;
+                }
+                None => {}
+            }
+            self.rig_slots_path = Some(path);
+            // **Slots brought back are not tagged again** (user 2026-11-27:
+            // the rig changed by itself). They were the last list seen, so
+            // opening a character never renames or re-links its layers as
+            // though every part had just been put in its slot.
+            self.rig_slots_seen = self.editor.rig_panel.slots.clone();
+            if open_head {
+                self.lock_head_base();
+            }
+        }
+        self.keep_rig_slots();
+        // A slot's drawing on another keyframe of this timeline is still there
+        // — and so is one on a timeline this one is open inside (the body's
+        // arm, with the head open), named for the layer it is on.
+        let (alive, kept_names) = {
+            let scene = self.editor.scene();
+            let mut stacks: Vec<&buzz_scene::LayerStack> = vec![scene.stage_layers()];
+            stacks.extend(scene.edit_path().iter().filter_map(|id| scene.library().get(*id)).map(|s| &s.layers));
+            let mut alive = Vec::new();
+            let mut names = Vec::new();
+            for id in self.editor.rig_panel.slots.iter().flatten().copied() {
+                let found = stacks.iter().rev().find_map(|stack| {
+                    stack.iter().find_map(|l| {
+                        l.find_object(id)
+                            .filter(|o| !matches!(o.kind, buzz_scene::ObjectKind::Armature(_) | buzz_scene::ObjectKind::Warp(_)))
+                            .map(|o| o.name.clone().unwrap_or_else(|| l.name.clone()))
+                    })
+                });
+                if let Some(name) = found {
+                    alive.push(id);
+                    names.push((id, name));
+                }
+            }
+            (alive, names)
+        };
+        self.editor.rig_panel.alive = alive;
+        self.editor.rig_panel.kept_names = kept_names;
         let bound = selected
             .and_then(|id| self.editor.scene().find_object(id))
             .and_then(|(_, object)| match &object.kind {
@@ -6628,10 +9984,56 @@ impl App {
         if self.editor.rig_panel.default_limits.is_none() {
             self.editor.rig_panel.default_limits = Some(crate::rig_limits::load_or_default());
         }
+        // The head the Rig Head section works on, and the names its layers
+        // would get (the user's Shift+R names).
+        // **It stays on the head being rigged**: clicking a prop, an eye or
+        // empty stage does not swap it for another head (and lose the names
+        // picked for it); selecting a different head does.
+        self.editor.rig_panel.head = {
+            let scene = self.editor.doc.scene();
+            let picked = self
+                .editor
+                .selection
+                .iter()
+                .find_map(|id| scene.find_object(id).and_then(|(_, o)| o.instance().map(|i| i.symbol)));
+            let chosen = picked.and_then(|s| crate::rigging::head_symbol_for(scene, s));
+            let kept = self.editor.rig_panel.head.as_ref().map(|h| h.symbol).filter(|s| scene.library().get(*s).is_some());
+            chosen.or(kept).or_else(|| crate::rigging::head_target(scene, picked)).and_then(|id| {
+                let symbol = scene.library().get(id)?;
+                Some(buzz_ui::rig_panel::HeadSection {
+                    symbol: id,
+                    name: symbol.name.clone(),
+                    // A layer locked or hidden is out of reach of tagging,
+                    // here as on the stage.
+                    layers: symbol
+                        .layers
+                        .iter()
+                        .filter(|l| {
+                            l.kind != buzz_scene::LayerKind::Folder
+                                && !symbol.layers.is_effectively_locked(l.id)
+                                && symbol.layers.is_effectively_visible(l.id)
+                        })
+                        .map(|l| (l.id, l.name.clone(), crate::rigging::head_layer_name(l)))
+                        .collect(),
+                })
+            })
+        };
+        // The user's naming profile: the slots go by their names.
+        if self.editor.rig_panel.profile.is_none() {
+            self.editor.rig_panel.profile = crate::rigging::naming_profile(None).ok();
+        }
         // **Convert to bone rig** is offered when the selection is a part of
         // a layer rig.
         let layer_rig = self.selected_layer_rig();
         self.editor.rig_panel.layer_rig = layer_rig.is_some();
+
+        // The parts the user added to the templates, from `rig_parts.json`,
+        // and kept there again whenever one is added or taken out.
+        if !self.editor.rig_panel.parts_restored {
+            self.editor.rig_panel.restore_parts(&crate::rig_parts::load());
+            self.editor.rig_panel.parts_restored = true;
+            self.editor.rig_panel.parts_kept = self.editor.rig_panel.extra_parts.clone();
+        }
 
         let response = buzz_ui::rig_panel(
             ui,
@@ -6644,6 +10046,13 @@ impl App {
             &mut self.editor.rig_panel,
             &mut self.editor.workspace.rig,
         );
+
+        if self.editor.rig_panel.extra_parts != self.editor.rig_panel.parts_kept {
+            match crate::rig_parts::save(&self.editor.rig_panel.saved_parts()) {
+                Ok(()) => self.editor.rig_panel.parts_kept = self.editor.rig_panel.extra_parts.clone(),
+                Err(e) => self.editor.status = Some(format!("Could not keep the new part: {e}")),
+            }
+        }
 
         // -- assembling, which does not need anything to be selected --------
 
@@ -6662,6 +10071,21 @@ impl App {
             && let Some(object) = selected
         {
             self.convert_to_layer_rig(object);
+        }
+        if let Some((head, renames)) = response.name_head_layers {
+            let count = renames.len();
+            self.editor.doc.edit("Name Head Layers", |scene| {
+                scene.library_mut().update(head, |symbol| {
+                    for (layer, name) in &renames {
+                        symbol.layers.update(*layer, |l| l.name = name.clone());
+                    }
+                });
+            });
+            self.editor.doc.end_gesture();
+            self.editor.status = Some(format!("Named {count} head layer{}", if count == 1 { "" } else { "s" }));
+        }
+        if let Some(head) = response.rig_head {
+            let _ = self.editor.rig_head(Some(head));
         }
 
         if let Some(table) = response.save_default_limits {
@@ -6891,35 +10315,40 @@ impl App {
             self.editor.status = Some(format!("No rig pattern called {pattern_name}."));
             return;
         }
-        // The saved joint limits (`rig_limits.json`), not only the built-in ones.
-        let pattern = crate::rig_limits::pattern_with_saved_limits(pattern_name);
+        // The saved joint limits (`rig_limits.json`), not only the built-in
+        // ones — and the parts the user added to it in the Rig panel.
+        let pattern = self.editor.rig_panel.with_extras(crate::rig_limits::pattern_with_saved_limits(pattern_name));
         let frame = self.editor.frame();
         let count = slots.iter().filter(|s| s.is_some()).count();
         let mut built = None;
 
+        if self.editor.rig_panel.kind == buzz_rig::RigKind::Layers && self.editing_a_head() {
+            self.editor.status = Some(format!(
+                "{count} head part{} tagged and their layers named. Heads get no layer parenting.",
+                if count == 1 { "" } else { "s" }
+            ));
+            return;
+        }
         if self.editor.rig_panel.kind == buzz_rig::RigKind::Layers {
-            let mut layered = None;
-            self.editor.doc.edit("Rig Character (Layers)", |scene| {
-                layered = rigging::rig_character_layers(scene, frame, &pattern, slots);
-            });
-            match layered {
-                Some(rig) => {
-                    self.editor.rig_panel.armed = None;
-                    self.editor.rig_panel.note = None;
-                    let parts = self.layer_rig_parts(&rig.layers);
-                    self.editor.selection.set(parts);
-                    self.editor.status = Some(format!(
-                        "Rigged {} part{} as a {} by layer parenting.",
-                        rig.layers.len(),
-                        if rig.layers.len() == 1 { "" } else { "s" },
-                        pattern.name
-                    ));
-                }
-                None => {
-                    self.editor.status =
-                        Some("Nothing to rig: put a drawing in at least one slot first.".into());
-                }
+            // The same rigging that filling each slot already did (the parts
+            // tagged so far are on their own layers, linked), run over every
+            // filled slot — so pressing it after tagging changes nothing that
+            // is right, and never builds a second set of layers.
+            let fresh: Vec<usize> = slots.iter().enumerate().filter(|(_, s)| s.is_some()).map(|(i, _)| i).collect();
+            let rigged = self.link_tagged_layers(slots, &fresh, "Rig Character (Layers)");
+            if rigged == 0 {
+                self.editor.status = Some("Nothing to rig: put a drawing in at least one slot first.".into());
+                return;
             }
+            self.rig_slots_seen = slots.to_vec();
+            self.editor.rig_panel.armed = None;
+            self.editor.rig_panel.note = None;
+            self.editor.selection.set(slots.iter().flatten().copied());
+            self.editor.status = Some(format!(
+                "Rigged {rigged} part{} as a {} by layer parenting.",
+                if rigged == 1 { "" } else { "s" },
+                pattern.name
+            ));
             return;
         }
 
@@ -7058,11 +10487,263 @@ impl App {
     }
 
     /// Fill an armed slot with whatever drawing was clicked on the stage.
+    /// **A tagged part's layer takes the tag's name.** Every slot filled
+    /// since the panel last looked (a click on the stage, a drop, Auto) renames
+    /// the layer its drawing is on to the slot's name — the user's own
+    /// (`leftArm`, `leftWrist`) — so the timeline reads like the rig and the
+    /// shelf's commands find the layers. Only a layer that holds that drawing
+    /// alone: one holding several parts is left as it is. One undo step.
+    ///
+    /// **With Rig kind: Layers it rigs as well** (user 2026-11-17: "mapping
+    /// shall set layer parenting and rename the layers based on the rig
+    /// tagging"): the part is split onto a layer of its own if it shares one,
+    /// its pivot goes where it overlaps the part it joins and its layer
+    /// follows its parent part's —
+    /// see `rigging::link_tagged_parts`.
+    /// Whether the timeline being edited is a head symbol (Rig Head's own
+    /// test, `rigging::head_symbol_for`).
+    fn editing_a_head(&self) -> bool {
+        let scene = self.editor.scene();
+        scene.editing_symbol().is_some_and(|s| crate::rigging::head_symbol_for(scene, s) == Some(s))
+    }
+
+    /// **A head's `base` layer is locked** (user 2026-11-18: "keep the base
+    /// always locked"): the face everything else is drawn over is never
+    /// picked up by a click meant for an eye. Nothing happens when it already is.
+    fn lock_head_base(&mut self) {
+        let base = self
+            .editor
+            .scene()
+            .layers()
+            .iter()
+            .find(|l| l.name.eq_ignore_ascii_case("base") && !l.locked)
+            .map(|l| l.id);
+        if let Some(base) = base {
+            self.editor.doc.edit("Lock base", |scene| {
+                scene.update_layer(base, |l| l.locked = true);
+            });
+        }
+    }
+
+    fn name_tagged_layers(&mut self) {
+        let slots = self.editor.rig_panel.slots.clone();
+        let seen = std::mem::replace(&mut self.rig_slots_seen, slots.clone());
+        if seen.len() != slots.len() {
+            return;
+        }
+        // **Inside a head a tag names the layer, and only that** (user
+        // 2026-11-18: "don't put layer parenting on any layer in the head
+        // symbol"; 2026-11-19: "inside the head symbol when I am tagging the
+        // parts the layers are not getting renamed"): no layer is parented or
+        // has its pivot moved, whatever the Rig kind.
+        if self.editor.rig_panel.kind == buzz_rig::RigKind::Layers && !self.editing_a_head() {
+            let fresh: Vec<usize> = slots
+                .iter()
+                .enumerate()
+                .filter(|(i, held)| held.is_some() && seen.get(*i) != Some(held))
+                .map(|(i, _)| i)
+                .collect();
+            if !fresh.is_empty() {
+                // Named for the part: two mappings in a row under one label
+                // would merge into one undo step.
+                let pattern = self.editor.rig_panel.pattern();
+                let tags: Vec<String> = fresh
+                    .iter()
+                    .filter_map(|i| pattern.slots.get(*i))
+                    .map(|s| buzz_ui::rig_panel::slot_label(&self.editor.rig_panel, &s.name))
+                    .collect();
+                self.link_tagged_layers(&slots, &fresh, &format!("Rig {}", tags.join(", ")));
+            }
+            return;
+        }
+        let pattern = self.editor.rig_panel.pattern();
+        let frame = self.editor.frame();
+        let scene = self.editor.scene();
+        let renames: Vec<(buzz_scene::LayerId, String)> = slots
+            .iter()
+            .enumerate()
+            .filter(|(i, held)| held.is_some() && seen.get(*i) != Some(held))
+            .filter_map(|(i, held)| {
+                let (layer, _) = scene.find_object((*held)?)?;
+                let l = scene.layers().get(layer)?;
+                let name = buzz_ui::rig_panel::slot_label(&self.editor.rig_panel, &pattern.slots.get(i)?.name);
+                // A name that differs only in case is kept: the user's
+                // commands find `leftEyeBrow` as `leftEyebrow`.
+                (l.objects_at(frame).len() == 1 && !l.name.eq_ignore_ascii_case(&name)).then_some((layer, name))
+            })
+            .collect();
+        if renames.is_empty() {
+            return;
+        }
+        let said: Vec<String> = renames.iter().map(|(_, n)| n.clone()).collect();
+        self.editor.doc.edit("Name Tagged Layers", |scene| {
+            for (layer, name) in renames {
+                scene.update_layer(layer, |l| l.name = name);
+            }
+        });
+        self.editor.status = Some(format!("Layer named {}", said.join(", ")));
+    }
+
+    /// `rigging::link_tagged_parts` on the Rig panel's pattern and names, as
+    /// one undo step called `label`. The number of parts rigged.
+    fn link_tagged_layers(&mut self, slots: &[Option<buzz_scene::ObjectId>], fresh: &[usize], label: &str) -> usize {
+        let pattern = self.editor.rig_panel.pattern();
+        let names: Vec<String> = pattern.slots.iter().map(|s| buzz_ui::rig_panel::slot_label(&self.editor.rig_panel, &s.name)).collect();
+        // The naming profile's parenting when one is chosen (its thighs and
+        // body can be roots), else the pattern's, every part joined to one root.
+        let (parents, join_roots) = match &self.editor.rig_panel.profile {
+            Some(profile) => (profile.parents(&pattern), profile.join_roots),
+            None => (pattern.slots.iter().map(|s| s.parent).collect(), true),
+        };
+        let frame = self.editor.frame();
+        let mut linked = None;
+        self.editor.doc.edit(label, |scene| {
+            linked = rigging::link_tagged_parts(scene, frame, &pattern, slots, fresh, &|slot| names[slot].clone(), &parents, join_roots);
+        });
+        let Some(layers) = linked else { return 0 };
+        let said: Vec<&str> = fresh.iter().filter_map(|slot| names.get(*slot).map(String::as_str)).collect();
+        self.editor.status = Some(format!(
+            "{} on its own layer, following its parent part ({} part{} rigged).",
+            said.join(", "),
+            layers.len(),
+            if layers.len() == 1 { "" } else { "s" }
+        ));
+        layers.len()
+    }
+
     fn pick_part_for_slot(&mut self, slot: usize, screen: buzz_geom::Point) {
         let at = self.editor.screen_to_edit(screen);
+        self.pick_part_for_slot_at(slot, at);
+    }
+
+    /// [`Self::pick_part_for_slot`] at `at`, in the space of the timeline
+    /// being edited.
+    fn pick_part_for_slot_at(&mut self, slot: usize, at: buzz_geom::Point) {
         let frame = self.editor.frame();
 
-        match rigging::part_at(self.editor.scene(), frame, at) {
+        // What a click there would select, exactly (through instances,
+        // parenting and depth), when it is a loose part; else the topmost part
+        // whose drawing's box holds the point.
+        //
+        // **Of parts stacked on one spot, the one this slot is for** (user
+        // 2026-11-18: "I am not able to tag the eyeMask, eyeWhite and eyeBall
+        // together"). Mask, eyeball and white lie over the same pixels, so the
+        // topmost alone was every click's answer: tagging the white took the
+        // mask out of its own slot. Among everything under the pointer, a
+        // part whose layer is named for the slot wins, a mask layer only for a
+        // mask slot, then one no other slot holds, then the topmost.
+        //
+        // **The part clicked, by its drawing** (user 2026-11-20: "I am tagging
+        // but it's not picking"). The parts are those drawn under the pointer,
+        // topmost first — their pixels, not their boxes. Chosen by boxes, a
+        // big part already named for the slot (Bhushan's base, renamed
+        // midCloth) held it against every click on the part meant for it.
+        // Only where nothing is drawn under the pointer do boxes count.
+        let drawn = self.editor.objects_under(at, self.editor.pick_tolerance());
+        let picked = {
+            let scene = self.editor.scene();
+            let loose = rigging::loose_parts(scene, frame);
+            let mut under: Vec<buzz_ui::LoosePart> =
+                drawn.iter().filter_map(|id| loose.iter().find(|p| p.object == *id).cloned()).collect();
+            let exact = !under.is_empty();
+            if !exact {
+                under = rigging::parts_under(scene, frame, at);
+            }
+            let state = &self.editor.rig_panel;
+            let pattern = state.pattern();
+            let labels: Vec<String> = pattern.slots.iter().map(|s| buzz_ui::rig_panel::slot_label(state, &s.name)).collect();
+            let wanted = labels.get(slot).cloned().unwrap_or_default();
+            // A mask is only ever the mask: the eye's white, ball and mask
+            // share one spot, and the mask is on top of the other two.
+            let wants_mask = wanted.to_lowercase().contains("mask");
+            // **Named for a slot**, as the user names layers: case aside, and
+            // a plural or a side after it (`eyeBalls`, `eyeMaskSide`) — the
+            // eyeball slot took the nose over a layer called `eyeBalls`.
+            let named_for = |part: &buzz_ui::LoosePart, label: &str| {
+                let layer = scene.layers().get(part.layer).map(|l| l.name.as_str()).unwrap_or_default();
+                rigging::name_is_for(layer, label) || rigging::name_is_for(&part.name, label)
+            };
+            let score = |part: &buzz_ui::LoosePart| {
+                let layer = scene.layers().get(part.layer);
+                let mask = layer.is_some_and(|l| l.kind == buzz_scene::LayerKind::Mask);
+                let named = named_for(part, &wanted);
+                // The obvious part of another slot is never taken for this
+                // one — the eyeMask slot took the eyeLid when the mask's own
+                // layer was locked — unless it is the mask this slot wants.
+                let theirs = !named
+                    && !(wants_mask && mask)
+                    && labels.iter().enumerate().any(|(i, label)| i != slot && named_for(part, label));
+                let free = !state.slots.iter().enumerate().any(|(i, held)| i != slot && *held == Some(part.object));
+                i32::from(named) * 100 - i32::from(theirs) * 1000
+                    + match (wants_mask, mask) {
+                        (true, true) => 150,
+                        (false, true) | (true, false) => -50,
+                        (false, false) => 0,
+                    }
+                    + i32::from(free) * 10
+            };
+            // **The slot's own layer locked or hidden** (user 2026-11-19: "if
+            // I lock or hide a layer that layer shall not be available for
+            // tagging"): nothing else is taken in its place — the eyeMask slot
+            // took the nose, and named the nose's layer eyeMask.
+            let layers = scene.layers();
+            let shut = !under.iter().any(|p| named_for(p, &wanted))
+                && layers.iter().any(|l| {
+                    rigging::name_is_for(&l.name, &wanted) && (layers.is_effectively_locked(l.id) || !layers.is_effectively_visible(l.id))
+                });
+            if shut {
+                under.clear();
+            }
+            let mask = |part: &buzz_ui::LoosePart| scene.layers().get(part.layer).is_some_and(|l| l.kind == buzz_scene::LayerKind::Mask);
+            let theirs = |part: &buzz_ui::LoosePart| {
+                !named_for(part, &wanted) && labels.iter().enumerate().any(|(i, label)| i != slot && named_for(part, label))
+            };
+            if exact {
+                // Drawn under the pointer: **the topmost part, the one
+                // clicked**, unless it is plainly another slot's — then, of
+                // those stacked under it (the eye's white, ball and mask), the
+                // one named for this slot, else the first that is no other
+                // slot's. A mask slot takes the mask; any other slot looks
+                // past a mask, which lies over what it shows.
+                if wants_mask {
+                    under
+                        .iter()
+                        .find(|p| mask(p))
+                        .or_else(|| under.iter().find(|p| named_for(p, &wanted)))
+                        .or_else(|| under.iter().find(|p| !theirs(p)))
+                        .or_else(|| under.first())
+                        .cloned()
+                } else {
+                    let shown: Vec<&buzz_ui::LoosePart> = match under.iter().filter(|p| !mask(p)).collect::<Vec<_>>() {
+                        none if none.is_empty() => under.iter().collect(),
+                        some => some,
+                    };
+                    let top = shown[0];
+                    if named_for(top, &wanted) || !theirs(top) {
+                        Some(top.clone())
+                    } else {
+                        shown
+                            .iter()
+                            .find(|p| named_for(p, &wanted))
+                            .or_else(|| shown.iter().find(|p| !theirs(p)))
+                            .map(|p| (*p).clone())
+                            .or_else(|| Some(top.clone()))
+                    }
+                }
+            } else {
+                // The best score; of equals, the topmost. Never a part that
+                // is another slot's.
+                let mut best: Option<(i32, usize)> = None;
+                for (index, part) in under.iter().enumerate() {
+                    let s = score(part);
+                    if s > -500 && best.is_none_or(|(b, _)| s > b) {
+                        best = Some((s, index));
+                    }
+                }
+                best.map(|(_, i)| under[i].clone())
+            }
+        };
+        match picked {
             Some(part) => {
                 let name = part.name.clone();
                 self.editor.rig_panel.assign(slot, part.object);
@@ -7073,7 +10754,19 @@ impl App {
                 // Clicking past the artwork cancels, which is the way out of
                 // every other armed gesture in the program.
                 self.editor.rig_panel.armed = None;
-                self.editor.status = Some("Nothing there. The slot is still empty.".into());
+                // The slot's own layer out of reach: say so, rather than
+                // leave the user clicking at it.
+                let state = &self.editor.rig_panel;
+                let wanted = state.pattern().slots.get(slot).map(|s| buzz_ui::rig_panel::slot_label(state, &s.name)).unwrap_or_default();
+                let layers = self.editor.scene().layers();
+                let shut = layers
+                    .iter()
+                    .find(|l| rigging::name_is_for(&l.name, &wanted) && (layers.is_effectively_locked(l.id) || !layers.is_effectively_visible(l.id)))
+                    .map(|l| l.name.clone());
+                self.editor.status = Some(match shut {
+                    Some(name) => format!("{name} is locked or hidden, so it cannot be tagged. The slot is still empty."),
+                    None => "Nothing there. The slot is still empty.".into(),
+                });
             }
         }
     }
@@ -7292,6 +10985,12 @@ impl App {
 
     /// Turn timeline interactions into editor actions.
     fn apply_timeline(&mut self, response: buzz_ui::TimelineResponse, commands: &mut Vec<Command>) {
+        if let Some(again) = response.restart_talk_range {
+            self.restart_talk_range(again);
+        }
+        if let Some(i) = response.remove_talk_range {
+            self.editor.remove_talk_range(i);
+        }
         if response.toggle_depth {
             let on = !self.editor.workspace.depth_view;
             self.editor.workspace.depth_view = on;
@@ -7361,22 +11060,43 @@ impl App {
             // ...but you still hear it, so the beat can be found by ear.
             self.editor.scrub_audio(frame);
         }
+        let clicked_a_layer = response.select_layer.is_some() || response.select_layers.is_some();
         if let Some(layer) = response.select_layer {
             // As in the Layers panel: the layer's artwork comes with it.
             self.editor.select_layer(layer);
             // Clicking a layer takes the camera row's highlight away, as
             // clicking any row takes it from the one before.
             self.editor.camera_selected = false;
+            self.editor.shadow_selected = false;
+            self.editor.light_row_selected = false;
         }
         if let Some(layers) = response.select_layers {
             self.editor.select_layers(&layers);
             self.editor.camera_selected = false;
+            self.editor.shadow_selected = false;
+            self.editor.light_row_selected = false;
+        }
+        if clicked_a_layer {
+            // A layer clicked in the timeline is not an object picked on the
+            // stage: the panels stay as they are (`follow_selection_with_panels`
+            // brings Properties forward and rolls the Layers panel up for a
+            // stage pick). Re-arranging them between the two clicks of a
+            // double-click on a layer's name moved the name out from under the
+            // second, so a layer with artwork on it could not be renamed.
+            self.panel_follow.settle(self.editor.selection.ids());
         }
         if let Some(anchor) = response.set_range_anchor {
             // I1: Ctrl/Cmd+click moves the anchor a later Shift+click sweeps
             // from; a plain click already moved it through `select_layer`
             // above, so this only matters for the toggle case.
             self.editor.set_range_anchor(anchor);
+        }
+        if let Some((layer, name)) = response.rename_layer.clone() {
+            self.editor.doc.edit("Rename Layer", |scene| {
+                scene.update_layer(layer, |l| l.name = name.clone());
+            });
+            self.editor.doc.end_gesture();
+            self.editor.status = Some(format!("Renamed the layer {name}"));
         }
         if let Some(layer) = response.toggle_collapsed {
             // I2: the disclosure triangle — undoable, matching how the
@@ -7388,8 +11108,15 @@ impl App {
             });
         }
         if let Some(selection) = response.select_cells {
+            // The clicked frame, which the playhead is about to move to.
+            let frame = response.scrub_to.unwrap_or(self.editor.current_frame);
             self.editor.selection.set_timeline(selection);
+            self.editor
+                .selection
+                .select_timeline_contents(self.editor.doc.scene(), frame);
             self.editor.camera_selected = false;
+            self.editor.shadow_selected = false;
+            self.editor.light_row_selected = false;
         }
         if let Some(m) = response.move_frames {
             // M3/M6: the frame selection was dragged — along its rows, onto
@@ -7420,8 +11147,9 @@ impl App {
                 LayerIcon::Outline => "Outline Layer",
             };
             self.editor.doc.edit(label, |scene| {
+                let in_symbol = !scene.edit_path().is_empty();
                 let on = |l: &buzz_scene::Layer| match icon {
-                    LayerIcon::Eye => l.visible,
+                    LayerIcon::Eye => l.shown(),
                     LayerIcon::Lock => l.locked,
                     LayerIcon::Outline => l.outline,
                 };
@@ -7438,7 +11166,8 @@ impl App {
                 }
                 for id in ids {
                     scene.update_layer(id, |l| match icon {
-                        LayerIcon::Eye => l.visible = target,
+                        // Inside a symbol, hidden for editing only.
+                        LayerIcon::Eye => l.set_shown(target, in_symbol),
                         LayerIcon::Lock => l.locked = target,
                         LayerIcon::Outline => l.outline = target,
                     });
@@ -7455,9 +11184,10 @@ impl App {
                 LayerIcon::Outline => "Outline All Layers",
             };
             self.editor.doc.edit(label, |scene| {
+                let in_symbol = !scene.edit_path().is_empty();
                 let ids: Vec<_> = scene.layers().iter().map(|l| l.id).collect();
                 let on = |l: &buzz_scene::Layer| match icon {
-                    LayerIcon::Eye => l.visible,
+                    LayerIcon::Eye => l.shown(),
                     LayerIcon::Lock => l.locked,
                     LayerIcon::Outline => l.outline,
                 };
@@ -7467,9 +11197,24 @@ impl App {
                 let target = !all_on;
                 for id in ids {
                     scene.update_layer(id, |l| match icon {
-                        LayerIcon::Eye => l.visible = target,
+                        // Inside a symbol, hidden for editing only.
+                        LayerIcon::Eye => l.set_shown(target, in_symbol),
                         LayerIcon::Lock => l.locked = target,
                         LayerIcon::Outline => l.outline = target,
+                    });
+                }
+            });
+        }
+        if let Some(kinds) = response.set_kinds {
+            // The timeline's Mask / Layer Type: one undo step for the pair.
+            let label = if kinds.iter().any(|(_, k, _)| *k == buzz_scene::LayerKind::Mask) { "Mask" } else { "Layer Type" };
+            self.editor.doc.edit(label, |scene| {
+                for (id, kind, lock) in kinds {
+                    scene.update_layer(id, |l| {
+                        l.kind = kind;
+                        if lock {
+                            l.locked = true;
+                        }
                     });
                 }
             });
@@ -7486,6 +11231,8 @@ impl App {
         }
         if response.select_camera {
             self.editor.camera_selected = true;
+            self.editor.shadow_selected = false;
+            self.editor.light_row_selected = false;
             // Selecting the camera row selects the Camera tool, which is what
             // Animate does — the row and the tool are the same idea.
             commands.push(Command::SelectTool(ToolId::Camera));
@@ -7501,21 +11248,84 @@ impl App {
                 scene.camera_mut().locked = locked;
             });
         }
+        // **The Shadow row** (user 2026-11-28): selected, its shadows are
+        // what Properties shows — brought forward where it already is, the
+        // layout untouched — and what the frame commands key.
+        if response.select_shadow {
+            self.editor.shadow_selected = true;
+            self.editor.camera_selected = false;
+            self.editor.light_row_selected = false;
+            self.editor.selection.clear_timeline();
+            self.editor.workspace.reveal(buzz_ui::PanelId::Properties);
+        }
+        if response.toggle_shadow_eye {
+            self.editor.doc.edit("Show/Hide Shadows", |scene| {
+                let hidden = !scene.shadow_layer().hidden;
+                scene.shadow_layer_mut().hidden = hidden;
+            });
+        }
+        if response.toggle_shadow_lock {
+            self.editor.doc.edit("Lock Shadow Layer", |scene| {
+                let locked = !scene.shadow_layer().locked;
+                scene.shadow_layer_mut().locked = locked;
+            });
+        }
         if let Some(id) = response.select_light {
             // Clicking a light's channel makes it the active light, the way
             // clicking any row takes the highlight from the one before.
             self.editor.light_panel.selected = Some(id);
             self.editor.camera_selected = false;
+            self.editor.shadow_selected = false;
+            // ...and F5/F6/F7 key the light, as they would a layer.
+            self.editor.light_row_selected = true;
+            self.editor.light_frames = response.select_light_cells.map(|(_, a, b)| (a, b));
             self.editor.set_tool(ToolId::Selection);
         }
         if let Some((id, above)) = response.place_light {
             self.editor.place_light(id, above);
         }
-        if let Some((id, frame)) = response.light_key {
-            self.editor.key_light_at(id, frame);
+        // A light's row has a layer's switches and menu.
+        if let Some((id, icon)) = response.toggle_light {
+            let label = match icon {
+                buzz_ui::panels::LayerIcon::Lock => "Lock Light",
+                _ => "Show/Hide Light",
+            };
+            self.editor.doc.edit(label, |scene| {
+                if let Some(light) = scene.lights_mut().get_mut(id) {
+                    match icon {
+                        buzz_ui::panels::LayerIcon::Lock => light.locked = !light.locked,
+                        _ => light.enabled = !light.enabled,
+                    }
+                }
+            });
         }
-        if let Some((id, frame)) = response.light_unkey {
-            self.editor.unkey_light_at(id, frame);
+        if let Some((id, name)) = response.rename_light {
+            self.editor.doc.edit("Rename Light", |scene| {
+                if let Some(light) = scene.lights_mut().get_mut(id) {
+                    light.name = name;
+                }
+            });
+        }
+        if let Some(id) = response.duplicate_light
+            && let Some(source) = self.editor.doc.scene().lights().get(id).cloned()
+        {
+            let mut copy_id = None;
+            self.editor.doc.edit("Duplicate Light", |scene| {
+                let new = scene.add_light(source.kind.clone());
+                if let Some(light) = scene.lights_mut().get_mut(new) {
+                    *light = buzz_scene::Light { id: new, name: format!("{} copy", source.name), ..source };
+                }
+                copy_id = Some(new);
+            });
+            self.editor.light_panel.selected = copy_id;
+        }
+        if let Some(id) = response.delete_light {
+            self.editor.doc.edit("Delete Light", |scene| {
+                scene.lights_mut().remove(id);
+            });
+            if self.editor.light_panel.selected == Some(id) {
+                self.editor.light_panel.selected = None;
+            }
         }
         if let Some(action) = response.action {
             commands.push(match action {
@@ -7527,12 +11337,14 @@ impl App {
             });
         }
         if let Some(tween) = response.tween {
-            commands.push(match tween {
-                buzz_ui::TweenRequest::Motion => Command::CreateMotionTween,
-                buzz_ui::TweenRequest::Shape => Command::CreateShapeTween,
-                buzz_ui::TweenRequest::Classic => Command::CreateClassicTween,
-                buzz_ui::TweenRequest::Remove => Command::RemoveTween,
-            });
+            match tween {
+                buzz_ui::TweenRequest::Motion => commands.push(Command::CreateMotionTween),
+                buzz_ui::TweenRequest::Shape => commands.push(Command::CreateShapeTween),
+                // The menu item creates; only the C key (Create Classic
+                // Tween's shortcut) toggles a tween off again.
+                buzz_ui::TweenRequest::Classic => self.editor.apply_tween_request(buzz_scene::Tween::classic()),
+                buzz_ui::TweenRequest::Remove => commands.push(Command::RemoveTween),
+            }
         }
         if response.toggle_play {
             commands.push(Command::PlayPause);
@@ -7615,6 +11427,9 @@ impl App {
             self.editor.focus_seen = None;
         }
         // K2: the Protect lock and its scope run the same commands as the menu.
+        if response.toggle_frames_on_locked_layers {
+            commands.push(Command::ToggleFramesOnLockedLayers);
+        }
         if response.toggle_protect_keyframes {
             self.editor.run(Command::ToggleProtectKeyframes);
         }
@@ -7813,9 +11628,51 @@ impl App {
     /// Animate's tool cursor: over the stage, the active drawing tool shows its
     /// own icon at the pointer — with a size ring for the brush-like tools — in
     /// place of the system arrow, so what you are about to do is under your hand.
+    /// What the Eyedropper would take at `pos` on the stage `area` — the
+    /// colour and whether it is a fill — re-read only when the pointer, the
+    /// frame or the drawing has changed.
+    fn eyedropper_peek(&self, area: egui::Rect, pos: egui::Pos2) -> Option<(peniko::Color, bool)> {
+        let key = (pos, self.editor.doc.scene().revision(), self.editor.current_frame);
+        if let Some((k, peek)) = self.eyedropper_peek.borrow().as_ref()
+            && *k == key
+        {
+            return *peek;
+        }
+        // Read by `refresh_eyedropper_peek` before the cursor is drawn; this
+        // is only the stored paint, for a frame it has not caught up with.
+        let local = buzz_geom::Point::new((pos.x - area.min.x) as f64, (pos.y - area.min.y) as f64);
+        self.editor.sampled_paint_at_with(self.editor.screen_to_edit(local), true)
+    }
+
+    /// **The colour the Eyedropper shows beside its tip**, read the way a
+    /// click takes it (`Editor::picked_at`: the pixel the stage draws there),
+    /// so what the chip says is what a click picks. Once per pointer move,
+    /// frame or edit.
+    fn refresh_eyedropper_peek(&mut self, area: egui::Rect, pos: egui::Pos2) {
+        let key = (pos, self.editor.doc.scene().revision(), self.editor.current_frame);
+        if self.eyedropper_peek.borrow().as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let local = buzz_geom::Point::new((pos.x - area.min.x) as f64, (pos.y - area.min.y) as f64);
+        let peek = self.editor.picked_at(local, true);
+        *self.eyedropper_peek.borrow_mut() = Some((key, peek));
+    }
+
     fn draw_tool_cursor(&self, ui: &egui::Ui, area: egui::Rect) {
         use buzz_ui::ToolId::*;
-        let tool = self.editor.tool();
+        // **The hand, whatever tool is in hand, while Space (or the middle
+        // button) pans** (user 2026-11-18: "the pan symbol of the hand is
+        // missing"), on the stage and in a symbol alike: open while held,
+        // closed while dragging — as the Hand tool shows it.
+        let (space, middle, pressed, hover) = ui.ctx().input(|i| {
+            (i.key_down(egui::Key::Space), i.pointer.middle_down(), i.pointer.any_down(), i.pointer.hover_pos())
+        });
+        if (space || middle || self.editor.tool() == Hand) && hover.is_some_and(|p| area.contains(p)) {
+            ui.ctx().set_cursor_icon(if pressed { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            return;
+        }
+        // A swatch's Pick turns the pointer into the eyedropper, whatever tool is in hand.
+        let tool = if self.dropper_pick.is_some() { Eyedropper } else { self.editor.tool() };
         // The pointer, transform and navigation tools keep the system cursor
         // Animate gives them (an arrow, a hand, a magnifier).
         if matches!(
@@ -7827,8 +11684,7 @@ impl App {
             // The ring just outside a corner turns the selection, and with no
             // cursor change nothing distinguished it from the empty stage
             // beside it — where the same drag marquees and throws the selection
-            // away. Grab is the nearest thing egui offers to Animate's curved
-            // arrow, and it reads as "take hold of this and swing it".
+            // away. Each zone shows Animate's own pointer (`TransformCursor`).
             //
             // Only Free Transform has a gizmo to say anything about: the
             // Selection tool is Animate's arrow, with no handles to resize, turn
@@ -7839,7 +11695,25 @@ impl App {
                 && area.contains(pos)
                 && let Some(cursor) = self.transform_cursor(area, pos)
             {
-                ui.ctx().set_cursor_icon(cursor);
+                let painter = ui
+                    .ctx()
+                    .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("stage-tool-cursor")))
+                    .with_clip_rect(area);
+                match cursor {
+                    TransformCursor::System(icon) => ui.ctx().set_cursor_icon(icon),
+                    TransformCursor::Rotate => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                        paint_rotate_cursor(&painter, pos);
+                    }
+                    TransformCursor::Skew(along) => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                        paint_skew_cursor(&painter, pos, along);
+                    }
+                    TransformCursor::Move | TransformCursor::Pivot => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                        paint_cursor_badge(&painter, pos, cursor);
+                    }
+                }
             } else if tool == Selection
                 && let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos())
                 && area.contains(pos)
@@ -7866,6 +11740,34 @@ impl App {
             return;
         };
         if !area.contains(pos) {
+            return;
+        }
+
+        // **The click-to-act tools point with their own tip** (user 2026-11-17:
+        // "make the paint bucket tip as the arrow"; the eyedropper "is so large
+        // that I am not able to understand what it is picking, be very
+        // precise"). The Paint Bucket pours a thin stream and the Eyedropper
+        // has a fine point, and each one's tip is exactly the point it acts
+        // on — nothing is drawn over it. The Eyedropper says what it will take
+        // there: its barrel and a chip beside it, with the hex code. The Ink
+        // Bottle keeps the system arrow, whose tip is its point.
+        if matches!(tool, PaintBucket | InkBottle | Eyedropper) {
+            if tool == InkBottle {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                return;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            let painter = ui
+                .ctx()
+                .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("stage-tool-cursor")))
+                .with_clip_rect(area);
+            let peek = if tool == Eyedropper {
+                self.eyedropper_peek(area, pos)
+            } else {
+                // The bucket pours the fill it will lay.
+                Some((self.editor.style.fill_color, true))
+            };
+            paint_tip_cursor(&painter, pos, tool, peek);
             return;
         }
 
@@ -7961,15 +11863,15 @@ impl App {
     /// Read against the same box the chrome draws and the same radii
     /// `tools::transform_zone` tests, so the cursor cannot promise a gesture
     /// the release will not make.
-    fn transform_cursor(&self, area: egui::Rect, pos: egui::Pos2) -> Option<egui::CursorIcon> {
+    fn transform_cursor(&self, area: egui::Rect, pos: egui::Pos2) -> Option<TransformCursor> {
         let frame = self.editor.selection_box()?;
         let local = buzz_geom::Point::new((pos.x - area.min.x) as f64, (pos.y - area.min.y) as f64);
         if self.editor.pointer_on_pivot(local) {
-            return Some(egui::CursorIcon::Grab);
+            return Some(TransformCursor::Pivot);
         }
         let at = self.editor.screen_to_edit(local);
         let pivot = self.editor.pivot().unwrap_or_else(|| frame.center());
-        let grab = crate::tools::TRANSFORM_GRAB_PX / self.editor.camera.zoom.max(f64::MIN_POSITIVE);
+        let grab = self.editor.transform_grab_at(local);
 
         // **The arrow points the way the handle does, on screen.** The box
         // turns with the selection, so "top-left" no longer means the screen's
@@ -7985,14 +11887,15 @@ impl App {
         };
         let centre = on_screen(frame.center());
         let arrow = |towards: Option<buzz_geom::Point>| {
-            Some(resize_cursor_along(towards? - centre?))
+            Some(TransformCursor::System(resize_cursor_along(towards? - centre?)))
         };
         let corners = frame.corners().map(on_screen);
         let edges = frame.mid_edges().map(on_screen);
-        return match crate::tools::transform_zone(frame, pivot, at, grab) {
-            crate::tools::TransformZone::Rotate | crate::tools::TransformZone::Pivot => {
-                Some(egui::CursorIcon::Grab)
-            }
+        // Rotate Mode folded in, so every grip that only turns shows the turn.
+        let rotate_only = self.editor.machine.rotate_only();
+        return match crate::tools::effective_zone(rotate_only, frame, pivot, at, grab) {
+            crate::tools::TransformZone::Rotate => Some(TransformCursor::Rotate),
+            crate::tools::TransformZone::Pivot => Some(TransformCursor::Pivot),
             crate::tools::TransformZone::Corner => {
                 let doc_corners = frame.corners();
                 let (index, _) = doc_corners
@@ -8015,14 +11918,20 @@ impl App {
                 } else {
                     (corners[0], corners[3])
                 };
-                Some(resize_cursor_along(to? - from?))
+                let d = to? - from?;
+                Some(TransformCursor::Skew(egui::vec2(d.x as f32, d.y as f32)))
             }
-            crate::tools::TransformZone::Inside => None,
+            // Inside the box a drag moves the selection: Animate's arrow with
+            // its move badge. Outside it, the tool's own pointer.
+            crate::tools::TransformZone::Inside => frame.contains(at).then_some(TransformCursor::Move),
         };
     }
 
     fn stage_scrollbars(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
-        const THICKNESS: f32 = 9.0;
+        // The panels' own scroll bars' width — see the colours below.
+        let thickness = ui.spacing().scroll.bar_width.max(6.0);
+        #[allow(non_snake_case)]
+        let THICKNESS = thickness;
         /// How far the bars sit in from the edge of the drawing area.
         const INSET: f32 = 4.0;
         if area.width() < 120.0 || area.height() < 120.0 {
@@ -8047,9 +11956,26 @@ impl App {
         // against the Layers panel with no gap and in almost the same grey, and
         // what a user sees then is the panel wearing a scrollbar. The stage's
         // furniture has to look like the stage's.
-        let track_colour = egui::Color32::from_black_alpha(70);
-        let thumb_colour = buzz_ui::Palette::text_dim().gamma_multiply(0.85);
+        //
+        // **Two-tone, so they read on any background.** Inside a symbol the
+        // faded stage behind them is often white, where a grey thumb on a faint
+        // dark track all but vanished. A light thumb with a dark edge, on a
+        // dark track with a light edge, stands out on white and on the dark
+        // pasteboard alike — the way the system's own overlay scrollbars do.
+        //
+        // **Styled as the panels' scroll bars are** (user 2026-11-14): the
+        // theme's own thumb colours — resting, hovered, dragged — with no
+        // outline, and the track shown only while the pointer is on it.
+        // **Blue under the pointer** (user 2026-11-18: "the scrollbar in the
+        // stage on hover shall turn blue"): the accent, hovered and dragged.
+        let widgets = &ui.visuals().widgets;
+        let thumb_colour = widgets.inactive.bg_fill;
+        let thumb_hover = buzz_ui::Palette::active();
         let thumb_hot = buzz_ui::Palette::active();
+        let track_hover = ui.visuals().extreme_bg_color.gamma_multiply(0.6);
+        let track_colour = egui::Color32::TRANSPARENT;
+        let track_edge = egui::Stroke::NONE;
+        let thumb_edge = egui::Stroke::NONE;
         // Clear of the panel edge, and clear of the corner where the two bars
         // would otherwise meet.
         let area = area.shrink(INSET);
@@ -8071,16 +11997,20 @@ impl App {
             );
             let (thumb, fraction) =
                 thumb_of(track, extent.x0, extent.x1, visible.x0, visible.x1, true);
-            ui.painter()
-                .rect_filled(track, THICKNESS / 2.0, track_colour);
-            ui.painter().rect_filled(
+            let track_fill = if response.hovered() || response.dragged() { track_hover } else { track_colour };
+            ui.painter().rect(track, THICKNESS / 2.0, track_fill, track_edge, egui::StrokeKind::Inside);
+            ui.painter().rect(
                 thumb,
                 THICKNESS / 2.0,
-                if response.hovered() || response.dragged() {
+                if response.dragged() {
                     thumb_hot
+                } else if response.hovered() {
+                    thumb_hover
                 } else {
                     thumb_colour
                 },
+                thumb_edge,
+                egui::StrokeKind::Inside,
             );
 
             // Dragging the thumb, or clicking anywhere on the track, puts the
@@ -8110,16 +12040,20 @@ impl App {
                 egui::Sense::click_and_drag(),
             );
             let (thumb, _) = thumb_of(track, extent.y0, extent.y1, visible.y0, visible.y1, false);
-            ui.painter()
-                .rect_filled(track, THICKNESS / 2.0, track_colour);
-            ui.painter().rect_filled(
+            let track_fill = if response.hovered() || response.dragged() { track_hover } else { track_colour };
+            ui.painter().rect(track, THICKNESS / 2.0, track_fill, track_edge, egui::StrokeKind::Inside);
+            ui.painter().rect(
                 thumb,
                 THICKNESS / 2.0,
-                if response.hovered() || response.dragged() {
+                if response.dragged() {
                     thumb_hot
+                } else if response.hovered() {
+                    thumb_hover
                 } else {
                     thumb_colour
                 },
+                thumb_edge,
+                egui::StrokeKind::Inside,
             );
 
             if (response.dragged() || response.clicked())
@@ -8161,7 +12095,7 @@ impl App {
                 // Keep the symbol-bounds table warm for this revision, so the
                 // recompute below is a lookup per object even while scrubbing.
                 if self.bounds_table.as_ref().map(|(r, _)| *r) != Some(revision) {
-                    let table = self.editor.scene().symbol_bounds_table();
+                    let table = self.editor.scene().cached_bounds_table();
                     self.bounds_table = Some((revision, table));
                 }
                 let ext = self.compute_content_extent(frame);
@@ -8183,7 +12117,7 @@ impl App {
         let mut extent = scene.stage().stage_rect();
 
         let empty = std::collections::HashMap::new();
-        let table = self.bounds_table.as_ref().map(|(_, t)| t).unwrap_or(&empty);
+        let table = self.bounds_table.as_ref().map(|(_, t)| &**t).unwrap_or(&empty);
         for layer in scene.layers().iter() {
             for object in layer.objects_at(frame) {
                 let bounds = scene.resolved_bounds_with(object, table);
@@ -8207,133 +12141,6 @@ impl App {
         )
     }
 
-    /// The zoom control that sits on the stage itself, top right.
-    ///
-    /// # Why here as well as in the status bar
-    ///
-    /// The status bar is where a *number* belongs, and it is the last place
-    /// anybody looks while drawing. Zoom is used constantly and with the
-    /// pointer already over the artwork, so the control belongs where the eye
-    /// already is — which is what every other creative tool has settled on,
-    /// Animate included.
-    ///
-    /// Drawn as an overlay rather than as another panel: it must float above
-    /// the artwork without taking a strip of the stage away from it.
-    fn stage_zoom_overlay(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
-        if area.width() < 160.0 || area.height() < 80.0 {
-            return;
-        }
-
-        // Inset from the corner, and clear of the ruler along the top edge.
-        let top = area.min.y
-            + if self.editor.view.show_rulers {
-                24.0
-            } else {
-                8.0
-            };
-        let anchor = egui::pos2(area.max.x - 8.0, top);
-
-        egui::Area::new(egui::Id::new("stage-zoom"))
-            .fixed_pos(anchor)
-            .pivot(egui::Align2::RIGHT_TOP)
-            .order(egui::Order::Middle)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style())
-                    .fill(Palette::panel())
-                    .inner_margin(egui::Margin::symmetric(6, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(egui::Button::new("\u{2212}").min_size(egui::vec2(24.0, 24.0)))
-                                .on_hover_text("Zoom out (Ctrl+- or Ctrl+wheel)")
-                                .clicked()
-                            {
-                                self.editor.zoom_by(1.0 / WHEEL_ZOOM_STEP.powi(3));
-                            }
-
-                            // The percentage is also the drag: pulling it is
-                            // the fastest way across a wide range, and the
-                            // speed is proportional so one gesture works at
-                            // 50% and at a trillion.
-                            let mut percent = self.editor.camera.zoom_percent();
-                            let speed = percent.max(1.0) * 0.02;
-                            let response = ui.add(
-                                egui::DragValue::new(&mut percent)
-                                    .speed(speed)
-                                    .range(0.001..=f64::MAX)
-                                    .suffix(" %"),
-                            );
-                            if response.changed() {
-                                self.editor.camera.set_zoom_percent(percent);
-                            }
-
-                            if ui
-                                .add(egui::Button::new("+").min_size(egui::vec2(24.0, 24.0)))
-                                .on_hover_text("Zoom in (Ctrl+= or Ctrl+wheel)")
-                                .clicked()
-                            {
-                                self.editor.zoom_by(WHEEL_ZOOM_STEP.powi(3));
-                            }
-
-                            // `⏷`, not `▾`: egui's bundled fonts have the first and
-                            // not the second, which drew as an empty box in the very
-                            // first screenshot of this control.
-                            //
-                            // `MenuButton::from_button`, not `ui.menu_button`: a
-                            // lone glyph button defaults to a text-tight width —
-                            // under the 24 px hit-target minimum (Stage 6, item
-                            // 3) — and `min_size` is not something the plain
-                            // `menu_button` helper exposes.
-                            let (chevron, _) = egui::containers::menu::MenuButton::from_button(
-                                egui::Button::new("\u{23F7}").min_size(egui::vec2(24.0, 24.0)),
-                            )
-                            .ui(ui, |ui| {
-                                for preset in [25.0, 50.0, 100.0, 200.0, 400.0, 800.0] {
-                                    if ui.button(format!("{preset:.0}%")).clicked() {
-                                        self.editor.camera.set_zoom_percent(preset);
-                                        ui.close();
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button("Fit in Window").clicked() {
-                                    self.editor.run(Command::ZoomFitInWindow);
-                                    ui.close();
-                                }
-                                if ui.button("Show All").clicked() {
-                                    self.editor.run(Command::ZoomShowAll);
-                                    ui.close();
-                                }
-                                if ui.button("Show Frame").clicked() {
-                                    self.editor.run(Command::ZoomShowFrame);
-                                    ui.close();
-                                }
-                            });
-                            chevron.on_hover_text("Zoom presets");
-
-                            ui.separator();
-
-                            // Pan, for anybody who has not met the space bar.
-                            let panning = self.editor.tool() == buzz_ui::ToolId::Hand;
-                            if ui
-                                .selectable_label(panning, "\u{270B}")
-                                .on_hover_text(
-                                    "Pan the view \u{2014} or hold the space bar, or drag with \
-                                     the middle button, whatever the tool",
-                                )
-                                .clicked()
-                            {
-                                let next = if panning {
-                                    buzz_ui::ToolId::Selection
-                                } else {
-                                    buzz_ui::ToolId::Hand
-                                };
-                                self.editor.run(Command::SelectTool(next));
-                            }
-                        });
-                    });
-            });
-    }
-
     /// **The status strip**: zoom, its presets, the precision readout, the
     /// last status message and the frame's cost — at the right end of the
     /// menu row.
@@ -8351,30 +12158,10 @@ impl App {
             // "text_dim", set once so every label in the strip inherits it.
             ui.visuals_mut().override_text_color = Some(Palette::text_dim());
 
-            // **A fixed-width slot**, as wide as "999.9 ms". The text changes
-            // every frame, and the menu is sized to whatever this strip leaves
-            // over (`bounded_menu`) — so a label sized to its own text moved
-            // the menu's right edge, and Reset Layout pinned to it, on every
-            // repaint: a visible shake whenever the pointer over the bar kept
-            // frames coming.
-            let font = egui::TextStyle::Small.resolve(ui.style());
-            let slot = ui
-                .painter()
-                .layout_no_wrap("999.9 ms".to_owned(), font, Palette::text_dim())
-                .size()
-                .x;
-            ui.add_sized(
-                [slot, ui.available_height()],
-                egui::Label::new(
-                    egui::RichText::new(format!("{:.1} ms", self.frame_ms_display()))
-                        .small()
-                        .weak(),
-                )
-                .extend(),
-            )
-            // The per-section breakdown on hover — the frame watchdog's
-            // numbers, without taking a permanent seat in the strip.
-            .on_hover_text(self.profiler.summary());
+            // **No frame-time readout** (user 2026-11-28, the space and
+            // accessibility pass): a number changing every frame in the
+            // title bar is a developer's gauge, not the animator's. The
+            // profiler's numbers are in the local API's `perf`.
             // BM: the Bone tool's mode, named while the tool is held.
             if self.editor.tool() == buzz_ui::ToolId::Bone {
                 ui.separator();
@@ -8403,54 +12190,95 @@ impl App {
                 );
             }
 
-            ui.separator();
-            // Surface the f64 precision budget: at extreme zoom the user
-            // deserves to know when positions start quantising.
+            // The f64 precision budget, **only when it says something**: at
+            // extreme zoom positions start quantising and the user deserves
+            // to know; "exact" all the rest of the time was clutter.
             let precision = self.editor.camera.screen_precision_px();
-            let (text, color) = crate::hud::describe_precision(precision);
-            ui.label(
-                egui::RichText::new(format!("precision {text}"))
-                    .color(color)
-                    .small(),
-            );
+            if precision >= 0.01 {
+                let (text, color) = crate::hud::describe_precision(precision);
+                ui.separator();
+                ui.label(egui::RichText::new(format!("precision {text}")).color(color).small());
+            }
             ui.separator();
 
-            // Zoom, with Animate's presets plus an unbounded field — in
-            // reverse, since this layout runs right to left.
-            egui::ComboBox::from_id_salt("zoom-preset")
-                .selected_text("Presets")
-                .width(90.0)
-                .show_ui(ui, |ui| {
-                    for preset in [25.0, 50.0, 100.0, 200.0, 400.0, 800.0, 2000.0] {
-                        if ui
-                            .selectable_label(false, format!("{preset:.0}%"))
-                            .clicked()
-                        {
-                            self.editor.camera.set_zoom_percent(preset);
-                        }
+            // Zoom, in line with the document's name: out, the unbounded
+            // field, in, and Animate's presets (user 2026-11-14: the stage's
+            // own corner control moved up here, off the artwork; its hand is
+            // the Hand tool and the space bar). In reverse, since this layout
+            // runs right to left.
+            // `⏷`, not `▾`: egui's bundled fonts have the first and not the
+            // second. A lone glyph rather than a "Presets" box, so the row
+            // keeps the room it had before − and + joined it.
+            let (chevron, _) = egui::containers::menu::MenuButton::from_button(
+                egui::Button::new("\u{23F7}").min_size(egui::vec2(24.0, 0.0)),
+            )
+            .ui(ui, |ui| {
+                for preset in [25.0, 50.0, 100.0, 200.0, 400.0, 800.0, 2000.0] {
+                    if ui.button(format!("{preset:.0}%")).clicked() {
+                        self.editor.set_zoom_centred(preset);
+                        ui.close();
                     }
-                    ui.separator();
-                    if ui.selectable_label(false, "Fit in Window").clicked() {
-                        self.editor.run(Command::ZoomFitInWindow);
-                    }
-                    if ui.selectable_label(false, "Show All").clicked() {
-                        self.editor.run(Command::ZoomShowAll);
-                    }
-                });
+                }
+                ui.separator();
+                if ui.button("Fit in Window").clicked() {
+                    self.editor.run(Command::ZoomFitInWindow);
+                    ui.close();
+                }
+                if ui.button("Show All").clicked() {
+                    self.editor.run(Command::ZoomShowAll);
+                    ui.close();
+                }
+                if ui.button("Show Frame").clicked() {
+                    self.editor.run(Command::ZoomShowFrame);
+                    ui.close();
+                }
+            });
+            chevron.on_hover_text("Zoom presets: 25% to 2000%, Fit in Window, Show All, Show Frame");
+            if ui
+                .add(egui::Button::new("+").min_size(egui::vec2(24.0, 0.0)))
+                .on_hover_text("Zoom in (Ctrl+= or Ctrl+wheel)")
+                .clicked()
+            {
+                self.editor.zoom_by(WHEEL_ZOOM_STEP.powi(3));
+            }
 
             let mut percent = self.editor.camera.zoom_percent();
             // Proportional drag speed, so one gesture is useful at 50% and at
             // a trillion percent alike. Computed before the mutable borrow.
             let speed = percent.max(1.0) * 0.02;
-            let response = ui.add(
+            // **A fixed-width slot**, as wide as "999999 %" (user 2026-11-18:
+            // "when I click + or − continuously the icons shift and the
+            // screen moves"). Sized to its own text, the field grew and
+            // shrank with every step — "91.3 %", "150 %", "21502 %" — so −
+            // slid from under the pointer, the next click hit the bare bar
+            // beside it, and two of those were the bar's double-click,
+            // maximising the window. The text is kept to that width too:
+            // whole percents from 100, one decimal below, and powers of ten
+            // past a million.
+            let value_width = ui
+                .painter()
+                .layout_no_wrap("999999 %".to_owned(), egui::TextStyle::Button.resolve(ui.style()), Palette::text())
+                .size()
+                .x
+                + 2.0 * ui.spacing().button_padding.x;
+            let response = ui.add_sized(
+                [value_width, ui.spacing().interact_size.y],
                 egui::DragValue::new(&mut percent)
                     .speed(speed)
                     // No upper bound: this is the whole point of the engine.
                     .range(0.001..=f64::MAX)
-                    .suffix(" %"),
+                    .suffix(" %")
+                    .custom_formatter(|value, _| zoom_percent_text(value)),
             );
             if response.changed() {
-                self.editor.camera.set_zoom_percent(percent);
+                self.editor.set_zoom_centred(percent);
+            }
+            if ui
+                .add(egui::Button::new("\u{2212}").min_size(egui::vec2(24.0, 0.0)))
+                .on_hover_text("Zoom out (Ctrl+- or Ctrl+wheel)")
+                .clicked()
+            {
+                self.editor.zoom_by(1.0 / WHEEL_ZOOM_STEP.powi(3));
             }
             ui.label("Zoom");
         });
@@ -8464,6 +12292,32 @@ impl App {
     /// "2000 ms" forever under the old readout — alarming, and wrong about
     /// exactly the number this status bar exists to report. `active.frame_ms`
     /// itself is untouched: playback still reads it for `elapsed`.
+    /// The last frame's work by section, and [`Perf`]'s counts, for the API.
+    pub(crate) fn perf_json(&self) -> serde_json::Value {
+        let last = self.profiler.last();
+        let sections: serde_json::Map<String, serde_json::Value> = crate::profile::Section::ALL
+            .into_iter()
+            .map(|s| (s.label().to_string(), serde_json::json!((last.section(s).as_secs_f64() * 1e4).round() / 10.0)))
+            .collect();
+        serde_json::json!({
+            "frame_ms": (last.total().as_secs_f64() * 1e4).round() / 10.0,
+            "sections": sections,
+            "frames": self.perf.frames,
+            "encodes": self.perf.encodes,
+            "last_encode_cause": self.perf.last_cause,
+            "encode_causes": self.perf.causes,
+            "redraw_flags": self.redraw_flags(),
+            "redraws": self.perf.redraws,
+            "stage_stale": self.stage_stale,
+            "wakes": {
+                "stale": WAKE_STALE.load(std::sync::atomic::Ordering::Relaxed),
+                "rig": WAKE_RIG.load(std::sync::atomic::Ordering::Relaxed),
+                "user": WAKE_USER_EVENT.load(std::sync::atomic::Ordering::Relaxed),
+                "egui": WAKE_EGUI_EVENT.load(std::sync::atomic::Ordering::Relaxed),
+            },
+        })
+    }
+
     fn frame_ms_display(&self) -> f32 {
         self.profiler.last().total().as_secs_f32() * 1000.0
     }
@@ -8483,6 +12337,36 @@ impl App {
         let mut raised: Option<Command> = None;
         let mut save_asset = false;
         let mut pose_pick: Option<(crate::cast_combine::PoseTarget, buzz_scene::SymbolId)> = None;
+        // Right-click ▸ Pose ▸ Poses from the Cast: (the symbol shown, the Cast character).
+        let mut pose_from_cast: Option<(buzz_scene::SymbolId, buzz_doc::Asset)> = None;
+        // Only the Cast's characters are offered as poses — never the film's
+        // other symbols (user 2026-11-24: "only suggest poses from cast not random").
+        let cast_characters: Vec<buzz_doc::Asset> = if response.secondary_clicked() || response.context_menu_opened() {
+            self.cast_looks().iter().map(|l| l.asset.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        // Right-click ▸ Pose ▸ Edit Poses in Cast…: the character's Cast link.
+        let mut pose_in_cast: Option<String> = None;
+        // The keys Next / Previous Pose are on, the user's own if they rebound
+        // them — "Option+]", not egui's spelled-out "Option+CloseBracket".
+        let ctx = response.ctx.clone();
+        let keys = |c: Command| {
+            self.editor
+                .workspace
+                .shortcuts_for(c)
+                .iter()
+                .map(|s| {
+                    let text = ctx.format_shortcut(s);
+                    match text.strip_suffix(s.logical_key.name()) {
+                        Some(mods) => format!("{mods}{}", s.logical_key.symbol_or_name()),
+                        None => text,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
+        let pose_keys = format!("{} / {}", keys(Command::NextPose), keys(Command::PreviousPose));
 
         // A probe for the test that drives the real window: the popup egui
         // opens has an id of its own, and this is the honest way to ask the
@@ -8491,24 +12375,40 @@ impl App {
             let ctx = response.ctx.clone();
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("stage-context-probe"), true));
         }
-        response.context_menu(|ui| {
-            // A right-click on artwork that is not selected selects it first,
-            // which is what every editor does: the menu is about the thing you
-            // pointed at, not about whatever was chosen before.
-            if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                let local = buzz_geom::Point::new(
-                    (pos.x - self.stage_area_min.x) as f64,
-                    (pos.y - self.stage_area_min.y) as f64,
-                );
-                let point = self.editor.screen_to_edit(local);
-                if let Some(id) = self.editor.object_at(point, self.editor.pick_tolerance())
-                    && !self.editor.selection.contains(id)
-                {
-                    self.editor.selection.select_one(id);
-                }
+        // A right-click on artwork that is not selected selects it first,
+        // which is what every editor does: the menu is about the thing you
+        // pointed at, not about whatever was chosen before.
+        //
+        // **Once, where the click was** — not inside the menu, which runs
+        // every frame it is open. There the pointer is wherever it has got to
+        // on its way to an entry, so artwork lying under "Delete" was selected
+        // in place of what was right-clicked, and the command went to it.
+        if response.secondary_clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let local = buzz_geom::Point::new(
+                (pos.x - self.stage_area_min.x) as f64,
+                (pos.y - self.stage_area_min.y) as f64,
+            );
+            let point = self.editor.screen_to_edit(local);
+            if let Some(id) = self.editor.object_at(point, self.editor.pick_tolerance())
+                && !self.editor.selection.contains(id)
+            {
+                self.editor.selection.select_one(id);
             }
-            let has_selection = has_selection || !self.editor.selection.is_empty();
-
+        }
+        let has_selection = has_selection || !self.editor.selection.is_empty();
+        // A mouth, or a head (or body) with one inside: lip sync reaches it.
+        let mouth = self.selected_mouth().map(|_| ()).or_else(|| {
+            let scene = self.editor.doc.scene();
+            self.editor.selection.iter().find_map(|id| {
+                let (_, object) = scene.find_object(id)?;
+                let symbol = scene.library().get(object.instance()?.symbol)?;
+                mouth_holder(scene, symbol).map(|_| ())
+            })
+        });
+        let mut lip_sync_mouth = false;
+        response.context_menu(|ui| {
             let mut item = |ui: &mut egui::Ui, command: Command, enabled: bool| {
                 if ui
                     .add_enabled(enabled, egui::Button::new(command.label()))
@@ -8519,11 +12419,18 @@ impl App {
                 }
             };
 
+            // A mouth right-clicked: lip-sync it, here and now.
+            if mouth.is_some() && ui.button("Lip Sync This Mouth\u{2026}").clicked() {
+                lip_sync_mouth = true;
+                ui.close();
+            }
             item(ui, Command::Cut, has_selection);
             item(ui, Command::Copy, has_selection);
             item(ui, Command::Paste, true);
+            item(ui, Command::PasteInPlace, true);
             item(ui, Command::Delete, has_selection);
             item(ui, Command::DeleteAndFill, has_selection);
+            item(ui, Command::BringCharacterHere, true);
             ui.separator();
 
             item(ui, Command::RotateClockwise, has_selection);
@@ -8538,9 +12445,17 @@ impl App {
                 item(ui, Command::SendBackward, has_selection);
                 item(ui, Command::SendToBack, has_selection);
             });
+            // The stroke that was just right-clicked is the one to even out.
+            ui.menu_button("Shape", |ui| {
+                item(ui, Command::SmoothSelection, has_selection);
+                item(ui, Command::StraightenSelection, has_selection);
+                item(ui, Command::CurveSelection, has_selection);
+            });
             item(ui, Command::GroupSelection, has_selection);
             item(ui, Command::UngroupSelection, has_selection);
             item(ui, Command::BreakApart, has_selection);
+            item(ui, Command::DistributeToLayers, has_selection);
+            item(ui, Command::DistributeToKeyframes, has_selection);
             ui.separator();
 
             item(ui, Command::ConvertToSymbol, has_selection);
@@ -8551,24 +12466,70 @@ impl App {
                     .find_object(id)
                     .is_some_and(|(_, o)| o.instance().is_some())
             });
+            // Animate's right-click ▸ Duplicate Symbol: a copy to change on its
+            // own, and this instance switched to it.
+            item(ui, Command::DuplicateSymbol, has_instance);
             item(ui, Command::ClearAllKeyframes, has_instance);
-            // Pose > list, for a Cast character (CAST_POSES_PLAN C2): switches it
-            // from the playhead on.
-            if let Some((target, shown, poses)) = crate::cast_combine::pose_choices(
-                self.editor.doc.scene(),
-                self.editor.selection.iter().next(),
-                self.editor.edit_at().frame,
-            ) {
+            // Pose ▸ for a character (CAST_POSES_PLAN C2): its poses, switched
+            // from the playhead on. Shown for **every** symbol instance, not
+            // only one whose poses are already linked — a character brought in
+            // from Animate has each pose as a symbol of its own, and the menu
+            // hiding until they were linked (Properties ▸ Include…) left no
+            // way to find out how. Add Pose ▸ links them here.
+            let pose_frame = self.editor.edit_at().frame;
+            let selected = self.editor.selection.iter().next();
+            let choices = crate::cast_combine::pose_choices(self.editor.doc.scene(), selected, pose_frame);
+            let pose_symbol = crate::cast_combine::pose_symbol(self.editor.doc.scene(), selected, pose_frame);
+            if choices.is_some() || pose_symbol.is_some() {
                 ui.menu_button("Pose", |ui| {
-                    for (id, name) in &poses {
-                        if ui.selectable_label(*name == shown, name).clicked() && *name != shown {
-                            pose_pick = Some((target, *id));
-                            ui.close();
+                    match &choices {
+                        Some((target, shown, poses)) => {
+                            for (id, name) in poses {
+                                if ui.selectable_label(name == shown, name).clicked() && name != shown {
+                                    pose_pick = Some((*target, *id));
+                                    ui.close();
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(&pose_keys)
+                                .small()
+                                .weak(),
+                            )
+                            .on_hover_text("Next Pose / Previous Pose");
+                            // A Cast character's poses are set in the Cast
+                            // panel, and every shot follows it.
+                            if let crate::cast_combine::PoseTarget::Lifted(folder) = target
+                                && let Some(link) = self.editor.doc.scene().layers().get(*folder).and_then(|l| l.cast_source.clone())
+                            {
+                                ui.separator();
+                                if ui.button("Edit Poses in Cast\u{2026}").on_hover_text("Add, rename or remove poses; this shot follows").clicked() {
+                                    pose_in_cast = Some(link);
+                                    ui.close();
+                                }
+                            }
                         }
+                        None => {
+                            ui.label(egui::RichText::new("No Cast poses linked yet \u{2014} pick its Cast character below").small().weak());
+                        }
+                    }
+                    if let Some(shown) = pose_symbol {
+                        ui.separator();
+                        ui.menu_button("Poses from the Cast", |ui| {
+                            if cast_characters.is_empty() {
+                                ui.label(egui::RichText::new("No Cast character has poses yet \u{2014} add them in the Cast panel").small().weak());
+                            }
+                            for asset in &cast_characters {
+                                if ui.button(&asset.name).on_hover_text("Use this Cast character's poses").clicked() {
+                                    pose_from_cast = Some((shown, asset.clone()));
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
             }
             item(ui, Command::RigHead, has_instance);
+            item(ui, Command::PuppetMode, true);
             item(ui, Command::EvenLines, has_selection);
             item(ui, Command::OptimizeShapes, has_selection);
             item(ui, Command::RemoveBackgroundSpecks, has_selection);
@@ -8603,18 +12564,45 @@ impl App {
             item(ui, Command::SelectAll, true);
         });
 
+        if lip_sync_mouth && self.user_command_allowed(Command::LipSync) {
+            self.dispatch(Command::LipSync);
+        }
         if let Some(command) = raised
             && self.user_command_allowed(command)
         {
             self.dispatch(command);
         }
+        if let Some(link) = pose_in_cast {
+            // `<folder>/<name>`, as the Cast files it.
+            let asset = self.editor.assets.assets().iter().find(|a| format!("{}/{}", a.folder, a.name) == link).cloned();
+            match asset {
+                Some(asset) => {
+                    self.editor.cast_panel.open = Some(asset.path.clone());
+                    self.cast_sheet = None;
+                    if !self.editor.workspace.is_open(buzz_ui::PanelId::Cast) {
+                        self.editor.workspace.restore_default_place(buzz_ui::PanelId::Cast);
+                    }
+                    self.editor.workspace.select_tab(buzz_ui::PanelId::Cast);
+                    self.editor.workspace.set_collapsed(buzz_ui::PanelId::Cast, false);
+                    self.editor.status = Some(format!("{}: set its poses here, and every shot follows", asset.name));
+                }
+                None => self.editor.status = Some(format!("{link} is not in the Cast any more")),
+            }
+        }
+        if let Some((shown, asset)) = pose_from_cast
+            && !self.agent_active()
+        {
+            self.link_poses_from_cast(shown, &asset);
+        }
         if let Some((target, pose)) = pose_pick
             && !self.agent_active()
         {
+            self.line_up_selected_cast_poses();
             let frame = self.editor.edit_at().frame;
             self.editor.doc.edit("Pose", |scene| {
                 crate::cast_combine::pick_pose(scene, target, frame, pose);
             });
+            self.editor.select_posed(target, frame);
         }
         if save_asset && !self.agent_active() {
             let folder = self.editor.assets_panel.selected_folder.clone();
@@ -8624,6 +12612,37 @@ impl App {
 
     /// Route pointer input over the stage to the active tool.
     fn handle_stage_input(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+        // **Armed this frame**: the press that opened the picker is the
+        // swatch's, not a press "elsewhere" that puts the eyedropper away
+        // (user 2026-11-28: "the colour picker is inconsistent"). A quick
+        // click brings its press and release in one frame; the swatch arms
+        // the dropper on the release, the stage runs after it in the same
+        // frame, saw the press off the stage, and put the dropper straight
+        // back — so only a slow click (press and release a frame apart) got
+        // the eyedropper.
+        let mut just_armed = false;
+        if let Some(target) = buzz_ui::screen_color::dropper_request(ui.ctx()) {
+            just_armed = true;
+            self.dropper_pick = Some((target, self.editor.tool()));
+            self.editor.status = Some("Eyedropper: click the artwork to take its colour \u{2014} Esc to stop".into());
+        }
+        // **A colour picker opened with a painting tool in hand arms the
+        // eyedropper** (user 2026-11-21): a click on the stage takes the
+        // colour seen there for that swatch, and the Brush or Bucket paints
+        // with it; a click in the picker instead puts the eyedropper away
+        // (`pressed_elsewhere`, below) and the stage paints again.
+        if let Some(target) = buzz_ui::screen_color::dropper_offer(ui.ctx()) {
+            use buzz_ui::ToolId::*;
+            let tool = self.editor.tool();
+            if matches!(tool, Brush | PaintBucket) && self.dropper_pick.is_none() {
+                just_armed = true;
+                self.dropper_pick = Some((target, tool));
+                let name = if tool == Brush { "Brush" } else { "Paint Bucket" };
+                self.editor.status = Some(format!(
+                    "Eyedropper: click anything on the stage to take its colour for the {name} \u{2014} or choose in the picker; Esc to stop"
+                ));
+            }
+        }
         let id = ui.id().with("stage");
         let response = ui.interact(area, id, egui::Sense::click_and_drag());
         // Remembered so the menu can turn a pointer position into a document
@@ -8662,7 +12681,33 @@ impl App {
                     egui::DragAndDrop::take_payload::<buzz_ui::library_panel::DraggedSymbol>(&ctx)
                     && let Some(p) = ctx.input(|i| i.pointer.interact_pos())
                 {
-                    self.editor.place_symbol_at(dropped.0, local(p));
+                    // From another document's Library: copied in first, then
+                    // placed — the dropped id is that document's, not this one's.
+                    let symbol = match self.foreign_drag.take() {
+                        Some(source) => self.use_foreign_symbol(source, dropped.0),
+                        None => Some(dropped.0),
+                    };
+                    if let Some(symbol) = symbol {
+                        self.editor.place_symbol_at(symbol, local(p));
+                    }
+                }
+                self.foreign_drag = None;
+                return;
+            }
+        }
+
+        // **A picture dragged out of the Library's Images folder**, placed
+        // where it is let go — the same as a symbol above.
+        if egui::DragAndDrop::has_payload_of_type::<buzz_ui::library_panel::DraggedImage>(&ctx) {
+            let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| area.contains(p));
+            if over {
+                ctx.set_cursor_icon(egui::CursorIcon::Copy);
+            }
+            if over && ctx.input(|i| i.pointer.any_released()) {
+                if let Some(dropped) = egui::DragAndDrop::take_payload::<buzz_ui::library_panel::DraggedImage>(&ctx)
+                    && let Some(p) = ctx.input(|i| i.pointer.interact_pos())
+                {
+                    self.editor.place_library_image_at(dropped.0, local(p));
                 }
                 return;
             }
@@ -8769,11 +12814,12 @@ impl App {
         if response.hovered() {
             let (zoom, scroll) = ctx.input(|i| (i.zoom_delta() as f64, i.smooth_scroll_delta));
 
-            if zoom != 1.0
-                && let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
-            {
-                // About the pointer, so the thing under it stays under it.
-                self.editor.camera.zoom_by_at(zoom, local(pos));
+            if zoom != 1.0 {
+                // About the pointer: what is under it stays there.
+                match ctx.input(|i| i.pointer.hover_pos()) {
+                    Some(pos) => self.editor.zoom_by_at(zoom, local(pos)),
+                    None => self.editor.zoom_by(zoom),
+                }
             } else if scroll != egui::Vec2::ZERO {
                 // Taken as it comes: egui has already applied Shift for
                 // horizontal and Alt for vertical, which is where the old
@@ -8789,6 +12835,48 @@ impl App {
         // every editor a user will have come from.
         let pan_override =
             ctx.input(|i| i.key_down(egui::Key::Space)) || ctx.input(|i| i.pointer.middle_down());
+
+        // **A swatch's Pick: the eyedropper on the stage** (user 2026-11-17:
+        // macOS's sampler opened "a large circle ... it shall be in the shape
+        // of an eyedropper"). The pointer is the dropper, saying what it will
+        // take; a click takes the colour of the artwork under its tip into
+        // that swatch, exactly as the Eyedropper tool reads it. Nothing else
+        // reaches the tools meanwhile; Esc leaves.
+        //
+        // **It never holds the stage** (user 2026-11-17: "whenever I use the
+        // picker it is breaking things, even camera tool"). A click that found
+        // nothing used to leave it waiting, and every click after it — the
+        // Rectangle's, the Camera's — went to the dropper until Esc. Now one
+        // click on the stage puts it away, picked or not; so do Esc, another
+        // tool, and a click anywhere off the stage, which then does what it
+        // always does.
+        if let Some((target, armed_with)) = self.dropper_pick {
+            let pressed_elsewhere = !just_armed && ctx.input(|i| i.pointer.any_pressed()) && !response.hovered();
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.dropper_pick = None;
+                self.editor.status = Some("Eyedropper put away".into());
+                return;
+            }
+            if self.editor.tool() != armed_with || pressed_elsewhere {
+                self.dropper_pick = None;
+                self.editor.status = Some("Eyedropper put away".into());
+            } else {
+                if (response.clicked() || response.drag_stopped())
+                    && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+                {
+                    self.dropper_pick = None;
+                    self.editor.status = Some(match self.editor.picked_at(local(pos), true) {
+                        Some((colour, _)) => {
+                            buzz_ui::screen_color::deliver(target, colour);
+                            let [r, g, b, _] = colour.to_rgba8().to_u8_array();
+                            format!("Picked #{r:02X}{g:02X}{b:02X}")
+                        }
+                        None => "Nothing there to pick \u{2014} the eyedropper is put away; press Pick again and click the artwork".into(),
+                    });
+                }
+                return;
+            }
+        }
 
         // One clock for the whole gesture: the press, every move in it and the
         // release are all stamped from egui's own time, so a brush measuring
@@ -8824,12 +12912,14 @@ impl App {
             } else {
                 // The force on the touch that began this gesture, if it was a
                 // pen. A press is one event and carries its own.
-                self.pen_pressure = ctx.input(|i| {
-                    i.events.iter().rev().find_map(|e| match e {
-                        egui::Event::Touch { force, .. } => force.map(f64::from),
-                        _ => None,
+                self.pen_pressure = ctx
+                    .input(|i| {
+                        i.events.iter().rev().find_map(|e| match e {
+                            egui::Event::Touch { force, .. } => force.map(f64::from),
+                            _ => None,
+                        })
                     })
-                });
+                    .or(self.os_pen_last);
                 self.editor
                     .pointer_down_at(local(pos), mods, stamp, self.pen_pressure);
             }
@@ -8914,11 +13004,29 @@ impl App {
                         })
                         .collect();
                     let moves = if touches.is_empty() {
-                        i.events
+                        let pointer: Vec<egui::Pos2> = i
+                            .events
                             .iter()
                             .filter_map(|e| match e {
-                                egui::Event::PointerMoved(p) => Some((*p, None)),
+                                egui::Event::PointerMoved(p) => Some(*p),
                                 _ => None,
+                            })
+                            .collect();
+                        // A pen on macOS: the pressures the OS reported, move
+                        // for move. Should the two lists ever disagree in
+                        // length, every move takes the latest pressure rather
+                        // than a neighbour's.
+                        let os = &self.frame_pen_moves;
+                        pointer
+                            .iter()
+                            .enumerate()
+                            .map(|(k, p)| {
+                                let force = if os.len() == pointer.len() {
+                                    os[k]
+                                } else {
+                                    os.iter().rev().find_map(|f| *f)
+                                };
+                                (*p, force)
                             })
                             .collect()
                     } else {
@@ -9042,14 +13150,32 @@ impl App {
         if command != Command::ToggleMasterAudioMode {
             self.master_audio_confirm = false;
         }
+        if matches!(command, Command::NextPose | Command::PreviousPose) {
+            self.line_up_selected_cast_poses();
+        }
         match command {
+            // Animate asks for the name and type first (`symbol_dialog`).
+            Command::ConvertToSymbol => self.open_symbol_dialog(crate::symbol_dialog::Purpose::Convert),
+            Command::NewSymbol => self.open_symbol_dialog(crate::symbol_dialog::Purpose::New),
+            // Animate's Duplicate Symbol dialog: the copy's name is asked.
+            Command::DuplicateSymbol => self.open_duplicate_dialog(),
             // No longer menu entries: the same dialog as Import to Stage,
             // which takes pictures and sound as well (`import_dialog`).
             Command::ImportSound | Command::ImportImage => {
                 self.import_dialog(buzz_scene::ImportTarget::Stage)
             }
             Command::SetMasterAudio => self.set_master_audio_dialog(),
+            Command::MoveStageFrames => {
+                // The frames selected in the timeline if there are some, else
+                // from the playhead to the end; landing just after them.
+                let (first, last) = match self.editor.selection.timeline() {
+                    Some(t) => (t.first_frame, t.last_frame),
+                    None => (self.editor.current_frame, self.editor.doc.scene().frame_count().saturating_sub(1)),
+                };
+                self.move_stage = Some(MoveStageFrames { first: first + 1, last: last + 1, to: last + 2, copy: false });
+            }
             Command::LipSyncAllCharacters => self.lip_sync_all_start(),
+            Command::MarkTalkRange => self.talk_range_button(),
             Command::ToggleMasterAudioMode => self.toggle_master_audio_mode(),
             Command::ImportCaptions => self.ask_for_path(
                 crate::dialogs::Request::open_file().filter("Subtitles", &["srt", "vtt"]),
@@ -9073,7 +13199,13 @@ impl App {
             Command::Open => self.open_dialog(),
             Command::Save => self.save(false),
             Command::SaveAs => self.save(true),
-            Command::Close => self.request_quit(),
+            // Cmd+W closes the document in front, not the program (D2).
+            Command::Close => self.request_close_tab(self.active_document),
+            // Through the same door as the window's close button, so unsaved
+            // documents and running exports are asked about first.
+            Command::Quit => self.request_quit(),
+            Command::NextDocument => self.cycle_tab(1),
+            Command::PreviousDocument => self.cycle_tab(-1),
             Command::ImportToStage => self.import_dialog(buzz_scene::ImportTarget::Stage),
             Command::ImportToLibrary => self.import_dialog(buzz_scene::ImportTarget::Library),
             // A script drives the whole document and can run for seconds, so it
@@ -9090,6 +13222,7 @@ impl App {
             }
             Command::ShortcutEditor => self.shortcut_editor.open(),
             Command::PasteboardColour => self.show_pasteboard_dialog = true,
+            Command::AiGenerateImage => self.generate_image.open = true,
             Command::TestMovie => self.toggle_test_movie(),
             // The VLM call and the LLM call are both seconds of network I/O —
             // too slow for the UI thread, and a file dialog besides for the
@@ -9100,7 +13233,13 @@ impl App {
             Command::AiRemoveObject => self.ai_remove_object_begin(),
             Command::DeleteAndFill => self.delete_and_fill(),
             Command::AiSplitPictureIntoLayers => self.ai_split_picture_async(),
-            Command::TraceBoldSplit => self.trace_bold_split_async(),
+            Command::TraceBoldSplit => self.open_trace_split(crate::bg_objects::SplitLook::Bold),
+            Command::TraceSplit => self.open_trace_split(crate::bg_objects::SplitLook::Normal),
+            Command::TraceBitmapOptions => {
+                // The plain Trace Picture… dialog: the split is offered but off.
+                self.split_choice.enabled = false;
+                self.editor.run(Command::TraceBitmapOptions);
+            }
             Command::AiGenerateBackground => self.gen_bg.open = true,
             Command::AiDirectStory => self.ai_direct_story_async(),
             // Auto-rigging renders the symbol on the GPU and runs pose
@@ -9135,7 +13274,110 @@ impl App {
                     self.storyboard.status = e;
                 }
             }
-            other => self.editor.run(other),
+            other => {
+                self.editor.run(other);
+
+            }
+        }
+    }
+
+    /// **A duplicated pose goes into the Cast, with its rig** (user
+    /// 2026-11-25: "if I duplicate a symbol from cast or pose that shall also
+    /// be added to the cast and poses and shall be ready to import. also the
+    /// duplication shall also have the set rigs").
+    ///
+    /// The editor has made the copy and put it in the original's pose set.
+    /// Here: the Rig panel's tags of every timeline through the original are
+    /// kept for the copy too, and when the character's poses come from the
+    /// Cast the copy is added to that Cast character as a new pose — named
+    /// `<Character> <pose> copy`, the film's copy renamed to match — so placing
+    /// or importing the character anywhere brings it. The Cast file is backed
+    /// up first, as every Cast edit is.
+    ///
+    /// `named`: the name was typed in the Duplicate Symbol dialog, so the
+    /// Cast pose is labelled by it (the character's name in front, which is
+    /// how the Cast links a film's pose to its own) rather than "<pose> copy".
+    fn duplicate_follows_cast(&mut self, named: bool) {
+        let Some((source, copy)) = self.editor.last_duplicate.take() else {
+            return;
+        };
+        let name = |app: &App, id| app.editor.doc.scene().library().get(id).map(|s| s.name.clone());
+        let (Some(from), Some(mut to)) = (name(self, source), name(self, copy)) else {
+            return;
+        };
+        let mut said = Vec::new();
+
+        // Into the Cast, when the character's poses are the Cast's.
+        let owner = self.editor.doc.scene().library().symbol_set(copy).first().copied().filter(|o| *o != copy);
+        let cast = owner.and_then(|owner| {
+            let owner_name = self.editor.doc.scene().library().get(owner)?.name.clone();
+            let looks = self.cast_looks();
+            let scene = self.editor.doc.scene();
+            let (look, _) = crate::cast_pose_edit::cast_match(scene, owner, &looks)?;
+            let asset = look.asset.clone();
+            let main = look.main.clone();
+            let cast = self.editor.assets.load(&asset).ok()?;
+            // Asked of the set as it was: the copy, not in the Cast yet, has
+            // just joined it.
+            let mut before = scene.clone();
+            before.library_mut().remove_from_set(owner, copy);
+            crate::cast_pose_edit::linked_from_cast(&before, &cast, &owner_name).then_some((asset, main, owner_name))
+        });
+        if let Some((asset, main, owner_name)) = cast {
+            // The pose's own label: the original's name less the character's
+            // name and any copy number, then "copy".
+            let label = if named {
+                // The name typed, less the character's own name in front.
+                let typed = to.trim();
+                let pose = [main.as_str(), owner_name.as_str()]
+                    .iter()
+                    .find_map(|prefix| typed.strip_prefix(prefix).map(str::trim))
+                    .unwrap_or(typed);
+                if pose.is_empty() { "copy".to_string() } else { pose.to_string() }
+            } else {
+                let bare = crate::cast_combine::without_copy_number(&from);
+                let pose = [main.as_str(), owner_name.as_str()]
+                    .iter()
+                    .find_map(|prefix| bare.strip_prefix(prefix).map(str::trim))
+                    .unwrap_or(bare);
+                if pose.is_empty() { "copy".to_string() } else { format!("{pose} copy") }
+            };
+            let stamp = crate::cast_fresh::backup_stamp();
+            match crate::cast_pose_edit::add_pose(
+                &mut self.editor.assets,
+                &asset,
+                &label,
+                crate::cast_pose_edit::PoseInput::LibrarySymbol(self.editor.doc.scene(), &to),
+                &stamp,
+            ) {
+                Ok(full) => {
+                    let unique = {
+                        let library = self.editor.doc.scene().library();
+                        if library.find_by_name(&full).is_none() { full.clone() } else { library.unique_name(&full) }
+                    };
+                    self.editor.doc.edit("Duplicate Symbol", |scene| {
+                        scene.library_mut().update(copy, |s| s.name = unique.clone());
+                    });
+                    to = unique;
+                    // Named by the Cast: renaming it here would part it from
+                    // its Cast pose, so no name field is offered.
+                    self.editor.library.stop_naming();
+                    self.cast_pose_edited();
+                    said.push(format!("added to {} in the Cast as {full}", asset.name));
+                }
+                Err(e) => said.push(format!("not added to the Cast: {e}")),
+            }
+        }
+
+        // The Rig panel's tags.
+        if let Some(film) = self.editor.doc.path().map(|p| p.to_path_buf())
+            && let Ok(copied) = crate::rig_slots::copy_renamed(&film, &from, &to)
+            && copied > 0
+        {
+            said.push("with its Rig tags".into());
+        }
+        if !said.is_empty() {
+            self.editor.status = Some(format!("Duplicated {from} as {to} \u{2014} {}", said.join(", ")));
         }
     }
 
@@ -9268,7 +13510,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut match_theme, false, "Custom colour");
                     ui.add_enabled_ui(!match_theme, |ui| {
-                        ui.color_edit_button_srgba_unmultiplied(&mut colour);
+                        buzz_ui::widgets::color_button_unmultiplied(ui, &mut colour);
                     });
                 });
             });
@@ -9304,7 +13546,19 @@ impl App {
                 self.editor.doc.edit("Place Asset", |scene| {
                     let layers_before: std::collections::HashSet<buzz_scene::LayerId> =
                         scene.layers().iter().map(|l| l.id).collect();
-                    outcome = Some(library.place(&asset, scene));
+                    outcome = Some(library.place_at_frame(&asset, scene, frame));
+                    // A character placed on frame N starts on its own frame N.
+                    if matches!(outcome, Some(Ok(_))) {
+                        let arrived: Vec<buzz_scene::ObjectId> = scene
+                            .layers()
+                            .iter()
+                            .flat_map(|l| l.objects_at(frame).iter().map(|o| o.id))
+                            .filter(|id| !before.contains(id))
+                            .collect();
+                        for id in arrived {
+                            crate::editor::start_at_playhead(scene, frame, id);
+                        }
+                    }
                     // A Cast character remembers its asset (CAST_POSES_PLAN C2 e2), so
                     // "Save changes to <name>" can write the edited copy back.
                     if matches!(outcome, Some(Ok(_))) && is_cast(&asset.folder) {
@@ -9823,6 +14077,8 @@ impl App {
             Pick::VideoReference => self.video_reference_from(path),
             Pick::SequenceFolder => self.sequence_folder_from(path),
             Pick::ImportSound => self.import_sound_from(path),
+            Pick::VoiceTake => self.voices.load_take(&path),
+            Pick::AnimateKeymap => self.import_animate_keymap(&path),
             Pick::SetMasterAudio => self.set_master_audio_from(path),
             Pick::SetMasterAudioForMode => {
                 self.set_master_audio_from(path);
@@ -9842,8 +14098,15 @@ impl App {
             Pick::ImportInto(target) => self.import_file(target, path),
             Pick::AnimateAssets => self.import_animate_assets_from(path),
             Pick::Export(kind) => self.start_export(kind, path),
+            Pick::ExportDestination(kind) => {
+                if self.editor.export.open == Some(kind) {
+                    self.editor.export.destination = Some(path);
+                }
+            }
             Pick::ExportFla => self.export_fla_to(path),
             Pick::AiSceneImage => self.ai_scene_from_image_from(path),
+            Pick::GenerateWorkflow => self.generate_image.set_workflow(path),
+            Pick::BringFromFile => self.bring_load_file(path),
         }
     }
 
@@ -9919,18 +14182,22 @@ impl App {
             current_frame: self.editor.current_frame,
             selection: self.editor.selection.ids(),
             active_layer: self.editor.selection.active_layer(),
+            selected_layers: self.editor.selection.script_layers(),
             config_dir,
             // The Assets panel's own folder. A script filing a cast there
             // is filing it where the panel will show it, which is the
-            // whole point of an asset outliving its document.
-            asset_root: buzz_doc::AssetLibrary::user()
-                .root()
-                .map(|p| p.to_path_buf()),
+            // whole point of an asset outliving its document. The editor's
+            // library, already scanned (see `Editor::run_script_source`).
+            asset_root: self.editor.assets.root().map(|p| p.to_path_buf()),
             // Questions are put to the person in a dialog (the hooks below);
             // these are only for a run with no hook.
             prompt_answers: Vec::new(),
             hooks: Default::default(),
             overrides,
+            dialogue: None,
+            listener: None,
+            lip_sync: None,
+            master_audio: self.editor.script_master_audio(),
         };
         let mut working = self.editor.doc.scene().clone();
         let asker = self.script_dialogs.sender();
@@ -9963,7 +14230,8 @@ impl App {
                 crate::tasks::TaskOutcome::Finished(summary)
             });
 
-        self.scripting = Some(ScriptRun { id, result, label });
+        let (doc, scene) = (self.editor.doc.uid(), self.editor.doc.active_scene());
+        self.scripting = Some(ScriptRun { id, result, label, doc, scene });
     }
 
     /// A script finished — committed, applied, and reported.
@@ -9977,6 +14245,33 @@ impl App {
             return;
         };
 
+        // **A script changes only the film it ran on** (user 2026-11-24: "any
+        // change done in one file shall never affect another file"). The run
+        // works on a copy of that film's scene; finished after another tab
+        // or scene was opened, it used to be written over *that* one — the
+        // other file became this one's copy. It goes back to its own film,
+        // as an undo step there, and the open one is left alone.
+        if self.editor.doc.uid() != run.doc || self.editor.doc.active_scene() != run.scene {
+            let index = (0..self.documents.len()).find(|&i| self.tab_document(i).uid() == run.doc);
+            let Some(index) = index else {
+                self.editor.status = Some(format!("{label} finished after its file was closed \u{2014} nothing was changed"));
+                return;
+            };
+            let doc = if index == self.active_document { &mut self.editor.doc } else { &mut self.documents[index].doc };
+            if outcome.changed {
+                doc.edit_scene_at(run.scene, label.as_str(), |scene| *scene = working);
+                doc.end_gesture();
+            }
+            let saved = outcome.save_requested && doc.path().is_some() && doc.save().is_ok();
+            let file = doc.display_name();
+            self.editor.status = Some(if outcome.changed {
+                format!("{label} finished in {file}, the file it ran on{}", if saved { " (saved)" } else { "" })
+            } else {
+                outcome.summary()
+            });
+            return;
+        }
+
         // Committed whether it finished, timed out, or was stopped: a partial
         // result is still the user's work, and a single Ctrl+Z removes it if
         // they did not want it. `changed` is the revision actually moving, so a
@@ -9989,7 +14284,21 @@ impl App {
         let wants_save = outcome.save_requested;
 
         // Computed before the outcome is taken apart below.
-        let summary = outcome.summary();
+        let mut summary = outcome.summary();
+        // **A command that found nothing to work on says so.** The eye, brow
+        // and limb commands look for their layers by name on the timeline that
+        // is open (`leftEyebrow`, `eyeBall`, `leftArm`…) and quietly do nothing
+        // when they are not there — run at the root, say, rather than inside
+        // the head. Name the timeline, so the reason is not a mystery.
+        if !outcome.changed && outcome.error.is_none() {
+            let place = match self.editor.doc.scene().editing_symbol().and_then(|s| self.editor.doc.scene().library().get(s)) {
+                Some(symbol) => format!("inside {}", symbol.name),
+                None => "on the main timeline".to_string(),
+            };
+            summary = format!(
+                "{label} changed nothing {place} \u{2014} it looks for its layers by name; open the symbol that has them (the head for eyes and brows, the body for limbs), or run Shift+R / Ctrl+R to name them"
+            );
+        }
 
         // The script's view of the editor becomes the editor's, so
         // `t.currentFrame = 5` moves the playhead and `d.selectAll()` leaves
@@ -10337,7 +14646,14 @@ impl App {
                         }
                         self.remember_document_directory(&path);
                         self.producer_note_opened(&path);
-                        self.editor.status = Some(format!("Opened {}", path.display()));
+                        // Poses set in the Cast panel since this shot was last
+                        // open reach its Pose menu.
+                        let synced = self.sync_opened_with_cast();
+                        self.editor.status = Some(if synced.is_empty() {
+                            format!("Opened {}", path.display())
+                        } else {
+                            format!("Opened {}; poses updated from the Cast for {}", path.display(), synced.join(", "))
+                        });
                     }
                     Err(why) => self.editor.status = Some(why),
                 }
@@ -10737,10 +15053,19 @@ impl App {
         };
         state.confidence = plan.confidence;
         state.low_confidence = plan.low_confidence;
+        // The user's names for the parts (`leftArm`, `leftWrist` — their
+        // Ctrl+R convention), the generic one beside it.
+        let profile = crate::rigging::naming_profile(None).ok();
         state.slots = pattern
             .slots
             .iter()
-            .map(|s| buzz_rig::pattern::display_slot_name(&s.name).to_string())
+            .map(|s| {
+                let generic = buzz_rig::pattern::display_slot_name(&s.name).to_string();
+                match buzz_ui::rig_panel::profile_name(profile.as_ref(), &s.name) {
+                    Some(mine) if mine != generic => format!("{mine} ({generic})"),
+                    _ => generic,
+                }
+            })
             .collect();
         state.rows = plan
             .pieces
@@ -10989,23 +15314,18 @@ impl App {
                     (transcript.load_ms + transcript.run_ms) as f64 / 1000.0
                 ));
             }
-            AiResult::LipSyncAllHeard { lines, visemes, start, notes, secs, model } => {
-                match self.editor.lip_sync_all_apply(&lines, &visemes, start) {
-                    Ok(report) => {
-                        let mut say = format!(
-                            "Lip sync all: {} lines heard ({model}, {secs:.1} s), {} to characters on the stage, {} narrator",
-                            report.lines, report.matched, report.narrator_lines
-                        );
-                        if !report.unmatched.is_empty() {
-                            say.push_str(&format!("; no character for: {}", report.unmatched.join(" | ")));
-                        }
-                        for n in notes.iter().chain(report.warnings.iter()) {
-                            say.push_str(&format!("\n{n}"));
-                        }
-                        self.editor.status = Some(say);
-                    }
-                    Err(e) => self.editor.status = Some(format!("Lip Sync All Characters: {e}")),
+            AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs } => {
+                self.lip_sync_keys(&keys, length, start, mouth, layer, placement);
+                if let Some(status) = self.editor.status.as_mut() {
+                    status.push_str(&format!(" \u{2014} heard by {} in {secs:.1} s", crate::mouths::ear()));
                 }
+            }
+            AiResult::TalkRangesHeard { pending, keys, start, secs } => {
+                self.talk_ranges_run(pending, Some((keys, start)), Some(secs));
+            }
+            AiResult::LipSyncAllHeard { lines, visemes, rhubarb, scripted, start, notes, secs, model } => {
+                let pending = PendingLipSyncAll { lines, visemes, rhubarb, start, notes, secs, model, had_script: scripted };
+                self.lip_sync_all_heard(pending);
             }
             AiResult::PoseSheet(images) => {
                 // Uploaded as textures by `draw_ai_panel`, which has a `Ui`.
@@ -11385,6 +15705,7 @@ impl App {
                             text: None,
                             turnaround: Default::default(),
                             drawing_object: false,
+                            brush: None,
                         };
                         match replace {
                             Some(object_id) => {
@@ -11481,7 +15802,13 @@ impl App {
                 }
             })
             .collect();
-        if self.sound_decode.is_some() {
+        // **Not on its own.** The film's audio is decoded by itself every time
+        // a file opens; shown alone that opened the progress window in the
+        // middle of the stage, over the artwork the animator went to click,
+        // and every click there went to the window until the decode ended —
+        // "the first click does not select". It still shows beside work the
+        // user started.
+        if self.sound_decode.is_some() && !rows.is_empty() {
             rows.push(buzz_ui::TaskRow {
                 id: u64::MAX,
                 kind: "Sound".to_string(),
@@ -11679,9 +16006,9 @@ impl App {
             self.editor.status = Some("Lip Sync All Characters: the scene has no dialogue sound (Sequence > Set Master Audio)".into());
             return;
         };
-        let names: Vec<String> = crate::scene_life::stage_characters(scene).iter().map(|c| c.name.clone()).collect();
+        let names: Vec<String> = crate::scene_life::talkers(scene).iter().flat_map(|t| t.names.clone()).collect();
         if names.is_empty() {
-            self.editor.status = Some("Lip Sync All Characters: there is no Cast character on the stage (Cast into the shot)".into());
+            self.editor.status = Some("Lip Sync All Characters: there is no character on the stage (cast one in, or place a character symbol)".into());
             return;
         }
         // The script, from the Episode window, when it holds one: who says what.
@@ -11691,6 +16018,7 @@ impl App {
             self.episode.screenplay_text.clone()
         };
         let script = buzz_act::screenplay::Screenplay::parse(&text);
+        let scripted = !script.scenes.is_empty();
         let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
         let (send, receive) = crossbeam_channel::bounded(1);
         let id = self.tasks.spawn_thread(crate::tasks::TaskKind::Ai, "Lip Sync All Characters", move |ctx| {
@@ -11698,7 +16026,7 @@ impl App {
             let cancel = ctx.cancel.clone();
             match crate::scene_life::hear_dialogue(&clip, &script, &names, fps, &mut |d, t| progress.set(d as u64, t as u64), &|| cancel.is_cancelled()) {
                 Ok(h) => {
-                    let _ = send.send(AiResult::LipSyncAllHeard { lines: h.lines, visemes: h.visemes, start, notes: h.notes, secs: h.secs, model: h.model });
+                    let _ = send.send(AiResult::LipSyncAllHeard { lines: h.lines, visemes: h.visemes, rhubarb: h.rhubarb, scripted, start, notes: h.notes, secs: h.secs, model: h.model });
                     crate::tasks::TaskOutcome::Finished(String::new())
                 }
                 Err(e) => crate::tasks::TaskOutcome::Failed(format!("Lip Sync All Characters: {e}")),
@@ -11986,7 +16314,7 @@ impl App {
         // A raw bitmap goes the Trace Bold + Split way (T17): one look
         // whichever command is used.
         if self.selected_picture().is_some() {
-            self.trace_bold_split_async();
+            self.trace_split_async(crate::bg_objects::SplitLook::Bold);
             return;
         }
         self.ai_split_picture_with(false);
@@ -12009,27 +16337,60 @@ impl App {
         })
     }
 
-    /// **Modify ▸ Bitmap ▸ Trace Bold + Split into Layers**: the selected
-    /// picture traced with the Bold preset (Keep textures on), on a task
-    /// thread; when it lands, `poll_trace` goes on to split the artwork it
-    /// made into layers (the new shapes are the selection then).
-    pub(crate) fn trace_bold_split_async(&mut self) {
-        self.editor.trace_in_background(buzz_scene::TraceOptions::bold().with_saved_tuning());
+    /// **AI ▸ Trace Bold + Split into Layers** / **Trace + Split into Layers**:
+    /// the selected picture traced in `look` (Bold: the Bold preset, Keep
+    /// textures on; Normal: Trace Bitmap's own), on a task thread; when it
+    /// lands, `poll_trace` goes on to split the artwork it made into layers (the
+    /// new shapes are the selection then).
+    /// **Trace + Split / Trace Bold + Split open the Trace Picture dialog** (user 2026-11-30: "I
+    /// don't see the old panel that could be adjusted and configured"), set to the split's trace
+    /// (the one last used for it this session) with Split into layers on; its Trace + Split button
+    /// runs [`Self::trace_split_with`]. With no picture selected there is nothing to tune and the
+    /// split runs as before.
+    fn open_trace_split(&mut self, look: crate::bg_objects::SplitLook) {
+        if self.editor.picture_selection_status().is_some() {
+            self.trace_split_async(look);
+            return;
+        }
+        let slot = matches!(look, crate::bg_objects::SplitLook::Normal) as usize;
+        let options = self.split_trace_remembered[slot].unwrap_or_else(|| split_trace_options(look));
+        self.split_choice.enabled = true;
+        self.editor.trace_dialog = Some(options);
+    }
+
+    /// Trace with `options` and split what it made, as the dialog's split choice says.
+    fn trace_split_with(&mut self, options: buzz_scene::TraceOptions, choice: buzz_ui::SplitChoice) {
+        let look = if options.bold_outlines { crate::bg_objects::SplitLook::Bold } else { crate::bg_objects::SplitLook::Normal };
+        self.split_trace_remembered[matches!(look, crate::bg_objects::SplitLook::Normal) as usize] = Some(options);
+        self.editor.trace_dialog = None;
+        crate::comfy::free_for_heavy_task();
+        self.editor.trace_in_background(options);
         if self.editor.pending_trace.is_some() {
-            self.split_after_trace = true;
+            self.split_after_trace = Some(look);
+            self.split_redetect = choice.find_again;
+            self.split_atmosphere = choice.fog_and_smoke;
+            self.split_pending_choice = Some(choice);
+            self.editor.status = Some("Tracing, then splitting into layers\u{2026} (Tasks panel)".into());
+        }
+    }
+
+    pub(crate) fn trace_split_async(&mut self, look: crate::bg_objects::SplitLook) {
+        self.editor.trace_in_background(split_trace_options(look));
+        if self.editor.pending_trace.is_some() {
+            self.split_after_trace = Some(look);
             self.editor.status = Some("Tracing, then splitting into layers\u{2026} (Tasks panel)".into());
         }
     }
 
     /// The same for the agent: the trace runs here and now, the split as a
     /// job (`ai_split_picture_into_layers`). Returns the split's job id.
-    pub(crate) fn agent_trace_bold_split(&mut self) -> Result<u64, String> {
-        self.editor.trace_with(buzz_scene::TraceOptions::bold().with_saved_tuning());
+    pub(crate) fn agent_trace_split(&mut self, look: crate::bg_objects::SplitLook) -> Result<u64, String> {
+        self.editor.trace_with(split_trace_options(look));
         if self.editor.selection.is_empty() {
             return Err(self.editor.status.clone().unwrap_or_else(|| "the trace made nothing".into()));
         }
         self.last_ai_task = None;
-        self.ai_split_picture_with(false);
+        self.ai_split_picture_as(false, look);
         self.agent_track_last_job("ai_split_picture_into_layers")
             .ok_or_else(|| self.editor.status.clone().unwrap_or_else(|| "the split task did not start".into()))
     }
@@ -12037,14 +16398,21 @@ impl App {
     /// [`Self::ai_split_picture_async`], tracing the plates and the objects
     /// with bold outlines when `bold` (Generate Background's one-go path).
     pub(crate) fn ai_split_picture_with(&mut self, bold: bool) {
+        self.ai_split_picture_as(bold, crate::bg_objects::SplitLook::Bold);
+    }
+
+    /// [`Self::ai_split_picture_with`], a picture traced and its artwork split in `look`.
+    pub(crate) fn ai_split_picture_as(&mut self, bold: bool, look: crate::bg_objects::SplitLook) {
+        // SAM, LaMa and the tracer share the memory ComfyUI's models sit in.
+        crate::comfy::free_for_heavy_task();
         if self.selected_picture().is_some() {
             // Same route as Trace Bold + Split (T17); the old flat-plate
             // picture path below only runs when the trace made nothing.
-            self.editor.trace_with(buzz_scene::TraceOptions::bold().with_saved_tuning());
+            self.editor.trace_with(split_trace_options(look));
         }
         let picked = self.selected_picture();
         let Some((layer, object_id, asset, object_transform, fill_transform)) = picked else {
-            self.ai_split_artwork_async();
+            self.ai_split_artwork_async(look);
             return;
         };
         let redetect = std::mem::take(&mut self.split_redetect);
@@ -12120,8 +16488,10 @@ impl App {
     /// the selected vector shapes, else the active layer's frame, are rendered,
     /// the objects found, and each object becomes one symbol on one new layer.
     /// Off the UI thread; `commit_split_artwork` applies it as one undo step.
-    fn ai_split_artwork_async(&mut self) {
+    fn ai_split_artwork_async(&mut self, look: crate::bg_objects::SplitLook) {
         let redetect = std::mem::take(&mut self.split_redetect);
+        let atmosphere = std::mem::replace(&mut self.split_atmosphere, true);
+        let choice = self.split_pending_choice.take();
         let scene = self.editor.doc.scene().clone();
         let frame = self.editor.frame();
         let selected: Vec<_> = self.editor.selection.ids();
@@ -12135,8 +16505,10 @@ impl App {
             self.editor.status = Some("Select a picture or some artwork first".into());
             return;
         }
-        if scene.layers().get(layer).is_none_or(|l| l.frames.keyframe_count() != 1 || l.frames.keyframe_start(frame) != Some(0)) {
-            self.editor.status = Some("Split into Layers needs the artwork on a layer with a single keyframe".into());
+        // Only the keyframe under the playhead is split (`split_artwork::apply`); a tween on it
+        // would be lost when its shapes move into symbols.
+        if scene.layers().get(layer).and_then(|l| l.frames.keyframe_at(frame)).is_some_and(|k| k.tween.is_active()) {
+            self.editor.status = Some("Split into Layers can't split a tweened keyframe: remove the tween first, or split a keyframe without one".into());
             return;
         }
         let (send, receive) = crossbeam_channel::bounded(1);
@@ -12151,7 +16523,21 @@ impl App {
                     progress.set(step, 4);
                     progress.detail(what);
                 };
-                let opts = crate::bg_objects::ObjectOptions { trace: crate::backdrop::BackdropOptions::default(), max_objects: 16, small_objects: true, redetect };
+                let mut opts = crate::bg_objects::ObjectOptions { trace: crate::backdrop::BackdropOptions::default(), max_objects: 16, small_objects: true, redetect, look, atmosphere, ..Default::default() };
+                if let Some(c) = choice {
+                    opts.max_objects = c.max_objects.max(1);
+                    opts.small_objects = c.small_objects;
+                    opts.masks = match c.masks {
+                        buzz_ui::SplitMasks::Auto => crate::bg_objects::MaskEngine::Auto,
+                        buzz_ui::SplitMasks::Sam3 => crate::bg_objects::MaskEngine::Sam3,
+                        buzz_ui::SplitMasks::Sam2 => crate::bg_objects::MaskEngine::Sam2,
+                    };
+                    opts.force_indoor = match c.scene {
+                        buzz_ui::SplitScene::Auto => None,
+                        buzz_ui::SplitScene::Indoor => Some(true),
+                        buzz_ui::SplitScene::Outdoor => Some(false),
+                    };
+                }
                 match crate::split_artwork::plan_split(&scene, layer, frame, ids.as_deref(), &opts, &mut note) {
                     Ok(plan) => {
                         let _ = send.send(AiResult::SplitArtwork(Box::new(plan)));
@@ -12259,6 +16645,7 @@ impl App {
             self.editor.status = Some("Remove Object works on traced vector artwork".into());
             return;
         }
+        crate::comfy::free_for_heavy_task();
         let scene = self.editor.doc.scene().clone();
         let (send, receive) = crossbeam_channel::bounded(1);
         self.last_ai_task = None;
@@ -12391,7 +16778,16 @@ impl App {
             to_world: plan.to_world,
             record: plan.record.clone(),
             removed: plan.removed.iter().copied().filter(|id| present.contains(id)).collect(),
+            atmosphere: plan.atmosphere.iter().map(|a| crate::split_artwork::AtmosphereLayer { label: a.label.clone(), rgba: a.rgba.clone(), at: a.at }).collect(),
+            clear_patch: plan.clear_patch.clone(),
+            clear_at: plan.clear_at,
         };
+        // Where each object lands in `plan_now` (a dropped one nowhere), so what stands on it follows.
+        let mut at: Vec<Option<usize>> = Vec::new();
+        for o in &plan.objects {
+            let keep = o.plate.is_some() || o.shape_ids.iter().any(|id| present.contains(id)) || o.cuts.iter().any(|c| present.contains(&c.id));
+            at.push(keep.then(|| at.iter().flatten().count()));
+        }
         for o in &plan.objects {
             let shape_ids: Vec<_> = o.shape_ids.iter().copied().filter(|id| present.contains(id)).collect();
             if o.plate.is_some() || !shape_ids.is_empty() || o.cuts.iter().any(|c| present.contains(&c.id)) {
@@ -12406,6 +16802,10 @@ impl App {
                     cuts: o.cuts.iter().filter(|c| present.contains(&c.id)).cloned().collect(),
                     filler: o.filler.clone(),
                     filler_at: o.filler_at,
+                    far_filler: o.far_filler.clone(),
+                    far_filler_at: o.far_filler_at,
+                    outline: o.outline.clone(),
+                    on: o.on.and_then(|j| at[j]),
                 });
             }
         }
@@ -13375,17 +17775,19 @@ impl App {
             match receive.try_recv() {
                 Ok(outcome) => {
                     if let Some((_, job, _)) = self.trace_running.take() {
-                        let split = std::mem::take(&mut self.split_after_trace);
+                        let split = self.split_after_trace.take();
                         match outcome {
                             Ok(result) => {
                                 self.editor.apply_trace(job, result);
                                 // The new artwork is the selection: cut it into layers.
-                                if split && !self.editor.selection.is_empty() {
-                                    self.ai_split_picture_with(false);
+                                if let Some(look) = split.filter(|_| !self.editor.selection.is_empty()) {
+                                    self.ai_split_picture_as(false, look);
                                 }
                             }
                             Err(message) => {
                                 self.split_redetect = false;
+                                self.split_atmosphere = true;
+                                self.split_pending_choice = None;
                                 self.editor.status = Some(message);
                             }
                         }
@@ -13393,8 +17795,10 @@ impl App {
                 }
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     self.trace_running = None;
-                    self.split_after_trace = false;
+                    self.split_after_trace = None;
                     self.split_redetect = false;
+                    self.split_atmosphere = true;
+                    self.split_pending_choice = None;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
@@ -13404,6 +17808,7 @@ impl App {
             self.editor.status = Some("A trace is already running".into());
             return;
         }
+        crate::comfy::free_for_heavy_task();
         let (send, receive) = crossbeam_channel::bounded(1);
         let work = job.clone();
         let id = self.tasks.spawn_thread(crate::tasks::TaskKind::Trace, "Trace Bitmap", move |ctx| {
@@ -13499,7 +17904,11 @@ impl App {
     /// applying a result is an ordinary edit at an ordinary moment rather than
     /// another thread reaching into the document.
     fn poll_tasks(&mut self) {
+        self.guide_with_master_audio();
+        self.note_cast_prints();
+        let mut ai_done = false;
         for (id, kind, outcome) in self.tasks.poll() {
+            ai_done |= matches!(kind, crate::tasks::TaskKind::Ai | crate::tasks::TaskKind::Trace);
             let for_job = (kind == crate::tasks::TaskKind::Ai
                 && self.agent_jobs.iter().any(|j| j.task == id))
             .then(|| outcome.clone());
@@ -13533,6 +17942,14 @@ impl App {
             if let Some(outcome) = for_job {
                 self.settle_agent_job(id, &outcome);
             }
+        }
+        // The AI work is done (a trace that goes on to a split has started it by now):
+        // give the models' memory back.
+        let ai_busy = self.tasks.running().any(|t| matches!(t.kind, crate::tasks::TaskKind::Ai | crate::tasks::TaskKind::Trace))
+            || self.trace_running.is_some()
+            || self.editor.pending_trace.is_some();
+        if ai_done && !ai_busy {
+            release_ai_memory();
         }
     }
 
@@ -13830,6 +18247,45 @@ impl App {
             ),
             length,
         );
+        self.editor.export.destination = Some(self.default_export_destination(kind));
+    }
+
+    /// **Where an export goes unless another place is chosen**: beside the
+    /// last export (else the document, else Movies/Pictures/home), named after
+    /// the document. A name that is taken gets " 2", " 3"\u{2026} so pressing
+    /// Export never silently writes over an earlier file — a place chosen with
+    /// Choose\u{2026} was already confirmed by the save panel.
+    fn default_export_destination(&self, kind: buzz_ui::ExportKind) -> std::path::PathBuf {
+        let stem = self
+            .editor
+            .doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "untitled".to_string());
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        // Windows names the film folder "Videos", a Mac "Movies".
+        let films = if cfg!(windows) { "Videos" } else { "Movies" };
+        let folder = self
+            .last_export_folder
+            .clone()
+            .filter(|f| f.is_dir())
+            .or_else(|| self.editor.doc.path().and_then(|p| p.parent()).map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| {
+                let movies = home.join(if kind == buzz_ui::ExportKind::Image { "Pictures" } else { films });
+                if movies.is_dir() { movies } else { home.clone() }
+            });
+        let (base, extension) = match kind {
+            buzz_ui::ExportKind::Image => (format!("{stem}-{:04}", self.editor.current_frame), Some("png")),
+            buzz_ui::ExportKind::Sequence => (format!("{stem} frames"), None),
+            buzz_ui::ExportKind::Video => (stem, Some(self.editor.export.video.container.extension())),
+            buzz_ui::ExportKind::Gif => (stem, Some("gif")),
+            buzz_ui::ExportKind::Webp => (stem, Some("webp")),
+        };
+        free_export_name(&folder, &base, extension)
     }
 
     /// Draw the Set the Scene and Animate Selection dialogs, and act on them.
@@ -13863,6 +18319,12 @@ impl App {
         }
         if response.add_wiggle {
             self.editor.add_wiggle(&mut state);
+        }
+        if response.add_pendulum {
+            self.editor.add_pendulum(&mut state);
+        }
+        if response.add_hair {
+            self.editor.add_hair_motion(&mut state);
         }
         self.editor.staging = state;
     }
@@ -13943,6 +18405,32 @@ impl App {
             }
         }
 
+        // A video's name follows the container picked for it (.mp4 to .mov).
+        if let (Some(buzz_ui::ExportKind::Video), Some(path)) = (self.editor.export.open, self.editor.export.destination.as_mut()) {
+            let extension = self.editor.export.video.container.extension();
+            if path.extension().and_then(|e| e.to_str()) != Some(extension) {
+                path.set_extension(extension);
+            }
+        }
+
+        if response.choose_destination
+            && let Some(kind) = self.editor.export.open
+        {
+            let mut request = self.export_path_request(kind);
+            if let Some(path) = &self.editor.export.destination {
+                // A sequence's folder may not exist yet: open where it would be.
+                if let Some(folder) = path.parent().filter(|f| f.is_dir()) {
+                    request = request.directory(folder.to_path_buf());
+                }
+                if kind != buzz_ui::ExportKind::Sequence
+                    && let Some(name) = path.file_name()
+                {
+                    request = request.file_name(name.to_string_lossy().to_string());
+                }
+            }
+            self.ask_for_path(request, Pick::ExportDestination(kind));
+        }
+
         // Cancel just closes the dialog now — there is no inline job to stop,
         // because the dialog configures and enqueues rather than running the
         // export itself. A running export is stopped from the Tasks panel.
@@ -13953,6 +18441,25 @@ impl App {
         let Some(kind) = self.editor.export.open else {
             return;
         };
+        // **Export closes the dialog and starts** (user 2026-11-29), at the
+        // place shown in it. The settings stay in `editor.export` for
+        // `start_export` to read; only the window goes.
+        if let Some(path) = self.editor.export.destination.take() {
+            // The next export is offered beside this one (a sequence: beside
+            // its folder).
+            self.last_export_folder = path.parent().map(|f| f.to_path_buf());
+            self.editor.export.close();
+            self.start_export(kind, path);
+            return;
+        }
+        self.editor.export.close();
+        let request = self.export_path_request(kind);
+        self.ask_for_path(request, Pick::Export(kind));
+    }
+
+    /// The save panel (or, for a sequence, folder panel) for this kind of
+    /// export, named after the document.
+    fn export_path_request(&self, kind: buzz_ui::ExportKind) -> crate::dialogs::Request {
         let stem = self
             .editor
             .doc
@@ -13988,7 +18495,7 @@ impl App {
                 .filter("Animated WebP", &["webp"])
                 .file_name(format!("{stem}.webp")),
         };
-        self.ask_for_path(request, Pick::Export(kind));
+        request
     }
 
     /// The user has said where the export goes. Start it.
@@ -14417,9 +18924,194 @@ impl App {
     /// Open the Lip Sync dialog.
     fn open_lip_sync(&mut self) {
         self.editor.lip_sync = buzz_ui::LipSyncState::opened();
-        // Pre-select the layer being worked on: nine times in ten that is the
-        // mouth layer, because it is the one the animator just clicked.
-        self.editor.lip_sync.layer = self.editor.selection.active_layer().map(|l| l.0);
+        // A mouth selected on the stage: that mouth, on its own layer. A head
+        // (or a body) selected instead is opened in place down to its mouth,
+        // so the keys go on the mouth's layer inside the head. Nothing picked:
+        // the "mouth" layer of the timeline open, and the chart on it — never
+        // whatever layer happened to be active (an eyebrow, the base).
+        if let Some((mouth, layer)) = self.reach_mouth() {
+            self.editor.lip_sync.mouth = Some(mouth.0);
+            self.editor.lip_sync.layer = Some(layer.0);
+            self.editor.lip_sync.only_layer = true;
+        } else if let Some((layer, chart)) = self.editor.mouth_layer_here() {
+            self.editor.lip_sync.mouth = chart.map(|c| c.0);
+            self.editor.lip_sync.layer = Some(layer.0);
+            self.editor.lip_sync.only_layer = true;
+        }
+    }
+
+    /// The **mouth** selected on the stage: an instance whose symbol or layer
+    /// is named for a mouth or lips, or whose symbol holds the mouth shapes
+    /// lip sync needs. Its symbol and its layer.
+    fn selected_mouth(&self) -> Option<(buzz_scene::SymbolId, buzz_scene::LayerId)> {
+        let scene = self.editor.doc.scene();
+        self.editor.selection.iter().find_map(|id| {
+            let (layer, object) = scene.find_object(id)?;
+            let symbol = object.instance()?.symbol;
+            let layer_name = scene.layers().get(layer).map(|l| l.name.as_str()).unwrap_or_default();
+            is_mouth(scene, symbol, layer_name).then_some((symbol, layer))
+        })
+    }
+
+    /// [`Self::selected_mouth`], or — when what is selected is a head, or a
+    /// body with a head in it — **the mouth inside**, reached by opening each
+    /// in place in turn and selecting the mouth there.
+    fn reach_mouth(&mut self) -> Option<(buzz_scene::SymbolId, buzz_scene::LayerId)> {
+        for _ in 0..4 {
+            if let Some(found) = self.selected_mouth() {
+                return Some(found);
+            }
+            let scene = self.editor.doc.scene();
+            let (id, inner_layer) = self.editor.selection.iter().find_map(|id| {
+                let (_, object) = scene.find_object(id)?;
+                let symbol = scene.library().get(object.instance()?.symbol)?;
+                let layer = mouth_holder(scene, symbol)?;
+                Some((id, layer))
+            })?;
+            if !self.editor.enter_instance_in_place(id) {
+                return None;
+            }
+            let frame = self.editor.current_frame;
+            let scene = self.editor.doc.scene();
+            let inner = scene.layers().get(inner_layer).and_then(|l| {
+                l.objects_at(frame).iter().chain(l.all_objects()).find(|o| o.instance().is_some()).map(|o| o.id)
+            })?;
+            self.editor.selection.select_one(inner);
+            self.editor.selection.set_active_layer(Some(inner_layer));
+        }
+        None
+    }
+
+    /// **The animator's Animate viseme mapping**: `MOUTH_MAP_STRING` of their
+    /// `autoLipSyncImporter` shelf command (as changed in the Commands panel,
+    /// else as written) — twelve 1-based frames in Animate's viseme order —
+    /// made 0-based. `None` when the shelf has no such command.
+    fn my_animate_mapping(&mut self) -> Option<[u32; 12]> {
+        // The Commands panel's shelf first (where an Animate Configuration
+        // folder is brought over), then the Commands menu's.
+        self.jsfl.rescan_if_stale();
+        let shelf = buzz_script::default_config_dir().map(|d| d.join("Commands").join("autoLipSyncImporter.jsfl")).filter(|p| p.is_file());
+        let entry = self.jsfl.entry("autoLipSyncImporter").cloned();
+        let path = shelf.or_else(|| entry.as_ref().map(|e| e.path.clone()))?;
+        let changed = entry.as_ref().and_then(|e| self.jsfl.store.value(&e.name, "MOUTH_MAP_STRING").cloned());
+        let literal = match changed {
+            Some(v) => v,
+            None => {
+                let text = std::fs::read_to_string(&path).ok()?;
+                let at = text.find("MOUTH_MAP_STRING")?;
+                let rest = &text[at..];
+                let open = rest.find('"')?;
+                let close = rest[open + 1..].find('"')?;
+                rest[open + 1..open + 1 + close].to_string()
+            }
+        };
+        let frames: Vec<u32> = literal
+            .trim_matches(|c| c == '"' || c == '\'' || c == ' ')
+            .split(',')
+            .filter_map(|n| n.trim().parse::<u32>().ok())
+            .map(|n| n.max(1) - 1)
+            .collect();
+        <[u32; 12]>::try_from(frames).ok()
+    }
+
+    /// The visemes the Lip Sync window shows for `mouth`: those set on it, else
+    /// the animator's Animate mapping, else read from its drawings.
+    fn visemes_for(&mut self, mouth: buzz_scene::SymbolId) -> [u32; 12] {
+        if let Some(set) = buzz_act::face::animate_chart_of(self.editor.doc.scene(), mouth) {
+            return set;
+        }
+        // The animator's own Animate mapping before any map this program
+        // guessed from the drawings and left on the chart.
+        if let Some(mine) = self.my_animate_mapping() {
+            return mine;
+        }
+        let scene = self.editor.doc.scene();
+        if let Some(map) = buzz_act::face::stored_viseme_map(scene, mouth) {
+            return buzz_act::face::animate_from_map(&map);
+        }
+        buzz_act::face::animate_from_map(&buzz_act::face::analyse_mouth_chart(scene, mouth))
+    }
+
+    /// The visemes a lip sync of `mouth` keys with, when the Lip Sync window
+    /// has not set them for it: the ones the window would show — saved on the
+    /// mouth, else the animator's Animate mapping, else read from the drawings.
+    /// A talking command over talk ranges (Shift+A) used to key with a mapping
+    /// guessed from the drawings even where the window showed the Animate
+    /// one, so frames the window never offered (a 10 for S) were keyed.
+    fn fill_visemes(&mut self, mouth: u64) {
+        if self.editor.lip_sync.visemes_for == Some(mouth) && self.editor.lip_sync.visemes.is_some() {
+            return;
+        }
+        let id = buzz_scene::SymbolId(mouth);
+        let frames = self.editor.doc.scene().library().get(id).map_or(1, |s| s.length());
+        let visemes = self.visemes_for(id).map(|f| f.min(frames.saturating_sub(1)));
+        self.editor.lip_sync.visemes = Some(visemes);
+        self.editor.lip_sync.visemes_kept = Some(visemes);
+        self.editor.lip_sync.visemes_for = Some(mouth);
+        self.editor.lip_sync.chart_frames = frames;
+    }
+
+    /// [`Editor::apply_lip_sync_keys`] with the visemes the window shows for
+    /// `mouth` ([`Self::fill_visemes`]).
+    fn lip_sync_keys(&mut self, keys: &[(u32, usize)], length: u32, start: u32, mouth: u64, layer: u64, placement: buzz_geom::Affine) {
+        self.fill_visemes(mouth);
+        self.editor.apply_lip_sync_keys(keys, length, start, mouth, layer, placement);
+    }
+
+    /// **Save on mouth**: the visemes the Lip Sync window shows, kept on the
+    /// chosen mouth now, not only when a sync runs — a talking command over
+    /// talk ranges (Shift+A) opens no window, and uses what the mouth
+    /// carries. One undo step.
+    fn save_visemes(&mut self) {
+        self.keep_visemes(true);
+    }
+
+    /// The visemes the window shows, put on the chosen mouth (one "Set
+    /// Visemes" undo step; `done` ends it, else the next change joins it).
+    fn keep_visemes(&mut self, done: bool) {
+        let (Some(id), Some(mapping)) = (self.editor.lip_sync.mouth.map(buzz_scene::SymbolId), self.editor.lip_sync.visemes) else {
+            return;
+        };
+        let name = self.editor.doc.scene().library().get(id).map(|s| s.name.clone()).unwrap_or_default();
+        if buzz_act::face::animate_chart_of(self.editor.doc.scene(), id) != Some(mapping) {
+            self.editor.doc.edit("Set Visemes", |scene| buzz_act::face::set_animate_chart(scene, id, mapping));
+        }
+        self.editor.lip_sync.visemes_kept = Some(mapping);
+        if done {
+            self.editor.doc.end_gesture();
+        }
+        self.editor.lip_sync.result = Some(format!("Visemes saved on {name}: every lip sync of it uses them"));
+    }
+
+    /// **The chosen mouth chart's frames, drawn small**, for Set Visemes to
+    /// pick from: drawn once for each mouth (and again when its drawings
+    /// change), then kept. Empty with no mouth chosen, or when nothing could
+    /// draw them — the frames are then picked by number.
+    fn viseme_thumbnails(&mut self, ctx: &egui::Context) -> Vec<egui::TextureHandle> {
+        let Some(id) = self.editor.lip_sync.mouth.map(buzz_scene::SymbolId) else {
+            return Vec::new();
+        };
+        let scene = self.editor.doc.scene();
+        let Some(symbol) = scene.library().get(id) else {
+            return Vec::new();
+        };
+        let drawn = std::sync::Arc::as_ptr(symbol) as usize;
+        if let Some((mouth, at, thumbs)) = &self.viseme_thumbs
+            && (*mouth, *at) == (id.0, drawn)
+        {
+            return thumbs.clone();
+        }
+        let frames = mouth_chart_pictures(scene, id, VISEME_THUMB_PIXELS);
+        let thumbs: Vec<egui::TextureHandle> = frames
+            .into_iter()
+            .enumerate()
+            .map(|(i, frame)| {
+                let image = egui::ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.pixels);
+                ctx.load_texture(format!("viseme-{}-{i}", id.0), image, egui::TextureOptions::LINEAR)
+            })
+            .collect();
+        self.viseme_thumbs = Some((id.0, drawn, thumbs.clone()));
+        thumbs
     }
 
     /// Draw the Lip Sync dialog and act on it.
@@ -14427,7 +19119,23 @@ impl App {
         if !self.editor.lip_sync.open {
             return;
         }
+        // The chosen mouth's visemes, filled when the mouth changes.
+        let mouth = self.editor.lip_sync.mouth;
+        if mouth != self.editor.lip_sync.visemes_for {
+            self.editor.lip_sync.visemes_for = mouth;
+            match mouth.map(buzz_scene::SymbolId) {
+                Some(id) => {
+                    let frames = self.editor.doc.scene().library().get(id).map_or(1, |s| s.length());
+                    let visemes = self.visemes_for(id).map(|f| f.min(frames.saturating_sub(1)));
+                    self.editor.lip_sync.visemes = Some(visemes);
+                    self.editor.lip_sync.chart_frames = frames;
+                }
+                None => self.editor.lip_sync.visemes = None,
+            }
+            self.editor.lip_sync.visemes_kept = self.editor.lip_sync.visemes;
+        }
 
+        let thumbs = self.viseme_thumbnails(ctx);
         let (track, mouths, layers) = self.editor.lip_sync_choices();
         let response = buzz_ui::lip_sync_dialog(
             ctx,
@@ -14435,15 +19143,94 @@ impl App {
             track.as_deref(),
             &mouths,
             &layers,
+            &thumbs,
         );
 
         if response.make_mouth {
             let symbol = self.editor.new_mouth_symbol();
             self.editor.lip_sync.mouth = Some(symbol.0);
         }
-        if response.confirmed {
-            self.editor.run_lip_sync();
+        let last = self.editor.lip_sync.chart_frames.saturating_sub(1);
+        if response.visemes_mine {
+            match self.my_animate_mapping() {
+                Some(mine) => self.editor.lip_sync.visemes = Some(mine.map(|f| f.min(last))),
+                None => self.editor.lip_sync.result = Some("No autoLipSyncImporter command on the shelf to read your mapping from".into()),
+            }
         }
+        if response.visemes_drawings
+            && let Some(id) = self.editor.lip_sync.mouth.map(buzz_scene::SymbolId)
+        {
+            let map = buzz_act::face::analyse_mouth_chart(self.editor.doc.scene(), id);
+            self.editor.lip_sync.visemes = Some(buzz_act::face::animate_from_map(&map));
+        }
+        // **A viseme changed is a viseme kept** (user 2026-11-29: "I tried
+        // setting it from the command but it was not saved and it reset"):
+        // a drawing picked, a frame typed, My Animate mapping or Read from
+        // drawings goes onto the mouth at once. Waiting for Save on mouth
+        // lost every change made by someone who closed the window instead,
+        // and the next lip sync (Shift+A) keyed with the old mapping and
+        // wrote it back. A drag of a frame number is one undo step.
+        let edited = self.editor.lip_sync.mouth == self.editor.lip_sync.visemes_for
+            && self.editor.lip_sync.visemes.is_some()
+            && self.editor.lip_sync.visemes != self.editor.lip_sync.visemes_kept;
+        if edited {
+            self.keep_visemes(!ctx.input(|i| i.pointer.any_down()));
+        }
+        if response.visemes_save {
+            self.save_visemes();
+        }
+        if response.confirmed {
+            if crate::mouths::available() {
+                self.lip_sync_with_rhubarb();
+            } else {
+                if let Some(mouth) = self.editor.lip_sync.mouth {
+                    self.fill_visemes(mouth);
+                }
+                self.editor.run_lip_sync();
+            }
+        }
+    }
+
+    /// **Sync with Rhubarb**, off the UI thread: the soundtrack is heard by the
+    /// speech recogniser (as Animate's Auto Lip-Sync hears it with its own),
+    /// and the keys land on the mouth when it answers.
+    fn lip_sync_with_rhubarb(&mut self) {
+        self.lip_sync_with_rhubarb_over(None);
+    }
+
+    /// [`Self::lip_sync_with_rhubarb`], over `range` (timeline frames) only when
+    /// one is given: Rhubarb hears just that stretch of the dialogue, and the
+    /// mouth keys outside it — another line's — are kept.
+    fn lip_sync_with_rhubarb_over(&mut self, range: Option<(u32, u32)>) {
+        let Some((clip, start, mouth, layer, placement)) = self.editor.lip_sync_inputs() else {
+            return;
+        };
+        let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
+        let (clip, start) = match range {
+            Some((from, to)) if to > from.max(start) => {
+                let from = from.max(start);
+                let seconds = |frame: u32| ((frame - start) as f64 / fps) as f32;
+                (std::sync::Arc::new(clip.trimmed(seconds(from), Some(seconds(to)))), from)
+            }
+            _ => (clip, start),
+        };
+        let length = clip.duration_frames(fps);
+        let (send, receive) = crossbeam_channel::bounded(1);
+        let id = self.tasks.spawn_thread(crate::tasks::TaskKind::Ai, "Lip Sync", move |ctx| {
+            let cancel = ctx.cancel.clone();
+            let began = std::time::Instant::now();
+            match crate::mouths::heard_keys(&clip, fps, &|| cancel.is_cancelled()) {
+                Ok(keys) => {
+                    let secs = began.elapsed().as_secs_f64();
+                    let _ = send.send(AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs });
+                    crate::tasks::TaskOutcome::Finished(String::new())
+                }
+                Err(e) => crate::tasks::TaskOutcome::Failed(format!("Lip Sync: {e}")),
+            }
+        });
+        self.track_ai(id, receive);
+        self.editor.lip_sync.result = Some(format!("Listening to the dialogue with {}\u{2026}", crate::mouths::ear()));
+        self.editor.status = Some(format!("Lip Sync: listening to the dialogue with {}\u{2026}", crate::mouths::ear()));
     }
 
     /// Somebody asked to close the window.
@@ -14452,6 +19239,21 @@ impl App {
     /// flight — minutes of GPU time and a file half-written to disk — the quit
     /// waits behind a prompt rather than throwing it away.
     fn request_quit(&mut self) {
+        // **Unsaved documents first** (D2): each dirty tab is asked about in
+        // turn — `close_prompt_dialog` comes back here after every answer —
+        // and only once none is left does quitting go on. With Auto-Save on,
+        // a document that has a file is simply written now.
+        if self.close_prompt.is_some() {
+            return;
+        }
+        if let Some(index) = self.next_unsaved_tab() {
+            self.switch_to_tab(index);
+            self.close_prompt = Some(ClosePrompt { index: self.active_document, then: CloseThen::Quit });
+            if let Some(active) = &self.active {
+                active.window.request_redraw();
+            }
+            return;
+        }
         // The Assistant must not keep editing a document that is going away.
         self.agent_abort("The app is closing, so the Assistant stopped.");
         if self.tasks.quit_blockers().is_empty() {
@@ -14465,6 +19267,597 @@ impl App {
     }
 
     /// The "an export is still running" prompt.
+    /// Raise the Convert to Symbol / Create New Symbol dialog.
+    fn open_symbol_dialog(&mut self, purpose: crate::symbol_dialog::Purpose) {
+        if purpose == crate::symbol_dialog::Purpose::Convert && self.editor.selection.is_empty() {
+            self.editor.status = Some("Select artwork first, then Convert to Symbol".into());
+            return;
+        }
+        self.symbol_dialog = Some(crate::symbol_dialog::SymbolDialog::new(
+            purpose,
+            self.editor.doc.scene(),
+            self.editor.library.new_symbol_kind,
+            self.editor.library.selected_folder.clone(),
+        ));
+    }
+
+    /// **Duplicate Symbol**, asked: the dialog with "<name> copy" selected.
+    fn open_duplicate_dialog(&mut self) {
+        let Some((instance, source)) = self.editor.duplicate_source() else {
+            return;
+        };
+        let name = self.editor.duplicate_default_name(source);
+        self.symbol_dialog = crate::symbol_dialog::SymbolDialog::duplicate(self.editor.doc.scene(), instance, source, name);
+    }
+
+    /// Draw the symbol dialog, and convert or create once it is accepted.
+    fn symbol_dialog_ui(&mut self, ctx: &egui::Context) {
+        use crate::symbol_dialog::{Outcome, Purpose};
+        let Some(dialog) = self.symbol_dialog.as_mut() else {
+            return;
+        };
+        let purpose = dialog.purpose;
+        match dialog.show(ctx) {
+            Outcome::Open => {}
+            Outcome::Cancelled => self.symbol_dialog = None,
+            Outcome::Accepted { name, kind } => {
+                self.symbol_dialog = None;
+                match purpose {
+                    Purpose::Convert | Purpose::New => {
+                        // Remembered, as Animate remembers the last type chosen.
+                        self.editor.library.new_symbol_kind = kind;
+                        if purpose == Purpose::Convert {
+                            self.editor.convert_selection_to_symbol_as(Some(&name), kind);
+                        } else {
+                            self.editor.new_symbol_as(Some(&name), kind);
+                        }
+                    }
+                    Purpose::Duplicate { instance, source } => {
+                        if self.editor.duplicate_symbol_as((instance, source), &name, Some(kind)).is_some() {
+                            self.duplicate_follows_cast(true);
+                        }
+                    }
+                }
+                self.editor.doc.end_gesture();
+            }
+        }
+    }
+
+    /// **Bring Character Here…** ([`crate::bring`]): every character found
+    /// elsewhere, by where it is — this timeline's other frames, the other
+    /// scenes, the other open files — one click to put it at the playhead.
+    /// The list is gathered once when opened (the timelines are walked), and
+    /// again after each placement.
+    fn bring_character_dialog(&mut self, ctx: &egui::Context) {
+        if !self.editor.bring_open {
+            self.bring_list = None;
+            return;
+        }
+        // A file read for it has arrived: its characters join the list.
+        if let Some((name, receive)) = &self.bring_loading {
+            match receive.try_recv() {
+                Ok(Ok(scenes)) => {
+                    let name = name.clone();
+                    self.bring_files.retain(|(n, _)| *n != name);
+                    self.bring_files.push((name.clone(), scenes));
+                    self.bring_loading = None;
+                    self.bring_list = None;
+                    self.editor.status = Some(format!("Bring Character Here: {name}'s characters are in the list"));
+                }
+                Ok(Err(e)) => {
+                    self.editor.status = Some(format!("Could not read {name}: {e}"));
+                    self.bring_loading = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.bring_loading = None,
+            }
+        }
+        if self.bring_list.is_none() {
+            let mut list: Vec<(String, Option<Arc<buzz_scene::Scene>>, crate::bring::Candidate)> = Vec::new();
+            let at = self.editor.current_frame;
+            let scene = self.editor.doc.scene();
+            for c in crate::bring::candidates(scene, scene.layers(), Some(at)) {
+                list.push(("This timeline".into(), None, c));
+            }
+            let active = self.editor.doc.active_scene();
+            let names = self.editor.doc.scene_names();
+            for (i, other) in self.editor.doc.film().into_iter().enumerate().filter(|(i, _)| *i != active) {
+                let other = Arc::new(other);
+                for c in crate::bring::candidates(&other, other.stage_layers(), None) {
+                    list.push((format!("Scene: {}", names.get(i).cloned().unwrap_or_default()), Some(Arc::clone(&other)), c));
+                }
+            }
+            for d in (0..self.documents.len()).filter(|d| *d != self.active_document) {
+                let doc = self.tab_document(d);
+                let file = self.tab_label(d).trim_end_matches('*').to_string();
+                let names = doc.scene_names();
+                let many = names.len() > 1;
+                for (i, other) in doc.film().into_iter().enumerate() {
+                    let other = Arc::new(other);
+                    let group = if many { format!("{file} \u{b7} {}", names[i]) } else { file.clone() };
+                    for c in crate::bring::candidates(&other, other.stage_layers(), None) {
+                        list.push((group.clone(), Some(Arc::clone(&other)), c));
+                    }
+                }
+            }
+            // Files read for this, not open.
+            for (file, scenes) in &self.bring_files {
+                let many = scenes.len() > 1;
+                for (scene_name, other) in scenes {
+                    let group = if many { format!("{file} \u{b7} {scene_name}") } else { file.clone() };
+                    for c in crate::bring::candidates(other, other.stage_layers(), None) {
+                        list.push((group.clone(), Some(Arc::clone(other)), c));
+                    }
+                }
+            }
+            self.bring_list = Some(list);
+        }
+        let list = self.bring_list.clone().unwrap_or_default();
+        let mut open = true;
+        let mut picked = None;
+        let mut pick_file = false;
+        egui::Window::new("Bring Character Here")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(360.0)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Click a character to put it at frame {}, where it stood, its frame number set to {}.",
+                        self.editor.current_frame + 1,
+                        self.editor.current_frame + 1
+                    ))
+                    .small()
+                    .weak(),
+                );
+                // **From a file…**: a film not open in a tab.
+                ui.horizontal(|ui| {
+                    let loading = self.bring_loading.as_ref().map(|(n, _)| n.clone());
+                    if ui
+                        .add_enabled(loading.is_none(), egui::Button::new("From a file\u{2026}"))
+                        .on_hover_text("List the characters of another .buzz file, without opening it in a tab")
+                        .clicked()
+                    {
+                        pick_file = true;
+                    }
+                    if let Some(name) = loading {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(format!("Reading {name}\u{2026}")).small().weak());
+                    }
+                });
+                if list.is_empty() {
+                    ui.label("No character anywhere else: every one is on stage here.");
+                }
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    let mut group = "";
+                    for (i, (g, _, c)) in list.iter().enumerate() {
+                        if g != group {
+                            group = g;
+                            ui.add_space(4.0);
+                            ui.strong(g);
+                        }
+                        let text = format!("{}  \u{b7} {} \u{b7} frame {}", c.name, c.layer_name, c.frame + 1);
+                        if ui.button(text).clicked() {
+                            picked = Some(i);
+                        }
+                    }
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.editor.bring_open = false;
+                }
+            });
+        if !open {
+            self.editor.bring_open = false;
+        }
+        if pick_file {
+            self.ask_for_path(
+                crate::dialogs::Request::open_file()
+                    .title("Bring a character from")
+                    .filter("BuzzAnimate document", &[buzz_doc::EXTENSION]),
+                Pick::BringFromFile,
+            );
+        }
+        let Some((_, from, candidate)) = picked.and_then(|i| list.get(i).cloned()) else { return };
+        let at = self.editor.current_frame;
+        let mut placed = None;
+        self.editor.doc.edit("Bring Character Here", |scene| {
+            placed = crate::bring::bring(scene, from.as_deref(), &candidate, at);
+        });
+        self.editor.doc.end_gesture();
+        match placed {
+            Some(id) => {
+                self.editor.selection.set([id]);
+                self.editor.status = Some(format!(
+                    "{} brought to frame {} on {}, its frame number set to {}",
+                    candidate.name,
+                    at + 1,
+                    candidate.layer_name,
+                    at + 1
+                ));
+            }
+            None => self.editor.status = Some(format!("Could not bring {} here", candidate.name)),
+        }
+        // What is elsewhere has changed.
+        self.bring_list = None;
+    }
+
+    /// **Read `path` for Bring Character Here**, off the UI thread: its
+    /// scenes, by name, join the list when it is read
+    /// ([`Self::bring_character_dialog`]). Opening it in a tab is not needed.
+    fn bring_load_file(&mut self, path: std::path::PathBuf) {
+        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+        let (send, receive) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let read = Document::open(&path).map_err(|e| e.to_string()).map(|doc| {
+                let names = doc.scene_names();
+                doc.film()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, scene)| (names.get(i).cloned().unwrap_or_default(), Arc::new(scene)))
+                    .collect::<Vec<_>>()
+            });
+            let _ = send.send(read);
+        });
+        self.editor.status = Some(format!("Reading {name} for Bring Character Here\u{2026}"));
+        self.bring_loading = Some((name, receive));
+        self.editor.bring_open = true;
+    }
+
+    /// **Move Stage Frames…**: everything on the stage from one frame to
+    /// another, moved or copied to start at another frame, with one button.
+    /// Frames are shown counted from 1, as the timeline counts them.
+    fn move_stage_frames_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.move_stage.take() else {
+            return;
+        };
+        let end = self.editor.doc.scene().frame_count().max(1);
+        let mut open = true;
+        let mut run = false;
+        let mut cancel = false;
+        egui::Window::new("Move Stage Frames")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("Everything on the stage, every layer at once.");
+                egui::Grid::new("move-stage-grid").num_columns(2).show(ui, |ui| {
+                    ui.label("From frame");
+                    ui.add(egui::DragValue::new(&mut state.first).range(1..=end));
+                    ui.end_row();
+                    ui.label("To frame");
+                    ui.add(egui::DragValue::new(&mut state.last).range(state.first..=end));
+                    ui.end_row();
+                    ui.label("Place at frame");
+                    ui.add(egui::DragValue::new(&mut state.to).range(1..=u32::MAX / 2));
+                    ui.end_row();
+                });
+                ui.checkbox(&mut state.copy, "Keep the original (copy instead of move)");
+                let count = state.last.saturating_sub(state.first) + 1;
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{count} frames land on {}\u{2013}{}. Symbols matched to the frame number (F) are renumbered; the master audio stays where it is.",
+                        state.to,
+                        state.to + count - 1
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button(if state.copy { "Copy" } else { "Move" }).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            let (first, last) = (state.first.max(1) - 1, state.last.max(state.first).max(1) - 1);
+            self.editor.move_stage_frames(first, last, state.to.max(1) - 1, state.copy);
+            self.editor.doc.end_gesture();
+        } else if open && !cancel {
+            self.move_stage = Some(state);
+        }
+    }
+
+    /// **The dialogue heard**: each line given to whoever says it — by the
+    /// answer remembered for that speaker, else by name — and any speaker it
+    /// cannot place asked about in the Who's who window first.
+    fn lip_sync_all_heard(&mut self, pending: PendingLipSyncAll) {
+        let talkers = crate::scene_life::talkers(self.editor.doc.scene());
+        if talkers.is_empty() {
+            self.editor.status = Some("Lip Sync All Characters: there is no character on the stage".into());
+            return;
+        }
+        let cast = self.editor.workspace.speaker_cast.clone();
+        let mut rows: Vec<WhoRow> = Vec::new();
+        for l in &pending.lines {
+            let sample = l.text.split_whitespace().take(8).collect::<Vec<_>>().join(" ");
+            let (speaker, key) = match &l.speaker {
+                Some(s) if l.narrator => {
+                    let _ = s;
+                    continue;
+                }
+                Some(s) => (s.clone(), crate::scene_life::speaker_key(s)),
+                // Heard with no script and naming nobody: whose is it?
+                None if !pending.had_script => ("Lines with no speaker named".to_string(), String::new()),
+                None => continue,
+            };
+            if !key.is_empty() && crate::scene_life::speaker_for(&speaker, &talkers, &cast).is_ok() {
+                continue;
+            }
+            match rows.iter_mut().find(|r| r.key == key && r.speaker == speaker) {
+                Some(row) => row.lines += 1,
+                None => rows.push(WhoRow {
+                    speaker,
+                    key,
+                    sample,
+                    lines: 1,
+                    // One character on the stage: most likely theirs.
+                    choice: usize::from(talkers.len() == 1),
+                }),
+            }
+        }
+        if rows.is_empty() {
+            self.lip_sync_all_finish(pending, &talkers, &cast, None);
+        } else {
+            self.editor.status = Some(format!("Lip Sync All Characters: who says these lines? ({} to answer)", rows.len()));
+            self.who_is_who = Some(WhoIsWho { pending, talkers, rows });
+        }
+    }
+
+    /// **Who's who**: each speaker the lines could not be placed by, with the
+    /// characters on the stage to choose from. Answers are remembered.
+    fn who_is_who_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut who) = self.who_is_who.take() else {
+            return;
+        };
+        let mut open = true;
+        let (mut run, mut cancel) = (false, false);
+        egui::Window::new("Who's who")
+            .collapsible(false)
+            .resizable(true)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("Who says these lines? Answered once, remembered for next time.");
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    egui::Grid::new("who-is-who").num_columns(2).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                        for (r, row) in who.rows.iter_mut().enumerate() {
+                            ui.vertical(|ui| {
+                                ui.strong(&row.speaker);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} line{} \u{00b7} \u{201c}{}\u{201d}",
+                                        row.lines,
+                                        if row.lines == 1 { "" } else { "s" },
+                                        row.sample
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            });
+                            let shown = if row.choice == 0 { "Nobody on screen".to_string() } else { who.talkers[row.choice - 1].name.clone() };
+                            egui::ComboBox::from_id_salt(("who", r)).selected_text(shown).width(180.0).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut row.choice, 0, "Nobody on screen");
+                                for (i, t) in who.talkers.iter().enumerate() {
+                                    ui.selectable_value(&mut row.choice, i + 1, &t.name);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Lip sync").clicked() {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            let mut cast = self.editor.workspace.speaker_cast.clone();
+            let mut unnamed = None;
+            for row in &who.rows {
+                let name = if row.choice == 0 { String::new() } else { who.talkers[row.choice - 1].name.clone() };
+                if row.key.is_empty() {
+                    unnamed = Some(row.choice.checked_sub(1));
+                } else {
+                    cast.insert(row.key.clone(), name);
+                }
+            }
+            self.editor.workspace.speaker_cast = cast.clone();
+            self.editor.workspace.save();
+            let WhoIsWho { pending, talkers, .. } = who;
+            self.lip_sync_all_finish(pending, &talkers, &cast, unnamed.flatten());
+        } else if open && !cancel {
+            self.who_is_who = Some(who);
+        } else {
+            self.editor.status = Some("Lip Sync All Characters: cancelled, nothing was changed".into());
+        }
+    }
+
+    /// The shelf command that performs a character's line, when there is one:
+    /// `autoTalkingAnimation` (Shift+A), with its name and text.
+    fn talking_command(&mut self) -> Option<(String, String)> {
+        let config = buzz_script::default_config_dir();
+        self.commands_ui.ensure(config.as_deref());
+        let command = self.commands_ui.find("autoTalkingAnimation").cloned()?;
+        let source = std::fs::read_to_string(&command.path).ok()?;
+        Some(("autoTalkingAnimation".to_string(), source))
+    }
+
+    /// **Lip Sync All Characters, written**, as one undo step. Every line goes
+    /// to whoever says it; `unnamed` is who says the lines a script did not
+    /// name (when there was no script).
+    ///
+    /// - A character the talking command can drive (a character symbol, Cast
+    ///   or straight from Animate) has it run on each of its lines — the
+    ///   person's own hands, eyes, brows and blinks — and the mouth Rhubarb
+    ///   heard on that line, nowhere else.
+    /// - A Cast character rigged as layers gets the built-in talking, breath
+    ///   between its lines, blinks, and the mouth on its lines.
+    fn lip_sync_all_finish(
+        &mut self,
+        mut pending: PendingLipSyncAll,
+        talkers: &[crate::scene_life::Talker],
+        cast: &std::collections::BTreeMap<String, String>,
+        unnamed: Option<usize>,
+    ) {
+        // Each line's character, by index; the lines rewritten to name it, so
+        // the built-in writer reads them the same way.
+        let mut owner: Vec<Option<usize>> = Vec::with_capacity(pending.lines.len());
+        for l in &mut pending.lines {
+            let who = match (&l.speaker, l.narrator) {
+                (Some(_), true) => None,
+                (Some(s), false) => crate::scene_life::speaker_for(s, talkers, cast).ok().flatten(),
+                (None, _) if !pending.had_script => unnamed,
+                (None, _) => None,
+            };
+            match who {
+                Some(i) => {
+                    let named = talkers[i].folder.and_then(|f| self.editor.doc.scene().layers().get(f).map(|l| l.name.clone()));
+                    l.speaker = Some(named.unwrap_or_else(|| talkers[i].name.clone()));
+                    l.narrator = false;
+                }
+                None => l.narrator = true,
+            }
+            owner.push(who);
+        }
+        let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
+        let command = self.talking_command();
+        // Who the command performs: a character symbol stands for them.
+        let performed: Vec<usize> = (0..talkers.len())
+            .filter(|i| {
+                owner.iter().zip(&pending.lines).any(|(o, l)| {
+                    *o == Some(*i) && crate::scene_life::character_instance_at(self.editor.doc.scene(), &talkers[*i], pending.start + (l.start * fps).round() as u32).is_some()
+                })
+            })
+            .collect();
+        let skip: std::collections::HashSet<buzz_scene::LayerId> = performed.iter().filter_map(|i| talkers[*i].folder).collect();
+
+        let frame = self.editor.current_frame;
+        let checkpoint = self.editor.doc.run_checkpoint();
+        let mut warnings: Vec<String> = Vec::new();
+        let report = match self.editor.lip_sync_all_apply(&pending.lines, &pending.visemes, pending.start, &skip) {
+            Ok(r) => r,
+            Err(e) => {
+                self.editor.status = Some(format!("Lip Sync All Characters: {e}"));
+                return;
+            }
+        };
+        warnings.extend(report.warnings.iter().cloned());
+
+        // The command, line by line, on whoever says it.
+        let mut performed_lines = 0usize;
+        let mut mouthed_lines = 0usize;
+        for &i in &performed {
+            let talker = &talkers[i];
+            // Their lines, a breath apart merged into one.
+            let mut spans: Vec<std::ops::Range<u32>> = Vec::new();
+            for (o, l) in owner.iter().zip(&pending.lines) {
+                if *o != Some(i) {
+                    continue;
+                }
+                let a = pending.start + (l.start * fps).round() as u32;
+                let b = (pending.start + (l.end * fps).round() as u32).max(a + 2);
+                match spans.last_mut() {
+                    Some(last) if a <= last.end + 8 => last.end = last.end.max(b),
+                    _ => spans.push(a..b),
+                }
+            }
+            for span in spans {
+                // On the main timeline, the character picked, the playhead
+                // where the line starts.
+                if !self.editor.doc.scene().edit_path().is_empty() {
+                    self.editor.doc.edit_view(|scene| scene.edit_document());
+                    self.editor.after_context_change();
+                }
+                self.editor.set_frame(span.start);
+                let Some(id) = crate::scene_life::character_instance_at(self.editor.doc.scene(), talker, span.start) else {
+                    continue;
+                };
+                self.editor.selection.set([id]);
+                let mut lip = None;
+                if let Some((name, source)) = &command {
+                    let outcome = self.editor.run_script_source(name, source, vec![span.end.to_string()], false);
+                    match &outcome.error {
+                        Some(e) => warnings.push(format!("{}: {name} stopped at frame {}: {}", talker.name, span.start + 1, e.lines().next().unwrap_or(e))),
+                        None => performed_lines += 1,
+                    }
+                    lip = outcome.context.lip_sync;
+                }
+                // The mouth, Rhubarb's, on this line only: where the command
+                // left it, else reached from the character picked.
+                let Some(keys) = &pending.rhubarb else { continue };
+                if lip.is_none() {
+                    if !self.editor.doc.scene().edit_path().is_empty() {
+                        self.editor.doc.edit_view(|scene| scene.edit_document());
+                        self.editor.after_context_change();
+                    }
+                    self.editor.set_frame(span.start);
+                    self.editor.selection.set([id]);
+                }
+                let (from, to) = lip.unwrap_or((span.start, span.end));
+                let open = self.editor.lip_sync.open;
+                self.open_lip_sync();
+                self.editor.lip_sync.open = open;
+                if let Some((_, _, mouth, layer, placement)) = self.editor.lip_sync_inputs() {
+                    let slice = crate::scene_life::rhubarb_slice(keys, pending.start, from, to);
+                    self.lip_sync_keys(&slice, to.saturating_sub(from), from, mouth, layer, placement);
+                    mouthed_lines += 1;
+                } else if !warnings.iter().any(|w| w.starts_with(&format!("{}: no mouth", talker.name))) {
+                    warnings.push(format!("{}: no mouth found, so its lines are not lip-synced", talker.name));
+                }
+            }
+        }
+        if !self.editor.doc.scene().edit_path().is_empty() {
+            self.editor.doc.edit_view(|scene| scene.edit_document());
+            self.editor.after_context_change();
+        }
+        self.editor.doc.collapse_run(checkpoint, "Lip Sync All Characters");
+        self.editor.set_frame(frame);
+        self.editor.selection.clear();
+
+        let given = owner.iter().filter(|o| o.is_some()).count();
+        let mut say = format!(
+            "Lip Sync All Characters: {given} of {} lines given to characters ({}, {:.1} s)",
+            pending.lines.len(),
+            pending.model,
+            pending.secs
+        );
+        if !performed.is_empty() {
+            say.push_str(&format!(
+                "; {} performed {} lines for {}",
+                command.as_ref().map(|c| c.0.as_str()).unwrap_or("nothing"),
+                performed_lines,
+                performed.iter().map(|i| talkers[*i].name.clone()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if mouthed_lines > 0 {
+            say.push_str(&format!("; Rhubarb mouths on {mouthed_lines} lines"));
+        }
+        if !report.mouths.is_empty() {
+            say.push_str(&format!("; built-in talking for {}", report.mouths.join(", ")));
+        }
+        if command.is_none() && !performed.is_empty() {
+            warnings.push("autoTalkingAnimation is not on the shelf, so those characters only got their mouths".into());
+        }
+        for n in pending.notes.iter().chain(warnings.iter()) {
+            say.push_str(&format!("\n{n}"));
+        }
+        self.editor.status = Some(say);
+    }
+
     fn quit_prompt_dialog(&mut self, ctx: &egui::Context) {
         if !self.quit_prompt {
             return;
@@ -15062,6 +20455,7 @@ impl App {
         self.documents.push(OpenDocument { doc, view });
         let index = self.documents.len() - 1;
         self.switch_to_tab(index);
+        self.editor.keep_master_audio_on_top();
     }
 
     /// **Co-pilot reload.** Put `doc`, freshly read from `path`, into the tab that already
@@ -15121,6 +20515,281 @@ impl App {
         self.active_document = index;
     }
 
+    /// The label a tab shows: the file's name, `*` when unsaved, and the
+    /// untitled ones numbered as Animate numbers them (Untitled-1, -2…).
+    fn tab_label(&self, i: usize) -> String {
+        let doc = self.tab_document(i);
+        let dirty = if doc.is_dirty() { "*" } else { "" };
+        if doc.path().is_some() || doc.origin().is_some() {
+            return format!("{}{dirty}", doc.title());
+        }
+        let n = (0..=i).filter(|&j| {
+            let d = self.tab_document(j);
+            d.path().is_none() && d.origin().is_none()
+        }).count();
+        format!("Untitled-{n}{dirty}")
+    }
+
+    /// Draw the tab strip; what it asked for, if anything.
+    fn document_tabs(&mut self, ui: &mut egui::Ui) -> Option<TabAction> {
+        let mut action = None;
+        {
+            {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for i in 0..self.documents.len() {
+                        let active = i == self.active_document;
+                        let label = self.tab_label(i);
+                        let tip = self
+                            .tab_document(i)
+                            .path()
+                            .or(self.tab_document(i).origin())
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "Not saved yet".into());
+                        let fill = if active { Palette::panel() } else { Palette::bg() };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .stroke(egui::Stroke::new(1.0, if active { Palette::active() } else { Palette::hairline() }))
+                            .corner_radius(egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 })
+                            .inner_margin(egui::Margin { left: 6, right: 0, top: 0, bottom: 0 })
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let text = egui::RichText::new(&label).small();
+                                    let text = if active { text.strong() } else { text };
+                                    let tab = ui
+                                        .add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false))
+                                        .on_hover_text(&tip);
+                                    if tab.clicked() {
+                                        action = Some(TabAction::Switch(i));
+                                    }
+                                    if tab.middle_clicked() {
+                                        action = Some(TabAction::Close(i));
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("\u{d7}").small())
+                                                .frame(false)
+                                                .min_size(egui::vec2(24.0, 24.0)),
+                                        )
+                                        .on_hover_text("Close (Cmd+W)")
+                                        .clicked()
+                                    {
+                                        action = Some(TabAction::Close(i));
+                                    }
+                                });
+                            });
+                    }
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("+").small()).frame(false).min_size(egui::vec2(24.0, 24.0)))
+                        .on_hover_text("New document")
+                        .clicked()
+                    {
+                        action = Some(TabAction::New);
+                    }
+                });
+            }
+        }
+        action
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab: the next or previous tab, round the end.
+    fn cycle_tab(&mut self, step: isize) {
+        let n = self.documents.len() as isize;
+        if n > 1 {
+            let next = (self.active_document as isize + step).rem_euclid(n) as usize;
+            self.switch_to_tab(next);
+        }
+    }
+
+    /// The first tab, from the one in front, whose unsaved changes would be
+    /// lost by quitting. With Auto-Save on, any of them that has a file is
+    /// written here and so is not one.
+    fn next_unsaved_tab(&mut self) -> Option<usize> {
+        let n = self.documents.len();
+        let order = (0..n).map(|k| (self.active_document + k) % n);
+        let mut found = None;
+        for i in order {
+            let auto = self.editor.workspace.auto_save;
+            let doc = if i == self.active_document { &mut self.editor.doc } else { &mut self.documents[i].doc };
+            if !doc.is_dirty() {
+                continue;
+            }
+            if auto && doc.path().is_some() && doc.save().is_ok() {
+                continue;
+            }
+            found = Some(i);
+            break;
+        }
+        found
+    }
+
+    /// Another open document's Library, read-only: browse it, drag a symbol
+    /// onto this stage, or copy the selected one in. What the panel would
+    /// change there is thrown away — that document is edited in its own tab.
+    fn foreign_library_panel(&mut self, ui: &mut egui::Ui, source: usize) {
+        let mut scene = self.tab_document(source).scene().clone();
+        let usage = scene.symbol_usage();
+        // Its own thumbnails are not this document's: ids collide.
+        let _ = buzz_ui::library_panel(ui, &mut scene, &mut self.foreign_library, &usage, &mut |_, _| None);
+        if egui::DragAndDrop::has_payload_of_type::<buzz_ui::library_panel::DraggedSymbol>(ui.ctx()) {
+            self.foreign_drag = Some(source);
+        }
+        ui.separator();
+        ui.label(
+            egui::RichText::new("From another document: drag a symbol onto the stage, or copy it into this one.")
+                .small()
+                .weak(),
+        );
+        let selected = self.foreign_library.selected;
+        if ui
+            .add_enabled(selected.is_some(), egui::Button::new("Use in This Document"))
+            .on_hover_text("Copy the selected symbol, and every symbol it uses, into this document's Library")
+            .clicked()
+            && let Some(id) = selected
+        {
+            self.use_foreign_symbol(source, id);
+        }
+    }
+
+    /// Copy symbol `id` of tab `source` into the document in front, with
+    /// everything it uses; its id here.
+    fn use_foreign_symbol(&mut self, source: usize, id: buzz_scene::SymbolId) -> Option<buzz_scene::SymbolId> {
+        let other = self.tab_document(source).scene().clone();
+        let from = self.tab_label(source).trim_end_matches('*').to_string();
+        let mut copied = None;
+        self.editor.doc.edit("Use Symbol", |scene| copied = scene.import_symbol(&other, id));
+        self.editor.doc.end_gesture();
+        match &copied {
+            Some((new, report)) => {
+                let name = self.editor.doc.scene().library().get(*new).map(|s| s.name.clone()).unwrap_or_default();
+                let more = report.symbols.saturating_sub(1);
+                let extra = if more > 0 { format!(" and {more} symbol(s) it uses") } else { String::new() };
+                self.editor.status = Some(format!("Copied \u{201c}{name}\u{201d}{extra} from {from}"));
+                self.editor.library.selected = Some(*new);
+            }
+            None => self.editor.status = Some(format!("{from} no longer has that symbol")),
+        }
+        copied.map(|(new, _)| new)
+    }
+
+    /// Cmd+W / a tab's ×: close tab `index`, asking first if it has unsaved
+    /// changes — unless Auto-Save can simply write them.
+    fn request_close_tab(&mut self, index: usize) {
+        if index >= self.documents.len() || self.close_prompt.is_some() {
+            return;
+        }
+        let auto = self.editor.workspace.auto_save;
+        let doc = if index == self.active_document { &mut self.editor.doc } else { &mut self.documents[index].doc };
+        let saved_now = auto && doc.is_dirty() && doc.path().is_some() && doc.save().is_ok();
+        if doc.is_dirty() && !saved_now {
+            self.switch_to_tab(index);
+            self.close_prompt = Some(ClosePrompt { index: self.active_document, then: CloseThen::CloseTab });
+            return;
+        }
+        self.close_tab(index);
+    }
+
+    /// Close tab `index` now, unsaved changes and all. The last one closing
+    /// leaves a fresh untitled document, so there is always one to work in.
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.documents.len() {
+            return;
+        }
+        if index != self.active_document {
+            let mut gone = self.documents.remove(index);
+            gone.doc.discard_recovery();
+            if index < self.active_document {
+                self.active_document -= 1;
+            }
+            return;
+        }
+        let (incoming, view) = if self.documents.len() == 1 {
+            let doc = crate::editor::Editor::build_new_document(&self.editor.workspace.new_document.sane());
+            let view = crate::editor::DocView::fresh(&doc);
+            (doc, view)
+        } else {
+            // The tab to the right takes its place, else the one to the left.
+            let next = if index + 1 < self.documents.len() { index + 1 } else { index - 1 };
+            (std::mem::take(&mut self.documents[next].doc), std::mem::take(&mut self.documents[next].view))
+        };
+        let (mut gone, _) = self.activate_document_keeping(incoming, view, false);
+        gone.discard_recovery();
+        buzz_doc::autosave::forget_crash_snapshot();
+        if self.documents.len() == 1 {
+            self.editor.zoom_fit();
+            return;
+        }
+        let next = if index + 1 < self.documents.len() { index + 1 } else { index - 1 };
+        self.documents.remove(index);
+        self.active_document = if next > index { next - 1 } else { next };
+    }
+
+    /// "Save changes to … ?" for the tab `close_prompt` names: Save, Don't
+    /// Save, or Cancel — then on to closing that tab, or to the next unsaved
+    /// one when quitting.
+    fn close_prompt_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ClosePrompt { index, then }) = self.close_prompt else {
+            return;
+        };
+        if index != self.active_document {
+            self.switch_to_tab(index);
+        }
+        let name = self.tab_label(self.active_document).trim_end_matches('*').to_string();
+        let mut choice = None;
+        egui::Modal::new(egui::Id::new("close-prompt")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading(format!("Save changes to \u{201c}{name}\u{201d}?"));
+            ui.label(match then {
+                CloseThen::CloseTab => "Your changes will be lost if you close it without saving.",
+                CloseThen::Quit => "Your changes will be lost if you quit without saving.",
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(0);
+                }
+                if ui.button("Don't Save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(2);
+                }
+            });
+        });
+        let Some(choice) = choice else {
+            return;
+        };
+        self.close_prompt = None;
+        match choice {
+            0 if self.editor.doc.path().is_none() => {
+                // Nowhere to save it yet: Save As, and the close waits for the
+                // user to try again once it has a file.
+                self.save(true);
+                return;
+            }
+            0 => {
+                if let Err(e) = self.editor.doc.save() {
+                    self.editor.status = Some(format!("Could not save: {e}"));
+                    return;
+                }
+            }
+            1 => {}
+            _ => return,
+        }
+        match then {
+            CloseThen::CloseTab => self.close_tab(self.active_document),
+            CloseThen::Quit => {
+                if choice == 1 {
+                    // Not asked about again on the way out.
+                    self.editor.doc.discard_recovery();
+                    self.editor.doc.mark_clean();
+                }
+                self.request_quit();
+            }
+        }
+    }
+
     /// Swap `doc`/`view` into the editor, flush the outgoing document's
     /// autosave and crash snapshot if it is dirty (see the note below), and
     /// reset the per-document caches that must not leak between tabs.
@@ -15130,6 +20799,18 @@ impl App {
         doc: Document,
         view: crate::editor::DocView,
     ) -> (Document, crate::editor::DocView) {
+        self.activate_document_keeping(doc, view, true)
+    }
+
+    /// [`Self::activate_document`]; `keep` false when the outgoing document
+    /// is being thrown away (Close ▸ Don't Save), so it is neither auto-saved
+    /// nor snapshotted for recovery on its way out.
+    fn activate_document_keeping(
+        &mut self,
+        doc: Document,
+        view: crate::editor::DocView,
+        keep: bool,
+    ) -> (Document, crate::editor::DocView) {
         let (mut outgoing_doc, outgoing_view) = self.editor.swap_document(doc, view);
 
         // **A background tab cannot change** — every edit runs through
@@ -15138,7 +20819,18 @@ impl App {
         // bringing up to date is right here, as it stops being active. A
         // periodic per-tab tick would do the same thing far more often for
         // no benefit, since nothing can touch it again until it is focused.
-        if outgoing_doc.is_dirty() {
+        // File ▸ Auto-Save: a tab left with unsaved changes is written to its
+        // own file now, while it is still to hand — nothing reaches a
+        // background tab to save it later.
+        if keep
+            && self.editor.workspace.auto_save
+            && outgoing_doc.is_dirty()
+            && outgoing_doc.path().is_some()
+            && let Err(e) = outgoing_doc.save()
+        {
+            self.editor.status = Some(format!("Auto-Save could not write {}: {e}", outgoing_doc.title()));
+        }
+        if keep && outgoing_doc.is_dirty() {
             outgoing_doc.remember_for_crash();
             if let Some(plan) = outgoing_doc.autosave_plan() {
                 self.jobs.spawn(Pool::Background, move || {
@@ -15337,15 +21029,160 @@ impl App {
         self.save_to(path);
     }
 
+    /// **A document with a master audio has it in every head and body**: the
+    /// first time a document (or a master set on it) is seen, every character
+    /// and head symbol missing the locked master layer on top gets it — one
+    /// undo step, nothing removed. Casting and placing keep it so after.
+    fn guide_with_master_audio(&mut self) {
+        let Some(master) = self.editor.doc.master_audio() else {
+            return;
+        };
+        let key = (self.editor.doc.uid(), format!("{master:?}"));
+        if !self.master_guided.insert(key) {
+            return;
+        }
+        if let Ok(report) = self.editor.doc.add_master_audio_guides()
+            && report.symbols_given_guide > 0
+        {
+            let scene = self.editor.doc.scene().clone();
+            self.editor.sound.refresh(&scene);
+            self.editor.status = Some(format!("Master audio set on top (locked) in {} head and body symbol(s)", report.symbols_given_guide));
+        }
+    }
+
+    /// The Cast characters lifted into `scene`'s stage: `(folder, Cast/<Series>/<Name>)`.
+    fn lifted_characters(scene: &buzz_scene::Scene) -> Vec<(buzz_scene::LayerId, String)> {
+        scene
+            .stage_layers()
+            .iter()
+            .filter(|l| l.kind == buzz_scene::LayerKind::Folder)
+            .filter_map(|l| Some((l.id, l.cast_source.clone().filter(|s| !s.contains('|'))?)))
+            .collect()
+    }
+
+    /// The main symbol's name in the Cast asset `key`, which the write-back keeps.
+    fn cast_main_name(&self, key: &str) -> Option<(buzz_doc::Asset, String)> {
+        let asset = self.editor.assets.assets().iter().find(|a| format!("{}/{}", a.folder, a.name) == key)?.clone();
+        let loaded = self.editor.assets.load(&asset).ok()?;
+        let main = crate::cast_combine::main_symbol(&loaded)?;
+        let name = loaded.library().get(main)?.name.clone();
+        Some((asset, name))
+    }
+
+    /// Take the print of every Cast character of the active scene not yet seen
+    /// (just cast, or the shot just opened). Cheap when there is none new.
+    fn note_cast_prints(&mut self) {
+        let uid = self.editor.doc.uid();
+        let index = self.editor.doc.active_scene();
+        let fresh: Vec<(buzz_scene::LayerId, String)> = Self::lifted_characters(self.editor.doc.scene())
+            .into_iter()
+            .filter(|(folder, _)| !self.cast_prints.contains_key(&(uid, index, *folder)))
+            .collect();
+        for (folder, key) in fresh {
+            let print = self
+                .cast_main_name(&key)
+                .and_then(|(_, main)| crate::cast_pose_edit::lifted_character_print(self.editor.doc.scene(), folder, &main));
+            // A character whose asset is gone, or that cannot be read back, is
+            // remembered as unprintable and never written.
+            self.cast_prints.insert((uid, index, folder), print.unwrap_or(0));
+        }
+        let fresh: Vec<String> = Self::symbol_characters(self.editor.doc.scene())
+            .into_iter()
+            .filter(|key| !self.cast_copy_prints.contains_key(&(uid, index, key.clone())))
+            .collect();
+        for key in fresh {
+            let print = self.placed_copy_print(self.editor.doc.scene(), &key);
+            self.cast_copy_prints.insert((uid, index, key), print.unwrap_or(0));
+        }
+    }
+
+    /// The Cast characters placed in `scene` as one symbol (not lifted into a
+    /// folder): their `Cast/<Series>/<Name>` keys.
+    fn symbol_characters(scene: &buzz_scene::Scene) -> Vec<String> {
+        let mut keys: Vec<String> = scene
+            .stage_layers()
+            .iter()
+            .filter(|l| l.kind != buzz_scene::LayerKind::Folder)
+            .filter_map(|l| l.cast_source.clone().filter(|s| !s.contains('|')))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// [`crate::cast_pose_edit::character_print`] of the copy of Cast
+    /// character `key` placed in `scene` as one symbol with poses.
+    fn placed_copy_print(&self, scene: &buzz_scene::Scene, key: &str) -> Option<u64> {
+        let (_, main) = self.cast_main_name(key)?;
+        let here = scene.library().find_by_name(&main).filter(|s| !s.set.is_empty())?.id;
+        Some(crate::cast_pose_edit::character_print(scene, here))
+    }
+
+    /// **⌘S also saves the Cast**: every Cast character a shot of this
+    /// document changed — everything as it is in the shot — is written back
+    /// over its asset (the old file goes to `_cast_backup`). Returns the names.
+    fn save_cast_changes(&mut self) -> Vec<String> {
+        let uid = self.editor.doc.uid();
+        let stamp = crate::cast_fresh::backup_stamp();
+        let mut saved = Vec::new();
+        for (index, scene) in self.editor.doc.film().iter().enumerate() {
+            for (folder, key) in Self::lifted_characters(scene) {
+                let Some(&before) = self.cast_prints.get(&(uid, index, folder)) else { continue };
+                if before == 0 {
+                    continue;
+                }
+                let Some((asset, main)) = self.cast_main_name(&key) else { continue };
+                let Some(now) = crate::cast_pose_edit::lifted_character_print(scene, folder, &main) else { continue };
+                if now == before {
+                    continue;
+                }
+                match crate::cast_pose_edit::save_lifted_character(&mut self.editor.assets, scene, folder, &asset, &stamp) {
+                    Ok(()) => {
+                        self.cast_prints.insert((uid, index, folder), now);
+                        saved.push(asset.name.clone());
+                    }
+                    Err(e) => saved.push(format!("{} (not saved: {e})", asset.name)),
+                }
+            }
+        }
+        if !saved.is_empty() {
+            self.cast_sheet = None;
+            self.asset_thumbnails.forget();
+        }
+        saved
+    }
+
     /// Write the document where the user said.
     fn save_to(&mut self, path: std::path::PathBuf) {
         match self.editor.doc.save_as(&path) {
             Ok(()) => {
+                let cast = self.save_cast_changes();
                 // Saved: there is nothing left to recover, and the crash
                 // snapshot must not offer to restore what is now on disk.
                 buzz_doc::autosave::forget_crash_snapshot();
                 self.remember_document_directory(&path);
-                self.editor.status = Some(format!("Saved {}", path.display()));
+                // A Cast character's own file (Cast panel ▸ Edit): the Cast
+                // lists it as it now is, and Update takes it into the films.
+                let in_library = self.editor.assets.root().is_some_and(|root| path.starts_with(root));
+                if in_library {
+                    self.editor.assets.rescan();
+                }
+                let character = in_library
+                    .then(|| crate::cast_fresh::cast_characters(&self.editor.assets).into_iter().find(|a| a.path == path))
+                    .flatten();
+                if let Some(character) = character {
+                    self.cast_pose_edited();
+                    self.editor.status = Some(format!(
+                        "Saved {} in the Cast \u{2014} Cast \u{25b8} Update puts it in your open films",
+                        character.name
+                    ));
+                    return;
+                }
+                self.editor.status = Some(if cast.is_empty() {
+                    format!("Saved {}", path.display())
+                } else {
+                    format!("Saved {} \u{2014} and the Cast: {}", path.display(), cast.join(", "))
+                });
             }
             Err(e) => self.editor.status = Some(format!("Could not save: {e}")),
         }
@@ -15445,8 +21282,12 @@ impl App {
         let Some(options) = self.editor.trace_dialog.as_mut() else {
             return;
         };
-        match buzz_ui::trace_dialog(ctx, options) {
+        match buzz_ui::trace_dialog(ctx, options, &mut self.split_choice) {
             buzz_ui::TraceDialogAction::None => {}
+            buzz_ui::TraceDialogAction::TraceAndSplit => {
+                let (o, choice) = (*options, self.split_choice);
+                self.trace_split_with(o, choice);
+            }
             buzz_ui::TraceDialogAction::Trace => {
                 let o = *options;
                 self.editor.confirm_trace_options(o);
@@ -15493,6 +21334,88 @@ impl App {
                 }
             });
         }
+    }
+
+    /// **File ▸ Auto-Save.** A document with a file of its own is written back
+    /// to it once the changes settle: [`AUTO_SAVE_QUIET`] after the last edit,
+    /// never while a mouse button is down (a stroke half-drawn is not a thing
+    /// to save), one write at a time, on the background pool. The write is a
+    /// snapshot, so editing carries on meanwhile; what changed during it is
+    /// picked up by the next one. Untitled work has nowhere to go and keeps
+    /// to the recovery autosave until it is saved once.
+    fn poll_auto_save(&mut self) -> bool {
+        // A finished write first, whether or not the switch is still on.
+        let mut finished = false;
+        if let Some(rx) = &self.auto_save.in_flight
+            && let Ok((plan, result)) = rx.try_recv()
+        {
+            self.auto_save.in_flight = None;
+            finished = true;
+            match result {
+                Ok(()) => {
+                    if self.editor.doc.mark_saved(&plan) {
+                        buzz_doc::autosave::forget_crash_snapshot();
+                    }
+                }
+                Err(e) => self.editor.status = Some(format!("Auto-Save could not write {}: {e}", plan.path().display())),
+            }
+        }
+        if !self.editor.workspace.auto_save || self.auto_save.in_flight.is_some() {
+            return finished;
+        }
+        let revision = self.editor.doc.combined_revision();
+        if self.auto_save.revision != Some(revision) {
+            self.auto_save.revision = Some(revision);
+            self.auto_save.changed_at = Instant::now();
+        }
+        if self.auto_save.changed_at.elapsed() < AUTO_SAVE_QUIET {
+            return finished;
+        }
+        let pointer_down = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.egui_ctx.input(|i| i.pointer.any_down()));
+        if pointer_down {
+            return finished;
+        }
+        let Some(plan) = self.editor.doc.save_plan() else {
+            return finished;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.auto_save.in_flight = Some(rx);
+        self.jobs.spawn(Pool::Background, move || {
+            let result = plan.write().map_err(|e| e.to_string());
+            let _ = tx.send((plan, result));
+        });
+        finished
+    }
+
+    /// When the event loop has to wake for File ▸ Auto-Save, if at all.
+    ///
+    /// An idle document draws no frames (see [`Self::wants_frame`]), and
+    /// [`Self::poll_auto_save`] used to run only from a frame — so an edit
+    /// was written not [`AUTO_SAVE_QUIET`] after it but whenever the pointer
+    /// next moved, and never while the window sat untouched. This is the
+    /// wake that runs it: at the end of the quiet spell, then every
+    /// [`AUTO_SAVE_RETRY`] while a write is out or a held button keeps it
+    /// waiting. `None` when there is nothing it could write.
+    fn auto_save_wake(&self) -> Option<Instant> {
+        if !self.editor.workspace.auto_save {
+            return None;
+        }
+        let now = Instant::now();
+        if self.auto_save.in_flight.is_some() {
+            return Some(now + AUTO_SAVE_RETRY);
+        }
+        let doc = &self.editor.doc;
+        if doc.path().is_none() || !doc.is_dirty() {
+            return None;
+        }
+        // An edit no poll has seen yet starts its quiet spell now.
+        if self.auto_save.revision != Some(doc.combined_revision()) {
+            return Some(now);
+        }
+        Some((self.auto_save.changed_at + AUTO_SAVE_QUIET).max(now + AUTO_SAVE_RETRY))
     }
 
     /// An [`Ahead`] over this app's own fields (for callers that do not hold
@@ -15761,6 +21684,8 @@ impl App {
         }
         // Stop a scrub's short audio burst once the drag has paused.
         self.editor.tick_scrub();
+        // The pen pressures that belong to the moves egui is about to hand over.
+        self.frame_pen_moves = std::mem::take(&mut self.os_pen_moves);
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
@@ -15893,9 +21818,11 @@ impl App {
             self.last_stage_area.unwrap_or(FALLBACK_STAGE_AREA)
         };
         active.stage_area = stage_area;
+        let no_pointer = output.platform_output.cursor_icon == egui::CursorIcon::None;
         active
             .egui_state
             .handle_platform_output(&window, output.platform_output);
+        hide_system_cursor(&mut self.system_cursor_hidden, no_pointer && window.has_focus());
 
         // When egui next wants to be repainted, folded into `wants_frame` so the
         // idle loop honours its animations. A zero delay means "again now"; the
@@ -15958,6 +21885,11 @@ impl App {
             if let Ok(built) = build.results.try_recv() {
                 self.lights.lights.install(built);
                 self.shade_build = None;
+                // Built, and still nothing to show: none is owed any more.
+                if self.lights.lights.is_empty() {
+                    let key = (self.editor.scene().revision(), self.editor.current_frame, rig);
+                    self.shading_owes_nothing = Some(key);
+                }
                 // The stage's shading changed, so a retained encoding is stale.
                 self.lights_generation = self.lights_generation.wrapping_add(1);
                 active.window.request_redraw();
@@ -16016,16 +21948,20 @@ impl App {
         // ever be built for it, and calling it cold forever would refuse the
         // retained encoding on every frame and re-encode the whole stage at the
         // display's rate. See `buzz_render::document::LightDetail`.
+        let shade_key = (self.editor.scene().revision(), self.editor.current_frame, rig);
         let cold = light_cache_empty_of(&self.pipeline, &self.lights)
             && self.editor.scene().lights().is_active()
             && light_detail_of(&self.pipeline, &self.lights)
-                == buzz_render::document::LightDetail::Full;
+                == buzz_render::document::LightDetail::Full
+            // Drawn once already with nothing to build: not owed, so not cold.
+            && self.shading_owes_nothing != Some(shade_key);
         let building = self.shade_build.is_some();
         let bulk = cold || self.editor.is_gesturing();
         // Has the light come to rest? Nothing is recorded or built while it is
         // still moving — see where the batch is started, below.
         let settled = aim == self.shade_aim;
         self.shade_aim = aim;
+        let shade_queued = !building && settled;
         // Not while the cache is lent: the pipeline only runs when these are
         // already `INLINE_BUDGET` and `true` (see `can_encode_ahead`), and they
         // were set so before it was lent.
@@ -16035,7 +21971,7 @@ impl App {
             } else {
                 buzz_render::lighting::INLINE_BUDGET
             });
-            self.lights.lights.set_queue(!building && settled);
+            self.lights.lights.set_queue(shade_queued);
             // T14: while a light is being dragged a heavy frame leaves its
             // crescents out (`DrawCache::set_draft`); they return on release.
             self.lights.set_draft(self.editor.light_gesture.is_some());
@@ -16089,6 +22025,12 @@ impl App {
             // frame after release from reusing it.
             lights: rig ^ u64::from(drafting) ^ (u64::from(self.lights.draft_on()) << 1),
             painted_preview: paints_into_scene,
+            mask_drawn_on: self
+                .editor
+                .selection
+                .active_layer()
+                .filter(|id| self.editor.scene().layers().get(*id).is_some_and(|l| l.kind.is_mask() && !l.locked))
+                .map(|id| id.0),
         };
         // **Only a preview that is painted into the scene invalidates it.**
         //
@@ -16138,6 +22080,24 @@ impl App {
             && !paints_into_scene
             && self.stage_bands == 0
             && self.stage_stamp.as_ref() == Some(&stamp);
+        // What the live app reports in `/api/state`'s `perf`: frames drawn,
+        // how many re-encoded the stage, and what made the last one.
+        self.perf.frames += 1;
+        if !reuse {
+            self.perf.encodes += 1;
+            self.perf.last_cause = encode_cause(
+                self.stage_stamp.as_ref(),
+                &stamp,
+                [
+                    ("not retained", !self.retain_stage),
+                    ("cold", cold),
+                    ("stale", stale_encoding),
+                    ("painted preview", paints_into_scene),
+                    ("bands", self.stage_bands != 0),
+                ],
+            );
+            *self.perf.causes.entry(self.perf.last_cause.clone()).or_insert(0) += 1;
+        }
         // Already banding, coming into this frame: the band encode below —
         // one `cache.begin`/`end` around all of them — is what actually draws
         // this frame, and `finish_stage_frame` runs once after it instead.
@@ -16254,6 +22214,8 @@ impl App {
                 scale,
                 &mut self.lights,
             );
+            // The colour picker reads the stage at this same level of detail.
+            self.editor.stage_detail = Some(self.lights.detail());
             if let Some(inputs) = &seek_inputs {
                 let missed = self.lights.symbol_scenes.builds
                     + self.lights.symbol_scenes.first_sightings
@@ -16274,6 +22236,7 @@ impl App {
                 &mut self.stage_stamp,
                 &mut self.stage_stale,
                 pending_stamp.take().expect("set just above"),
+                ShadingOwed { queued: shade_queued, key: shade_key, owes_nothing: &mut self.shading_owes_nothing },
             );
 
             // **A frame the ordinary ladder cannot fit even at
@@ -16384,6 +22347,16 @@ impl App {
         // for this window first is the opening scene, not an empty rectangle.
         active.reveal();
 
+        // egui's texture uploads go in before the surface can turn this frame
+        // away: a delta is handed out once, so one dropped by an Outdated or
+        // Occluded return below loses the font atlas's first full upload, and
+        // the next frame's partial update of it panics in egui-wgpu.
+        for (id, delta) in &output.textures_delta.set {
+            active
+                .egui_renderer
+                .update_texture(&active.gpu.device, &active.gpu.queue, *id, delta);
+        }
+
         use wgpu::CurrentSurfaceTexture as Cst;
         let acquire_started = Instant::now();
         let acquired = active.surface.get_current_texture();
@@ -16400,13 +22373,18 @@ impl App {
                 return Ok(());
             }
             // Genuinely occluded — another window over this one, or a session
-            // locked. Ask for the frame that will be wanted when it is not.
+            // locked. **Not asked for again at once**: that spun the loop at
+            // well over a thousand frames a second, a core at 100%, for as long
+            // as the window stayed covered. The window's `Occluded(false)`
+            // asks for the frame when it is uncovered; a quiet retry a few
+            // times a second covers a platform that does not say.
             Cst::Timeout | Cst::Occluded => {
-                active.window.request_redraw();
+                self.occluded_retry = Some(Instant::now() + Duration::from_millis(250));
                 return Ok(());
             }
             other => return Err(anyhow::anyhow!("acquiring surface texture: {other:?}")),
         };
+        self.occluded_retry = None;
         let surface_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -16418,6 +22396,7 @@ impl App {
         // own scene has been consumed, because it borrows the same Vello scene
         // to build into. At most a handful per frame; see `thumbnails`.
         if self.thumbnails.pending() {
+            *self.perf.redraws.entry("thumbnails").or_insert(0) += 1;
             let mut scratch = buzz_render::vello::Scene::new();
             self.thumbnails.fulfil(
                 &mut active.gpu,
@@ -16437,6 +22416,7 @@ impl App {
         // and a strip filling in one frame at a time would flicker its way
         // into existence while the user watched.
         if self.preview.pending() {
+            *self.perf.redraws.entry("preview").or_insert(0) += 1;
             let mut scratch = buzz_render::vello::Scene::new();
             self.preview.fulfil(
                 &mut active.gpu,
@@ -16469,6 +22449,7 @@ impl App {
         // reason. Kept separate so a document with a big library and a disk
         // with a big asset folder do not each spend the other's budget.
         if self.asset_thumbnails.pending() {
+            *self.perf.redraws.entry("asset_thumbnails").or_insert(0) += 1;
             let mut scratch = buzz_render::vello::Scene::new();
             self.asset_thumbnails.fulfil(
                 &mut active.gpu,
@@ -16541,6 +22522,7 @@ impl App {
                     &mut self.stage_stamp,
                     &mut self.stage_stale,
                     stamp,
+                    ShadingOwed { queued: shade_queued, key: shade_key, owes_nothing: &mut self.shading_owes_nothing },
                 );
                 // The two redraw requests skipped above for band mode,
                 // read now that `finish_stage_frame` has actually set
@@ -16627,11 +22609,6 @@ impl App {
             );
         }
 
-        for (id, delta) in &output.textures_delta.set {
-            active
-                .egui_renderer
-                .update_texture(&active.gpu.device, &active.gpu.queue, *id, delta);
-        }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [w, h],
             pixels_per_point: output.pixels_per_point,
@@ -16681,6 +22658,7 @@ impl App {
 
         self.keep_crash_snapshot();
         self.poll_autosave();
+        self.poll_auto_save();
 
         // Close the frame: store its section times and warn if one blew the
         // budget. This is the watchdog that catches an O(document) cost creeping
@@ -16798,6 +22776,22 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         use crate::title_bar::TitleBar;
 
+        // **The pen's pressure, read while its event is still the one being
+        // handled** — see `os_pen_moves`. A release is left alone: it reports
+        // no pressure, and the stroke ends at the pressure it was drawn at.
+        match &event {
+            WindowEvent::CursorMoved { .. } => {
+                let pressure = tablet_pressure_now();
+                self.os_pen_last = pressure;
+                self.os_pen_moves.push(pressure);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => self.os_pen_last = tablet_pressure_now(),
+            _ => {}
+        }
+
         let Some(active) = self.active.as_mut() else {
             return;
         };
@@ -16827,6 +22821,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         let response = active.egui_state.on_window_event(&active.window, &event);
+        restore_clipboard_key(&mut active.egui_state, &event);
         // **Not for `RedrawRequested`:** egui-winit answers every one of those
         // with `repaint: true`, so asking for a redraw here made each frame
         // order the next one and an idle document re-rendered forever (Bimari5:
@@ -16838,6 +22833,11 @@ impl ApplicationHandler<UserEvent> for App {
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             WAKE_EGUI_EVENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             active.window.request_redraw();
+        }
+        // The pointer back the moment it leaves the window or the app loses
+        // the keys, whatever the next frame says.
+        if matches!(event, WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. }) {
+            hide_system_cursor(&mut self.system_cursor_hidden, false);
         }
 
         match event {
@@ -16869,6 +22869,10 @@ impl ApplicationHandler<UserEvent> for App {
                         active.window.set_cursor(winit::window::CursorIcon::from(direction));
                     }
                 }
+            }
+            WindowEvent::Occluded(false) => {
+                self.occluded_retry = None;
+                active.window.request_redraw();
             }
             WindowEvent::Resized(size) => {
                 active.resize(size.width, size.height);
@@ -16967,6 +22971,22 @@ impl ApplicationHandler<UserEvent> for App {
         // the fix for a static file burning a whole core (and a GPU) doing
         // nothing. Input events and the egui wake callback both request a
         // redraw of their own, so nothing is missed.
+        // File ▸ Auto-Save does not need a frame, only a turn: the check is
+        // run here, and a frame is asked for only once a write lands, to
+        // clear the tab's `*`.
+        if self.poll_auto_save()
+            && let Some(active) = &self.active
+        {
+            active.window.request_redraw();
+        }
+        // The covered window's quiet retry, once it is due.
+        if self.occluded_retry.is_some_and(|at| Instant::now() >= at)
+            && let Some(active) = &self.active
+        {
+            self.occluded_retry = None;
+            active.window.request_redraw();
+        }
+        let auto_save = self.auto_save_wake();
         match self.wants_frame() {
             Redraw::Now => {
                 if let Some(active) = &self.active {
@@ -16975,10 +22995,14 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.set_control_flow(ControlFlow::Poll);
             }
             Redraw::At(instant) => {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(instant));
+                let until = auto_save.map_or(instant, |at| at.min(instant));
+                event_loop.set_control_flow(ControlFlow::WaitUntil(until));
             }
             Redraw::Idle => {
-                event_loop.set_control_flow(ControlFlow::Wait);
+                event_loop.set_control_flow(match auto_save {
+                    Some(at) => ControlFlow::WaitUntil(at),
+                    None => ControlFlow::Wait,
+                });
             }
         }
     }
@@ -17103,6 +23127,32 @@ impl App {
     fn drop_target(&self, pointer: egui::Pos2, dragged: &[buzz_ui::PanelId]) -> Option<DropTarget> {
         const PROXIMITY_MARGIN: f32 = 28.0;
 
+        // 0. An empty side's edge strip. First, because the far-right strip
+        // lies over the inner column and must win there.
+        if let Some((dock, strip)) = self.edge_zones.iter().find(|(_, r)| r.contains(pointer)) {
+            // The bar sits on the edge the new column will grow from.
+            let bar = match dock {
+                buzz_ui::Dock::Left => egui::Rect::from_min_max(
+                    strip.left_top(),
+                    egui::pos2(strip.left() + 4.0, strip.bottom()),
+                ),
+                buzz_ui::Dock::Bottom => egui::Rect::from_min_max(
+                    egui::pos2(strip.left(), strip.bottom() - 4.0),
+                    strip.right_bottom(),
+                ),
+                _ => egui::Rect::from_min_max(
+                    egui::pos2(strip.right() - 4.0, strip.top()),
+                    strip.right_bottom(),
+                ),
+            };
+            return Some(DropTarget::Column {
+                dock: *dock,
+                before: None,
+                line: bar,
+                highlight_rect: Some(*strip),
+            });
+        }
+
         // Candidate drop zones that do not already contain the panel being carried.
         let candidates: Vec<&DropZone> = self
             .drop_zones
@@ -17212,9 +23262,21 @@ impl App {
     }
 
     /// Carry a dragged panel, show where it would land, and land it.
-    fn drag_docking(&self, ctx: &egui::Context, requests: &mut DockRequests) {
-        let Some(dragged) = egui::DragAndDrop::payload::<DraggedPanels>(ctx) else {
-            return;
+    ///
+    /// `window` is a floating section being moved by its own title bar. egui
+    /// is already moving that window, so it is only ever *docked* from here:
+    /// let go anywhere but over a dock and it simply stays where it was put.
+    fn drag_docking(
+        &self,
+        ctx: &egui::Context,
+        window: Option<&[buzz_ui::PanelId]>,
+        requests: &mut DockRequests,
+    ) {
+        let payload = egui::DragAndDrop::payload::<DraggedPanels>(ctx);
+        let (dragged, by_window) = match (&payload, window) {
+            (Some(carried), _) => (carried.0.clone(), false),
+            (None, Some(panels)) => (panels.to_vec(), true),
+            (None, None) => return,
         };
         let accent = DROP_ACCENT;
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -17224,10 +23286,9 @@ impl App {
         let pointer = ctx.pointer_latest_pos();
 
         // The name travels with the pointer, so what is being carried is
-        // never in doubt.
-        if let Some(p) = pointer {
+        // never in doubt. A window being moved is its own label.
+        if let Some(p) = pointer.filter(|_| !by_window) {
             let names = dragged
-                .0
                 .iter()
                 .map(|id| id.tab_title())
                 .collect::<Vec<_>>()
@@ -17243,7 +23304,9 @@ impl App {
                 });
         }
 
-        let target = pointer.and_then(|p| self.drop_target(p, &dragged.0));
+        let target = pointer
+            .and_then(|p| self.drop_target(p, &dragged))
+            .filter(|t| !(by_window && matches!(t, DropTarget::Float(_))));
         match &target {
             Some(DropTarget::Section { rect, .. }) => {
                 // Tabbing in: a filled green wash under a glowing clear green border,
@@ -17299,20 +23362,20 @@ impl App {
 
         if ctx.input(|i| i.pointer.any_released()) {
             egui::DragAndDrop::clear_payload(ctx);
-            // A grip carries a whole section — every panel in `dragged.0` — and
+            // A grip carries a whole section — every panel in `dragged` — and
             // it must land as one: one section-level request for the first
             // panel, rather than one per-panel request that would split the
             // section back apart on the way down. A single tab dragged out
             // still goes through the old per-panel requests.
-            let whole_section = dragged.0.len() > 1;
+            let whole_section = dragged.len() > 1;
             match target {
                 Some(DropTarget::Section { front, .. }) => {
                     if whole_section {
-                        if dragged.0[0] != front {
-                            requests.section_groups.push((dragged.0[0], front));
+                        if dragged[0] != front {
+                            requests.section_groups.push((dragged[0], front));
                         }
                     } else {
-                        for id in &dragged.0 {
+                        for id in &dragged {
                             if *id != front {
                                 requests.groups.push((*id, front));
                             }
@@ -17321,9 +23384,9 @@ impl App {
                 }
                 Some(DropTarget::Column { dock, before, .. }) => {
                     if whole_section {
-                        requests.section_docks.push((dragged.0[0], dock, before));
+                        requests.section_docks.push((dragged[0], dock, before));
                     } else {
-                        for id in &dragged.0 {
+                        for id in &dragged {
                             requests.docks.push((*id, dock, before));
                         }
                     }
@@ -17332,9 +23395,9 @@ impl App {
                     if whole_section {
                         requests
                             .section_floats
-                            .push((dragged.0[0], (pos.x, pos.y)));
+                            .push((dragged[0], (pos.x, pos.y)));
                     } else {
-                        for id in &dragged.0 {
+                        for id in &dragged {
                             requests.floats.push((*id, (pos.x, pos.y)));
                         }
                     }
@@ -17970,8 +24033,14 @@ fn section_header(
                         && ui.available_width() >= inline
                     {
                         let height = ui.available_height().max(buzz_ui::theme::Tokens::CONTROL_H);
+                        // All the empty run but a grip's width at the end, so
+                        // the tools have the room the header has — it was
+                        // exactly the minimum, and the rest of the line was cut
+                        // off beside a header still mostly empty.
+                        const GRIP: f32 = 48.0;
+                        let width = (ui.available_width() - GRIP).max(inline);
                         let (slot, _) =
-                            ui.allocate_exact_size(egui::vec2(inline, height), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
                         tools_slot = Some(slot);
                     }
                     let rest = ui.available_size();
@@ -19015,6 +25084,61 @@ mod idle_tests {
         app
     }
 
+    /// A picture on the stage, selected: a small two-colour PNG imported full size.
+    fn with_picture() -> App {
+        let mut app = opened();
+        let dir = std::env::temp_dir().join(format!("buzz-trace-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("two_colours.png");
+        image::RgbaImage::from_fn(64, 48, |x, _| if x < 32 { image::Rgba([200, 40, 40, 255]) } else { image::Rgba([40, 40, 200, 255]) }).save(&path).unwrap();
+        app.editor.import_image_full_size(&path).unwrap();
+        assert!(app.editor.picture_selection_status().is_none(), "the picture is selected");
+        app
+    }
+
+    /// **Trace + Split opens the Trace Picture dialog with Split on** (user 2026-11-30: "I don't
+    /// see the old panel that could be adjusted and configured"), set to the split's trace; the
+    /// bold one for Trace Bold + Split. Nothing is traced until the dialog says so.
+    #[test]
+    fn trace_split_opens_the_dialog_with_split_on() {
+        for (command, bold) in [(Command::TraceSplit, false), (Command::TraceBoldSplit, true)] {
+            let mut app = with_picture();
+            app.dispatch(command);
+            let options = app.editor.trace_dialog.expect("the dialog is open");
+            assert!(app.split_choice.enabled, "{command:?}: Split into layers is on");
+            assert_eq!(options.bold_outlines, bold, "{command:?}: the split's own trace");
+            assert!(app.editor.pending_trace.is_none() && app.trace_running.is_none(), "{command:?}: nothing traced yet");
+        }
+        // The plain Trace Picture… dialog offers the split, off.
+        let mut app = with_picture();
+        app.split_choice.enabled = true;
+        app.dispatch(Command::TraceBitmapOptions);
+        assert!(app.editor.trace_dialog.is_some());
+        assert!(!app.split_choice.enabled);
+    }
+
+    /// **The dialog's Trace + Split traces, then splits with what it was set to**: the trace is
+    /// queued, the split waits for it in the traced look, and the split's choices (fog and smoke,
+    /// find again, how many objects, scene) are what the next split runs with.
+    #[test]
+    fn the_dialogs_trace_and_split_carries_its_choices() {
+        let mut app = with_picture();
+        app.dispatch(Command::TraceBoldSplit);
+        let options = app.editor.trace_dialog.unwrap();
+        let choice = buzz_ui::SplitChoice { enabled: true, fog_and_smoke: false, find_again: true, max_objects: 5, small_objects: false, masks: buzz_ui::SplitMasks::Sam2, scene: buzz_ui::SplitScene::Indoor };
+        app.trace_split_with(options, choice);
+        assert!(app.editor.trace_dialog.is_none(), "the dialog closes");
+        assert!(app.editor.pending_trace.is_some() || app.trace_running.is_some(), "the trace is queued");
+        assert_eq!(app.split_after_trace, Some(crate::bg_objects::SplitLook::Bold));
+        assert!(app.split_redetect && !app.split_atmosphere);
+        assert_eq!(app.split_pending_choice, Some(choice));
+        // Asked again, the dialog opens with what was used.
+        app.editor.pending_trace = None;
+        app.trace_running = None;
+        app.dispatch(Command::TraceBoldSplit);
+        assert_eq!(app.editor.trace_dialog, Some(options));
+    }
+
     #[test]
     fn a_quiet_document_wants_no_frame() {
         let app = opened();
@@ -19140,6 +25264,2082 @@ mod idle_tests {
         assert!(opened, "right-clicking the stage should raise its menu");
     }
 
+    /// Survey: every right-click entry, on every kind of thing it can be
+    /// opened over, through the same `dispatch` the menus use. Prints what each
+    /// did; fails only on a panic. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn survey_right_click_entries() {
+        use buzz_scene::ShapeData;
+        let square = |x: f64| {
+            ShapeData::filled(
+                buzz_geom::Shape::to_path(&buzz_geom::Rect::new(x, 100.0, x + 80.0, 180.0), 1e-9),
+                peniko::Color::from_rgb8(200, 40, 40),
+            )
+        };
+        let png = {
+            let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 120, 200, 255]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        // Each fixture: a fresh app with one thing selected on frame 0 of a
+        // two-keyframe layer.
+        let fixture = |kind: &str| -> App {
+            let mut app = App::new(GpuPreference::Automatic);
+            app.recovery.found.clear();
+            let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+            let mut ids = Vec::new();
+            app.editor.doc.edit("fixture", |s| {
+                ids.push(s.add_shape(layer, square(100.0)).unwrap());
+                ids.push(s.add_shape(layer, square(300.0)).unwrap());
+                s.update_layer(layer, |l| {
+                    l.frames.insert_keyframe(10);
+                });
+            });
+            app.editor.doc.end_gesture();
+            app.editor.selection.set([ids[0]]);
+            match kind {
+                "shape" => {}
+                "group" => {
+                    app.editor.selection.set([ids[0], ids[1]]);
+                    app.dispatch(Command::GroupSelection);
+                }
+                "instance" => app.editor.run(Command::ConvertToSymbol),
+                "bitmap" => {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("pic.png");
+                    std::fs::write(&path, &png).unwrap();
+                    app.editor.import_image(&path).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            app.editor.doc.end_gesture();
+            app
+        };
+        let stage_menu = [
+            Command::Cut, Command::Copy, Command::Paste, Command::Delete,
+            Command::RotateClockwise, Command::RotateAnticlockwise, Command::FlipHorizontal, Command::FlipVertical,
+            Command::BringToFront, Command::BringForward, Command::SendBackward, Command::SendToBack,
+            Command::GroupSelection, Command::UngroupSelection, Command::BreakApart, Command::ConvertToSymbol,
+            Command::ClearAllKeyframes, Command::RigHead, Command::EvenLines, Command::RemoveBackgroundSpecks,
+            Command::CopyMotion, Command::CopyPose, Command::CopyPerformance, Command::SelectAll,
+        ];
+        for kind in ["shape", "group", "instance", "bitmap"] {
+            for &c in &stage_menu {
+                let mut app = fixture(kind);
+                let sel_before = app.editor.selection.len();
+                let rev = app.editor.doc.scene().revision();
+                app.editor.status = None;
+                app.dispatch(c);
+                let changed = app.editor.doc.scene().revision() != rev;
+                println!(
+                    "STAGE {kind:9} {:28} changed={changed:5} sel {sel_before}->{} status={:?}",
+                    c.label(), app.editor.selection.len(), app.editor.status
+                );
+            }
+        }
+        for kind in ["shape", "group", "instance", "bitmap"] {
+            let mut app = fixture(kind);
+            let count = |app: &App| app.editor.doc.scene().layers().iter().next().unwrap().frames.objects_at(0).len();
+            let before = count(&app);
+            app.dispatch(Command::Copy);
+            app.dispatch(Command::Paste);
+            println!("PASTE {kind:9} objects {before} -> {} library={} status={:?}", count(&app), app.editor.doc.scene().library().len(), app.editor.status);
+            let mut app = fixture(kind);
+            app.dispatch(Command::GroupSelection);
+            println!("GROUP1 {kind:9} sel={} status={:?}", app.editor.selection.len(), app.editor.status);
+        }
+        // The frame menu, on a keyframe, inside its span, on the next
+        // keyframe, and past the layer's end.
+        let frame_menu = [
+            Command::InsertFrame, Command::RemoveFrame, Command::InsertKeyframe, Command::InsertBlankKeyframe,
+            Command::ClearKeyframe, Command::CreateMotionTween, Command::CreateShapeTween, Command::CreateClassicTween,
+            Command::RemoveTween,
+        ];
+        for frame in [0u32, 5, 10, 25] {
+            for &c in &frame_menu {
+                for kind in ["shape", "instance"] {
+                    let mut app = fixture(kind);
+                    let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+                    app.editor.set_frame(frame);
+                    app.editor.selection.set_timeline(buzz_ui::TimelineSelection::cell(layer, frame));
+                    let rev = app.editor.doc.scene().revision();
+                    app.editor.status = None;
+                    app.dispatch(c);
+                    let changed = app.editor.doc.scene().revision() != rev;
+                    println!(
+                        "FRAME f{frame:<3} {kind:9} {:24} changed={changed:5} status={:?}",
+                        c.label(), app.editor.status
+                    );
+                }
+            }
+        }
+    }
+
+    /// **Copy and Paste of an instance is another of the same symbol**, not a
+    /// new one: the Library keeps one entry and both instances follow it.
+    #[test]
+    fn pasting_an_instance_reuses_its_symbol() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        let mut id = None;
+        app.editor.doc.edit("fixture", |s| {
+            id = s.add_shape(
+                layer,
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 50.0, 50.0), 1e-9),
+                    peniko::Color::BLACK,
+                ),
+            );
+        });
+        app.editor.selection.set([id.unwrap()]);
+        app.editor.run(Command::ConvertToSymbol);
+        assert_eq!(app.editor.doc.scene().library().len(), 1);
+        app.dispatch(Command::Copy);
+        app.dispatch(Command::Paste);
+        let scene = app.editor.doc.scene();
+        assert_eq!(scene.library().len(), 1, "no second copy of the symbol");
+        let symbols: Vec<_> = scene.layers().get(layer).unwrap().objects_at(0).iter().filter_map(|o| o.instance().map(|i| i.symbol)).collect();
+        assert_eq!(symbols.len(), 2, "two instances");
+        assert_eq!(symbols[0], symbols[1], "of the one symbol");
+    }
+
+    /// **F8 asks for the name and type first**, as Animate's Convert to
+    /// Symbol dialog does: nothing is converted until it is accepted, the
+    /// typed name replaces the default, and the chosen type is the symbol's.
+    #[test]
+    fn convert_to_symbol_asks_for_its_name_and_type() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        let mut id = None;
+        app.editor.doc.edit("fixture", |s| {
+            id = s.add_shape(
+                layer,
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 50.0, 50.0), 1e-9),
+                    peniko::Color::BLACK,
+                ),
+            );
+        });
+        app.editor.selection.set([id.unwrap()]);
+        app.dispatch(Command::ConvertToSymbol);
+        assert!(app.symbol_dialog.is_some(), "the dialog is up");
+        assert_eq!(app.editor.doc.scene().library().len(), 0, "nothing converted yet");
+        assert_eq!(app.symbol_dialog.as_ref().unwrap().name, "Symbol 1");
+
+        let ctx = egui::Context::default();
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| app.symbol_dialog_ui(ui.ctx()));
+        };
+        // First frame focuses the field with the default selected.
+        frame(&mut app, vec![]);
+        app.symbol_dialog.as_mut().unwrap().kind = buzz_scene::SymbolKind::MovieClip;
+        frame(&mut app, vec![egui::Event::Text("Hero Head".into())]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![enter]);
+
+        assert!(app.symbol_dialog.is_none(), "Enter accepts");
+        let scene = app.editor.doc.scene();
+        let symbol = scene.library().find_by_name("Hero Head").expect("named as typed");
+        assert_eq!(symbol.kind, buzz_scene::SymbolKind::MovieClip);
+        assert_eq!(app.editor.library.new_symbol_kind, buzz_scene::SymbolKind::MovieClip, "remembered");
+        assert!(app.editor.library.naming().is_none(), "no second ask in the Library");
+
+        // Escape on the next one converts nothing.
+        app.editor.selection.set([]);
+        app.dispatch(Command::NewSymbol);
+        frame(&mut app, vec![]);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![escape]);
+        assert!(app.symbol_dialog.is_none());
+        assert_eq!(app.editor.doc.scene().library().len(), 1, "cancelled");
+    }
+
+    /// **Duplicate Symbol asks for the copy's name** (user 2026-11-28): the
+    /// dialog opens with "<name> copy" selected and the original's type;
+    /// nothing is copied until it is accepted, the typed name is the copy's,
+    /// and the instance on the stage shows the copy.
+    #[test]
+    fn duplicate_symbol_asks_for_the_new_name() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        let mut id = None;
+        app.editor.doc.edit("fixture", |s| {
+            id = s.add_shape(
+                layer,
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 50.0, 50.0), 1e-9),
+                    peniko::Color::BLACK,
+                ),
+            );
+        });
+        app.editor.selection.set([id.unwrap()]);
+        app.editor.convert_selection_to_symbol_as(Some("Hero"), buzz_scene::SymbolKind::Graphic);
+        let instance = app.editor.selection.iter().next().expect("the instance is selected");
+        app.dispatch(Command::DuplicateSymbol);
+        assert!(app.symbol_dialog.is_some(), "the dialog is up");
+        assert_eq!(app.symbol_dialog.as_ref().unwrap().name, "Hero copy");
+        assert_eq!(app.editor.doc.scene().library().len(), 1, "nothing copied yet");
+
+        let ctx = egui::Context::default();
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| app.symbol_dialog_ui(ui.ctx()));
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("Hero Waving".into())]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![enter]);
+        assert!(app.symbol_dialog.is_none(), "Enter accepts");
+        let scene = app.editor.doc.scene();
+        let copy = scene.library().find_by_name("Hero Waving").expect("named as typed");
+        assert_eq!(copy.kind, buzz_scene::SymbolKind::Graphic, "the original's type");
+        let shown = scene.find_object(instance).and_then(|(_, o)| o.instance().map(|i| i.symbol));
+        assert_eq!(shown, Some(copy.id), "the instance shows the copy");
+        assert_eq!(scene.library().len(), 2);
+    }
+
+    /// **The stage menu acts on what was right-clicked**, not on whatever the
+    /// pointer crosses on its way to an entry. The selection used to be made
+    /// inside the menu, every frame it was open, from the pointer's current
+    /// position — so artwork lying under "Delete" was selected in place of
+    /// the right-clicked object, and deleted.
+    #[test]
+    fn the_stage_menu_keeps_the_right_clicked_object() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
+        let mods = egui::Modifiers::default();
+        let drive = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        drive(&mut app, vec![]);
+
+        // Two squares, one where the click lands and one where the pointer
+        // goes next, both on the stage.
+        let a = egui::pos2(700.0, 430.0);
+        let b = egui::pos2(760.0, 470.0);
+        let doc = |app: &App, p: egui::Pos2| {
+            app.editor.screen_to_edit(buzz_geom::Point::new(
+                (p.x - app.stage_area_min.x) as f64,
+                (p.y - app.stage_area_min.y) as f64,
+            ))
+        };
+        let layer = app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        let mut ids = Vec::new();
+        for p in [a, b] {
+            let c = doc(&app, p);
+            let r = 4.0 / app.editor.camera.zoom.max(1e-6);
+            let shape = buzz_scene::ShapeData::filled(
+                buzz_geom::Shape::to_path(&buzz_geom::Rect::new(c.x - r, c.y - r, c.x + r, c.y + r), 1e-9),
+                peniko::Color::BLACK,
+            );
+            let mut id = None;
+            app.editor.doc.edit("Test Shape", |s| id = s.add_shape(layer, shape));
+            ids.push(id.expect("placed"));
+        }
+        app.editor.selection.clear();
+
+        drive(&mut app, vec![egui::Event::PointerMoved(a)]);
+        for pressed in [true, false] {
+            drive(
+                &mut app,
+                vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Secondary, pressed, modifiers: mods }],
+            );
+        }
+        drive(&mut app, vec![]);
+        assert!(app.editor.selection.contains(ids[0]), "the right-clicked square is selected");
+
+        // On towards the menu, across the other square.
+        assert_eq!(app.editor.object_at(doc(&app, b), app.editor.pick_tolerance()), Some(ids[1]), "b is over the second square");
+        let probe = egui::Id::new("stage-context-probe");
+        assert!(ctx.data(|d| d.get_temp::<bool>(probe)).unwrap_or(false), "the menu is open");
+        drive(&mut app, vec![egui::Event::PointerMoved(b)]);
+        drive(&mut app, vec![]);
+        assert!(app.editor.selection.contains(ids[0]), "the right-clicked square stays selected");
+        assert!(!app.editor.selection.contains(ids[1]), "the square the pointer crossed is not selected");
+    }
+
+    /// **The clipboard keys reach their commands** once the key press is put
+    /// back beside egui-winit's clipboard event (`restore_clipboard_key`):
+    /// ⌘⌥C/X/V are the frame clipboard, as in Animate, and must not fall
+    /// through to the object clipboard on ⌘C/X/V — and those must still work.
+    /// ⌘⌥A is Select All Frames.
+    #[test]
+    fn the_clipboard_keys_reach_frame_and_object_commands() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let ctx = egui::Context::default();
+        let mut press = |key: egui::Key, modifiers: egui::Modifiers| {
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::Copy,
+                    egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers },
+                ],
+                modifiers,
+                ..Default::default()
+            };
+            let mut got = Vec::new();
+            let _ = ctx.run_ui(input, |ui| got = keyboard_commands(ui.ctx(), &mut app.editor).0);
+            got
+        };
+        let cmd = egui::Modifiers::COMMAND;
+        let cmd_opt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        assert_eq!(press(egui::Key::C, cmd_opt), vec![Command::CopyFrames]);
+        assert_eq!(press(egui::Key::X, cmd_opt), vec![Command::CutFrames]);
+        assert_eq!(press(egui::Key::V, cmd_opt), vec![Command::PasteFrames]);
+        assert_eq!(press(egui::Key::C, cmd), vec![Command::Copy]);
+        assert_eq!(press(egui::Key::X, cmd), vec![Command::Cut]);
+        assert_eq!(press(egui::Key::V, cmd), vec![Command::Paste]);
+        assert_eq!(press(egui::Key::A, cmd_opt), vec![Command::SelectAllFrames]);
+        let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        assert_eq!(press(egui::Key::V, cmd_shift), vec![Command::PasteInPlace]);
+    }
+
+    /// **Animate's keys for Distribute to Layers and to Keyframes** —
+    /// Cmd+Shift+D and Cmd+Shift+K — run them, in a whole frame of the app:
+    /// not Duplicate on Cmd+D, nor the command palette on Cmd+K, which egui
+    /// would match with the Shift ignored. Cmd+K still opens the palette.
+    #[test]
+    fn the_distribute_keys_reach_their_commands() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
+        let setup = || {
+            let mut app = App::new(GpuPreference::Automatic);
+            app.recovery.found.clear();
+            let layer = app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+            let mut ids = Vec::new();
+            app.editor.doc.edit("Draw", |scene| {
+                for x in [0.0, 100.0, 200.0] {
+                    let square = buzz_geom::Shape::to_path(&buzz_geom::Rect::new(x, 0.0, x + 40.0, 40.0), 1e-9);
+                    ids.push(scene.add_shape(layer, buzz_scene::ShapeData::filled(square, peniko::Color::BLACK)).unwrap());
+                }
+            });
+            app.editor.selection.set(ids);
+            (app, layer)
+        };
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let press = |app: &mut App, key: egui::Key, modifiers: egui::Modifiers| {
+            for events in [vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }], vec![]] {
+                let input = egui::RawInput { events, modifiers, screen_rect: Some(screen), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    app.build_ui(ui);
+                });
+            }
+        };
+        let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+
+        let (mut app, layer) = setup();
+        press(&mut app, egui::Key::K, cmd_shift);
+        assert!(!app.command_palette.open, "Cmd+Shift+K opened the palette");
+        let keys = app.editor.doc.scene().layers().get(layer).unwrap().frames.keyframe_count();
+        assert_eq!(keys, 3, "a keyframe for each square");
+
+        let (mut app, _) = setup();
+        let layers = app.editor.doc.scene().layers().len();
+        press(&mut app, egui::Key::D, cmd_shift);
+        assert_eq!(app.editor.doc.scene().layers().len(), layers + 3, "a layer for each square");
+        assert_eq!(app.editor.doc.scene().shape_count(), 3, "moved, not duplicated");
+
+        let (mut app, _) = setup();
+        press(&mut app, egui::Key::K, egui::Modifiers::COMMAND);
+        assert!(app.command_palette.open, "Cmd+K opens the palette");
+    }
+
+    /// **+ Swatches in a picker adds the colour to the document's palette**,
+    /// as one undo step, ready to name in the Swatches panel.
+    #[test]
+    fn plus_swatches_from_a_picker_adds_to_the_palette() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut frame = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        frame(&mut app);
+        let before = app.editor.doc.scene().swatches().len();
+        let skin = peniko::Color::from_rgba8(0xE0, 0xB0, 0x90, 255);
+        buzz_ui::swatch_panel::request_add(&ctx, skin);
+        frame(&mut app);
+        let swatches = app.editor.doc.scene().swatches();
+        assert_eq!(swatches.len(), before + 1, "added");
+        assert!(swatches.find_color(skin).is_some(), "in its colour");
+        frame(&mut app);
+        assert_eq!(app.editor.doc.scene().swatches().len(), before + 1, "once");
+        app.editor.run(Command::Undo);
+        assert_eq!(app.editor.doc.scene().swatches().len(), before, "one undo step");
+    }
+
+    /// **The Enter that ends typing does not play the timeline** (user
+    /// 2026-11-22: "when I rename the swatch, when I press Enter the timeline
+    /// starts playing"). A name box lets go of the keyboard on the frame
+    /// Enter is pressed, before the shortcuts are read; that frame's Enter is
+    /// the box's. The next Enter, with no box open, plays as ever.
+    #[test]
+    fn the_enter_that_ends_typing_does_not_play() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let ctx = egui::Context::default();
+        let field = egui::Id::new("a name box");
+        let enter = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let mut frame = |events: Vec<egui::Event>, focus: Option<bool>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut got = Vec::new();
+            let _ = ctx.run_ui(input, |ui| {
+                match focus {
+                    Some(true) => ui.memory_mut(|m| m.request_focus(field)),
+                    Some(false) => ui.memory_mut(|m| m.surrender_focus(field)),
+                    None => {}
+                }
+                got = keyboard_commands(ui.ctx(), &mut app.editor).0;
+            });
+            got
+        };
+        assert!(frame(vec![], Some(true)).is_empty(), "typing");
+        assert!(frame(vec![], Some(true)).is_empty(), "typing");
+        let ended = frame(vec![enter()], Some(false));
+        assert!(!ended.contains(&Command::PlayPause), "the Enter that ended the typing played: {ended:?}");
+        assert_eq!(frame(vec![enter()], None), vec![Command::PlayPause], "Enter plays once nothing is being typed");
+    }
+
+    /// **A keymap from Animate fires the most specific binding.** egui ignores
+    /// an extra Shift or Alt when matching, so with an eye on `1` and its
+    /// reverse on Cmd+Option+1, pressing the latter must run the reverse — and
+    /// Shift+R must run its own command rather than the one on R. Tools and
+    /// commands moved by the keymap answer to their new keys.
+    #[test]
+    fn imported_keys_fire_the_most_specific_binding() {
+        use buzz_ui::workspace::KeyChord;
+        let mut app = App::new(GpuPreference::Automatic);
+        let chord = |command: bool, alt: bool, shift: bool, key: &str| KeyChord { command, ctrl: false, alt, shift, key: key.into() };
+        let ws = &mut app.editor.workspace;
+        ws.script_keys.insert("eyeBottomLeft".into(), vec![chord(false, false, false, "1")]);
+        ws.script_keys.insert("RevEyeBottomLeft".into(), vec![chord(true, true, false, "1")]);
+        ws.script_keys.insert("renameSymbol".into(), vec![chord(false, false, false, "R")]);
+        ws.script_keys.insert("renameHeadLayers".into(), vec![chord(false, false, true, "R")]);
+        ws.script_keys.insert("eyeUp".into(), vec![chord(false, false, false, "8")]);
+        ws.script_keys.insert("rotateEyeBrowUp".into(), vec![chord(false, false, true, "8")]);
+        ws.keymap.insert("SelectTool(Camera)".into(), Some(chord(false, false, false, "M")));
+        ws.keymap.insert("SelectTool(Bone)".into(), None);
+        ws.keymap.insert("SelectTool(InkBottle)".into(), None);
+        ws.extra_keys.insert("InsertKeyframe".into(), vec![chord(false, false, false, "S")]);
+        // What the import switches off for these keys.
+        ws.keymap.insert("RenameFaceLayers".into(), None);
+
+        let ctx = egui::Context::default();
+        let mut press = |key: egui::Key, modifiers: egui::Modifiers| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+                modifiers,
+                ..Default::default()
+            };
+            let mut got = (Vec::new(), Vec::new());
+            let _ = ctx.run_ui(input, |ui| got = keyboard_commands(ui.ctx(), &mut app.editor));
+            got
+        };
+        let none = egui::Modifiers::NONE;
+        let cmd_opt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        let shift = egui::Modifiers::SHIFT;
+
+        assert_eq!(press(egui::Key::Num1, none).1, vec!["eyeBottomLeft".to_string()]);
+        assert_eq!(press(egui::Key::Num1, cmd_opt).1, vec!["RevEyeBottomLeft".to_string()]);
+        let (commands, scripts) = press(egui::Key::R, shift);
+        assert_eq!(scripts, vec!["renameHeadLayers".to_string()]);
+        assert!(commands.is_empty(), "Shift+R ran {commands:?} as well");
+        assert_eq!(press(egui::Key::R, none).1, vec!["renameSymbol".to_string()], "R renames the symbol, not the Rectangle tool");
+        assert_eq!(press(egui::Key::Num8, shift).1, vec!["rotateEyeBrowUp".to_string()]);
+        assert_eq!(press(egui::Key::Num8, none).1, vec!["eyeUp".to_string()]);
+        assert_eq!(press(egui::Key::M, none).0, vec![Command::SelectTool(buzz_ui::ToolId::Camera)]);
+        assert_eq!(press(egui::Key::S, none).0, vec![Command::InsertKeyframe], "S inserts a keyframe, not the Ink Bottle");
+    }
+
+    /// One key press through `keyboard_commands`, with no text field focused.
+    fn press_key(app: &mut App, key: egui::Key, modifiers: egui::Modifiers) -> (Vec<Command>, Vec<String>) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+            modifiers,
+            ..Default::default()
+        };
+        let mut got = (Vec::new(), Vec::new());
+        let _ = ctx.run_ui(input, |ui| got = keyboard_commands(ui.ctx(), &mut app.editor));
+        got
+    }
+
+    /// **A key the person gives any menu command runs it** (user 2026-12-01:
+    /// "flip horizontal shortcut is not working" — Flip Horizontal on Z did
+    /// nothing, nor Duplicate Symbol on D or Onion Skin on Option+Shift+O:
+    /// only commands with a built-in key were ever read). Every command the
+    /// Keyboard Shortcuts editor offers, bound in turn — as a main key and as
+    /// an extra key.
+    #[test]
+    fn a_key_given_to_any_menu_command_runs_it() {
+        use buzz_ui::workspace::KeyChord;
+        let chord = KeyChord { command: true, ctrl: false, alt: true, shift: true, key: "F11".into() };
+        let mods = egui::Modifiers::COMMAND | egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        let mut app = App::new(GpuPreference::Automatic);
+        let base = app.editor.workspace.clone();
+        let commands: Vec<Command> = buzz_ui::command::palette_commands()
+            .into_iter()
+            .chain(buzz_ui::workspace::PanelId::ALL.iter().map(|p| Command::TogglePanel(*p)))
+            .filter(|c| !SCRIPT_SHORTCUT_COMMANDS.contains(c))
+            .collect();
+        for command in commands {
+            for extra in [false, true] {
+                app.editor.workspace = base.clone();
+                let id = buzz_ui::workspace::command_id(command);
+                if extra {
+                    app.editor.workspace.extra_keys.insert(id, vec![chord.clone()]);
+                } else {
+                    app.editor.workspace.keymap.insert(id, Some(chord.clone()));
+                }
+                let (got, _) = press_key(&mut app, egui::Key::F11, mods);
+                assert_eq!(got, vec![command], "{command:?} on ⌘⌥⇧F11 (extra key: {extra})");
+            }
+        }
+    }
+
+    /// **The user's own keymap**: Z flips, not the Zoom tool; D is Duplicate
+    /// Symbol; the timeline toggles answer to their Option keys; Actions and
+    /// Test Movie follow the keymap too.
+    #[test]
+    fn the_users_keys_for_menu_commands_run_them() {
+        use buzz_ui::workspace::KeyChord;
+        let mut app = App::new(GpuPreference::Automatic);
+        let chord = |alt: bool, shift: bool, key: &str| KeyChord { command: false, ctrl: false, alt, shift, key: key.into() };
+        let ws = &mut app.editor.workspace;
+        ws.keymap.insert("FlipHorizontal".into(), Some(chord(false, false, "Z")));
+        ws.keymap.insert("SelectTool(Zoom)".into(), None);
+        ws.keymap.insert("DuplicateSymbol".into(), Some(chord(false, false, "D")));
+        ws.keymap.insert("ToggleAutoKeyframe".into(), Some(chord(true, false, "K")));
+        ws.keymap.insert("ToggleEditMultipleFrames".into(), Some(chord(true, true, "E")));
+        ws.keymap.insert("ToggleOnionSkin".into(), Some(chord(true, true, "O")));
+        ws.script_keys.insert("extendFrames".into(), vec![chord(true, false, "E")]);
+        let none = egui::Modifiers::NONE;
+        let alt = egui::Modifiers::ALT;
+        let alt_shift = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        assert_eq!(press_key(&mut app, egui::Key::Z, none).0, vec![Command::FlipHorizontal]);
+        assert_eq!(press_key(&mut app, egui::Key::D, none).0, vec![Command::DuplicateSymbol]);
+        assert_eq!(press_key(&mut app, egui::Key::K, alt).0, vec![Command::ToggleAutoKeyframe]);
+        assert_eq!(press_key(&mut app, egui::Key::E, alt_shift), (vec![Command::ToggleEditMultipleFrames], vec![]));
+        assert_eq!(press_key(&mut app, egui::Key::E, alt), (vec![], vec!["extendFrames".to_string()]));
+        assert_eq!(press_key(&mut app, egui::Key::O, alt_shift).0, vec![Command::ToggleOnionSkin]);
+        // Ctrl+Alt+I, the AI panel's built-in key, was printed but never bound.
+        let cmd_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        assert_eq!(
+            press_key(&mut app, egui::Key::I, cmd_alt).0,
+            vec![Command::TogglePanel(buzz_ui::workspace::PanelId::Ai)]
+        );
+
+        // The Actions panel and Test Movie, read before the panels, follow the keymap.
+        let ws = &mut app.editor.workspace;
+        ws.keymap.insert("ToggleActionsPanel".into(), Some(chord(true, false, "F2")));
+        ws.keymap.insert("TestMovie".into(), Some(KeyChord { command: true, ctrl: false, alt: false, shift: true, key: "Enter".into() }));
+        let ctx = egui::Context::default();
+        let mut script_press = |key: egui::Key, modifiers: egui::Modifiers| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+                modifiers,
+                ..Default::default()
+            };
+            let mut got = Vec::new();
+            let _ = ctx.run_ui(input, |ui| got = script_shortcuts(ui.ctx(), &app.editor.workspace));
+            got
+        };
+        assert_eq!(script_press(egui::Key::F2, alt), vec![Command::ToggleActionsPanel]);
+        assert!(script_press(egui::Key::F9, none).is_empty(), "F9 was moved away");
+        assert_eq!(script_press(egui::Key::Enter, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT), vec![Command::TestMovie]);
+        assert_eq!(script_press(egui::Key::Enter, egui::Modifiers::COMMAND), vec![Command::RunScript], "Cmd+Enter is still Run Script's");
+    }
+
+    /// **Lip Sync from the mouth**: with a mouth selected on the stage, Lip
+    /// Sync opens on that mouth and its layer — nothing to pick again.
+    #[test]
+    fn lip_sync_opens_on_the_selected_mouth() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let mut made = None;
+        app.editor.doc.edit("Mouth", |scene| {
+            let mouth = scene.add_symbol("manMouthFront", buzz_scene::SymbolKind::Graphic, None);
+            let layer = scene.add_layer("mouth", buzz_scene::LayerKind::Normal);
+            let id = scene.add_instance_at(layer, 0, mouth, buzz_geom::Affine::translate((40.0, 60.0))).unwrap();
+            made = Some((mouth, layer, id));
+        });
+        let (mouth, layer, id) = made.unwrap();
+        app.editor.selection.select_one(id);
+        assert_eq!(app.selected_mouth(), Some((mouth, layer)));
+        app.open_lip_sync();
+        assert_eq!((app.editor.lip_sync.mouth, app.editor.lip_sync.layer), (Some(mouth.0), Some(layer.0)));
+    }
+
+    /// **Set Visemes can be saved on the mouth without a sync**, so a
+    /// talking command over talk ranges (Shift+A), which opens no window,
+    /// lip-syncs with them too. They were kept only when Sync was pressed.
+    #[test]
+    fn visemes_are_saved_on_the_mouth() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let mut mouth = None;
+        app.editor.doc.edit("Mouth", |scene| {
+            let id = scene.add_symbol("manMouthFront", buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(id, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| { l.frames.insert_frame(11); });
+            });
+            mouth = Some(id);
+        });
+        let mouth = mouth.unwrap();
+        app.editor.lip_sync = buzz_ui::LipSyncState::opened();
+        app.editor.lip_sync.mouth = Some(mouth.0);
+        let mine = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        app.editor.lip_sync.visemes = Some(mine);
+        app.save_visemes();
+        assert_eq!(buzz_act::face::animate_chart_of(app.editor.doc.scene(), mouth), Some(mine), "kept on the mouth");
+        app.editor.lip_sync = buzz_ui::LipSyncState::opened();
+        app.editor.lip_sync.mouth = Some(mouth.0);
+        assert_eq!(app.visemes_for(mouth), mine, "and shown again next time");
+    }
+
+    /// **A viseme changed in the window is kept without Save on mouth**
+    /// (user 2026-11-29: "I tried setting it from the command but it was not
+    /// saved and it reset"). The window is drawn, a viseme given another
+    /// drawing, the window closed: the mouth has it, the window shows it
+    /// again, and a lip sync with the window reset keys with it.
+    /// **Export closes the dialog and starts** (user 2026-11-29): the place
+    /// to write is shown and chosen in the dialog, before Export, and Export
+    /// no longer opens a save panel after it. A default name that is taken
+    /// gets a number rather than being written over.
+    #[test]
+    fn export_starts_at_the_place_shown_and_closes_the_dialog() {
+        use egui::accesskit::{Action, Role};
+        let dir = std::env::temp_dir().join(format!("buzz-export-here-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.last_export_folder = Some(dir.clone());
+        std::fs::write(dir.join("untitled-0000.png"), b"earlier").unwrap();
+
+        app.dispatch(Command::ExportImage);
+        let shown = app.editor.export.destination.clone().expect("a place is offered as the dialog opens");
+        assert_eq!(shown, dir.join("untitled-0000 2.png"), "beside the last export, not over the earlier file");
+
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput { events, screen_rect: Some(screen), time: Some(t), ..Default::default() };
+            ctx.run_ui(input, |ui| { app.build_ui(ui); })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let update = output.platform_output.accesskit_update.expect("tree");
+        let button = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.supports_action(Action::Click) && n.label().as_deref() == Some("Export"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("the dialog has a plain Export button");
+        let at = egui::pos2(((button.x0 + button.x1) / 2.0) as f32, ((button.y0 + button.y1) / 2.0) as f32);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![press(true)]);
+        frame(&mut app, vec![press(false)]);
+
+        assert_eq!(app.editor.export.open, None, "Export closes the dialog");
+        assert!(!app.picker.busy(), "and asks for no location after it");
+        assert!(
+            app.editor.status.as_deref().is_some_and(|s| s.contains("untitled-0000 2.png")),
+            "the export started at the place shown: {:?}",
+            app.editor.status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_viseme_changed_in_the_window_is_kept_without_saving() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let mut made = None;
+        app.editor.doc.edit("Head", |scene| {
+            let chart = scene.add_symbol("manMouthFront", buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(chart, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| { l.frames.insert_frame(11); });
+            });
+            let layer = scene.add_layer("mouth", buzz_scene::LayerKind::Normal);
+            let id = scene.add_instance_at(layer, 0, chart, buzz_geom::Affine::IDENTITY).unwrap();
+            made = Some((chart, id));
+        });
+        let (chart, id) = made.unwrap();
+        app.editor.selection.select_one(id);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut frame = |app: &mut App| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        app.dispatch(Command::LipSync);
+        frame(&mut app);
+        let shown = app.editor.lip_sync.visemes.expect("Set Visemes is filled");
+        let mut changed = shown;
+        changed[11] = (shown[11] + 1) % 12; // W-Oo: another drawing.
+        app.editor.lip_sync.visemes = Some(changed);
+        frame(&mut app);
+        assert_eq!(buzz_act::face::animate_chart_of(app.editor.doc.scene(), chart), Some(changed), "on the mouth at once");
+        app.editor.lip_sync.close();
+        frame(&mut app);
+        app.open_lip_sync();
+        frame(&mut app);
+        assert_eq!(app.editor.lip_sync.visemes, Some(changed), "shown again when the window opens");
+        assert_eq!(app.visemes_for(chart), changed, "and what a lip sync without the window keys with");
+    }
+
+    /// **Every lip sync keys the frames the Lip Sync window shows.** A
+    /// talking command over talk ranges opens no window, and keyed with a
+    /// mapping guessed from the drawings even where the window showed
+    /// another, so frames the window never offered (a 10 for S) turned up.
+    #[test]
+    fn a_lip_sync_without_the_window_keys_the_visemes_it_shows() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let mut made = None;
+        app.editor.doc.edit("Head", |scene| {
+            let chart = scene.add_symbol("man3MouthFront", buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(chart, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| { l.frames.insert_frame(9); });
+            });
+            let layer = scene.add_layer("mouth", buzz_scene::LayerKind::Normal);
+            let id = scene.add_instance_at(layer, 0, chart, buzz_geom::Affine::IDENTITY).unwrap();
+            made = Some((chart, layer, id));
+        });
+        let (chart, layer, id) = made.unwrap();
+        app.editor.selection.select_one(id);
+        let shown = app.visemes_for(chart);
+        // As a talking command over talk ranges does: the window reset, shut.
+        app.open_lip_sync();
+        app.editor.lip_sync.open = false;
+        let keys: Vec<(u32, usize)> = (0..12).map(|slot| (slot as u32 * 2, slot)).collect();
+        app.lip_sync_keys(&keys, 24, 0, chart.0, layer.0, buzz_geom::Affine::IDENTITY);
+        let keyed: Vec<u32> = app.editor.scene().layers().get(layer).unwrap().all_objects().filter_map(|o| o.instance().map(|i| i.first_frame)).collect();
+        assert!(!keyed.is_empty());
+        assert!(keyed.iter().all(|f| shown.contains(f)), "keyed {keyed:?}, the window shows {shown:?}");
+    }
+
+    /// **Lip Sync offers mouths only.** The whole library was offered, a fog
+    /// first, and a fog picked by mistake went onto every key in place of the
+    /// mouth. With nothing selected it opens on the "mouth" layer and the
+    /// chart on it, offers no other layer and no other symbol; a picked mouth
+    /// on a layer of another name is synced onto a layer renamed "mouth".
+    #[test]
+    fn lip_sync_offers_the_mouth_and_its_layer_alone() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let mut made = None;
+        app.editor.doc.edit("Head", |scene| {
+            let fog = scene.add_symbol("fog2", buzz_scene::SymbolKind::Graphic, None);
+            let brow = scene.add_layer("rightEyebrow", buzz_scene::LayerKind::Normal);
+            scene.add_instance_at(brow, 0, fog, buzz_geom::Affine::IDENTITY);
+            let chart = scene.add_symbol("man3MouthFront", buzz_scene::SymbolKind::Graphic, None);
+            let layer = scene.add_layer("mouth", buzz_scene::LayerKind::Normal);
+            let id = scene.add_instance_at(layer, 0, chart, buzz_geom::Affine::translate((40.0, 60.0))).unwrap();
+            made = Some((chart, layer, brow, id));
+        });
+        let (chart, layer, brow, id) = made.unwrap();
+        app.editor.selection.set_active_layer(Some(brow));
+        app.editor.selection.clear();
+
+        app.open_lip_sync();
+        assert_eq!((app.editor.lip_sync.mouth, app.editor.lip_sync.layer), (Some(chart.0), Some(layer.0)));
+        let (_, mouths, layers) = app.editor.lip_sync_choices();
+        assert_eq!(mouths.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["man3MouthFront"]);
+        assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["mouth"]);
+
+        // A mouth on a layer called something else: synced, the layer is "mouth".
+        app.editor.doc.edit("Rename", |scene| {
+            scene.update_layer(layer, |l| l.name = "SideMouthBest".into());
+        });
+        app.editor.selection.select_one(id);
+        app.open_lip_sync();
+        app.editor.apply_lip_sync_keys(&[(0, 1), (3, 6)], 6, 0, chart.0, layer.0, buzz_geom::Affine::IDENTITY);
+        let synced = app.editor.scene().layers().get(layer).expect("the layer");
+        assert_eq!(synced.name, "mouth");
+        assert!(synced.all_objects().all(|o| o.instance().is_some_and(|i| i.symbol == chart)), "only the chart on it");
+    }
+
+    /// **A head clicked at the root is not a mouth**, however many frames it
+    /// has: lip sync opens the head in place and works on the mouth layer
+    /// inside it, not on a layer of the root.
+    #[test]
+    fn lip_sync_on_a_head_goes_into_the_head() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let mut made = None;
+        app.editor.doc.edit("Head", |scene| {
+            let mouth = scene.add_symbol("man3MouthFront", buzz_scene::SymbolKind::Graphic, None);
+            let head = scene.add_symbol("frontHead", buzz_scene::SymbolKind::Graphic, None);
+            let mouth_layer = buzz_scene::LayerId(9001);
+            scene.library_mut().update(head, |s| {
+                let mut layer = buzz_scene::Layer::new(mouth_layer, "mouth", buzz_scene::LayerKind::Normal);
+                layer.frames.insert_frame(299);
+                let mut instance = buzz_scene::Object::instance_of(buzz_scene::ObjectId(9002), mouth);
+                instance.transform = buzz_geom::Affine::translate((5.0, 5.0));
+                layer.frames.set_objects(0, vec![std::sync::Arc::new(instance)]);
+                s.layers.insert(0, layer);
+            });
+            let root = scene.add_layer("Character", buzz_scene::LayerKind::Normal);
+            let id = scene.add_instance_at(root, 0, head, buzz_geom::Affine::translate((40.0, 60.0))).unwrap();
+            made = Some((mouth, head, mouth_layer, id));
+        });
+        let (mouth, head, mouth_layer, id) = made.unwrap();
+        app.editor.selection.select_one(id);
+        assert_eq!(app.selected_mouth(), None, "a 300-frame head is not a mouth chart");
+        app.open_lip_sync();
+        assert_eq!(app.editor.doc.scene().editing_symbol(), Some(head), "the head was opened");
+        assert_eq!((app.editor.lip_sync.mouth, app.editor.lip_sync.layer), (Some(mouth.0), Some(mouth_layer.0)));
+        let (_, _, layers) = app.editor.lip_sync_choices();
+        assert_eq!(layers.iter().map(|c| c.id).collect::<Vec<_>>(), vec![mouth_layer.0], "only the mouth's own layer is offered");
+    }
+
+    /// Play/Pause from the keyboard: Enter (Animate's key), ⌘Space, and
+    /// whatever key the user bound in the shortcut editor. Space alone is the
+    /// hand: tapped it plays nothing, held it pans.
+    #[test]
+    fn play_and_pause_from_the_keyboard() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
+        let drive = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        let key = |key: egui::Key, pressed: bool, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let none = egui::Modifiers::default();
+        let tap = |app: &mut App, k: egui::Key, m: egui::Modifiers| {
+            drive(app, vec![key(k, true, m)]);
+            drive(app, vec![key(k, false, m)]);
+            drive(app, vec![]);
+        };
+        drive(&mut app, vec![]);
+        assert!(!app.editor.playback.playing);
+
+        tap(&mut app, egui::Key::Enter, none);
+        assert!(app.editor.playback.playing, "Enter plays");
+        tap(&mut app, egui::Key::Enter, none);
+        assert!(!app.editor.playback.playing, "Enter pauses");
+
+        tap(&mut app, egui::Key::Space, none);
+        assert!(!app.editor.playback.playing, "a Space tap plays nothing");
+        tap(&mut app, egui::Key::Space, egui::Modifiers::COMMAND);
+        assert!(app.editor.playback.playing, "⌘Space plays");
+        tap(&mut app, egui::Key::Space, egui::Modifiers::COMMAND);
+        assert!(!app.editor.playback.playing, "⌘Space pauses");
+
+        // A held Space that pans is not a tap.
+        let mid = egui::pos2(700.0, 430.0);
+        drive(&mut app, vec![egui::Event::PointerMoved(mid)]);
+        drive(&mut app, vec![key(egui::Key::Space, true, none)]);
+        drive(&mut app, vec![egui::Event::PointerButton { pos: mid, button: egui::PointerButton::Primary, pressed: true, modifiers: none }]);
+        for dx in [4.0, 10.0, 30.0, 60.0] {
+            drive(&mut app, vec![egui::Event::PointerMoved(egui::pos2(mid.x + dx, mid.y))]);
+        }
+        drive(&mut app, vec![egui::Event::PointerButton { pos: egui::pos2(mid.x + 60.0, mid.y), button: egui::PointerButton::Primary, pressed: false, modifiers: none }]);
+        drive(&mut app, vec![key(egui::Key::Space, false, none)]);
+        drive(&mut app, vec![]);
+        assert!(!app.editor.playback.playing, "panning with Space held does not start playback");
+
+        // The user's own key.
+        app.editor.workspace.rebind(
+            buzz_ui::Command::PlayPause,
+            buzz_ui::workspace::KeyChord::from_shortcut(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P)),
+        );
+        tap(&mut app, egui::Key::P, egui::Modifiers::COMMAND);
+        assert!(app.editor.playback.playing, "the user's own key plays");
+
+        tap(&mut app, egui::Key::P, egui::Modifiers::COMMAND);
+        assert!(!app.editor.playback.playing, "and pauses");
+        tap(&mut app, egui::Key::Space, egui::Modifiers::COMMAND);
+        assert!(app.editor.playback.playing, "⌘Space still plays beside it");
+    }
+
+    /// Drive the timeline's layer-name menu the way a user does: right-click
+    /// the name, hover a submenu, click an entry. Finds entries by their
+    /// painted text, so it tests what is on screen rather than the code path.
+    struct MenuDrive {
+        app: App,
+        ctx: egui::Context,
+        texts: Vec<(String, egui::Rect)>,
+        /// Keys held, as egui reads them each frame.
+        mods: egui::Modifiers,
+        /// A steady clock, a 60th of a second a frame: egui tells a click from
+        /// a long press by time, and a loaded test machine's own clock let a
+        /// press-and-release run long enough to stop being a click.
+        time: f64,
+    }
+
+    impl MenuDrive {
+        fn new() -> Self {
+            let mut app = App::new(GpuPreference::Automatic);
+            app.recovery.found.clear();
+            // A fresh workspace: the dock-drag tests rearrange the panels in
+            // this process's shared scratch layout file, and a timeline floated
+            // somewhere else is not where these tests look for it.
+            app.editor.workspace = buzz_ui::Workspace::default();
+            let ctx = egui::Context::default();
+            buzz_ui::theme::apply(&ctx);
+            let mut d = Self { app, ctx, texts: Vec::new(), mods: egui::Modifiers::default(), time: 0.0 };
+            d.frame(vec![]);
+            d
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1400.0));
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(screen),
+                modifiers: self.mods,
+                time: Some(self.time),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let out = self.ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            });
+            self.texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+
+        /// [`Self::click`] with `mods` held throughout.
+        fn click_with(&mut self, at: egui::Pos2, button: egui::PointerButton, mods: egui::Modifiers) {
+            let held = std::mem::replace(&mut self.mods, mods);
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![egui::Event::PointerButton { pos: at, button, pressed: true, modifiers: mods }]);
+            self.frame(vec![egui::Event::PointerButton { pos: at, button, pressed: false, modifiers: mods }]);
+            self.mods = held;
+            self.frame(vec![]);
+        }
+
+        fn click(&mut self, at: egui::Pos2, button: egui::PointerButton) {
+            let m = egui::Modifiers::default();
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![egui::Event::PointerButton { pos: at, button, pressed: true, modifiers: m }]);
+            self.frame(vec![egui::Event::PointerButton { pos: at, button, pressed: false, modifiers: m }]);
+            self.frame(vec![]);
+        }
+
+        /// The last-painted text exactly `label` (menus paint on top).
+        fn find(&self, label: &str) -> Option<egui::Pos2> {
+            self.texts.iter().rev().find(|(t, _)| t == label).map(|(_, r)| r.center())
+        }
+
+        fn hover(&mut self, label: &str) {
+            let at = self.find(label).unwrap_or_else(|| panic!("no {label:?} on screen"));
+            for _ in 0..4 {
+                self.frame(vec![egui::Event::PointerMoved(at)]);
+            }
+        }
+
+        fn press(&mut self, label: &str) {
+            let at = self.find(label).unwrap_or_else(|| panic!("no {label:?} on screen"));
+            self.click(at, egui::PointerButton::Primary);
+        }
+
+        /// The middle of `frame`'s cell on `layer`'s row.
+        fn cell(&self, layer: buzz_scene::LayerId, frame: u32) -> egui::Pos2 {
+            let (row, grid_left, w): (egui::Rect, f32, f32) = self
+                .ctx
+                .data(|m| m.get_temp(egui::Id::new((buzz_ui::timeline_panel::ROW_GEOMETRY, layer))))
+                .expect("row drawn");
+            egui::pos2(grid_left + (frame as f32 + 0.5) * w, row.center().y)
+        }
+
+        /// Press at `from`, move through `path`, release at `to`.
+        fn drag(&mut self, from: egui::Pos2, path: &[egui::Pos2], to: egui::Pos2) {
+            let m = egui::Modifiers::default();
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+            for p in path {
+                self.frame(vec![egui::Event::PointerMoved(*p)]);
+            }
+            self.frame(vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+            self.frame(vec![]);
+        }
+
+        /// Right-click the layer's name in the timeline.
+        fn layer_menu(&mut self, layer: buzz_scene::LayerId) {
+            let name = self.app.editor.doc.scene().layers().get(layer).expect("layer").name.clone();
+            let at = self
+                .texts
+                .iter()
+                // A mask's row carries its kind before the name ("M ").
+                .find(|(t, r)| (*t == name || t.ends_with(&format!(" {name}"))) && r.min.y > 500.0)
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("the timeline shows no row named {name:?}"));
+            self.click(at, egui::PointerButton::Secondary);
+        }
+    }
+
+    /// Animate's right-click **Mask**: the layer masks the one below and both
+    /// lock, so the mask shows at once; ticking it again undoes the pair.
+    #[test]
+    fn masking_a_layer_from_the_timeline_menu() {
+        use buzz_scene::LayerKind as K;
+        let mut d = MenuDrive::new();
+        let below = d.app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        let mut top = below;
+        d.app.editor.doc.edit("Add", |s| top = s.add_layer("Mask Me", K::Normal));
+        // Above the starter layer, as a new layer goes.
+        let rows: Vec<_> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        let (mask, masked) = if rows[0] == top { (top, below) } else { (rows[0], rows[1]) };
+        d.frame(vec![]);
+        d.layer_menu(mask);
+        d.press("Mask");
+        let scene = d.app.editor.doc.scene();
+        let (m, n) = (scene.layers().get(mask).unwrap(), scene.layers().get(masked).unwrap());
+        assert_eq!((m.kind, n.kind), (K::Mask, K::Masked));
+        assert!(m.locked && n.locked, "both locked so the mask shows");
+
+        d.layer_menu(mask);
+        d.press("Mask");
+        let scene = d.app.editor.doc.scene();
+        assert_eq!(scene.layers().get(mask).unwrap().kind, K::Normal);
+        assert_eq!(scene.layers().get(masked).unwrap().kind, K::Normal);
+    }
+
+    /// **Renaming a layer in the running window**: double-click its name,
+    /// type, Enter — with the keyboard shortcuts, the stage and every other
+    /// panel in play, not the timeline on its own.
+    #[test]
+    fn renaming_a_layer_by_double_clicking_its_name_in_the_window() {
+        let mut d = MenuDrive::new();
+        let layer = d.app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        let name = d.app.editor.doc.scene().layers().get(layer).unwrap().name.clone();
+        // Artwork on the layer: the first click of the double-click selects
+        // it, as clicking a layer does, and a selection is what brings the
+        // Properties panel forward and rolls the Layers panel up.
+        d.app.editor.doc.edit("fixture", |s| {
+            s.add_shape(
+                layer,
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(100.0, 100.0, 50.0, 50.0), 1e-9),
+                    peniko::Color::BLACK,
+                ),
+            );
+        });
+        d.frame(vec![]);
+        let at = d
+            .texts
+            .iter()
+            .find(|(t, r)| *t == name && r.min.y > 500.0)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("the timeline shows no row named {name:?}"));
+        let m = egui::Modifiers::default();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: m };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: m };
+        d.frame(vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..2 {
+            d.frame(vec![button(true)]);
+            d.frame(vec![button(false)]);
+        }
+        d.frame(vec![]);
+        d.frame(vec![egui::Event::Text("Left".into())]);
+        d.frame(vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)]);
+        d.frame(vec![]);
+        assert_eq!(
+            d.app.editor.doc.scene().layers().get(layer).unwrap().name,
+            format!("{name}Left"),
+            "typed straight into the layer's name"
+        );
+
+        // And from the name's own menu.
+        d.layer_menu(layer);
+        d.press("Rename Layer");
+        d.frame(vec![egui::Event::Text("2".into())]);
+        d.frame(vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)]);
+        d.frame(vec![]);
+        assert_eq!(
+            d.app.editor.doc.scene().layers().get(layer).unwrap().name,
+            format!("{name}Left2"),
+            "renamed from the menu too"
+        );
+    }
+
+    /// **Who's who**: a speaker the lines could not be placed by is asked
+    /// about, by name, with the characters to choose from; Cancel changes
+    /// nothing.
+    #[test]
+    fn whos_who_asks_about_a_speaker_and_cancel_changes_nothing() {
+        let mut d = MenuDrive::new();
+        let talker = crate::scene_life::Talker { name: "shirtFront".into(), names: vec!["shirtFront".into()], folder: None, layers: Vec::new() };
+        let pending = PendingLipSyncAll {
+            lines: vec![crate::scene_life::SpokenLine { speaker: Some("DOODHWALA".into()), narrator: false, text: "Doodh le lo".into(), start: 0.0, end: 1.0 }],
+            visemes: buzz_audio::VisemeTrack { frames: Vec::new(), fps: 24.0 },
+            rhubarb: None,
+            start: 0,
+            notes: Vec::new(),
+            secs: 0.0,
+            model: String::new(),
+            had_script: true,
+        };
+        d.app.who_is_who = Some(WhoIsWho {
+            pending,
+            talkers: vec![talker],
+            rows: vec![WhoRow { speaker: "DOODHWALA".into(), key: "doodhwala".into(), sample: "Doodh le lo".into(), lines: 1, choice: 1 }],
+        });
+        let before = d.app.editor.doc.scene().revision();
+        d.frame(vec![]);
+        d.frame(vec![]);
+        assert!(d.find("Who's who").is_some(), "the window is up");
+        assert!(d.find("DOODHWALA").is_some(), "asking about the speaker by name");
+        d.press("Cancel");
+        assert!(d.app.who_is_who.is_none(), "closed");
+        assert_eq!(d.app.editor.doc.scene().revision(), before, "nothing changed");
+    }
+
+    /// **The Text tool works where Tool Options is** (user 2026-11-17: "the
+    /// text tool is not working"): its options show before a click; a click
+    /// places a text whose box takes the keyboard with the words selected, so
+    /// typing — Hindi too — replaces them, and Backspace takes a letter, not
+    /// the text.
+    #[test]
+    fn the_text_tool_places_text_that_is_typed_over_at_once() {
+        let mut d = MenuDrive::new();
+        d.frame(vec![]);
+        d.app.editor.run(Command::SelectTool(buzz_ui::ToolId::Text));
+        for _ in 0..3 {
+            d.frame(vec![]);
+        }
+        assert!(d.find("Font").is_some() && d.find("Colour").is_some(), "the next text's options");
+        d.click(egui::pos2(500.0, 400.0), egui::PointerButton::Primary);
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let id = *d.app.editor.selection.ids().first().expect("the text placed and selected");
+        assert_eq!(d.app.editor.text_of(id).map(|t| t.content), Some("Text".into()));
+        d.frame(vec![egui::Event::Text("Hello नमस्ते".into())]);
+        d.frame(vec![]);
+        assert_eq!(d.app.editor.text_of(id).map(|t| t.content), Some("Hello नमस्ते".into()), "typed over");
+        d.frame(vec![egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        d.frame(vec![]);
+        assert_eq!(d.app.editor.text_of(id).map(|t| t.content), Some("Hello नमस्त".into()), "Backspace takes a letter");
+        assert!(d.app.editor.doc.scene().find_object(id).is_some(), "and not the text");
+    }
+
+    /// **The shape tools set their outline and their fill apart** (user
+    /// 2026-11-17): Tool Options shows a Stroke and a Fill for the
+    /// Rectangle, each with its own None, and one set of swatches.
+    #[test]
+    fn the_rectangle_tool_options_have_a_stroke_and_a_fill() {
+        let mut d = MenuDrive::new();
+        d.app.editor.run(Command::SelectTool(buzz_ui::ToolId::Rectangle));
+        for _ in 0..4 {
+            d.frame(vec![]);
+        }
+        assert!(d.find("Stroke").is_some(), "a Stroke row");
+        assert!(d.find("Fill").is_some(), "a Fill row");
+        assert_eq!(d.texts.iter().filter(|(t, _)| t == "\u{2298} None").count(), 2, "each with its own None");
+        assert_eq!(d.texts.iter().filter(|(t, _)| t == "Swatches").count(), 1, "and one set of swatches");
+    }
+
+    /// **The Copy / Paste Stage button works inside a symbol** opened in
+    /// place, on the symbol's own frames.
+    #[test]
+    fn the_copy_paste_stage_button_works_inside_a_symbol() {
+        let mut d = MenuDrive::new();
+        let mut placed = buzz_scene::ObjectId(0);
+        d.app.editor.doc.edit("fixture", |s| {
+            s.set_frame_count(40);
+            let body = s.add_symbol("Body", buzz_scene::SymbolKind::Graphic, None);
+            s.enter_symbol(body);
+            let b = s.layers().iter().next().unwrap().id;
+            s.update_layer(b, |l| {
+                l.frames.insert_frame(39);
+            });
+            s.add_shape(b, buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::new(100.0, 100.0, 150.0, 150.0), 1e-9), peniko::Color::BLACK));
+            s.exit_symbol();
+            let stage = s.layers().iter().next().unwrap().id;
+            s.update_layer(stage, |l| {
+                l.frames.insert_frame(39);
+            });
+            placed = s.next_object_id();
+            s.add_object_at(stage, 0, buzz_scene::Object::instance_of(placed, body));
+        });
+        d.app.editor.set_frame(3);
+        d.frame(vec![]);
+        assert!(d.app.editor.enter_instance_in_place(placed));
+        d.frame(vec![]);
+        // Under the timeline's More on the one-line header (user 2026-11-28).
+        if d.find("Copy Stage").is_none() {
+            d.press("More");
+            // The menu opens upward and settles a frame later.
+            d.frame(vec![]);
+        }
+        d.press("Copy Stage");
+        assert_eq!(d.app.editor.stage_clip.as_ref().map(|c| c.0), Some(3), "copied on the symbol's frame 4");
+        d.app.editor.set_frame(10);
+        d.frame(vec![]);
+        d.press("Paste Stage \u{00b7} 4");
+        assert_eq!(d.app.editor.stage_clip.as_ref().map(|c| c.0), Some(3), "pasted, and the copy kept for more");
+        assert!(d.app.editor.doc.scene().editing_symbol().is_some(), "still inside the symbol");
+        let keys: Vec<u32> = d.app.editor.doc.scene().layers().iter().next().unwrap().frames.keyframes().iter().map(|k| k.start).collect();
+        assert_eq!(keys, vec![0, 10], "keyed on the symbol's frame 11");
+    }
+
+    /// **The Copy / Paste Stage button on the timeline**: pressed on one frame
+    /// it copies the stage and turns into Paste Stage; pressed on another it
+    /// pastes there and turns back.
+    #[test]
+    fn the_copy_paste_stage_button_copies_then_pastes() {
+        let mut d = MenuDrive::new();
+        let layer = d.app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        d.app.editor.doc.edit("fixture", |s| {
+            s.set_frame_count(30);
+            s.add_shape(
+                layer,
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(100.0, 100.0, 50.0, 50.0), 1e-9),
+                    peniko::Color::BLACK,
+                ),
+            );
+        });
+        d.frame(vec![]);
+        // Under the timeline's More on the one-line header (user 2026-11-28).
+        if d.find("Copy Stage").is_none() {
+            d.press("More");
+            // The menu opens upward and settles a frame later.
+            d.frame(vec![]);
+        }
+        d.press("Copy Stage");
+        assert_eq!(d.app.editor.stage_clip.as_ref().map(|c| c.0), Some(0), "copied at frame 1");
+        d.frame(vec![]);
+        assert!(d.find("Paste Stage \u{00b7} 1").is_some(), "the button now says Paste Stage");
+        d.app.editor.set_frame(20);
+        d.frame(vec![]);
+        d.press("Paste Stage \u{00b7} 1");
+        assert_eq!(d.app.editor.stage_clip.as_ref().map(|c| c.0), Some(0), "pasted, and the copy kept for more");
+        let pasted = d.app.editor.doc.scene().layers().get(layer).unwrap().frames.keyframe_at(20).map(|k| (k.start, k.objects.len()));
+        assert_eq!(pasted, Some((20, 1)), "the drawing is keyed on frame 21");
+        d.frame(vec![]);
+        assert!(d.find("Paste Stage \u{00b7} 1").is_some(), "still Paste Stage");
+        d.press("\u{2715}");
+        assert!(d.app.editor.stage_clip.is_none(), "the \u{2715} lets go of it");
+        d.frame(vec![]);
+        if d.find("Copy Stage").is_none() {
+            d.press("More");
+            // The menu opens upward and settles a frame later.
+            d.frame(vec![]);
+        }
+        assert!(d.find("Copy Stage").is_some(), "and the button says Copy Stage again");
+    }
+
+    /// **Renaming a layer in the Layers panel**, which had no way to: double-
+    /// click its name, type, Enter. The first click selects the layer's
+    /// artwork, and a selection used to roll this very panel up (to make room
+    /// for Properties beside it) before the second click could land.
+    #[test]
+    fn renaming_a_layer_in_the_layers_panel() {
+        let mut d = MenuDrive::new();
+        // Shown, in its usual place at the top of the right-hand column.
+        d.app.editor.workspace.restore_default_place(buzz_ui::PanelId::Layers);
+        d.app.editor.workspace.set_collapsed(buzz_ui::PanelId::Layers, false);
+        let layer = d.app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        let name = d.app.editor.doc.scene().layers().get(layer).unwrap().name.clone();
+        d.app.editor.doc.edit("fixture", |s| {
+            s.add_shape(
+                layer,
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(100.0, 100.0, 50.0, 50.0), 1e-9),
+                    peniko::Color::BLACK,
+                ),
+            );
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        // The panel's row, not the timeline's (which is along the bottom).
+        let at = d
+            .texts
+            .iter()
+            .find(|(t, r)| *t == name && r.min.y < 500.0)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| {
+                panic!(
+                    "the Layers panel shows no row named {name:?} (open: {}, slot: {:?})",
+                    d.app.editor.workspace.is_open(buzz_ui::PanelId::Layers),
+                    d.app.editor.workspace.slot(buzz_ui::PanelId::Layers)
+                )
+            });
+        let m = egui::Modifiers::default();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: m };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: m };
+        d.frame(vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..2 {
+            d.frame(vec![button(true)]);
+            d.frame(vec![button(false)]);
+        }
+        assert!(
+            !d.app.editor.workspace.is_collapsed(buzz_ui::PanelId::Layers),
+            "clicking a layer here does not roll the panel up"
+        );
+        assert!(d.app.editor.selection.is_layer_selected(layer), "the first click selected the layer");
+        d.frame(vec![]);
+        let renaming: Option<(buzz_scene::LayerId, String, bool)> =
+            d.ctx.data(|m| m.get_temp(egui::Id::new("layers-panel-rename")));
+        assert!(renaming.is_some(), "the double-click started a rename");
+        d.frame(vec![egui::Event::Text("Arm".into())]);
+        d.frame(vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)]);
+        d.frame(vec![]);
+        assert_eq!(
+            d.app.editor.doc.scene().layers().get(layer).unwrap().name,
+            format!("{name}Arm"),
+            "typed into the layer's name in the Layers panel"
+        );
+    }
+
+    /// Dragging across the frame grid from one layer down to another selects
+    /// the block of frames on every layer between — Animate's vertical
+    /// frame selection.
+    #[test]
+    fn dragging_down_the_frame_grid_selects_frames_on_several_layers() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.set_frame_count(30);
+            s.add_layer("Two", buzz_scene::LayerKind::Normal);
+            s.add_layer("Three", buzz_scene::LayerKind::Normal);
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        let cell = |d: &MenuDrive, layer: buzz_scene::LayerId, frame: u32| {
+            let (row, grid_left, w): (egui::Rect, f32, f32) = d
+                .ctx
+                .data(|m| m.get_temp(egui::Id::new((buzz_ui::timeline_panel::ROW_GEOMETRY, layer))))
+                .expect("row drawn");
+            egui::pos2(grid_left + (frame as f32 + 0.5) * w, row.center().y)
+        };
+        let from = cell(&d, rows[0], 2);
+        let to = cell(&d, rows[2], 5);
+        let m = egui::Modifiers::default();
+        d.frame(vec![egui::Event::PointerMoved(from)]);
+        d.frame(vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            d.frame(vec![egui::Event::PointerMoved(from + (to - from) * t)]);
+        }
+        d.frame(vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+        d.frame(vec![]);
+        let sel = d.app.editor.selection.timeline().cloned().expect("frames selected");
+        assert_eq!((sel.first_frame, sel.last_frame), (2, 5), "{sel:?}");
+        for l in &rows[..3] {
+            assert!(sel.layers.contains(l), "every layer dragged across is in the selection: {sel:?}");
+        }
+    }
+
+    /// Outline view from the timeline: the square in the layer's third
+    /// column, and the layer menu's "Show Layer as Outlines".
+    #[test]
+    fn outline_view_switches_on_from_the_timeline() {
+        let mut d = MenuDrive::new();
+        let layer = d.app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        let outlined = |d: &MenuDrive| d.app.editor.doc.scene().layers().get(layer).unwrap().outline;
+
+        d.layer_menu(layer);
+        d.press("Show Layer as Outlines");
+        assert!(outlined(&d), "the menu turns outlines on");
+        d.layer_menu(layer);
+        d.press("Show Layer Filled");
+        assert!(!outlined(&d), "and off");
+
+        // The third switch: a LAYER_COLUMN-wide name row, switches at its right.
+        let (row, grid_left, _): (egui::Rect, f32, f32) = d
+            .ctx
+            .data(|m| m.get_temp(egui::Id::new((buzz_ui::timeline_panel::ROW_GEOMETRY, layer))))
+            .expect("row drawn");
+        let side = buzz_ui::panels::LAYER_SWITCH;
+        let at = egui::pos2(grid_left - 5.0 - side * 0.5, row.center().y);
+        d.click(at, egui::PointerButton::Primary);
+        assert!(outlined(&d), "the outline square turns outlines on");
+    }
+
+    /// With several layers selected, right-clicking one of them keeps the
+    /// selection, and Highlight Selected Layers colours them all.
+    #[test]
+    fn highlighting_several_selected_layers_at_once() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.add_layer("Two", buzz_scene::LayerKind::Normal);
+            s.add_layer("Three", buzz_scene::LayerKind::Normal);
+        });
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        d.app.editor.selection.set_selected_layers(&rows[..2]);
+        d.frame(vec![]);
+        d.layer_menu(rows[1]);
+        d.hover("Highlight Selected Layers");
+        d.press("Red");
+        let red = Some(buzz_ui::panels::HIGHLIGHT_SWATCHES[2].1);
+        let scene = d.app.editor.doc.scene();
+        assert_eq!(scene.layers().get(rows[0]).unwrap().highlight, red);
+        assert_eq!(scene.layers().get(rows[1]).unwrap().highlight, red);
+        assert_eq!(scene.layers().get(rows[2]).unwrap().highlight, None, "an unselected layer is left alone");
+    }
+
+    /// A drag straight down a column that wobbles a little sideways selects that one column; a
+    /// whole cell across, it takes the next one too.
+    #[test]
+    fn a_frame_drag_straight_down_keeps_to_one_column() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.set_frame_count(30);
+            s.add_layer("Two", buzz_scene::LayerKind::Normal);
+            s.add_layer("Three", buzz_scene::LayerKind::Normal);
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        let (_, _, w): (egui::Rect, f32, f32) = d.ctx.data(|m| m.get_temp(egui::Id::new((buzz_ui::timeline_panel::ROW_GEOMETRY, rows[0])))).expect("row drawn");
+        let from = d.cell(rows[0], 5);
+        let mid = d.cell(rows[1], 5) + egui::vec2(0.45 * w, 0.0);
+        let to = d.cell(rows[2], 5) + egui::vec2(0.6 * w, 0.0);
+        d.drag(from, &[mid, to], to);
+        let sel = d.app.editor.selection.timeline().cloned().expect("frames selected");
+        assert_eq!((sel.first_frame, sel.last_frame), (5, 5), "a wobble past the cell edge is not a second column: {sel:?}");
+        assert_eq!(sel.layers.len(), 3, "{sel:?}");
+
+        // Away from the column just selected (a press inside a selection moves it).
+        let (from, to) = (d.cell(rows[0], 12), d.cell(rows[2], 13) + egui::vec2(0.2 * w, 0.0));
+        d.drag(from, &[to], to);
+        let sel = d.app.editor.selection.timeline().cloned().expect("frames selected");
+        assert_eq!((sel.first_frame, sel.last_frame), (12, 13), "a whole cell across takes the next column: {sel:?}");
+    }
+
+    /// **Shift+F5 takes out every frame picked**, dragged along a row or
+    /// Shift-clicked from one frame to another — not one at a time.
+    #[test]
+    fn shift_f5_removes_every_frame_picked() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.set_frame_count(30);
+            s.add_layer("Two", buzz_scene::LayerKind::Normal);
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        // Where the keyframe at frame 20 has got to: removing frames slides
+        // it left (Equal Layer Lengths pads the end, so the length holds).
+        d.app.editor.doc.edit("Key", |s| {
+            s.update_layer(rows[0], |l| {
+                l.frames.insert_keyframe(20);
+            });
+        });
+        let len = |d: &MenuDrive| {
+            d.app.editor.doc.scene().layers().get(rows[0]).unwrap().frames.keyframes().iter().map(|k| k.start).filter(|&f| f > 0).min().unwrap_or(0)
+        };
+        let shift_f5 = |d: &mut MenuDrive| {
+            for pressed in [true, false] {
+                d.frame(vec![egui::Event::Key { key: egui::Key::F5, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::SHIFT }]);
+            }
+            d.frame(vec![]);
+        };
+        let before = len(&d);
+        let (from, to) = (d.cell(rows[0], 5), d.cell(rows[0], 9));
+        d.drag(from, &[to], to);
+        let sel = d.app.editor.selection.timeline().cloned().expect("frames selected");
+        assert_eq!((sel.first_frame, sel.last_frame), (5, 9), "{sel:?}");
+        shift_f5(&mut d);
+        assert_eq!(len(&d), before - 5, "a dragged run: {:?}", d.app.editor.status);
+
+        // Click one frame, Shift-click another.
+        let before = len(&d);
+        let at = d.cell(rows[0], 2);
+        d.click(at, egui::PointerButton::Primary);
+        let at = d.cell(rows[0], 4);
+        d.click_with(at, egui::PointerButton::Primary, egui::Modifiers::SHIFT);
+        let sel = d.app.editor.selection.timeline().cloned().expect("frames selected");
+        assert_eq!((sel.first_frame, sel.last_frame), (2, 4), "{sel:?}");
+        shift_f5(&mut d);
+        assert_eq!(len(&d), before - 3, "a Shift-clicked run: {:?}", d.app.editor.status);
+    }
+
+    /// F6 on a clicked frame cell, and on a column dragged down three layers: a keyframe on each.
+    #[test]
+    fn f6_keys_the_frames_picked_in_the_timeline() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.set_frame_count(30);
+            s.add_layer("Two", buzz_scene::LayerKind::Normal);
+            s.add_layer("Three", buzz_scene::LayerKind::Normal);
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        let f6 = |d: &mut MenuDrive| {
+            for pressed in [true, false] {
+                d.frame(vec![egui::Event::Key { key: egui::Key::F6, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::default() }]);
+            }
+            d.frame(vec![]);
+        };
+        let keyed = |d: &MenuDrive, layer: buzz_scene::LayerId, frame: u32| d.app.editor.doc.scene().layers().get(layer).unwrap().frames.keyframes().iter().any(|k| k.start == frame);
+        let at = d.cell(rows[1], 4);
+        d.click(at, egui::PointerButton::Primary);
+        f6(&mut d);
+        assert!(keyed(&d, rows[1], 4), "status: {:?}", d.app.editor.status);
+
+        let (from, to) = (d.cell(rows[0], 9), d.cell(rows[2], 9));
+        d.drag(from, &[to], to);
+        f6(&mut d);
+        for &l in &rows {
+            assert!(keyed(&d, l, 9), "status: {:?}", d.app.editor.status);
+            assert!(!keyed(&d, l, 10) && !keyed(&d, l, 8), "only the column dragged");
+        }
+    }
+
+    /// A quick flick: the pointer is already a row down by the time egui
+    /// calls it a drag. The row pressed on is still in the selection.
+    #[test]
+    fn a_fast_frame_drag_keeps_the_row_it_started_on() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.set_frame_count(30);
+            s.add_layer("Two", buzz_scene::LayerKind::Normal);
+            s.add_layer("Three", buzz_scene::LayerKind::Normal);
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        let from = d.cell(rows[0], 2);
+        let to = d.cell(rows[2], 4);
+        d.drag(from, &[to], to);
+        let sel = d.app.editor.selection.timeline().cloned().expect("frames selected");
+        assert!(sel.layers.contains(&rows[0]), "the row the drag began on: {sel:?}");
+        assert_eq!(sel.layers.len(), 3, "{sel:?}");
+        assert_eq!((sel.first_frame, sel.last_frame), (2, 4), "{sel:?}");
+    }
+
+    /// Dragging past the bottom of the timeline reaches the rows scrolled out
+    /// of view below it.
+    #[test]
+    fn a_frame_drag_past_the_bottom_reaches_rows_out_of_view() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.set_frame_count(30);
+            for i in 0..30 {
+                s.add_layer(format!("L{i}"), buzz_scene::LayerKind::Normal);
+            }
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        let from = d.cell(rows[0], 1);
+        let bottom = egui::pos2(from.x, 1395.0);
+        // Held at the bottom edge for a while: the timeline scrolls.
+        let mut path = vec![egui::pos2(from.x, from.y + 30.0), bottom];
+        path.extend(std::iter::repeat(bottom).take(30));
+        d.drag(from, &path, bottom);
+        let sel = d.app.editor.selection.timeline().cloned().expect("frames selected");
+        assert!(sel.layers.contains(&rows[0]), "{sel:?}");
+        assert_eq!(sel.layers.len(), rows.len(), "every row down to the last, seen or not: {sel:?}");
+    }
+
+    /// The Column button, and Option-click on a frame: that frame on every
+    /// layer, in one click.
+    #[test]
+    fn one_click_selects_a_frame_on_every_layer() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.set_frame_count(30);
+            s.add_layer("Two", buzz_scene::LayerKind::Normal);
+            s.add_layer("Three", buzz_scene::LayerKind::Normal);
+        });
+        d.app.editor.set_frame(6);
+        d.frame(vec![]);
+        // Under More on the header line (user 2026-11-28).
+        if d.find("Column").is_none() {
+            d.press("More");
+            d.frame(vec![]);
+        }
+        d.press("Column");
+        let sel = d.app.editor.selection.timeline().cloned().expect("a column");
+        assert_eq!(sel.layers.len(), 3, "{sel:?}");
+        assert_eq!((sel.first_frame, sel.last_frame), (6, 6));
+
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        let at = d.cell(rows[1], 9);
+        let alt = egui::Modifiers { alt: true, ..Default::default() };
+        d.mods = alt;
+        d.frame(vec![egui::Event::PointerMoved(at)]);
+        d.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: alt }]);
+        d.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: alt }]);
+        d.frame(vec![]);
+        let sel = d.app.editor.selection.timeline().cloned().expect("a column");
+        assert_eq!(sel.layers.len(), 3, "{sel:?}");
+        assert_eq!((sel.first_frame, sel.last_frame), (9, 9));
+    }
+
+    /// Highlight one layer, then another, then a third: each keeps its own.
+    #[test]
+    fn highlighting_layers_one_after_another_keeps_every_highlight() {
+        let mut d = MenuDrive::new();
+        d.app.editor.doc.edit("Layers", |s| {
+            s.add_layer("Two", buzz_scene::LayerKind::Normal);
+            s.add_layer("Three", buzz_scene::LayerKind::Normal);
+        });
+        d.frame(vec![]);
+        let rows: Vec<buzz_scene::LayerId> = d.app.editor.doc.scene().layers().iter().map(|l| l.id).collect();
+        // A block of layers selected first, as a frame drag leaves them.
+        d.app.editor.selection.set_selected_layers(&rows);
+        d.frame(vec![]);
+        for (row, colour) in rows.iter().zip(["Green", "Red", "Blue"]) {
+            d.layer_menu(*row);
+            d.hover("Highlight");
+            d.press(colour);
+        }
+        let swatch = |name: &str| buzz_ui::panels::HIGHLIGHT_SWATCHES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c);
+        let scene = d.app.editor.doc.scene();
+        for (row, colour) in rows.iter().zip(["Green", "Red", "Blue"]) {
+            assert_eq!(scene.layers().get(*row).unwrap().highlight, swatch(colour), "{colour}");
+        }
+    }
+
+    /// Draw one square on the active document's first layer.
+    fn scribble(app: &mut App) {
+        let layer = app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        let shape = buzz_scene::ShapeData::filled(
+            buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 1e-9),
+            peniko::Color::BLACK,
+        );
+        app.editor.doc.edit("Draw", |s| {
+            s.add_shape(layer, shape);
+        });
+    }
+
+    /// **The file name sits right of the scene and symbol path** (user
+    /// 2026-11-21: "the file name shall be on the most right, the scene and
+    /// symbol names shall be before it"), on the first frame drawn.
+    #[test]
+    fn the_file_name_is_right_of_the_scene_name() {
+        let mut d = MenuDrive::new();
+        d.frame(vec![]);
+        let scene_name = d.app.editor.doc.scene_names()[d.app.editor.doc.active_scene()].clone();
+        let file = d.app.tab_label(d.app.active_document);
+        let at = |d: &MenuDrive, label: &str| d.texts.iter().rev().find(|(t, _)| t == label).map(|(_, r)| *r);
+        let scene_at = at(&d, &scene_name).unwrap_or_else(|| panic!("no {scene_name:?}: {:?}", d.texts.iter().map(|t| &t.0).take(40).collect::<Vec<_>>()));
+        let file_at = at(&d, &file).unwrap_or_else(|| panic!("no {file:?}"));
+        assert!((scene_at.center().y - file_at.center().y).abs() < 20.0, "on one row: {scene_at:?} {file_at:?}");
+        assert!(file_at.min.x > scene_at.max.x + 100.0, "the file name far right of the scene's: {scene_at:?} {file_at:?}");
+    }
+
+    /// **The path and the tabs stay in their room** (user 2026-11-21: inside
+    /// a symbol, with several files open, they ran over the zoom controls):
+    /// given 420 points, a three-deep symbol path and six file tabs take no
+    /// more, the tabs scrolling and the path kept at its end.
+    #[test]
+    fn a_deep_path_and_many_tabs_stay_inside_the_row() {
+        let mut d = MenuDrive::new();
+        for _ in 0..5 {
+            d.app.open_document_in_new_tab(crate::editor::Editor::build_new_document(&buzz_ui::DocumentSetup::default()));
+        }
+        let mut path = Vec::new();
+        d.app.editor.doc.edit("Symbols", |scene| {
+            for name in ["shirtFront 3 with a long name", "rajuFaceFront 4 the head", "man3MouthFront 4 the mouth"] {
+                path.push(scene.add_symbol(name, buzz_scene::SymbolKind::Graphic, None));
+            }
+        });
+        d.app.editor.doc.edit_view(|scene| {
+            for id in &path {
+                scene.enter_symbol(*id);
+            }
+        });
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut used = 0.0;
+        for frame in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 200.0))),
+                time: Some(f64::from(frame) / 60.0),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let row = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(420.0, 32.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                    let mut commands = Vec::new();
+                    let _ = d.app.breadcrumb_then_tabs(ui, &mut commands, true);
+                    used = ui.min_rect().right() - row.left();
+                });
+            });
+        }
+        assert!(used <= 421.0, "the path and tabs took {used} of 420 points");
+    }
+
+    /// **D2: several documents, as tabs.** File ▸ New opens a second tab
+    /// beside the first instead of replacing it; clicking a tab switches; an
+    /// edit in one leaves the other alone; Ctrl+Tab cycles.
+    #[test]
+    fn new_documents_open_as_tabs_that_switch() {
+        let mut d = MenuDrive::new();
+        d.app.editor.workspace.auto_save = false;
+        scribble(&mut d.app);
+        d.app.open_document_in_new_tab(crate::editor::Editor::build_new_document(&buzz_ui::DocumentSetup::default()));
+        d.frame(vec![]);
+        assert_eq!(d.app.documents.len(), 2);
+        assert_eq!(d.app.active_document, 1);
+        assert!(d.find("Untitled-1*").is_some(), "the first tab, unsaved: {:?}", d.texts.iter().map(|t| &t.0).take(30).collect::<Vec<_>>());
+        assert!(d.find("Untitled-2").is_some());
+        assert!(!d.app.editor.doc.is_dirty(), "the new tab is its own, clean document");
+
+        d.press("Untitled-1*");
+        assert_eq!(d.app.active_document, 0, "clicking a tab switches to it");
+        assert!(d.app.editor.doc.is_dirty(), "and its own edit is still there");
+
+        d.mods = egui::Modifiers::CTRL;
+        d.frame(vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL }]);
+        d.frame(vec![]);
+        d.mods = egui::Modifiers::default();
+        assert_eq!(d.app.active_document, 1, "Ctrl+Tab goes to the next tab");
+    }
+
+    /// Closing: a clean tab goes at once; an unsaved one asks first — Cancel
+    /// keeps it, Don't Save closes it. The last tab closing leaves a fresh
+    /// untitled document, not none.
+    #[test]
+    fn closing_a_tab_asks_about_unsaved_changes() {
+        let mut d = MenuDrive::new();
+        d.app.editor.workspace.auto_save = false;
+        d.app.open_document_in_new_tab(crate::editor::Editor::build_new_document(&buzz_ui::DocumentSetup::default()));
+        d.frame(vec![]);
+        d.app.request_close_tab(1);
+        d.frame(vec![]);
+        assert_eq!(d.app.documents.len(), 1, "a clean tab closes at once");
+
+        scribble(&mut d.app);
+        d.app.dispatch(Command::Close);
+        d.frame(vec![]);
+        d.frame(vec![]);
+        assert!(d.find("Don't Save").is_some(), "an unsaved tab asks first");
+        d.press("Cancel");
+        assert_eq!(d.app.documents.len(), 1);
+        assert!(d.app.editor.doc.is_dirty(), "Cancel keeps the work");
+
+        d.app.dispatch(Command::Close);
+        d.frame(vec![]);
+        d.frame(vec![]);
+        d.press("Don't Save");
+        assert_eq!(d.app.documents.len(), 1, "the last tab leaves a fresh one");
+        assert!(!d.app.editor.doc.is_dirty());
+        assert_eq!(
+            d.app.editor.doc.scene().layers().iter().map(|l| l.objects_at(0).len()).sum::<usize>(),
+            0,
+            "and it is empty"
+        );
+    }
+
+    /// Quitting with unsaved work asks about it, and only quits once
+    /// answered; a saved file with Auto-Save on is simply written.
+    #[test]
+    fn quitting_asks_about_unsaved_documents() {
+        let mut d = MenuDrive::new();
+        d.app.editor.workspace.auto_save = false;
+        scribble(&mut d.app);
+        d.app.request_quit();
+        // A modal shows on its second frame, once egui has measured it.
+        d.frame(vec![]);
+        d.frame(vec![]);
+        assert!(!d.app.editor.should_quit, "not before the unsaved document is answered for");
+        assert!(d.find("Don't Save").is_some());
+        d.press("Don't Save");
+        assert!(d.app.editor.should_quit, "then it quits");
+
+        let dir = std::env::temp_dir().join(format!("buzz-quit-tabs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kept.buzz");
+        let mut d = MenuDrive::new();
+        d.app.editor.workspace.auto_save = true;
+        d.app.editor.doc.save_as(&path).unwrap();
+        scribble(&mut d.app);
+        d.app.request_quit();
+        assert!(d.app.editor.should_quit, "Auto-Save writes it, nothing to ask");
+        assert!(!d.app.editor.doc.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **Animate's Library dropdown**: with two documents open, the Library
+    /// shows the other one's symbols, and one of them is copied into this
+    /// document — chosen in the panel, then "Use in This Document".
+    #[test]
+    fn a_symbol_from_another_open_document_is_used_here() {
+        let mut d = MenuDrive::new();
+        d.app.editor.workspace.auto_save = false;
+        // The other document, with a symbol of its own.
+        let mut other = crate::editor::Editor::build_new_document(&buzz_ui::DocumentSetup::default());
+        other.edit("Make", |s| {
+            let lamp = s.add_symbol("Lamp", buzz_scene::SymbolKind::Graphic, None);
+            let layer = s.library().get(lamp).unwrap().layers.iter().next().unwrap().id;
+            let art = buzz_scene::Object::shape(
+                s.next_object_id(),
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 1e-9),
+                    peniko::Color::BLACK,
+                ),
+            );
+            s.library_mut().update(lamp, |sym| {
+                sym.layers.update(layer, |l| {
+                    l.frames.set_objects(0, vec![std::sync::Arc::new(art)]);
+                });
+            });
+        });
+        d.app.open_document_in_new_tab(other);
+        d.app.switch_to_tab(0);
+        d.frame(vec![]);
+        d.press("Library");
+        assert!(d.find("Library of").is_some(), "the dropdown shows with two documents open");
+        d.press("Untitled-1 (this document)");
+        d.frame(vec![]);
+        d.press("Untitled-2");
+        d.frame(vec![]);
+        assert_eq!(d.app.library_source, Some(1));
+        d.press("Lamp");
+        d.press("Use in This Document");
+        let here: Vec<String> = d.app.editor.doc.scene().library().iter().map(|s| s.name.clone()).collect();
+        assert_eq!(here, vec!["Lamp".to_string()], "copied into this document");
+        assert_eq!(d.app.tab_document(1).scene().library().len(), 1, "the other keeps its own");
+    }
+
+    /// The Library's Images folder lists every picture, Generate Image's in
+    /// "AI Generated", and one dragged out lands on the stage.
+    #[test]
+    fn library_images_are_listed_and_placed() {
+        let mut d = MenuDrive::new();
+        let png = |r: u8| {
+            let img = image::RgbaImage::from_pixel(8, 6, image::Rgba([r, 0, 0, 255]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let mut generated = None;
+        d.app.editor.doc.edit("Images", |s| {
+            s.add_image("photo", &png(200)).unwrap();
+            generated = Some(s.add_image("gen_a_lamp_42", &png(90)).unwrap().id);
+        });
+        d.frame(vec![]);
+        d.press("Library");
+        d.frame(vec![]);
+        assert!(d.find("Images (2)").is_some(), "{:?}", d.texts.iter().map(|t| &t.0).filter(|t| t.contains("mage")).collect::<Vec<_>>());
+        assert!(d.find("AI Generated (1)").is_some());
+        assert!(d.find("gen_a_lamp_42").is_some());
+        assert!(d.find("photo").is_some());
+
+        let before = d.app.editor.doc.scene().layers().iter().map(|l| l.objects_at(0).len()).sum::<usize>();
+        d.app.editor.place_library_image_at(generated.unwrap(), buzz_geom::Point::new(300.0, 200.0));
+        let after = d.app.editor.doc.scene().layers().iter().map(|l| l.objects_at(0).len()).sum::<usize>();
+        assert_eq!(after, before + 1, "placed on the stage");
+    }
+
+    /// Reset Layout never draws over the Help menu: in a narrow window with
+    /// a long status line there is no room for it, and it is left out.
+    #[test]
+    fn reset_layout_never_covers_help() {
+        for width in [900.0f32, 1100.0, 1300.0, 1600.0] {
+            let mut app = App::new(GpuPreference::Automatic);
+            app.recovery.found.clear();
+            app.editor.workspace = buzz_ui::Workspace::default();
+            app.editor.status = Some("Copied \u{201c}a long symbol name\u{201d} and 4 symbols it uses from Untitled-2".into());
+            let ctx = egui::Context::default();
+            buzz_ui::theme::apply(&ctx);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    app.build_ui(ui);
+                });
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+            }
+            let help = texts.iter().find(|(t, r)| t == "Help" && r.min.y < 40.0).map(|(_, r)| *r).expect("Help is drawn");
+            if let Some((_, reset)) = texts.iter().find(|(t, r)| t == "Reset Layout" && r.min.y < 40.0) {
+                assert!(reset.min.x >= help.max.x, "{width}px: Reset Layout {reset:?} over Help {help:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn highlighting_a_layer_from_the_timeline_menu() {
+        let mut d = MenuDrive::new();
+        let layer = d.app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        d.layer_menu(layer);
+        d.hover("Highlight");
+        d.press("Green");
+        let got = d.app.editor.doc.scene().layers().get(layer).and_then(|l| l.highlight);
+        assert_eq!(got, Some(buzz_ui::panels::HIGHLIGHT_SWATCHES[3].1), "the layer is highlighted green");
+    }
+
+    /// File ▸ Auto-Save: an edit to a saved document reaches its file once
+    /// the changes settle, without Save — and with the switch off, it does not.
+    #[test]
+    fn auto_save_writes_a_saved_document_after_changes_settle() {
+        let dir = std::env::temp_dir().join(format!("buzz-auto-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("film.buzz");
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.doc.save_as(&path).unwrap();
+        let layer = app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        let draw = |app: &mut App| {
+            let shape = buzz_scene::ShapeData::filled(
+                buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 1e-9),
+                peniko::Color::BLACK,
+            );
+            app.editor.doc.edit("Draw", |s| {
+                s.add_shape(layer, shape);
+            });
+        };
+        let on_disk = || {
+            buzz_doc::Document::open(&path)
+                .unwrap()
+                .scene()
+                .layers()
+                .iter()
+                .map(|l| l.objects_at(0).len())
+                .sum::<usize>()
+        };
+        // Poll as frames would, with the quiet period already over.
+        let settle = |app: &mut App| {
+            app.poll_auto_save();
+            app.auto_save.changed_at = Instant::now() - AUTO_SAVE_QUIET * 2;
+            for _ in 0..200 {
+                app.poll_auto_save();
+                if app.auto_save.in_flight.is_none() && !app.editor.doc.is_dirty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        app.editor.workspace.auto_save = false;
+        draw(&mut app);
+        settle(&mut app);
+        assert!(app.editor.doc.is_dirty(), "off: nothing is saved");
+        assert_eq!(on_disk(), 0);
+
+        app.editor.workspace.auto_save = true;
+        settle(&mut app);
+        assert!(!app.editor.doc.is_dirty(), "on: the change is saved");
+        assert_eq!(on_disk(), 1);
+
+        draw(&mut app);
+        app.poll_auto_save();
+        assert!(app.editor.doc.is_dirty(), "not before the changes settle");
+        settle(&mut app);
+        assert_eq!(on_disk(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **An idle window still auto-saves.** No frame is drawn once editing
+    /// stops, so the wake has to come from the event loop: an unsaved edit to
+    /// a saved document asks to be woken when its quiet spell ends, and a
+    /// clean, untitled or switched-off document asks for nothing.
+    #[test]
+    fn auto_save_asks_to_be_woken_when_the_changes_settle() {
+        let dir = std::env::temp_dir().join(format!("buzz-auto-save-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.workspace.auto_save = true;
+        let layer = app.editor.doc.scene().layers().iter().next().expect("a layer").id;
+        let draw = |app: &mut App| {
+            let shape = buzz_scene::ShapeData::filled(
+                buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 1e-9),
+                peniko::Color::BLACK,
+            );
+            app.editor.doc.edit("Draw", |s| {
+                s.add_shape(layer, shape);
+            });
+        };
+
+        draw(&mut app);
+        assert_eq!(app.auto_save_wake(), None, "untitled work has no file to write");
+
+        app.editor.doc.save_as(&dir.join("film.buzz")).unwrap();
+        assert_eq!(app.auto_save_wake(), None, "a clean document has nothing to write");
+
+        draw(&mut app);
+        let unseen = app.auto_save_wake().expect("an edit asks for a wake");
+        assert!(unseen <= Instant::now(), "an edit no poll has seen is looked at at once");
+
+        app.poll_auto_save();
+        let settles = app.auto_save_wake().expect("still waiting to write");
+        let quiet_ends = app.auto_save.changed_at + AUTO_SAVE_QUIET;
+        assert!(
+            settles >= quiet_ends && settles < quiet_ends + AUTO_SAVE_RETRY,
+            "woken when the quiet spell ends, not on the next pointer move"
+        );
+
+        app.editor.workspace.auto_save = false;
+        assert_eq!(app.auto_save_wake(), None, "switched off, nothing to wake for");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ai_models_dialog_opens_and_renders_through_ui() {
         let mut app = App::new(GpuPreference::Automatic);
@@ -19222,7 +27422,7 @@ mod idle_tests {
         let mut texts = Vec::new();
         for _ in 0..3 {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1200.0))),
                 ..Default::default()
             };
             let out = ctx.run_ui(input, |ui| {
@@ -19238,11 +27438,12 @@ mod idle_tests {
                 .collect::<Vec<_>>();
         }
         let all = texts.join("\n");
-        // The column scrolls, so only the top of the panel is on screen; the
-        // unit test `ai_panel_renders_every_section_headlessly` draws all
-        // eight sections.
-        for want in ["Models", "Claude API server", "Test connection", "Voice", "Allow all"] {
-            assert!(all.contains(want), "{want} not on screen");
+        // The column scrolls, so only the top of the panel is on screen: the
+        // Assistant, then Models. The unit test
+        // `ai_panel_renders_every_section_headlessly` draws every section,
+        // the Claude API server's and its Test connection among them.
+        for want in ["Assistant", "Models", "Voice", "Allow all", "Local LLM Backends"] {
+            assert!(all.contains(want), "{want} not on screen: {all}");
         }
         assert!(!all.contains("sk-local-d"), "a stored key reached the screen");
     }
@@ -20255,43 +28456,49 @@ mod idle_tests {
         #[test]
         fn dropping_a_section_between_two_others_docks_it_there() {
             let mut d = Drive::new();
-            // The Color section — still its own section, tabbed with
-            // Swatches, since the inspector's one big stack absorbed Library
-            // — carried within the same column: just above the Properties
-            // section, in the gap between it and what is above.
-            let from = d.grip(buzz_ui::PanelId::Color);
+            // The Story stack — the one tabbed section below the inspector,
+            // now that Color and Swatches tab in with Properties — carried
+            // within the same column: just above the Properties section, in
+            // the gap between it and what is above.
+            let from = d.grip(buzz_ui::PanelId::Story);
             let target = d.zone(buzz_ui::PanelId::Properties);
             let to = egui::pos2(target.center().x, target.top() - 1.0);
+            let carried = d
+                .app
+                .editor
+                .workspace
+                .section_of(buzz_ui::PanelId::Story)
+                .expect("on screen")
+                .panels;
 
             d.drag(from, to);
 
             let workspace = &d.app.editor.workspace;
             assert_eq!(
-                workspace.dock_of(buzz_ui::PanelId::Color),
+                workspace.dock_of(buzz_ui::PanelId::Story),
                 buzz_ui::Dock::Right
             );
             let side = workspace.on(buzz_ui::Dock::Right);
-            let color = side
+            let story = side
                 .iter()
-                .position(|p| *p == buzz_ui::PanelId::Color)
+                .position(|p| *p == buzz_ui::PanelId::Story)
                 .expect("in the right column");
             let properties = side
                 .iter()
                 .position(|p| *p == buzz_ui::PanelId::Properties)
                 .expect("Properties is still there");
             assert!(
-                color < properties && properties - color <= 3,
+                story < properties && side[story..properties] == carried[..],
                 "not just above Properties: {side:?}"
             );
             let section = workspace
-                .section_of(buzz_ui::PanelId::Color)
+                .section_of(buzz_ui::PanelId::Story)
                 .expect("still on screen");
             assert_eq!(
-                section.panels,
-                vec![buzz_ui::PanelId::Color, buzz_ui::PanelId::Swatches,],
-                "the grip carries the whole section, not just Color"
+                section.panels, carried,
+                "the grip carries the whole section, not just Story"
             );
-            assert_eq!(section.front, buzz_ui::PanelId::Color);
+            assert_eq!(section.front, buzz_ui::PanelId::Story);
         }
 
         /// **The whole title bar re-docks, not only the `::` grip.** Dragging a
@@ -20323,9 +28530,9 @@ mod idle_tests {
         #[test]
         fn dropping_on_a_sections_lower_edge_docks_a_row_below_it() {
             let mut d = Drive::new();
-            // Color — still its own section — since Library now tabs with
-            // Properties rather than sitting apart from it.
-            let from = d.grip(buzz_ui::PanelId::Color);
+            // Layers starts *above* Properties, so ending up below it is the
+            // drop's doing and not where it already was.
+            let from = d.grip(buzz_ui::PanelId::Layers);
             let target = d.zone(buzz_ui::PanelId::Properties);
             // Just inside the bottom edge, where the green insertion line shows.
             let to = egui::pos2(target.center().x, target.bottom() - 2.0);
@@ -20334,31 +28541,31 @@ mod idle_tests {
 
             let workspace = &d.app.editor.workspace;
             let section = workspace
-                .section_of(buzz_ui::PanelId::Color)
+                .section_of(buzz_ui::PanelId::Layers)
                 .expect("still on screen");
             assert!(
                 !section.panels.contains(&buzz_ui::PanelId::Properties),
-                "Color tabbed into Properties instead of docking below it: {:?}",
+                "Layers tabbed into Properties instead of docking below it: {:?}",
                 section.panels
             );
             let dock = workspace.dock_of(buzz_ui::PanelId::Properties);
             assert_eq!(
-                workspace.dock_of(buzz_ui::PanelId::Color),
+                workspace.dock_of(buzz_ui::PanelId::Layers),
                 dock,
-                "Color landed in the same column as Properties"
+                "Layers landed in the same column as Properties"
             );
             let side = workspace.on(dock);
-            let color = side
+            let layers = side
                 .iter()
-                .position(|p| *p == buzz_ui::PanelId::Color)
+                .position(|p| *p == buzz_ui::PanelId::Layers)
                 .expect("in the column");
             let properties = side
                 .iter()
                 .position(|p| *p == buzz_ui::PanelId::Properties)
                 .expect("in the column");
             assert!(
-                color > properties,
-                "Color must sit below Properties: {side:?}"
+                layers > properties,
+                "Layers must sit below Properties: {side:?}"
             );
         }
 
@@ -20489,9 +28696,9 @@ mod idle_tests {
         fn proximity_border_highlight_when_close_to_section() {
             let mut d = Drive::new();
             // Need a drag in progress for drop_target to be meaningful.
-            // Color, not Library: Library now tabs inside the same section
-            // as Properties, so it has no grip of its own to start from.
-            let from = d.grip(buzz_ui::PanelId::Color);
+            // Story, not Library or Color: both tab inside the same section
+            // as Properties, so neither has a grip of its own to start from.
+            let from = d.grip(buzz_ui::PanelId::Story);
             let target_rect = d.zone(buzz_ui::PanelId::Properties);
 
             // A point 10 px to the left of the Properties section — outside
@@ -20513,7 +28720,7 @@ mod idle_tests {
             }
 
             // Ask drop_target where this pointer would land.
-            let dragged = vec![buzz_ui::PanelId::Color];
+            let dragged = vec![buzz_ui::PanelId::Story];
             let target = d.app.drop_target(near, &dragged);
             assert!(
                 target.is_some(),
@@ -20539,17 +28746,16 @@ mod idle_tests {
             }
         }
 
-        /// **Grip-dragging the inspector onto Color tabs the whole section
-        /// in.** All eight panels end up sharing one section, on Color's own
-        /// dock, with Properties still in front. Library used to sit apart
-        /// from the inspector and stood in for "another section" here; now
-        /// it tabs alongside Properties already, so Color — still its own
-        /// section — is the one left to drag onto.
+        /// **Grip-dragging the inspector onto the Story stack tabs the whole
+        /// section in.** All thirteen panels end up sharing one section, with
+        /// Properties still in front. Library and then Color used to stand in
+        /// for "another section" here; both tab alongside Properties now, so
+        /// the Story stack is the one left to drag onto.
         #[test]
         fn grip_dragging_the_inspector_onto_the_library_tabs_it_there() {
             let mut d = Drive::new();
             let from = d.grip(buzz_ui::PanelId::Properties);
-            let to = d.zone(buzz_ui::PanelId::Color).center();
+            let to = d.zone(buzz_ui::PanelId::Story).center();
 
             d.drag(from, to);
 
@@ -20571,6 +28777,11 @@ mod idle_tests {
                 buzz_ui::PanelId::ToolOptions,
                 buzz_ui::PanelId::Color,
                 buzz_ui::PanelId::Swatches,
+                buzz_ui::PanelId::Story,
+                buzz_ui::PanelId::Depth,
+                buzz_ui::PanelId::Rig,
+                buzz_ui::PanelId::Lighting,
+                buzz_ui::PanelId::Sound,
             ] {
                 assert!(
                     section.panels.contains(&id),
@@ -20578,14 +28789,14 @@ mod idle_tests {
                     section.panels
                 );
             }
-            assert_eq!(section.panels.len(), 8);
+            assert_eq!(section.panels.len(), 14);
         }
 
         /// **Grip-dragging the inspector onto the stage floats one window**,
-        /// not six — the whole section, not just the panel that was gripped.
-        /// Six, not three: the inspector's one tab stack now holds
-        /// Properties, Filters and Tool Options alongside Library, Assets
-        /// and Cast.
+        /// not nine — the whole section, not just the panel that was gripped.
+        /// Nine: the inspector's one tab stack holds Properties, Effects,
+        /// Tool Options, Color, Swatches and Textures alongside Library,
+        /// Assets and Cast.
         #[test]
         fn grip_dragging_the_inspector_onto_the_stage_floats_one_window() {
             let mut d = Drive::new();
@@ -20604,7 +28815,7 @@ mod idle_tests {
                 .expect("still on screen");
             assert_eq!(
                 section.panels.len(),
-                6,
+                9,
                 "the whole inspector should have floated together: {:?}",
                 section.panels
             );
@@ -20613,6 +28824,8 @@ mod idle_tests {
                 buzz_ui::PanelId::Properties,
                 buzz_ui::PanelId::Filters,
                 buzz_ui::PanelId::ToolOptions,
+                buzz_ui::PanelId::Color,
+                buzz_ui::PanelId::Swatches,
                 buzz_ui::PanelId::Library,
                 buzz_ui::PanelId::Assets,
                 buzz_ui::PanelId::Cast,
@@ -20654,6 +28867,123 @@ mod idle_tests {
             assert_eq!(
                 dock_paren_label(workspace.dock_of(buzz_ui::PanelId::Tools)),
                 "Left"
+            );
+        }
+
+        /// Float `id` and let its window settle; returns a point on the
+        /// window's own title bar.
+        fn float_and_find_title(d: &mut Drive, id: buzz_ui::PanelId) -> egui::Pos2 {
+            d.app.editor.workspace.float_at(id, (500.0, 300.0));
+            for _ in 0..4 {
+                d.frame(vec![]);
+            }
+            let window = d.zone(id);
+            // Clear of the close button at the right end of the bar.
+            egui::pos2(window.left() + 30.0, window.top() + 8.0)
+        }
+
+        /// Press at `from`, carry to `to`, let go — with no expectation about
+        /// what egui does with it, unlike [`Drive::drag`].
+        fn press_carry_release(d: &mut Drive, from: egui::Pos2, to: egui::Pos2) {
+            let mods = egui::Modifiers::default();
+            d.frame(vec![egui::Event::PointerMoved(from)]);
+            d.frame(vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: mods,
+            }]);
+            for step in 1..=8 {
+                let t = step as f32 / 8.0;
+                d.frame(vec![egui::Event::PointerMoved(from + (to - from) * t)]);
+            }
+            d.frame(vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: mods,
+            }]);
+            d.frame(vec![]);
+        }
+
+        /// **A floating window dragged by its own title bar docks.** The bar
+        /// is the handle a hand reaches for, and it used to only ever move
+        /// the window — over a section it never lit up, and let go there it
+        /// stayed afloat.
+        #[test]
+        fn a_floating_window_dragged_by_its_title_bar_docks_into_a_section() {
+            let mut d = Drive::new();
+            let from = float_and_find_title(&mut d, buzz_ui::PanelId::Layers);
+            let to = d.zone(buzz_ui::PanelId::Properties).center();
+
+            press_carry_release(&mut d, from, to);
+
+            let workspace = &d.app.editor.workspace;
+            assert_ne!(
+                workspace.dock_of(buzz_ui::PanelId::Layers),
+                buzz_ui::Dock::Float,
+                "the window was let go over Properties and should have docked"
+            );
+            let section = workspace
+                .section_of(buzz_ui::PanelId::Layers)
+                .expect("still on screen");
+            assert!(
+                section.panels.contains(&buzz_ui::PanelId::Properties),
+                "Layers did not tab in with Properties: {:?}",
+                section.panels
+            );
+        }
+
+        /// …and moved over the stage it is only *moved*: a floating window is
+        /// repositioned by its title bar all the time, and that must not dock
+        /// it or do anything else to the layout.
+        #[test]
+        fn a_floating_window_moved_over_the_stage_stays_floating() {
+            let mut d = Drive::new();
+            let from = float_and_find_title(&mut d, buzz_ui::PanelId::Layers);
+            let to = from + egui::vec2(60.0, 40.0);
+
+            press_carry_release(&mut d, from, to);
+
+            assert_eq!(
+                d.app.editor.workspace.dock_of(buzz_ui::PanelId::Layers),
+                buzz_ui::Dock::Float
+            );
+        }
+
+        /// **An empty side can be docked to.** An empty column draws
+        /// nothing, so there was nothing to drop on; the window's edge stands
+        /// in for it.
+        #[test]
+        fn a_panel_dropped_on_an_empty_sides_edge_docks_there() {
+            let mut d = Drive::new();
+            // Close whatever the default layout keeps in the Far Right column
+            // (the Voices panel, and the icon strip's panels since) so that
+            // side is empty — in this test's own scratch layout.
+            let far_right: Vec<buzz_ui::PanelId> = d.app.editor.workspace.on(buzz_ui::Dock::RightOuter);
+            for panel in far_right {
+                d.app.editor.workspace.move_to(panel, buzz_ui::Dock::Hidden);
+            }
+            d.frame(vec![]);
+            d.frame(vec![]);
+            assert!(
+                d.app.editor.workspace.on(buzz_ui::Dock::RightOuter).is_empty(),
+                "this test needs the Far Right column empty"
+            );
+            let strip = d
+                .app
+                .edge_zones
+                .iter()
+                .find(|(dock, _)| *dock == buzz_ui::Dock::RightOuter)
+                .map(|(_, r)| *r)
+                .expect("the empty Far Right side has a drop strip");
+            let from = d.grip(buzz_ui::PanelId::Layers);
+
+            d.drag(from, strip.center());
+
+            assert_eq!(
+                d.app.editor.workspace.dock_of(buzz_ui::PanelId::Layers),
+                buzz_ui::Dock::RightOuter
             );
         }
     }
@@ -21334,6 +29664,7 @@ mod idle_tests {
             lights_generation: 0,
             lights: 0,
             painted_preview: false,
+            mask_drawn_on: None,
         }
     }
 
@@ -22556,6 +30887,66 @@ mod title_bar_tests {
         );
         assert_eq!(resize_direction(egui::pos2(10.0, 300.0), size, border), None);
     }
+
+    /// **Clicking + or − over and over never moves them** (user 2026-11-18:
+    /// "when I click + or − continuously the icons shift and the screen
+    /// moves"). The zoom field between them used to be as wide as its
+    /// number, so − slid out from under the pointer, the next clicks landed
+    /// on the bare bar and were its double-click, maximising the window.
+    #[test]
+    fn zoom_buttons_stay_put_and_never_reach_the_bar() {
+        fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+            fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut out);
+            }
+            out.retain(|(_, r)| r.min.y < 40.0);
+            out
+        }
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { time: Some(time), ..input(events) };
+            ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            })
+        };
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        for glyph in ["+", "\u{2212}"] {
+            let mut output = frame(&mut app, vec![]);
+            let mut seen = Vec::new();
+            for _ in 0..12 {
+                let (_, rect) = texts(&output)
+                    .into_iter()
+                    .find(|(s, _)| s == glyph)
+                    .expect("the zoom button is in the title bar");
+                seen.push(rect.min.x);
+                let at = rect.center();
+                frame(&mut app, vec![egui::Event::PointerMoved(at), click(at, true)]);
+                output = frame(&mut app, vec![click(at, false)]);
+                assert!(app.window_requests.is_empty(), "{glyph}: a click reached the bar: {:?}", app.window_requests);
+            }
+            assert!(
+                seen.iter().all(|x| (x - seen[0]).abs() < 0.5),
+                "{glyph} moved while clicked at zooms up to {:.0}%: {seen:?}",
+                app.editor.camera.zoom_percent()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -23227,6 +31618,7 @@ mod encode_ahead_tests {
             lights_generation: app.lights_generation,
             lights: 0,
             painted_preview: false,
+            mask_drawn_on: None,
         }
     }
 
@@ -23930,32 +32322,9 @@ mod joint_limit_tests {
         );
     }
 
-    /// Every piece of text one whole UI frame painted.
+    /// Every piece of text the UI painted, Tool Options' pop-out included.
     fn painted_text(app: &mut App) -> Vec<String> {
-        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
-                _ => {}
-            }
-        }
-        let ctx = egui::Context::default();
-        buzz_ui::theme::apply(&ctx);
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(1600.0, 1000.0),
-            )),
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| {
-            app.build_ui(ui);
-        });
-        let mut out = Vec::new();
-        for clipped in &output.shapes {
-            collect(&clipped.shape, &mut out);
-        }
-        out
+        super::layer_rig_ui_tests::painted_text(app)
     }
 
     /// With the Bone tool in hand, pressing a bone puts that bone's joint
@@ -24105,9 +32474,9 @@ mod layer_rig_ui_tests {
     const LIMB: Color = Color::from_rgb8(0xC8, 0x8A, 0x5A);
 
     /// A chest, a left upper arm and a left forearm as bars on one layer, in
-    /// the Biped's slots.
+    /// the Rig panel's own pattern's slots.
     fn three_parts(app: &mut App) -> Vec<Option<buzz_scene::ObjectId>> {
-        let pattern = buzz_rig::RigPattern::biped();
+        let pattern = app.editor.rig_panel.pattern();
         let mut layer = None;
         app.editor.doc.edit("Layer", |scene| {
             layer = Some(scene.add_layer("Character", buzz_scene::LayerKind::Normal));
@@ -24155,7 +32524,7 @@ mod layer_rig_ui_tests {
         out
     }
 
-    fn painted_text(app: &mut App) -> Vec<String> {
+    pub(super) fn painted_text(app: &mut App) -> Vec<String> {
         fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
@@ -24165,18 +32534,35 @@ mod layer_rig_ui_tests {
         }
         let ctx = egui::Context::default();
         buzz_ui::theme::apply(&ctx);
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(1600.0, 1000.0),
-            )),
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| {
-            app.build_ui(ui);
-        });
+        // The Rig and Cast panels sit on the icon strip and open beside it as
+        // a window, which egui lays out unseen on its first frame — so the
+        // last of a few frames is the one that shows what the user sees.
+        // Autosaves on this machine and the splash would cover them. And the
+        // pop-out is made tall, so the whole panel is on screen rather than
+        // scrolled: a test reads what is painted, not what is scrolled to.
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        for id in [buzz_ui::PanelId::Rig, buzz_ui::PanelId::Cast, buzz_ui::PanelId::ToolOptions] {
+            if let Some(slot) = app.editor.workspace.slot_mut(id) {
+                slot.float_size = (360.0, 2300.0);
+            }
+        }
+        let mut output = None;
+        for frame in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1600.0, 2400.0),
+                )),
+                time: Some(f64::from(frame) / 60.0),
+                ..Default::default()
+            };
+            output = Some(ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            }));
+        }
         let mut out = Vec::new();
-        for clipped in &output.shapes {
+        for clipped in &output.expect("three frames").shapes {
             collect(&clipped.shape, &mut out);
         }
         out
@@ -24184,6 +32570,844 @@ mod layer_rig_ui_tests {
 
     fn depth(app: &App) -> usize {
         app.editor.doc.history().undo_depth()
+    }
+
+    /// **Tagging a part names its layer**, with the user's name for the slot;
+    /// and a part the user adds, connected to another, is rigged to follow it.
+    #[test]
+    fn tagging_names_the_layer_and_an_added_part_follows_its_part() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let pattern = buzz_rig::RigPattern::biped();
+        let mut ids = Vec::new();
+        for (layer_name, bar) in [
+            ("shirtTorso", buzz_geom::Rect::new(200.0, 0.0, 260.0, 120.0)),
+            ("dupatta", buzz_geom::Rect::new(260.0, 0.0, 300.0, 120.0)),
+        ] {
+            let mut id = None;
+            app.editor.doc.edit("Draw", |scene| {
+                let layer = scene.add_layer(layer_name, buzz_scene::LayerKind::Normal);
+                id = scene.add_shape(layer, buzz_scene::ShapeData::filled(bar.to_path(1e-9), LIMB));
+            });
+            ids.push(id.unwrap());
+        }
+        let _ = painted_text(&mut app);
+        let chest = pattern.slot_named("Chest").expect("a chest");
+        assert!(app.editor.rig_panel.add_part("Dupatta", chest));
+        let dupatta = app.editor.rig_panel.pattern().slots.len() - 1;
+        let _ = painted_text(&mut app);
+        app.editor.rig_panel.assign(chest, ids[0]);
+        app.editor.rig_panel.assign(dupatta, ids[1]);
+        let _ = painted_text(&mut app);
+        let name_of = |app: &App, id| {
+            let (layer, _) = app.editor.scene().find_object(id).unwrap();
+            app.editor.scene().layers().get(layer).unwrap().name.clone()
+        };
+        let chest_name = buzz_ui::rig_panel::slot_label(&app.editor.rig_panel, "Chest");
+        assert_eq!(name_of(&app, ids[0]), chest_name, "the tagged layer takes the tag");
+        assert_eq!(name_of(&app, ids[1]), "Dupatta");
+
+        app.editor.rig_panel.kind = buzz_rig::RigKind::Layers;
+        let slots = app.editor.rig_panel.slots.clone();
+        app.rig_character(&pattern.name, &slots);
+        let followed = links(&app).into_iter().find(|(n, _)| n == "Dupatta").and_then(|(_, f)| f);
+        assert_eq!(followed.as_deref(), Some(chest_name.as_str()), "the added part follows the part it is on: {:?}", links(&app));
+    }
+
+    /// **Timeline options can be hidden, and the play buttons sit in the
+    /// middle** (user 2026-11-28). On the one-line header the play button is
+    /// centred between the Timeline tab and Dock; Options hides the layer
+    /// tools (Folder…) and the play buttons stay; Options again brings them back.
+    #[test]
+    fn timeline_options_hide_and_the_play_buttons_sit_in_the_middle() {
+        use egui::accesskit::Role;
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            ctx.run_ui(
+                egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), time: Some(t), ..Default::default() },
+                |ui| { app.build_ui(ui); },
+            )
+        };
+        fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+            fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            out.shapes.iter().for_each(|c| collect(&c.shape, &mut v));
+            v
+        }
+        let mut out = frame(&mut app, vec![]);
+        for _ in 0..3 {
+            out = frame(&mut app, vec![]);
+        }
+        let shown = texts(&out);
+        let find = |v: &[(String, egui::Rect)], label: &str| v.iter().rev().find(|(t, _)| t == label).map(|(_, r)| *r);
+        let tab = find(&shown, "Timeline").expect("the Timeline tab");
+        let dock = find(&shown, "Dock").expect("Dock");
+        assert!(find(&shown, "Folder").is_some(), "the layer tools are shown");
+        for always in ["Talk Range", "Copy Stage", "Bring Character"] {
+            assert!(find(&shown, always).is_some(), "{always} is on the row");
+        }
+        assert!(find(&shown, "Parent").is_none(), "Parent is under More, not on the row");
+        let play = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|u| u.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Play or pause"))).and_then(|(_, n)| n.bounds()))
+            .expect("the play button");
+        let middle = (tab.max.x + dock.min.x) / 2.0;
+        let centre = ((play.x0 + play.x1) / 2.0) as f32;
+        assert!((centre - middle).abs() < 40.0, "play at {centre}, the header's middle {middle}");
+
+        let options = find(&shown, "Options").expect("Options");
+        let click = |at: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ]
+        };
+        frame(&mut app, click(options.center()));
+        frame(&mut app, vec![]);
+        let hidden = texts(&frame(&mut app, vec![]));
+        assert!(!app.editor.workspace.timeline_options, "Options hid them");
+        assert!(find(&hidden, "Folder").is_none(), "no layer tools");
+        assert!(find(&hidden, "Frame 1").is_some(), "the frame counter stays");
+        for always in ["Talk Range", "Copy Stage", "Bring Character"] {
+            assert!(find(&hidden, always).is_some(), "{always} stays with the options hidden");
+        }
+        let options = find(&hidden, "Options").expect("Options stays to bring them back");
+        frame(&mut app, click(options.center()));
+        frame(&mut app, vec![]);
+        let back = texts(&frame(&mut app, vec![]));
+        assert!(app.editor.workspace.timeline_options && find(&back, "Folder").is_some(), "back again");
+    }
+
+    /// **The Shadow layer on screen** (user 2026-11-28): added, its row is on
+    /// the timeline under the Camera's (added with the Shadows button beside
+    /// the Camera's), and the Properties panel lists each object on the stage with
+    /// its shadow.
+    #[test]
+    fn the_shadow_layer_shows_its_row_and_its_properties() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        app.editor.doc.edit("Name", |scene| {
+            scene.update_layer(layer, |l| l.name = "Crate Layer".into());
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 40.0, 40.0), 1e-9), peniko::Color::BLACK));
+        });
+        app.editor.run(Command::ToggleCamera);
+        let before = painted_text(&mut app);
+        assert!(before.iter().any(|t| t == "Shadows"), "the button is there before the layer");
+        assert!(!before.iter().any(|t| t == "Shadow"), "no Shadow row yet");
+        app.dispatch(Command::ToggleShadowLayer);
+        app.editor.workspace.reveal(buzz_ui::PanelId::Properties);
+        let text = painted_text(&mut app);
+        let camera = text.iter().position(|t| t == "Camera").expect("the Camera row");
+        let shadow = text.iter().position(|t| t == "Shadow").expect("the Shadow row");
+        assert!(shadow > camera, "drawn after (under) the Camera row");
+        assert!(text.iter().any(|t| t == "Object Shadows"), "Properties shows the shadows: {text:?}");
+        assert!(text.iter().any(|t| t == "Crate Layer"), "listing the object on the stage");
+    }
+
+    /// **Tagging sets the rig's parenting without a second layer of one name
+    /// and without moving the animation** (user 2026-11-27: "when rig is done
+    /// the same sequence shall be set in the layer parenting"). A character
+    /// already animated by hand: `body` sways, `leftArm` follows it. The body
+    /// tag put on the `base` drawing parents the arm to `base`, as the rig
+    /// says — `base` keeps its name (a second `body` was the one the shelf's
+    /// commands found) and every key of the arm stands where it stood.
+    #[test]
+    fn tagging_relinks_to_the_rig_keeping_names_unique_and_keys_in_place() {
+        use std::sync::Arc;
+        let mut app = App::new(GpuPreference::Automatic);
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut app);
+        app.editor.rig_panel.kind = buzz_rig::RigKind::Layers;
+        let pattern = app.editor.rig_panel.pattern();
+        let label = |app: &App, slot: &str| buzz_ui::rig_panel::slot_label(&app.editor.rig_panel, slot);
+        let chest_name = label(&app, "Chest");
+        let arm_name = label(&app, "Shoulder L");
+        let (mut base_art, mut arm_art, mut arm_layer) = (None, None, None);
+        app.editor.doc.edit("Character", |scene| {
+            let bar = |x: f64, y: f64| buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::new(x, y, x + 60.0, y + 40.0), 1e-9), LIMB);
+            let body = scene.add_layer(chest_name.clone(), buzz_scene::LayerKind::Normal);
+            let arm = scene.add_layer("arm", buzz_scene::LayerKind::Normal);
+            let base = scene.add_layer("base", buzz_scene::LayerKind::Normal);
+            let (b, a, s) = (scene.next_object_id(), scene.next_object_id(), scene.next_object_id());
+            let (b2, a2) = (scene.next_object_id(), scene.next_object_id());
+            let body_rest = buzz_scene::Object::shape(b, bar(200.0, 0.0));
+            let body_swayed = buzz_scene::Object::shape(b2, bar(200.0, 0.0)).with_transform(buzz_geom::Affine::translate((30.0, 0.0)));
+            let arm_rest = buzz_scene::Object::shape(a, bar(140.0, 0.0));
+            let arm_raised = buzz_scene::Object::shape(a2, bar(140.0, 0.0)).with_transform(buzz_geom::Affine::translate((0.0, -20.0)));
+            let base_rest = buzz_scene::Object::shape(s, bar(200.0, 60.0));
+            let layers = scene.edit_layers();
+            layers.update(body, |l| {
+                l.frames.set_objects(0, vec![Arc::new(body_rest)]);
+                l.frames.insert_keyframe(20);
+                l.frames.set_objects(20, vec![Arc::new(body_swayed)]);
+            });
+            layers.update(arm, |l| {
+                l.frames.set_objects(0, vec![Arc::new(arm_rest)]);
+                l.frames.insert_keyframe(20);
+                l.frames.set_objects(20, vec![Arc::new(arm_raised)]);
+            });
+            layers.update(base, |l| { l.frames.set_objects(0, vec![Arc::new(base_rest)]); });
+            scene.set_follows(arm, Some(body), 0);
+            (base_art, arm_art, arm_layer) = (Some(s), Some(a), Some(arm));
+        });
+        let (base_art, arm_art, arm_layer) = (base_art.unwrap(), arm_art.unwrap(), arm_layer.unwrap());
+        let _ = painted_text(&mut app);
+        let arm_world = |app: &App, frame: u32| {
+            let scene = app.editor.scene();
+            let o = scene.layers().get(arm_layer).unwrap().objects_at(frame).first().cloned().unwrap();
+            (scene.layers().inherited_transform(arm_layer, frame) * o.transform).as_coeffs()
+        };
+        let before = [arm_world(&app, 0), arm_world(&app, 20)];
+        let _ = arm_art;
+
+        app.editor.rig_panel.assign(pattern.slot_named("Chest").unwrap(), base_art);
+        let _ = painted_text(&mut app);
+        app.editor.rig_panel.assign(pattern.slot_named("Shoulder L").unwrap(), app.editor.scene().layers().get(arm_layer).unwrap().objects_at(0)[0].id);
+        let _ = painted_text(&mut app);
+
+        let names: Vec<String> = app.editor.scene().layers().iter().map(|l| l.name.to_lowercase()).collect();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "no two layers of one name: {names:?}");
+        assert!(names.contains(&"base".to_string()), "base keeps its name while {chest_name} exists: {names:?}");
+        assert!(links(&app).contains(&(arm_name.clone(), Some("base".into()))), "the arm follows the part tagged {chest_name}: {:?}", links(&app));
+        for (i, frame) in [0u32, 20].into_iter().enumerate() {
+            let now = arm_world(&app, frame);
+            let moved = now.iter().zip(before[i].iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(moved < 1e-6, "the arm's key at {frame} stands where it stood (moved {moved})");
+        }
+    }
+
+    /// **Opening a character does not tag it again** (user 2026-11-27: the
+    /// rig changed by itself). Its slots come back from `rig_slots.json`
+    /// when it is opened; they used to be taken for parts just put in their
+    /// slots, so every layer was renamed back to its tag and re-linked. A
+    /// layer renamed by hand since keeps the new name, and nothing is edited.
+    #[test]
+    fn opening_a_character_with_kept_slots_edits_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let film = dir.path().join("film.buzz");
+        let mut app = App::new(GpuPreference::Automatic);
+        let mut character = None;
+        app.editor.doc.edit("Character", |scene| {
+            character = Some(scene.add_symbol("Shirt", buzz_scene::SymbolKind::Graphic, None));
+        });
+        let character = character.unwrap();
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut app);
+        app.editor.doc.edit_view(|scene| { scene.enter_symbol(character); });
+        let _ = painted_text(&mut app);
+        let parts = three_parts(&mut app);
+        app.editor.doc.save_as(&film).expect("saved");
+        let _ = painted_text(&mut app);
+        app.editor.rig_panel.slots = parts.clone();
+        let _ = painted_text(&mut app);
+        let _ = painted_text(&mut app);
+        // The tagged arm's layer, renamed by hand.
+        let arm = parts[app.editor.rig_panel.pattern().slot_named("Shoulder L").unwrap()].unwrap();
+        let (layer, _) = app.editor.scene().find_object(arm).unwrap();
+        app.editor.doc.edit("Rename", |scene| {
+            scene.update_layer(layer, |l| l.name = "myArm".into());
+        });
+        app.editor.doc.edit_view(|scene| scene.edit_document());
+        let _ = painted_text(&mut app);
+        let depth = app.editor.doc.history().undo_depth();
+        app.editor.doc.edit_view(|scene| { scene.enter_symbol(character); });
+        for _ in 0..3 {
+            let _ = painted_text(&mut app);
+        }
+        assert!(app.editor.rig_panel.slots.iter().any(Option::is_some), "the character's slots are back");
+        assert_eq!(app.editor.doc.history().undo_depth(), depth, "opening it edited the film");
+        let (layer, _) = app.editor.scene().find_object(arm).unwrap();
+        assert_eq!(app.editor.scene().layers().get(layer).unwrap().name, "myArm");
+    }
+
+    /// **Mapping a part rigs it** (Rig kind: Layers): each part put in a slot
+    /// is split onto a layer of its own named by its tag, its pivot on its
+    /// joint, following the nearest part above it already mapped — re-linked
+    /// as the parts in between arrive. One undo step each, nothing moves, and
+    /// Rig Character afterwards builds no second set of layers.
+    #[test]
+    fn mapping_a_part_rigs_it_by_layer_parenting() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let slots = three_parts(&mut app);
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        assert_eq!(app.editor.rig_panel.kind, buzz_rig::RigKind::Layers);
+        let _ = painted_text(&mut app);
+        let pattern = app.editor.rig_panel.pattern();
+        let label = |app: &App, slot: &str| buzz_ui::rig_panel::slot_label(&app.editor.rig_panel, slot);
+        let bounds = |app: &App| -> Vec<buzz_geom::Rect> {
+            slots.iter().flatten().map(|id| {
+                let (layer, object) = app.editor.scene().find_object(*id).unwrap();
+                let t = app.editor.scene().layers().inherited_transform(layer, app.editor.frame());
+                (t * object.transform).transform_rect_bbox(object.bounds())
+            }).collect()
+        };
+        let before = bounds(&app);
+        let map = |app: &mut App, slot: &str| {
+            let i = pattern.slot_named(slot).unwrap();
+            let depth = app.editor.doc.history().undo_depth();
+            let pivot = app.editor.scene().find_object(slots[i].unwrap()).unwrap().1.pivot;
+            app.editor.rig_panel.assign(i, slots[i].unwrap());
+            let _ = painted_text(app);
+            assert_eq!(app.editor.doc.history().undo_depth(), depth + 1, "mapping {slot} is one undo step");
+            let (layer, object) = app.editor.scene().find_object(slots[i].unwrap()).unwrap();
+            let layer = app.editor.scene().layers().get(layer).unwrap();
+            assert_eq!(layer.name, label(app, slot), "{slot}'s layer takes its tag");
+            assert_eq!(layer.objects_at(app.editor.frame()).len(), 1, "{slot} is alone on its layer");
+            assert_eq!(object.pivot, pivot, "{slot} keeps its own pivot");
+        };
+
+        map(&mut app, "Elbow L");
+        assert!(links(&app).is_empty(), "a lone part follows nothing: {:?}", links(&app));
+        map(&mut app, "Chest");
+        assert_eq!(links(&app), vec![(label(&app, "Chest"), None), (label(&app, "Elbow L"), Some(label(&app, "Chest")))]);
+        map(&mut app, "Shoulder L");
+        let mut want = vec![
+            (label(&app, "Chest"), None),
+            (label(&app, "Elbow L"), Some(label(&app, "Shoulder L"))),
+            (label(&app, "Shoulder L"), Some(label(&app, "Chest"))),
+        ];
+        want.sort();
+        assert_eq!(links(&app), want, "the forearm moves under the upper arm once it is mapped");
+        assert_eq!(bounds(&app), before, "mapping moved a part");
+
+        // Rig Character now: the same rig, no new layers.
+        let layers = app.editor.scene().layers().len();
+        let filled = app.editor.rig_panel.slots.clone();
+        app.rig_character(&pattern.name, &filled);
+        assert_eq!(app.editor.scene().layers().len(), layers, "Rig Character made more layers");
+        assert_eq!(links(&app), want);
+    }
+
+    /// **Tagging and Rig Character leave a symbol part's pivot where it was**
+    /// (user 2026-11-18): Mishra's thigh, an instance with its Animate
+    /// transformation point at the hip, keeps it, instead of it landing on
+    /// the symbol's registration corner. And Free Transform grabs a pivot
+    /// that sits on a corner of the box.
+    #[test]
+    fn tagging_keeps_a_symbol_parts_own_pivot_and_a_corner_pivot_can_be_dragged() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let mut thigh = None;
+        app.editor.doc.edit("Thigh", |scene| {
+            let symbol = scene.add_symbol("thighArt", buzz_scene::SymbolKind::Graphic, None);
+            let bar = buzz_geom::Rect::new(0.0, 0.0, 80.0, 200.0);
+            scene.enter_symbol(symbol);
+            let inside = scene.add_layer("art", buzz_scene::LayerKind::Normal);
+            scene.add_shape(inside, buzz_scene::ShapeData::filled(bar.to_path(1e-9), LIMB));
+            scene.exit_symbol();
+            let layer = scene.add_layer("leftThigh", buzz_scene::LayerKind::Normal);
+            let mut placed = buzz_scene::Object::instance_of(scene.next_object_id(), symbol);
+            placed.transform = buzz_geom::Affine::translate((300.0, 400.0));
+            placed.pivot = Some(buzz_geom::Point::new(40.9, 27.0));
+            thigh = scene.add_object(layer, placed);
+        });
+        let thigh = thigh.unwrap();
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        app.editor.rig_panel.profile = Some(buzz_rig::pattern::NamingProfile::animate_convention());
+        let _ = painted_text(&mut app);
+        let pattern = app.editor.rig_panel.pattern();
+        app.editor.rig_panel.assign(pattern.slot_named("Thigh L").unwrap(), thigh);
+        let _ = painted_text(&mut app);
+        let pivot = |app: &App| app.editor.scene().find_object(thigh).unwrap().1.pivot;
+        assert_eq!(pivot(&app), Some(buzz_geom::Point::new(40.9, 27.0)), "tagging kept the pivot");
+        let slots = app.editor.rig_panel.slots.clone();
+        app.rig_character(&pattern.name, &slots);
+        let after = pivot(&app).unwrap();
+        assert!((after - buzz_geom::Point::new(40.9, 27.0)).hypot() < 1e-6, "Rig Character kept the pivot: {after:?}");
+
+        // A pivot on the box's top-left corner is still the pivot.
+        app.editor.set_tool(ToolId::FreeTransform);
+        app.editor.selection.set([thigh]);
+        let corner = app.editor.selection_box().unwrap().corners()[0];
+        app.editor.set_pivot(corner);
+        let projection = app.editor.edit_to_stage();
+        let screen = app.editor.camera.doc_to_screen(projection.map_point(corner).unwrap());
+        let off = buzz_geom::Point::new(screen.x + 2.0, screen.y + 2.0);
+        assert!(app.editor.pointer_on_pivot(off), "a press on the circle grabs the pivot, not the corner");
+    }
+
+    /// **A joint is the middle of where two parts overlap** (user
+    /// 2026-11-18): a thigh symbol tagged with the hips symbol over its top
+    /// turns about the centre of the strip the two share — measured on the
+    /// artwork inside the symbols, not on an instance's placeholder box.
+    #[test]
+    fn a_tagged_parts_pivot_is_the_middle_of_its_overlap_with_the_part_it_joins() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let mut ids = Vec::new();
+        for (name, bar, at) in [
+            ("cloth", buzz_geom::Rect::new(0.0, 0.0, 200.0, 100.0), (200.0, 300.0)),
+            ("leftThigh", buzz_geom::Rect::new(0.0, 0.0, 80.0, 200.0), (220.0, 360.0)),
+        ] {
+            app.editor.doc.edit("Part", |scene| {
+                let symbol = scene.add_symbol(&format!("{name}Art"), buzz_scene::SymbolKind::Graphic, None);
+                scene.enter_symbol(symbol);
+                let inside = scene.add_layer("art", buzz_scene::LayerKind::Normal);
+                scene.add_shape(inside, buzz_scene::ShapeData::filled(bar.to_path(1e-9), LIMB));
+                scene.exit_symbol();
+                let layer = scene.add_layer(name, buzz_scene::LayerKind::Normal);
+                let mut placed = buzz_scene::Object::instance_of(scene.next_object_id(), symbol);
+                placed.transform = buzz_geom::Affine::translate(at);
+                ids.push(scene.add_object(layer, placed).unwrap());
+            });
+        }
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        app.editor.rig_panel.profile = Some(buzz_rig::pattern::NamingProfile::animate_convention());
+        let _ = painted_text(&mut app);
+        let pattern = app.editor.rig_panel.pattern();
+        app.editor.rig_panel.assign(pattern.slot_named("Hips").unwrap(), ids[0]);
+        app.editor.rig_panel.assign(pattern.slot_named("Thigh L").unwrap(), ids[1]);
+        let _ = painted_text(&mut app);
+        app.editor.selection.set([ids[1]]);
+        let pivot = app.editor.pivot().unwrap();
+        // The thigh (220..300, 360..560) under the hips (200..400, 300..400):
+        // they share 220..300 by 360..400, whose middle is (260, 380).
+        assert!((pivot - buzz_geom::Point::new(260.0, 380.0)).hypot() < 2.0, "thigh pivot {pivot:?}");
+
+        // Moved by hand, it stays moved.
+        app.editor.set_pivot(buzz_geom::Point::new(250.0, 370.0));
+        let _ = painted_text(&mut app);
+        assert_eq!(app.editor.pivot(), Some(buzz_geom::Point::new(250.0, 370.0)));
+    }
+
+    /// **Inside a head a tag is only a tag** (user 2026-11-18: "I am not able
+    /// to tag the eyeMask, eyeWhite and eyeBall together ... don't put layer
+    /// parenting on any layer in the head symbol, keep the base always
+    /// locked"). Three clicks on the one spot where the eye's mask, ball and
+    /// white overlap fill their three slots; no layer is renamed or parented,
+    /// and the base is locked.
+    #[test]
+    fn the_eyes_stacked_parts_each_go_to_their_own_slot_and_nothing_is_parented() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let eye = buzz_geom::Rect::new(100.0, 100.0, 160.0, 140.0);
+        let mut ids = std::collections::HashMap::new();
+        let mut head = None;
+        app.editor.doc.edit("Head", |scene| {
+            let symbol = scene.add_symbol("mishraHead", buzz_scene::SymbolKind::Graphic, None);
+            scene.enter_symbol(symbol);
+            // Bottom first: base, white, ball (masked), mask, as in faceBAseFront1.
+            for (name, kind, rect) in [
+                ("base", buzz_scene::LayerKind::Normal, buzz_geom::Rect::new(0.0, 0.0, 300.0, 300.0)),
+                ("eyeWhite", buzz_scene::LayerKind::Normal, eye),
+                ("eyeBall", buzz_scene::LayerKind::Masked, eye.inset(-10.0)),
+                ("eyeMask", buzz_scene::LayerKind::Mask, eye),
+            ] {
+                let layer = scene.add_layer(name, kind);
+                ids.insert(name, scene.add_shape(layer, buzz_scene::ShapeData::filled(rect.to_path(1e-9), LIMB)).unwrap());
+            }
+            scene.exit_symbol();
+            head = Some(symbol);
+        });
+        app.editor.doc.edit_view(|scene| {
+            scene.enter_symbol(head.unwrap());
+        });
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut app);
+        let pattern = app.editor.rig_panel.pattern();
+        assert_eq!(pattern.name, "Head");
+        let layers_before: Vec<(String, Option<buzz_scene::LayerId>)> =
+            app.editor.scene().layers().iter().map(|l| (l.name.clone(), l.follows)).collect();
+        let projection = app.editor.edit_to_stage();
+        let screen = app.editor.camera.doc_to_screen(projection.map_point(eye.center()).unwrap());
+        for slot in ["eyeMask", "eyeWhite", "eyeBall"] {
+            let index = pattern.slot_named(slot).unwrap();
+            app.editor.rig_panel.armed = Some(index);
+            app.pick_part_for_slot(index, screen);
+            let _ = painted_text(&mut app);
+        }
+        for slot in ["eyeMask", "eyeWhite", "eyeBall"] {
+            assert_eq!(app.editor.rig_panel.slots[pattern.slot_named(slot).unwrap()], Some(ids[slot]), "{slot}");
+        }
+        let layers_after: Vec<(String, Option<buzz_scene::LayerId>)> =
+            app.editor.scene().layers().iter().map(|l| (l.name.clone(), l.follows)).collect();
+        assert_eq!(layers_after, layers_before, "no layer renamed or parented");
+        assert!(app.editor.scene().layers().iter().find(|l| l.name == "base").unwrap().locked, "the base is locked");
+    }
+
+    /// **Bring Character Here from a file not open** (user 2026-11-20: "bring
+    /// characters shall work across different files as well"): From a file…
+    /// reads it off the UI thread, and its characters are listed under its
+    /// name, ready to bring — with no tab opened for it.
+    #[test]
+    fn bring_character_lists_a_file_that_is_not_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("village.buzz");
+        let mut other = buzz_scene::Scene::default();
+        let guy = other.add_symbol("guy", buzz_scene::SymbolKind::Graphic, None);
+        other.library_mut().update(guy, |s| {
+            let first = s.layers.iter().next().unwrap().id;
+            s.layers.update(first, |l| {
+                l.name = "body".into();
+                l.frames.insert_frame(399);
+            });
+        });
+        let raju = other.add_layer("Raju", buzz_scene::LayerKind::Normal);
+        let id = other.next_object_id();
+        other.update_layer(raju, |l| {
+            l.frames.push_object(0, Arc::new(buzz_scene::Object::instance_of(id, guy)));
+            l.frames.insert_frame(99);
+        });
+        Document::new(other).save_as(&path).unwrap();
+
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let tabs = app.documents.len();
+        app.bring_load_file(path);
+        assert!(app.editor.bring_open, "the list is open");
+        let ctx = egui::Context::default();
+        let began = std::time::Instant::now();
+        while app.bring_files.is_empty() && began.elapsed() < std::time::Duration::from_secs(20) {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.build_ui(ui);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.build_ui(ui);
+        });
+        let list = app.bring_list.clone().expect("listed");
+        let (group, from, candidate) = list.iter().find(|(g, ..)| g == "village").expect("the file's characters are listed").clone();
+        assert_eq!((group.as_str(), candidate.name.as_str(), candidate.layer_name.as_str()), ("village", "guy", "Raju"));
+        assert_eq!(app.documents.len(), tabs, "no tab opened for it");
+
+        let mut placed = None;
+        app.editor.doc.edit("Bring", |scene| placed = crate::bring::bring(scene, from.as_deref(), &candidate, 12));
+        assert!(placed.is_some(), "brought");
+        let scene = app.editor.doc.scene();
+        let layer = scene.layers().iter().find(|l| l.name == "Raju").expect("a Raju layer");
+        assert!(layer.objects_at(12).iter().any(|o| o.instance().is_some_and(|i| scene.library().get(i.symbol).is_some_and(|s| s.name == "guy") && i.first_frame == 12)));
+    }
+
+    /// **A slot takes the part clicked** (user 2026-11-20, Bhushan: "I am
+    /// tagging but it's not picking"). A big part already named for the
+    /// slot — the base, renamed midCloth by an earlier tag — lies under the
+    /// lower torso; clicking the lower torso puts the lower torso in the
+    /// slot. Chosen by boxes, the named base won every click. Where the part
+    /// clicked is plainly another slot's (the shin over the foot), the one
+    /// under it named for this slot is taken.
+    #[test]
+    fn a_slot_takes_the_part_clicked_over_one_named_for_it() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let mut ids = std::collections::HashMap::new();
+        app.editor.doc.edit("Body", |scene| {
+            for (name, rect) in [
+                ("midCloth", buzz_geom::Rect::new(0.0, 0.0, 200.0, 200.0)),
+                ("rightFoot", buzz_geom::Rect::new(150.0, 150.0, 190.0, 190.0)),
+                ("rightShin", buzz_geom::Rect::new(160.0, 100.0, 180.0, 170.0)),
+                ("lowTorso", buzz_geom::Rect::new(40.0, 40.0, 120.0, 120.0)),
+            ] {
+                let layer = scene.add_layer(name, buzz_scene::LayerKind::Normal);
+                ids.insert(name, scene.add_shape(layer, buzz_scene::ShapeData::filled(rect.to_path(1e-9), LIMB)).unwrap());
+            }
+        });
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut app);
+        let pattern = app.editor.rig_panel.pattern();
+        let slot_of = |app: &App, label: &str| {
+            let state = &app.editor.rig_panel;
+            pattern.slots.iter().position(|s| buzz_ui::rig_panel::slot_label(state, &s.name) == label).unwrap()
+        };
+        let mid = slot_of(&app, "midCloth");
+        app.editor.rig_panel.armed = Some(mid);
+        app.pick_part_for_slot_at(mid, buzz_geom::Point::new(80.0, 80.0));
+        assert_eq!(app.editor.rig_panel.slots[mid], Some(ids["lowTorso"]), "the lower torso, clicked: {:?}", app.editor.status);
+
+        let foot = slot_of(&app, "rightFoot");
+        app.editor.rig_panel.armed = Some(foot);
+        app.pick_part_for_slot_at(foot, buzz_geom::Point::new(170.0, 160.0));
+        assert_eq!(app.editor.rig_panel.slots[foot], Some(ids["rightFoot"]), "the foot under the shin");
+    }
+
+    /// **Inside a head a tag names the layer, and no more** (user 2026-11-19:
+    /// "inside the head symbol when I am tagging the parts the layers are not
+    /// getting renamed ... I am not able to tag eyelid and eyemask. If I lock
+    /// or hide a layer that layer shall not be available for tagging"). A
+    /// slot takes the part on the layer named for it however the user spelt
+    /// it (`eyeBalls`, `eyeLids`) — not the nose, which it used to — and that
+    /// layer takes the slot's name; nothing is parented. A locked eyeMask is
+    /// not tagged and nothing else is taken for it; locked and hidden layers
+    /// are not offered by Rig Head either.
+    #[test]
+    fn head_tags_name_their_layers_and_skip_locked_ones() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let eye = buzz_geom::Rect::new(100.0, 100.0, 160.0, 140.0);
+        let mut ids = std::collections::HashMap::new();
+        let mut head = None;
+        app.editor.doc.edit("Head", |scene| {
+            let symbol = scene.add_symbol("bhushanHead", buzz_scene::SymbolKind::Graphic, None);
+            scene.enter_symbol(symbol);
+            // Bottom first, as in manFaceFront1: the nose and the lid lie
+            // over the eye too.
+            for (name, kind, rect) in [
+                ("base", buzz_scene::LayerKind::Normal, buzz_geom::Rect::new(0.0, 0.0, 300.0, 300.0)),
+                ("nose", buzz_scene::LayerKind::Normal, buzz_geom::Rect::new(90.0, 90.0, 170.0, 200.0)),
+                ("eyeWhite", buzz_scene::LayerKind::Normal, eye),
+                ("eyeBalls", buzz_scene::LayerKind::Masked, eye.inset(-10.0)),
+                ("eyeMask", buzz_scene::LayerKind::Mask, eye),
+                ("eyeLids", buzz_scene::LayerKind::Normal, eye.inset(-5.0)),
+                ("hair", buzz_scene::LayerKind::Normal, buzz_geom::Rect::new(0.0, 0.0, 300.0, 60.0)),
+            ] {
+                let layer = scene.add_layer(name, kind);
+                ids.insert(name, (layer, scene.add_shape(layer, buzz_scene::ShapeData::filled(rect.to_path(1e-9), LIMB)).unwrap()));
+            }
+            scene.update_layer(ids["eyeMask"].0, |l| l.locked = true);
+            scene.update_layer(ids["hair"].0, |l| l.visible = false);
+            scene.exit_symbol();
+            head = Some(symbol);
+        });
+        app.editor.doc.edit_view(|scene| {
+            scene.enter_symbol(head.unwrap());
+        });
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut app);
+        let pattern = app.editor.rig_panel.pattern();
+        assert_eq!(pattern.name, "Head");
+        let name_of = |app: &App, key: &str| app.editor.scene().layers().get(ids[key].0).unwrap().name.clone();
+
+        for slot in ["eyeBall", "eyeLid", "eyeMask"] {
+            let index = pattern.slot_named(slot).unwrap();
+            app.editor.rig_panel.armed = Some(index);
+            app.pick_part_for_slot_at(index, eye.center());
+            let _ = painted_text(&mut app);
+        }
+        let held = |slot: &str| app.editor.rig_panel.slots[pattern.slot_named(slot).unwrap()];
+        assert_eq!(held("eyeBall"), Some(ids["eyeBalls"].1), "the eyeballs, not the nose");
+        assert_eq!(held("eyeLid"), Some(ids["eyeLids"].1));
+        assert_eq!(held("eyeMask"), None, "the mask's layer is locked: nothing taken for it");
+        assert!(app.editor.status.as_deref().unwrap_or("").contains("locked or hidden"), "{:?}", app.editor.status);
+        assert_eq!((name_of(&app, "eyeBalls"), name_of(&app, "eyeLids")), ("eyeBall".to_string(), "eyeLid".to_string()), "named for their tags");
+        assert_eq!((name_of(&app, "nose"), name_of(&app, "eyeMask")), ("nose".to_string(), "eyeMask".to_string()), "nothing else renamed");
+        assert!(app.editor.scene().layers().iter().all(|l| l.follows.is_none()), "nothing parented");
+
+        let offered: Vec<String> = app.editor.rig_panel.head.as_ref().expect("the head").layers.iter().map(|(_, n, _)| n.clone()).collect();
+        assert!(!offered.iter().any(|n| n == "eyeMask" || n == "hair"), "locked and hidden layers are not offered: {offered:?}");
+        assert!(buzz_ui::rig_panel::HEAD_NAMES.contains(&"eyeMask"), "eyeMask can be picked as a name");
+    }
+
+    /// **Tagging a mouth leaves its swaps together** (user 2026-11-18,
+    /// Mishra's head): a layer holding a different mouth on each keyframe is
+    /// already the mouth's own, so it is linked as it is, not split into a
+    /// layer of the tagged mouth and a second `mouth` layer of the rest.
+    #[test]
+    fn tagging_a_layer_of_swapped_drawings_does_not_split_it() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let mut ids = Vec::new();
+        app.editor.doc.edit("Head", |scene| {
+            let base = scene.add_layer("base", buzz_scene::LayerKind::Normal);
+            ids.push(scene.add_shape(base, buzz_scene::ShapeData::filled(buzz_geom::Rect::new(0.0, 0.0, 200.0, 200.0).to_path(1e-9), LIMB)).unwrap());
+            let mouth = scene.add_layer("mouth", buzz_scene::LayerKind::Normal);
+            let lips = |x: f64| buzz_scene::ShapeData::filled(buzz_geom::Rect::new(x, 150.0, x + 60.0, 170.0).to_path(1e-9), LIMB);
+            ids.push(scene.add_shape(mouth, lips(70.0)).unwrap());
+            scene.update_layer(mouth, |l| {
+                l.frames.insert_keyframe(5);
+            });
+            let open = buzz_scene::Object::shape(scene.next_object_id(), lips(72.0));
+            scene.update_layer(mouth, |l| {
+                if let Some(key) = l.frames.keyframes_mut().iter_mut().find(|k| k.start == 5) {
+                    key.objects = Arc::new(vec![Arc::new(open)]);
+                }
+            });
+        });
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut app);
+        // Chosen by hand: on the stage the panel starts on Biped Full.
+        app.editor.rig_panel.pattern = buzz_ui::rig_panel::head_pattern();
+        let _ = painted_text(&mut app);
+        let pattern = app.editor.rig_panel.pattern();
+        app.editor.rig_panel.assign(pattern.slot_named("base").unwrap(), ids[0]);
+        app.editor.rig_panel.assign(pattern.slot_named("mouth").unwrap(), ids[1]);
+        let _ = painted_text(&mut app);
+        let names: Vec<String> = app.editor.scene().layers().iter().map(|l| l.name.clone()).collect();
+        assert_eq!(names.iter().filter(|n| *n == "mouth").count(), 1, "one mouth layer: {names:?}");
+        let mouth = app.editor.scene().layers().iter().find(|l| l.name == "mouth").unwrap();
+        assert_eq!(mouth.frames.keyframes().len(), 2, "both mouths are still on it");
+        assert_eq!(links(&app), [("base".to_string(), None), ("mouth".to_string(), Some("base".to_string()))]);
+    }
+
+    /// **The Rig panel keeps what was put in it**: opening the head inside
+    /// the character shows the head's own list on the Head template (user
+    /// 2026-11-18: "the layers which I have shall be the same rigs inside the
+    /// head"), and coming back out finds the body's as it was; a symbol
+    /// elsewhere has its own list too. Clicking something that is not a head
+    /// keeps the Rig Head section on the head it was on.
+    /// **A character opened from the stage shows its own rig** (user
+    /// 2026-11-21, the shirt character: "all my rig vanished and was
+    /// reset"): the stage seen first, then the character opened — its slots
+    /// are there, every time it is opened again, and after a restart. The
+    /// stage is outside every symbol, and its empty list used to be carried
+    /// into the character as if into a part of it.
+    #[test]
+    fn a_character_opened_from_the_stage_shows_its_own_rig() {
+        let filled = |slots: &[Option<buzz_scene::ObjectId>]| -> Vec<(usize, buzz_scene::ObjectId)> {
+            slots.iter().enumerate().filter_map(|(i, s)| s.map(|id| (i, id))).collect()
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let film = dir.path().join("film.buzz");
+        let mut app = App::new(GpuPreference::Automatic);
+        let parts = three_parts(&mut app);
+        let mut character = None;
+        app.editor.doc.edit("Character", |scene| {
+            character = Some(scene.add_symbol("Shirt", buzz_scene::SymbolKind::Graphic, None));
+        });
+        let character = character.unwrap();
+        app.editor.doc.save_as(&film).expect("saved");
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut app);
+        app.editor.doc.edit_view(|scene| {
+            scene.enter_symbol(character);
+        });
+        let _ = painted_text(&mut app);
+        app.editor.rig_panel.slots = parts.clone();
+        let _ = painted_text(&mut app);
+        for round in 0..2 {
+            app.editor.doc.edit_view(|scene| {
+                scene.edit_document();
+            });
+            let _ = painted_text(&mut app);
+            assert!(app.editor.rig_panel.slots.iter().all(Option::is_none), "the stage has its own list (round {round})");
+            app.editor.doc.edit_view(|scene| {
+                scene.enter_symbol(character);
+            });
+            let _ = painted_text(&mut app);
+            assert_eq!(filled(&app.editor.rig_panel.slots), filled(&parts), "opened again, its rig is there (round {round})");
+        }
+
+        let mut again = App::new(GpuPreference::Automatic).with_document(buzz_doc::Document::open(&film).expect("opened"));
+        again.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut again);
+        again.editor.doc.edit_view(|scene| {
+            scene.enter_symbol(character);
+        });
+        let _ = painted_text(&mut again);
+        assert_eq!(filled(&again.editor.rig_panel.slots), filled(&parts), "after a restart, from the stage, too");
+    }
+
+    /// **The rig stays, body and head** (user 2026-11-21: "when I rig a
+    /// character, the rig stays there be it body or head, it shall not
+    /// reset"): the slots filled on the stage and in a head are there again
+    /// after the app restarts and the film is opened again.
+    #[test]
+    fn rig_slots_of_body_and_head_survive_a_restart() {
+        // Filled slots only: a part another test added to the template
+        // (the shared scratch `rig_parts.json`) adds an empty one at the end.
+        let filled = |slots: &[Option<buzz_scene::ObjectId>]| -> Vec<(usize, buzz_scene::ObjectId)> {
+            slots.iter().enumerate().filter_map(|(i, s)| s.map(|id| (i, id))).collect()
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let film = dir.path().join("film.buzz");
+        let mut app = App::new(GpuPreference::Automatic);
+        let body = three_parts(&mut app);
+        let mut head = None;
+        app.editor.doc.edit("Head", |scene| {
+            head = Some(scene.add_symbol("Head", buzz_scene::SymbolKind::Graphic, None));
+        });
+        let head = head.unwrap();
+        app.editor.doc.save_as(&film).expect("saved");
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        app.editor.rig_panel.slots = body.clone();
+        let _ = painted_text(&mut app);
+        app.editor.doc.edit_view(|scene| {
+            scene.enter_symbol(head);
+        });
+        let _ = painted_text(&mut app);
+        let mut in_head = vec![None; app.editor.rig_panel.slots.len().max(1)];
+        in_head[0] = body.iter().flatten().next().copied();
+        app.editor.rig_panel.slots = in_head.clone();
+        let _ = painted_text(&mut app);
+
+        // The app again, the film opened again.
+        let mut again = App::new(GpuPreference::Automatic).with_document(buzz_doc::Document::open(&film).expect("opened"));
+        again.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        let _ = painted_text(&mut again);
+        assert_eq!(filled(&again.editor.rig_panel.slots), filled(&body), "the body's slots are back");
+        assert_eq!(again.editor.rig_panel.pattern().name, "Biped Full");
+        again.editor.doc.edit_view(|scene| {
+            scene.enter_symbol(head);
+        });
+        let _ = painted_text(&mut again);
+        assert_eq!(again.editor.rig_panel.pattern().name, "Head");
+        assert_eq!(filled(&again.editor.rig_panel.slots), filled(&in_head), "and the head's");
+        again.editor.doc.edit_view(|scene| {
+            scene.exit_symbol();
+        });
+        let _ = painted_text(&mut again);
+        assert_eq!(filled(&again.editor.rig_panel.slots), filled(&body), "back out, the body's still");
+    }
+
+    #[test]
+    fn rig_slots_and_head_survive_going_elsewhere() {
+        let mut app = App::new(GpuPreference::Automatic);
+        let slots = three_parts(&mut app);
+        app.editor.workspace.reveal(buzz_ui::PanelId::Rig);
+        app.editor.rig_panel.slots = slots.clone();
+        let _ = painted_text(&mut app);
+        assert_eq!(app.editor.rig_panel.slots, slots, "drawn once, the slots stay");
+
+        let mut head = None;
+        app.editor.doc.edit("Head", |scene| {
+            head = Some(scene.add_symbol("Head", buzz_scene::SymbolKind::Graphic, None));
+        });
+        let head = head.unwrap();
+        app.editor.doc.edit_view(|scene| {
+            scene.enter_symbol(head);
+        });
+        let text = painted_text(&mut app);
+        let pattern = app.editor.rig_panel.pattern();
+        assert_eq!(pattern.name, "Head", "a head opens on the Head template");
+        assert!(app.editor.rig_panel.slots.iter().all(Option::is_none), "the head starts with a list of its own");
+        assert!(text.iter().any(|t| t == &format!("0/{}", pattern.slots.len())), "the head's list is on show: {text:?}");
+        app.editor.doc.edit_view(|scene| {
+            scene.exit_symbol();
+        });
+        let _ = painted_text(&mut app);
+        assert_eq!(app.editor.rig_panel.pattern().name, "Biped Full", "back out, the body's template");
+        assert_eq!(app.editor.rig_panel.slots, slots, "back out, the body's slots are as they were");
+
+        // Filled inside one symbol, a symbol beside it starts with its own list.
+        let mut other = None;
+        app.editor.doc.edit("Other", |scene| {
+            other = Some(scene.add_symbol("Other", buzz_scene::SymbolKind::Graphic, None));
+        });
+        app.editor.doc.edit_view(|scene| {
+            scene.enter_symbol(head);
+        });
+        let _ = painted_text(&mut app);
+        app.editor.rig_panel.slots = vec![None; slots.len()];
+        let _ = painted_text(&mut app);
+        app.editor.doc.edit_view(|scene| {
+            scene.exit_symbol();
+            scene.enter_symbol(other.unwrap());
+        });
+        let _ = painted_text(&mut app);
+        assert!(app.editor.rig_panel.slots.iter().all(Option::is_none), "a symbol elsewhere starts empty");
+        app.editor.doc.edit_view(|scene| {
+            scene.exit_symbol();
+        });
+        let _ = painted_text(&mut app);
+
+        // The head chosen stays when a plain drawing is clicked.
+        app.editor.rig_panel.head = Some(buzz_ui::rig_panel::HeadSection { symbol: head, name: "Head".into(), layers: Vec::new() });
+        app.editor.selection.select_one(slots.iter().flatten().next().copied().unwrap());
+        let _ = painted_text(&mut app);
+        assert_eq!(app.editor.rig_panel.head.as_ref().map(|h| h.symbol), Some(head));
     }
 
     /// The radio decides what **Rig Character** builds: an armature with
@@ -24222,14 +33446,15 @@ mod layer_rig_ui_tests {
         app.rig_character("Biped", &slots);
         assert_eq!(depth(&app), before + 1, "a layer rig is not one undo step");
         assert!(armatures(&app).is_empty(), "Layers built an armature");
-        assert_eq!(
-            links(&app),
-            vec![
-                ("Chest".to_string(), None),
-                ("Elbow L".to_string(), Some("Shoulder L".to_string())),
-                ("Shoulder L".to_string(), Some("Chest".to_string())),
-            ]
-        );
+        // Each layer is named as its part was tagged: the user's own names.
+        let label = |slot: &str| buzz_ui::rig_panel::slot_label(&app.editor.rig_panel, slot);
+        let mut want = vec![
+            (label("Chest"), None),
+            (label("Elbow L"), Some(label("Shoulder L"))),
+            (label("Shoulder L"), Some(label("Chest"))),
+        ];
+        want.sort();
+        assert_eq!(links(&app), want);
         app.editor.doc.undo();
         assert!(links(&app).is_empty(), "undo left layer links");
         assert_eq!(app.editor.scene().shape_count(), 3);
@@ -24701,6 +33926,45 @@ mod symbol_set_tests {
         (scene, layer, id, ids)
     }
 
+    /// **Poses linked from the stage, then stepped from the keyboard.** A
+    /// character brought in from Animate has each pose as a symbol of its own
+    /// and no set, so right-click ▸ Pose had nothing to list and did not
+    /// appear. Add Pose offers the other symbols; linking them makes them
+    /// poses, and Next / Previous Pose turn the instance from the playhead on,
+    /// wrapping round, the frames before it untouched.
+    #[test]
+    fn unlinked_poses_are_added_then_stepped_with_next_and_previous_pose() {
+        let mut scene = Scene::default();
+        scene.set_frame_count(30);
+        let layer = scene.layers().iter().next().unwrap().id;
+        let [front, side, back] = ["front", "side", "back"].map(|name| scene.add_symbol(name, SymbolKind::Graphic, None));
+        let id = scene.add_instance_at(layer, 0, front, buzz_geom::Affine::IDENTITY).unwrap();
+        let mut app = App::new(GpuPreference::Automatic);
+        app.editor = Editor::new(Document::new(scene));
+        app.recovery.found.clear();
+        app.editor.set_frame(10);
+        app.editor.selection.set([id]);
+
+        assert!(crate::cast_combine::pose_choices(app.editor.doc.scene(), Some(id), 10).is_none(), "nothing linked yet");
+        let shown = crate::cast_combine::pose_symbol(app.editor.doc.scene(), Some(id), 10).expect("an instance");
+        let (similar, rest) = crate::cast_combine::addable_poses(app.editor.doc.scene(), shown);
+        for pose in [side, back] {
+            assert!(similar.iter().chain(&rest).any(|(s, _)| *s == pose), "Add Pose offers it");
+            app.editor.doc.edit("Add Pose", |s| assert!(s.library_mut().include_in_set(shown, pose)));
+        }
+
+        app.dispatch(Command::NextPose);
+        assert_eq!(symbol_on(&app, layer, 10, id), side, "from the playhead");
+        assert_eq!(symbol_on(&app, layer, 9, id), front, "the frames before it untouched");
+        app.dispatch(Command::NextPose);
+        assert_eq!(symbol_on(&app, layer, 10, id), back);
+        app.dispatch(Command::NextPose);
+        assert_eq!(symbol_on(&app, layer, 10, id), front, "wraps round");
+        app.dispatch(Command::PreviousPose);
+        assert_eq!(symbol_on(&app, layer, 10, id), back, "and back the other way");
+        assert!(app.editor.selection.contains(id), "still selected for the next press");
+    }
+
     fn symbol_on(app: &App, layer: buzz_scene::LayerId, frame: u32, id: ObjectId) -> SymbolId {
         app.editor
             .doc
@@ -24867,7 +34131,7 @@ mod symbol_set_tests {
         let boxes: Vec<_> = tree
             .nodes
             .iter()
-            .filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("Match the stage frame"))
+            .filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("Stage frame"))
             .filter_map(|(_, n)| n.bounds())
             .collect();
         assert_eq!(boxes.len(), 1, "one Sync to root checkbox");
@@ -25051,6 +34315,117 @@ mod frame_move_drag_tests {
         );
     }
 
+    /// **Moving frames scrolls the timeline.** With more layers than fit,
+    /// a selection dragged down to the bottom edge and held there scrolls the
+    /// rows up under it, and lets go onto a layer that was out of view when
+    /// the drag began.
+    #[test]
+    fn dragging_frames_past_the_edge_scrolls_to_layers_out_of_view() {
+        let mut drive = Drive::new();
+        let rows = layers_with_a_drawing_at_2(&mut drive, 60, 8);
+        let top = rows[0];
+        drive
+            .app
+            .editor
+            .selection
+            .set_timeline(buzz_ui::TimelineSelection::new([top], 2, 3, top, 2));
+        drive.frame(vec![]);
+        let screen_bottom = 1000.0;
+        // Rows past the bottom of the timeline are not drawn at all.
+        let last_in_view = rows
+            .iter()
+            .rposition(|&id| {
+                drive
+                    .ctx
+                    .data(|d| {
+                        d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((
+                            buzz_ui::timeline_panel::ROW_GEOMETRY,
+                            id,
+                        )))
+                    })
+                    .is_some_and(|(row, ..)| row.max.y < screen_bottom)
+            })
+            .expect("some rows in view");
+        assert!(last_in_view + 5 < rows.len(), "the layers run past the window");
+
+        let from = drive.cell(top, 2);
+        let edge = egui::pos2(from.x, screen_bottom - 1.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        drive.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            drive.frame(vec![egui::Event::PointerMoved(from + (edge - from) * t)]);
+        }
+        // Held at the edge: the timeline keeps scrolling.
+        for _ in 0..60 {
+            drive.frame(vec![egui::Event::PointerMoved(edge)]);
+        }
+        drive.frame(vec![button(edge, false)]);
+        drive.frame(vec![]);
+
+        let selection = drive.app.editor.selection.timeline().expect("the moved frames");
+        let landed = rows
+            .iter()
+            .position(|id| selection.layers.contains(id))
+            .expect("landed on one of the layers");
+        assert!(
+            landed > last_in_view,
+            "landed on row {landed}, but row {last_in_view} was the last in view: the drag did not scroll"
+        );
+        assert_eq!(drive.layer(top).frames.frame_kind(2), buzz_scene::FrameKind::BlankKeyframe, "moved, not copied");
+
+        // **And back up.** Now scrolled down, drag the frames past the top
+        // edge: the timeline scrolls back and they land above every row that
+        // was in view when this drag began.
+        drive.frame(vec![]);
+        let geometry = |drive: &Drive, id: LayerId| {
+            drive.ctx.data(|d| {
+                d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::new((
+                    buzz_ui::timeline_panel::ROW_GEOMETRY,
+                    id,
+                )))
+            })
+        };
+        let drawn: Vec<LayerId> = drive
+            .ctx
+            .data(|d| d.get_temp::<(u64, Vec<LayerId>)>(egui::Id::new(buzz_ui::timeline_panel::ROWS_DRAWN)))
+            .map(|(_, rows)| rows)
+            .unwrap_or_default();
+        let first_in_view = rows
+            .iter()
+            .position(|id| {
+                drawn.contains(id)
+                    && geometry(&drive, *id).is_some_and(|(row, ..)| row.min.y > 0.0 && row.max.y < screen_bottom)
+            })
+            .expect("rows in view");
+        assert!(first_in_view > 5, "scrolled down: row {first_in_view} is the top one in view");
+        let landed_id = rows[landed];
+        let from = drive.cell(landed_id, 2);
+        let (top_row, ..) = geometry(&drive, rows[first_in_view]).unwrap();
+        let above = egui::pos2(from.x, top_row.min.y - 40.0);
+        drive.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            drive.frame(vec![egui::Event::PointerMoved(from + (above - from) * t)]);
+        }
+        for _ in 0..60 {
+            drive.frame(vec![egui::Event::PointerMoved(above)]);
+        }
+        drive.frame(vec![button(above, false)]);
+        drive.frame(vec![]);
+        let selection = drive.app.editor.selection.timeline().expect("the moved frames");
+        let back = rows.iter().position(|id| selection.layers.contains(id)).expect("landed");
+        assert!(
+            back < first_in_view,
+            "landed on row {back}, not above row {first_in_view}: dragging up did not scroll"
+        );
+    }
+
     /// M6: a selection dragged down one row and right two cells lands on the
     /// next layer.
     #[test]
@@ -25220,5 +34595,1810 @@ mod gen_background_tests {
             .count();
         println!("bold-stroked shapes on Mid/Ground: {bold_strokes}");
         assert!(bold_strokes > 0, "the plates carry no bold outlines");
+    }
+}
+
+/// What [`App::follow_selection_with_panels`] remembers between frames.
+#[derive(Debug, Default)]
+struct PanelFollow {
+    /// The objects selected last frame, sorted.
+    last: Vec<buzz_scene::ObjectId>,
+    /// The Layers panel was rolled up to make room, and is opened again
+    /// when the selection empties.
+    layers_rolled_up: bool,
+    /// Opened again by hand while something was selected: left alone.
+    keep_layers_open: bool,
+    /// The picked object's layer, for the timeline to scroll to once.
+    reveal: Option<buzz_scene::LayerId>,
+}
+
+/// **Lip Sync All Characters, heard**: the recording's lines and mouths,
+/// waiting to be given to the characters.
+#[derive(Debug, Clone)]
+struct PendingLipSyncAll {
+    lines: Vec<crate::scene_life::SpokenLine>,
+    visemes: buzz_audio::VisemeTrack,
+    rhubarb: Option<Vec<(u32, usize)>>,
+    start: u32,
+    notes: Vec<String>,
+    secs: f64,
+    model: String,
+    /// The lines came from a script, with speakers; else they are only heard.
+    had_script: bool,
+}
+
+/// One speaker the Who's who window asks about.
+#[derive(Debug, Clone)]
+struct WhoRow {
+    /// As the script writes it; the unnamed lines' row says so.
+    speaker: String,
+    /// What the answer is remembered under; empty for the unnamed lines,
+    /// which are this recording's only.
+    key: String,
+    /// The first words of their first line.
+    sample: String,
+    lines: usize,
+    /// 0 is nobody on screen; `i + 1` is talker `i`.
+    choice: usize,
+}
+
+/// **Who's who**: the speakers Lip Sync All Characters could not match to a
+/// character by name, asked once and remembered.
+#[derive(Debug, Clone)]
+struct WhoIsWho {
+    pending: PendingLipSyncAll,
+    talkers: Vec<crate::scene_life::Talker>,
+    rows: Vec<WhoRow>,
+}
+
+/// What Move Stage Frames… is set to while it is open, in frames counted
+/// from 1 as the timeline shows them.
+/// Mark Talk Range… while it is open: frames counted from 1, as the
+/// timeline shows them, and everybody on the stage who can talk with whether
+/// this range is theirs.
+#[derive(Debug, Clone, PartialEq)]
+struct TalkRangeDialog {
+    first: u32,
+    last: u32,
+    who: Vec<(String, bool)>,
+    /// Who they talk to: `None`, the nearest character (the default).
+    talks_to: Option<String>,
+}
+
+/// A talking command waiting to run over the talk ranges while Rhubarb
+/// hears the dialogue: the command, the ranges as they were when it was
+/// pressed, and why there will be no lip sync, when there will not.
+struct PendingTalkRanges {
+    name: String,
+    source: String,
+    ranges: Vec<crate::editor::TalkRange>,
+    note: Option<String>,
+}
+
+/// Does this command ask for the end frame of what it animates — the
+/// talking commands' first question (\u{201c}Confirm the END frame number\u{2026}\u{201d})
+/// — so that it can run over a talk range by being given the range's last?
+fn asks_for_end_frame(source: &str) -> bool {
+    let Some(at) = source.find("prompt(") else {
+        return false;
+    };
+    // Up to where the question closes, so a comment past it does not count.
+    let rest = &source[at..];
+    let question: String = rest[..rest.find(");").unwrap_or(rest.len())].chars().take(600).collect();
+    question.to_lowercase().contains("end frame")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MoveStageFrames {
+    first: u32,
+    last: u32,
+    to: u32,
+    copy: bool,
+}
+
+impl PanelFollow {
+    /// Take the selection as it stands — one made by clicking a layer in the
+    /// timeline or the Layers panel — so `App::follow_selection_with_panels`
+    /// sees nothing new in it and leaves the panels where they are.
+    fn settle(&mut self, mut selected: Vec<buzz_scene::ObjectId>) {
+        selected.sort_unstable();
+        self.last = selected;
+    }
+}
+
+#[cfg(test)]
+mod camera_row_ui_tests {
+    use super::*;
+
+    fn input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            ..Default::default()
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() }
+    }
+
+    fn run(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let _ = ctx.run_ui(input(events), |ui| {
+            app.build_ui(ui);
+        });
+    }
+
+    fn keys(app: &App) -> Vec<u32> {
+        app.editor.scene().camera().keys().iter().map(|k| k.frame).collect()
+    }
+
+    /// A camera keyed at 0 (100 %) and 20 (80 %), so frame 10 sits between
+    /// them at a zoom no whole percentage shows.
+    fn tweened_camera() -> (App, egui::Context) {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.doc.edit("Length", |s| {
+            s.set_frame_count(60);
+        });
+        app.editor.run(Command::ToggleCamera);
+        app.editor.doc.edit("Key", |s| {
+            let mut k = s.camera().keys()[0];
+            k.frame = 20;
+            k.zoom = 0.8;
+            s.camera_mut().set_key(k);
+        });
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        for _ in 0..3 {
+            run(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
+    /// Clicks the Camera row on `frame`.
+    fn click_camera_row(app: &mut App, ctx: &egui::Context, frame: u32) {
+        let row: egui::Rect = ctx.data(|d| d.get_temp(egui::Id::new("timeline-camera-row-rect"))).expect("the camera row is drawn");
+        let at = egui::pos2(row.min.x + 210.0 + app.editor.workspace.frame_width * (frame as f32 + 0.5), row.center().y);
+        run(app, ctx, vec![egui::Event::PointerMoved(at), button(at, true)]);
+        run(app, ctx, vec![button(at, false)]);
+        run(app, ctx, vec![]);
+    }
+
+    fn f6(app: &mut App, ctx: &egui::Context) {
+        let key = egui::Event::Key { key: egui::Key::F6, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::default() };
+        run(app, ctx, vec![key]);
+        run(app, ctx, vec![]);
+    }
+
+    fn drag_stage(app: &mut App, ctx: &egui::Context) {
+        let from = egui::pos2(700.0, 350.0);
+        run(app, ctx, vec![egui::Event::PointerMoved(from), button(from, true)]);
+        for i in 1..=6 {
+            run(app, ctx, vec![egui::Event::PointerMoved(from + egui::vec2(10.0 * i as f32, 0.0))]);
+        }
+        run(app, ctx, vec![button(from + egui::vec2(60.0, 0.0), false)]);
+        run(app, ctx, vec![]);
+    }
+
+    /// **Stopping on an in-between frame writes nothing.** The stage's camera
+    /// strip shows zoom as a whole percentage; at 89.x % egui rounded the field
+    /// and called it a change, and the strip keyed the camera there — locked
+    /// or not — so every frame the playhead rested on gained a stray key.
+    #[test]
+    fn selecting_the_camera_row_between_keys_adds_no_key() {
+        let (mut app, ctx) = tweened_camera();
+        click_camera_row(&mut app, &ctx, 7);
+        assert!(app.editor.camera_selected && app.editor.tool() == ToolId::Camera);
+        assert_eq!(app.editor.current_frame, 7);
+        for _ in 0..5 {
+            run(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(keys(&app), vec![0, 20], "looking at frame 7 must not key it");
+    }
+
+    #[test]
+    fn f6_and_the_camera_tool_key_the_camera_on_its_row() {
+        let (mut app, ctx) = tweened_camera();
+        click_camera_row(&mut app, &ctx, 10);
+        f6(&mut app, &ctx);
+        assert_eq!(keys(&app), vec![0, 10, 20], "F6 keys the camera at the playhead");
+
+        let before = app.editor.scene().camera().state_at(10).unwrap().center;
+        drag_stage(&mut app, &ctx);
+        let after = app.editor.scene().camera().state_at(10).unwrap().center;
+        assert!(after.x < before.x, "dragging right moves the camera left: {before:?} -> {after:?}");
+        assert_eq!(keys(&app), vec![0, 10, 20], "the pan moves the key at the playhead, adds none");
+    }
+
+    #[test]
+    fn a_locked_camera_says_how_to_unlock_it() {
+        let (mut app, ctx) = tweened_camera();
+        app.editor.doc.edit("Lock Camera", |s| s.camera_mut().locked = true);
+        click_camera_row(&mut app, &ctx, 10);
+        f6(&mut app, &ctx);
+        drag_stage(&mut app, &ctx);
+        assert_eq!(keys(&app), vec![0, 20]);
+        assert_eq!(app.editor.status.as_deref(), Some(crate::editor::CAMERA_LOCKED));
+    }
+}
+
+#[cfg(test)]
+mod tool_follow_tests {
+    use super::*;
+
+    /// **The eyedropper never holds the stage** (user 2026-11-17: "whenever I
+    /// use the picker it is breaking things, even camera tool"): a click on
+    /// empty stage puts it away and the Rectangle draws on the next drag;
+    /// picking up another tool puts it away too; and it takes its colour from
+    /// a locked layer, as the background it is matched to usually is.
+    #[test]
+    fn the_swatch_eyedropper_never_holds_the_stage() {
+        use buzz_ui::ToolId;
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.run(Command::SelectTool(ToolId::Rectangle));
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut area = egui::Rect::NOTHING;
+            let _ = ctx.run_ui(input, |ui| {
+                area = app.build_ui(ui);
+            });
+            area
+        };
+        let area = frame(&mut app, vec![]);
+        let press = |at: egui::Pos2, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let swatch = egui::Id::new("a-swatch-for-the-stuck-dropper");
+
+        // A click on empty stage: nothing picked, and the dropper is put away.
+        let empty = area.left_top() + egui::vec2(40.0, 40.0);
+        buzz_ui::screen_color::pick(&ctx, swatch);
+        frame(&mut app, vec![egui::Event::PointerMoved(empty)]);
+        assert!(app.dropper_pick.is_some(), "the dropper is on");
+        frame(&mut app, vec![press(empty, true)]);
+        frame(&mut app, vec![press(empty, false)]);
+        assert!(app.dropper_pick.is_none(), "a miss puts it away too");
+        assert!(buzz_ui::screen_color::take(swatch).is_none(), "nothing picked");
+
+        // The Rectangle draws again on the next drag.
+        let shapes = app.editor.scene().shape_count();
+        let (from, to) = (area.center(), area.center() + egui::vec2(80.0, 60.0));
+        frame(&mut app, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut app, vec![press(from, true)]);
+        for k in 1..=6 {
+            frame(&mut app, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 6.0))]);
+        }
+        frame(&mut app, vec![press(to, false)]);
+        assert!(app.editor.scene().shape_count() > shapes, "the Rectangle draws after a missed pick");
+
+        // Another tool puts it away, and its clicks are its own.
+        buzz_ui::screen_color::pick(&ctx, swatch);
+        frame(&mut app, vec![]);
+        assert!(app.dropper_pick.is_some());
+        app.editor.run(Command::SelectTool(ToolId::Camera));
+        frame(&mut app, vec![]);
+        assert!(app.dropper_pick.is_none(), "picking up the Camera puts it away");
+
+        // A colour on a locked layer is still picked.
+        let green = peniko::Color::from_rgba8(0x20, 0xA0, 0x40, 255);
+        let at = area.center() + egui::vec2(-200.0, -120.0);
+        let under = app.editor.screen_to_edit(buzz_geom::Point::new((at.x - area.min.x) as f64, (at.y - area.min.y) as f64));
+        let layer = app.editor.scene().layers().iter().next().unwrap().id;
+        app.editor.doc.edit("Background", |scene| {
+            scene.add_shape(
+                layer,
+                buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::from_center_size(under, (60.0, 60.0)), 0.1), green),
+            );
+            scene.update_layer(layer, |l| l.locked = true);
+        });
+        buzz_ui::screen_color::pick(&ctx, swatch);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![press(at, true)]);
+        frame(&mut app, vec![press(at, false)]);
+        assert_eq!(buzz_ui::screen_color::take(swatch).map(|c| c.to_rgba8()), Some(green.to_rgba8()), "picked off the locked layer");
+        assert!(app.dropper_pick.is_none());
+    }
+
+    /// **Opening a colour picker with the Brush or the Paint Bucket arms the
+    /// eyedropper** (user 2026-11-21): a click on the artwork sends the colour
+    /// seen there to that swatch, the tool stays in hand and paints nothing
+    /// on that click. With another tool in hand opening a picker arms nothing;
+    /// and a click elsewhere (in the picker) puts the armed dropper away.
+    #[test]
+    fn opening_a_picker_with_the_brush_arms_the_eyedropper() {
+        use buzz_ui::ToolId;
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut area = egui::Rect::NOTHING;
+            let _ = ctx.run_ui(input, |ui| {
+                area = app.build_ui(ui);
+            });
+            area
+        };
+        let area = frame(&mut app, vec![]);
+        let at = area.center();
+        let under = app.editor.screen_to_edit(buzz_geom::Point::new((at.x - area.min.x) as f64, (at.y - area.min.y) as f64));
+        let red = peniko::Color::from_rgba8(0xC0, 0x20, 0x30, 255);
+        app.editor.apply(ToolAction::AddShape {
+            shape: buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::from_center_size(under, (80.0, 80.0)), 0.1), red),
+            label: "Draw",
+        });
+        let shapes = app.editor.scene().shape_count();
+        let swatch = egui::Id::new("the-brush-fill-swatch");
+        let press = |at: egui::Pos2, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+
+        // Another tool: opening a picker arms nothing.
+        app.editor.run(Command::SelectTool(ToolId::Selection));
+        buzz_ui::screen_color::offer(&ctx, swatch);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        assert!(app.dropper_pick.is_none(), "the Selection tool keeps the stage");
+
+        // The Brush: armed; a click takes the red for the swatch.
+        app.editor.run(Command::SelectTool(ToolId::Brush));
+        buzz_ui::screen_color::offer(&ctx, swatch);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        assert!(app.dropper_pick.is_some(), "the eyedropper is armed with the Brush");
+        frame(&mut app, vec![press(at, true)]);
+        frame(&mut app, vec![press(at, false)]);
+        let got = buzz_ui::screen_color::take(swatch).map(|c| c.to_rgba8());
+        assert_eq!(got.map(|c| (c.r, c.g, c.b)), Some((0xC0, 0x20, 0x30)), "the swatch gets the red");
+        assert!(app.dropper_pick.is_none(), "put away after the pick");
+        assert_eq!(app.editor.tool(), ToolId::Brush, "the Brush stays in hand");
+        assert_eq!(app.editor.scene().shape_count(), shapes, "and painted nothing on the pick");
+
+        // The Paint Bucket: armed; a click off the stage (the picker) lets go.
+        app.editor.run(Command::SelectTool(ToolId::PaintBucket));
+        buzz_ui::screen_color::offer(&ctx, swatch);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        assert!(app.dropper_pick.is_some(), "armed with the Paint Bucket");
+        let off = egui::pos2(area.min.x - 5.0, area.min.y + 5.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(off), press(off, true)]);
+        frame(&mut app, vec![press(off, false)]);
+        assert!(app.dropper_pick.is_none(), "a click elsewhere puts it away");
+        assert!(buzz_ui::screen_color::take(swatch).is_none(), "and picks nothing");
+    }
+
+    /// **A swatch's Pick is the eyedropper on the stage** (user 2026-11-17:
+    /// no more of macOS's large circle): whatever tool is in hand the pointer
+    /// becomes the dropper, a click on the artwork sends its exact colour to
+    /// that swatch and nothing to the tool, and the mode ends.
+    #[test]
+    fn a_swatch_pick_is_the_eyedropper_on_the_stage() {
+        use buzz_ui::ToolId;
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.run(Command::SelectTool(ToolId::Rectangle));
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut area = egui::Rect::NOTHING;
+            let cursor = ctx
+                .run_ui(input, |ui| {
+                    area = app.build_ui(ui);
+                })
+                .platform_output
+                .cursor_icon;
+            (cursor, area)
+        };
+        let area = frame(&mut app, vec![]).1;
+        let at = area.center();
+        let under = app.editor.screen_to_edit(buzz_geom::Point::new((at.x - area.min.x) as f64, (at.y - area.min.y) as f64));
+        let red = peniko::Color::from_rgba8(0xC0, 0x20, 0x30, 255);
+        app.editor.apply(ToolAction::AddShape {
+            shape: buzz_scene::ShapeData::filled(
+                buzz_geom::Shape::to_path(&buzz_geom::Rect::from_center_size(under, (80.0, 80.0)), 0.1),
+                red,
+            ),
+            label: "Draw",
+        });
+        let shapes = app.editor.scene().shape_count();
+
+        let swatch = egui::Id::new("a-swatch-awaiting-a-pick");
+        buzz_ui::screen_color::pick(&ctx, swatch);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        assert!(app.dropper_pick.is_some(), "the dropper is on");
+        assert_eq!(frame(&mut app, vec![egui::Event::PointerMoved(at)]).0, egui::CursorIcon::None, "drawn as the dropper");
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![press(true)]);
+        frame(&mut app, vec![press(false)]);
+        assert_eq!(buzz_ui::screen_color::take(swatch).map(|c| c.to_rgba8()), Some(red.to_rgba8()), "the swatch gets the red");
+        assert!(app.dropper_pick.is_none(), "and the dropper is put away");
+        assert_eq!(app.editor.scene().shape_count(), shapes, "the Rectangle tool drew nothing");
+    }
+
+    /// **The Paint Bucket and the Eyedropper point with their own tip**
+    /// (user 2026-11-17: "make the paint bucket tip as the arrow"): over the
+    /// stage the system pointer is hidden and the tool's glyph drawn with its
+    /// tip on the point; the Ink Bottle keeps the system arrow; the Brush its
+    /// ring.
+    #[test]
+    fn the_paint_bucket_points_with_its_tip() {
+        use buzz_ui::ToolId;
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut area = egui::Rect::NOTHING;
+            let cursor = ctx
+                .run_ui(input, |ui| {
+                    area = app.build_ui(ui);
+                })
+                .platform_output
+                .cursor_icon;
+            (cursor, area)
+        };
+        let stage = frame(&mut app, vec![]).1.center();
+        for (tool, cursor) in [
+            (ToolId::PaintBucket, egui::CursorIcon::None),
+            (ToolId::Eyedropper, egui::CursorIcon::None),
+            (ToolId::InkBottle, egui::CursorIcon::Default),
+        ] {
+            app.editor.run(Command::SelectTool(tool));
+            frame(&mut app, vec![egui::Event::PointerMoved(stage)]);
+            assert_eq!(frame(&mut app, vec![egui::Event::PointerMoved(stage)]).0, cursor, "{tool:?}");
+        }
+        app.editor.run(Command::SelectTool(ToolId::Brush));
+        frame(&mut app, vec![egui::Event::PointerMoved(stage)]);
+        assert_eq!(frame(&mut app, vec![egui::Event::PointerMoved(stage)]).0, egui::CursorIcon::None, "the brush draws its ring");
+    }
+
+    /// **The Eyedropper opens the Color panel** (user 2026-11-17) from the
+    /// far-right strip, and picking on the stage leaves it open; the layout
+    /// never moves.
+    #[test]
+    fn the_eyedropper_opens_the_color_panel_and_keeps_it_open_while_picking() {
+        use buzz_ui::{Dock, PanelId, ToolId};
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.workspace = buzz_ui::Workspace::default();
+        app.editor.workspace.icon_strip = true;
+        app.editor.workspace.move_to(PanelId::Color, Dock::RightOuter);
+        app.editor.workspace.move_to(PanelId::ToolOptions, Dock::RightOuter);
+        let layout = app.editor.workspace.slots.clone();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        frame(&mut app, vec![]);
+        app.editor.run(Command::SelectTool(ToolId::Eyedropper));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::Color), "the Color panel opens");
+
+        let stage = egui::pos2(500.0, 400.0);
+        let m = egui::Modifiers::default();
+        frame(&mut app, vec![egui::Event::PointerMoved(stage)]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: stage, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: stage, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::Color), "a pick on the stage leaves it open");
+
+        app.editor.run(Command::SelectTool(ToolId::Brush));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::ToolOptions), "another tool shows its options as before");
+        let docks = |slots: &[buzz_ui::Slot]| slots.iter().map(|s| (s.id, s.dock)).collect::<Vec<_>>();
+        assert_eq!(docks(&app.editor.workspace.slots), docks(&layout), "the layout is as it was");
+    }
+
+    /// **Free Transform's pointer is Animate's in every zone** (user
+    /// 2026-11-28): resize arrows on a corner, the curved arrow just outside
+    /// it, skew arrows along an edge, the move badge inside the box, the
+    /// circle badge on the transformation point, and the plain tool pointer
+    /// on the empty stage beyond.
+    #[test]
+    fn free_transform_shows_animates_pointer_in_each_zone() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut frame = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                ..Default::default()
+            };
+            let mut area = egui::Rect::NOTHING;
+            let _ = ctx.run_ui(input, |ui| area = app.build_ui(ui));
+            area
+        };
+        let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        let mut id = None;
+        app.editor.doc.edit("fixture", |s| {
+            id = s.add_shape(
+                layer,
+                buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::new(100.0, 100.0, 300.0, 300.0), 1e-9), peniko::Color::BLACK),
+            );
+        });
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::FreeTransform));
+        app.editor.selection.set([id.unwrap()]);
+        let area = frame(&mut app);
+        let frame_box = app.editor.selection_box().expect("a box");
+        let screen = |app: &App, p: buzz_geom::Point| {
+            let s = app.editor.camera.doc_to_screen(app.editor.edit_to_stage().map_point(p).unwrap());
+            area.min + egui::vec2(s.x as f32, s.y as f32)
+        };
+        let [tl, _, br, _] = frame_box.corners();
+        let zoom = app.editor.camera.zoom;
+        let out = 16.0 / zoom;
+        let mid_top = buzz_geom::Point::new((tl.x * 3.0 + br.x) / 4.0, tl.y);
+        assert!(matches!(app.transform_cursor(area, screen(&app, br)), Some(TransformCursor::System(_))), "a corner resizes");
+        assert_eq!(app.transform_cursor(area, screen(&app, br + buzz_geom::Vec2::new(out, out))), Some(TransformCursor::Rotate), "just outside turns");
+        assert!(matches!(app.transform_cursor(area, screen(&app, mid_top)), Some(TransformCursor::Skew(_))), "an edge skews");
+        let inside = buzz_geom::Point::new(tl.x + 30.0, tl.y + 60.0);
+        assert_eq!(app.transform_cursor(area, screen(&app, inside)), Some(TransformCursor::Move), "inside moves");
+        assert_eq!(app.transform_cursor(area, screen(&app, frame_box.center())), Some(TransformCursor::Pivot), "the point");
+        let far = buzz_geom::Point::new(br.x + 400.0 / zoom, br.y + 400.0 / zoom);
+        assert_eq!(app.transform_cursor(area, screen(&app, far)), None, "the empty stage keeps the tool's pointer");
+    }
+
+    /// **The Brush's colour swatch opens its picker** (user 2026-11-22: "I
+    /// selected the Brush tool and clicked the colour chooser but the colour
+    /// panel did not open"), in the user's own layout, by real clicks.
+    #[test]
+    fn the_brush_colour_swatch_opens_its_picker() {
+        colour_swatch_opens_its_picker_with(buzz_ui::ToolId::Brush);
+    }
+
+    /// **A quick click on the colour arms the eyedropper every time** (user
+    /// 2026-11-28: "the colour picker is inconsistent, not sure when it is
+    /// opening"). A real click often brings its press and release in one
+    /// frame; the swatch armed the dropper on the release and the stage, run
+    /// after it in that frame, took the press for a click off the stage and
+    /// put the dropper away again — only a slow click kept it. Clicked the
+    /// quick way, round after round, the picker opens with the dropper armed,
+    /// and a click on the stage takes the colour without pouring any paint.
+    #[test]
+    fn a_quick_click_on_the_bucket_colour_arms_the_eyedropper_every_time() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.workspace = buzz_ui::Workspace::default();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), time: Some(t), ..Default::default() };
+            let mut area = egui::Rect::NOTHING;
+            let out = ctx.run_ui(input, |ui| area = app.build_ui(ui));
+            (out, area)
+        };
+        let quick = |at: egui::Pos2| vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ];
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::PaintBucket));
+        let mut swap = None;
+        let mut area = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            let (out, a) = frame(&mut app, vec![]);
+            area = a;
+            fn find(shape: &egui::Shape, out: &mut Option<egui::Pos2>) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == "X" => *out = Some(t.pos + t.galley.rect.center().to_vec2()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| find(&c.shape, &mut swap));
+        }
+        // The Tools panel's Fill well, just above Swap (X).
+        let well = swap.expect("the Tools panel's Swap button") - egui::vec2(0.0, 27.0);
+        // A red square in the middle of the stage, to pick from.
+        let at_stage = area.center();
+        let under = app.editor.screen_to_edit(buzz_geom::Point::new((at_stage.x - area.min.x) as f64, (at_stage.y - area.min.y) as f64));
+        let red = peniko::Color::from_rgba8(0xC0, 0x20, 0x30, 255);
+        app.editor.apply(ToolAction::AddShape {
+            shape: buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::from_center_size(under, (120.0, 120.0)), 0.1), red),
+            label: "Draw",
+        });
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::PaintBucket));
+        for round in 0..3 {
+            app.editor.style.fill_color = peniko::Color::from_rgba8(0x10, 0x40, 0xF0, 255);
+            frame(&mut app, quick(well));
+            frame(&mut app, vec![]);
+            assert!(egui::Popup::is_any_open(&ctx), "round {round}: the picker is open");
+            assert!(app.dropper_pick.is_some(), "round {round}: and the eyedropper is armed");
+            let edits = app.editor.doc.history().undo_depth();
+            frame(&mut app, quick(at_stage));
+            frame(&mut app, vec![]);
+            assert_eq!(app.editor.style.fill_color.to_rgba8().to_u8_array()[..3], [0xC0, 0x20, 0x30], "round {round}: the colour was taken");
+            assert_eq!(app.editor.doc.history().undo_depth(), edits, "round {round}: and no paint poured");
+            assert!(app.dropper_pick.is_none(), "round {round}: the dropper is put away");
+        }
+    }
+
+    /// **The Paint Bucket's too** (user 2026-11-22: "for brush it's good but
+    /// for paint bucket fix it").
+    #[test]
+    fn the_paint_bucket_colour_swatch_opens_its_picker() {
+        colour_swatch_opens_its_picker_with(buzz_ui::ToolId::PaintBucket);
+    }
+
+    fn colour_swatch_opens_its_picker_with(tool: buzz_ui::ToolId) {
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+        let path = std::path::Path::new(&home).join(".config/BuzzAnimate/workspace.json");
+        let workspace = if path.exists() { buzz_ui::Workspace::load_from(&path) } else { buzz_ui::Workspace::default() };
+        let mut app = App::new(GpuPreference::Automatic).with_workspace(workspace);
+        if let Ok(doc) = std::env::var("PICK_DOC") {
+            app = app.with_document(buzz_doc::Document::open(std::path::Path::new(&doc)).expect("opened"));
+        }
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let (sw, sh, ppp) = std::env::var("PICK_SCREEN").ok().and_then(|v| {
+            let p: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+            (p.len() == 3).then(|| (p[0], p[1], p[2]))
+        }).unwrap_or((1600.0, 1000.0, 1.0));
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sw, sh))),
+                time: Some(t),
+                viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() })).collect(),
+                ..Default::default()
+            };
+            let mut area = egui::Rect::NOTHING;
+            let discard = std::env::var("PICK_DISCARD").is_ok() && !input.events.is_empty();
+            let out = ctx.run_ui(input, |ui| {
+                area = app.build_ui(ui);
+                if discard && ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("test: a second pass");
+                }
+            });
+            STAGE.with(|c| c.set(area));
+            out
+        };
+        thread_local!(static STAGE: std::cell::Cell<egui::Rect> = const { std::cell::Cell::new(egui::Rect::NOTHING) });
+        app.editor.run(Command::SelectTool(tool));
+        let mut drops = Vec::new();
+        let mut swap = None;
+        for _ in 0..4 {
+            let out = frame(&mut app, vec![]);
+            drops.clear();
+            thread_local!(static SWAP: std::cell::Cell<Option<egui::Pos2>> = const { std::cell::Cell::new(None) });
+            fn find(shape: &egui::Shape, out: &mut Vec<egui::Pos2>) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == "\u{1F4A7}" => out.push(t.pos + t.galley.rect.center().to_vec2()),
+                    egui::Shape::Text(t) if t.galley.text() == "X" => SWAP.with(|c| c.set(Some(t.pos + t.galley.rect.center().to_vec2()))),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|s| find(&s.shape, &mut drops));
+            swap = SWAP.with(|c| c.get());
+        }
+        // A red square in the middle of the stage, to pick from.
+        let area = STAGE.with(|c| c.get());
+        let at_stage = area.center();
+        let under = app.editor.screen_to_edit(buzz_geom::Point::new((at_stage.x - area.min.x) as f64, (at_stage.y - area.min.y) as f64));
+        let red = peniko::Color::from_rgba8(0xC0, 0x20, 0x30, 255);
+        app.editor.apply(ToolAction::AddShape {
+            shape: buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::from_center_size(under, (120.0, 120.0)), 0.1), red),
+            label: "Draw",
+        });
+        app.editor.run(Command::SelectTool(tool));
+        let shapes = app.editor.scene().shape_count();
+        let drop = *drops.last().expect("the tool's colour row is on screen");
+        let swatch = drop - egui::vec2(44.0, 0.0);
+        let press = |at: egui::Pos2, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        // The Tools panel's Fill well sits just above Swap (X).
+        let fill_well = swap.expect("the Tools panel's Swap button") - egui::vec2(0.0, 27.0);
+        for (what, at) in [("swatch", swatch), ("drop", drop), ("Tools panel Fill well", fill_well)] {
+            frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+            assert!(!egui::Popup::is_any_open(&ctx), "no picker open before the {what} is clicked");
+            frame(&mut app, vec![press(at, true)]);
+            frame(&mut app, vec![press(at, false)]);
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![]);
+            assert!(egui::Popup::is_any_open(&ctx), "{tool:?}: clicking the {what} opens the picker (flyout {:?}, status {:?})", app.strip_flyout, app.editor.status);
+            // The picker's own Pick button: is it on top where it is drawn?
+            let out = frame(&mut app, vec![]);
+            let mut pick_at = None;
+            for cs in &out.shapes {
+                fn find_pick(shape: &egui::Shape, out: &mut Option<egui::Pos2>) {
+                    match shape {
+                        egui::Shape::Text(t) if t.galley.text().ends_with("Pick") => *out = Some(t.pos + t.galley.rect.center().to_vec2()),
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| find_pick(s, out)),
+                        _ => {}
+                    }
+                }
+                let mut found = None;
+                find_pick(&cs.shape, &mut found);
+                if let Some(p) = found {
+                    pick_at = Some((p, cs.clip_rect));
+                }
+            }
+            if let Some((p, _)) = pick_at {
+                eprintln!("{what}: Pick drawn at {p:?}; top layer there {:?}", ctx.layer_id_at(p));
+            } else {
+                eprintln!("{what}: the picker's Pick button is not drawn");
+            }
+            assert!(app.dropper_pick.is_some(), "{tool:?}: opening the {what}'s picker arms the eyedropper");
+            // A click on the red square takes it, and paints nothing.
+            app.editor.style.fill_color = peniko::Color::from_rgba8(0x10, 0x40, 0xF0, 255);
+            frame(&mut app, vec![egui::Event::PointerMoved(at_stage)]);
+            frame(&mut app, vec![press(at_stage, true)]);
+            frame(&mut app, vec![press(at_stage, false)]);
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![]);
+            let got = app.editor.style.fill_color.to_rgba8();
+            assert_eq!((got.r, got.g, got.b), (0xC0, 0x20, 0x30), "{tool:?}: the {what}'s eyedropper took the red (status {:?})", app.editor.status);
+            assert_eq!(app.editor.scene().shape_count(), shapes, "{tool:?}: the pick painted nothing");
+            assert_eq!(app.editor.tool(), tool, "{tool:?} stays in hand");
+            frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(800.0, 995.0))]);
+            frame(&mut app, vec![]);
+        }
+    }
+
+    /// **Picking a tool shows its options** where the layout keeps them — the
+    /// far-right strip's pop-out — and they stay open while drawing, until
+    /// closed. The Hand, which only pans, opens nothing; the layout never
+    /// moves.
+    #[test]
+    fn picking_a_tool_brings_its_options_forward() {
+        use buzz_ui::{Dock, PanelId, ToolId};
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.workspace = buzz_ui::Workspace::default();
+        app.editor.workspace.icon_strip = true;
+        app.editor.workspace.move_to(PanelId::ToolOptions, Dock::RightOuter);
+        let layout = app.editor.workspace.slots.clone();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        frame(&mut app, vec![]);
+        assert!(app.strip_flyout.is_none());
+
+        // A tool picked: its options open from the far-right strip.
+        app.editor.run(Command::SelectTool(ToolId::Brush));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::ToolOptions), "the Brush's options open");
+
+        // Drawing on the stage and Esc leave it open.
+        let stage = egui::pos2(500.0, 400.0);
+        let m = egui::Modifiers::default();
+        frame(&mut app, vec![egui::Event::PointerMoved(stage)]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: stage, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: stage, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+        frame(&mut app, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: m }]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::ToolOptions), "open until it is closed");
+
+        // The Hand moves nothing, and nothing in the layout has moved.
+        app.strip_flyout = None;
+        app.editor.run(Command::SelectTool(ToolId::Hand));
+        frame(&mut app, vec![]);
+        assert!(app.strip_flyout.is_none(), "the Hand opens nothing");
+        let docks = |slots: &[buzz_ui::Slot]| slots.iter().map(|s| (s.id, s.dock)).collect::<Vec<_>>();
+        assert_eq!(docks(&app.editor.workspace.slots), docks(&layout), "the layout is as it was");
+    }
+
+    /// **A Cast character breathes from the moment it is placed, in every
+    /// pose** (user 2026-11-29): the instance carries a Breathe modifier, a
+    /// pose switch keeps it, and unticking "Add breath + blinks" places it
+    /// still.
+    #[test]
+    fn a_placed_cast_character_breathes_in_every_pose() {
+        use kurbo::Shape as _;
+        let dir = tempfile::tempdir().expect("temp asset folder");
+        let mut library = buzz_doc::AssetLibrary::at(dir.path());
+        for (name, x) in [("Raju", 0.0), ("Raju Side", 400.0)] {
+            let mut scene = buzz_scene::Scene::default();
+            let layer = scene.layers().iter().next().unwrap().id;
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(kurbo::Rect::new(x, 0.0, x + 10.0, 30.0).to_path(1e-9), peniko::Color::WHITE));
+            library.save(name, "Cast/Series", &scene).expect("saved");
+        }
+        let (done, failed) = crate::cast_combine::combine_many(&mut library, None, "2026-11-17_000000");
+        assert!(failed.is_empty() && done.len() == 1, "{failed:?}");
+        let breathes = |app: &App, id: buzz_scene::ObjectId, frame: u32| {
+            let scene = app.editor.doc.scene();
+            let (layer, _) = scene.find_object(id).expect("placed");
+            scene.layers().get(layer).unwrap().objects_at(frame).iter().find(|o| o.id == id).expect("on the frame").modifiers.iter().any(|m| matches!(m, buzz_scene::Modifier::Breathe { .. }))
+        };
+
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        let raju = app.editor.assets.assets().iter().find(|a| a.name == "Raju").cloned().expect("Raju");
+        app.apply_cast_action(buzz_ui::CastAction::Cast(raju.clone()));
+        let id = app.editor.selection.ids()[0];
+        assert!(breathes(&app, id, 0), "placed breathing: {:?}", app.editor.status);
+
+        // Switched to its other pose from frame 5: still breathing there.
+        app.editor.doc.edit("length", |scene| {
+            let (layer, _) = scene.find_object(id).unwrap();
+            scene.update_layer(layer, |l| { l.frames.insert_frame(20); });
+        });
+        app.editor.set_frame(5);
+        app.editor.run(Command::NextPose);
+        let scene = app.editor.doc.scene();
+        let (layer, _) = scene.find_object(id).unwrap();
+        let shown = scene.layers().get(layer).unwrap().objects_at(5).iter().find(|o| o.id == id).and_then(|o| o.instance().map(|i| i.symbol));
+        let first = scene.layers().get(layer).unwrap().objects_at(0).iter().find(|o| o.id == id).and_then(|o| o.instance().map(|i| i.symbol));
+        assert_ne!(shown, first, "the pose switched: {:?}", app.editor.status);
+        assert!(breathes(&app, id, 5), "breathing in the new pose");
+
+        let mut still = App::new(GpuPreference::Automatic);
+        still.recovery.found.clear();
+        still.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        still.editor.cast_panel.life_off = true;
+        still.apply_cast_action(buzz_ui::CastAction::Cast(raju));
+        let id = still.editor.selection.ids()[0];
+        assert!(!breathes(&still, id, 0), "unticked: no breath");
+    }
+
+    /// **Cast places a character with poses as one symbol** (user 2026-11-16):
+    /// one instance whose set holds every pose, the poses lined up on the main
+    /// pose's feet; right-click ▸ Cast as Layers still unpacks it into a folder.
+    #[test]
+    fn cast_places_a_character_with_poses_as_one_symbol() {
+        use kurbo::Shape as _;
+        let dir = tempfile::tempdir().expect("temp asset folder");
+        let mut library = buzz_doc::AssetLibrary::at(dir.path());
+        for (name, x) in [("Raju", 0.0), ("Raju Side", 400.0)] {
+            let mut scene = buzz_scene::Scene::default();
+            let layer = scene.add_stage_layer("Body", buzz_scene::LayerKind::Normal);
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(kurbo::Rect::new(x, 0.0, x + 10.0, 30.0).to_path(1e-9), peniko::Color::WHITE));
+            library.save(name, "Cast/Series", &scene).expect("saved");
+        }
+        let (done, failed) = crate::cast_combine::combine_many(&mut library, None, "2026-11-17_000000");
+        assert!(failed.is_empty() && done.len() == 1, "{failed:?}");
+
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        let raju = app.editor.assets.assets().iter().find(|a| a.name == "Raju").cloned().expect("Raju");
+        app.apply_cast_action(buzz_ui::CastAction::Cast(raju.clone()));
+        let ids = app.editor.selection.ids();
+        assert_eq!(ids.len(), 1, "one instance: {:?}", app.editor.status);
+        let scene = app.editor.doc.scene();
+        let symbol = scene.find_object(ids[0]).and_then(|(_, o)| o.instance().map(|i| i.symbol)).expect("an instance");
+        let set = scene.library().symbol_set(symbol);
+        assert_eq!(set.len(), 2, "both poses in its set");
+        let (main, side) = (crate::cast_combine::pose_box(scene, set[0], 0).unwrap(), crate::cast_combine::pose_box(scene, set[1], 0).unwrap());
+        assert!((main.center().x - side.center().x).abs() < 0.5 && (main.y1 - side.y1).abs() < 0.5, "the side pose stands where the main one does");
+        assert!(!scene.layers().iter().any(|l| l.kind == buzz_scene::LayerKind::Folder), "no layer folder");
+
+        app.apply_cast_action(buzz_ui::CastAction::CastLayers(raju));
+        assert!(
+            app.editor.doc.scene().layers().iter().any(|l| l.kind == buzz_scene::LayerKind::Folder && l.cast_source.is_some()),
+            "Cast as Layers unpacks it: {:?}",
+            app.editor.status
+        );
+    }
+
+    /// **A mouth's visemes set in the film survive the Cast** (user
+    /// 2026-11-29: they "reset"). Taking the Cast's version back (Reset;
+    /// Update does the same redraw) copied each symbol's tags from the Cast,
+    /// and a Cast mouth never set carries no visemes, so the film's went.
+    #[test]
+    fn visemes_set_in_the_film_survive_taking_the_cast_back() {
+        use kurbo::Shape as _;
+        let dir = tempfile::tempdir().expect("temp asset folder");
+        let mut library = buzz_doc::AssetLibrary::at(dir.path());
+        for (name, x) in [("Raju", 0.0), ("Raju Side", 400.0)] {
+            let mut scene = buzz_scene::Scene::default();
+            let layer = scene.add_stage_layer("Body", buzz_scene::LayerKind::Normal);
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(kurbo::Rect::new(x, 0.0, x + 10.0, 30.0).to_path(1e-9), peniko::Color::WHITE));
+            library.save(name, "Cast/Series", &scene).expect("saved");
+        }
+        let (done, failed) = crate::cast_combine::combine_many(&mut library, None, "2026-11-29_000001");
+        assert!(failed.is_empty() && done.len() == 1, "{failed:?}");
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        let raju = app.editor.assets.assets().iter().find(|a| a.name == "Raju").cloned().expect("Raju");
+        app.apply_cast_action(buzz_ui::CastAction::Cast(raju.clone()));
+        app.note_cast_prints();
+
+        // The visemes set on one of the character's symbols here (the mouth,
+        // in a real head), and its drawing changed so there is something
+        // for Reset to take back.
+        let side = app.editor.doc.scene().library().find_by_name("Raju Side").map(|s| s.id).expect("Raju Side");
+        let mine = [3, 9, 6, 6, 2, 0, 4, 1, 1, 6, 8, 5];
+        app.editor.doc.edit("Set Visemes", |scene| {
+            buzz_act::face::set_animate_chart(scene, side, mine);
+            let layer = scene.library().get(side).unwrap().layers.iter().next().unwrap().id;
+            let mut objects: Vec<_> = scene.library().get(side).unwrap().layers.get(layer).unwrap().objects_at(0).to_vec();
+            let id = scene.next_object_id();
+            objects.push(std::sync::Arc::new(buzz_scene::Object::shape(id, buzz_scene::ShapeData::filled(kurbo::Rect::new(0.0, 0.0, 5.0, 5.0).to_path(1e-9), peniko::Color::BLACK))));
+            scene.library_mut().update(side, |s| { s.layers.update(layer, |l| { l.frames.set_objects(0, objects); }); });
+        });
+        app.apply_cast_action(buzz_ui::CastAction::ResetHere(raju.clone()));
+        let scene = app.editor.doc.scene();
+        let side_now = scene.library().find_by_name("Raju Side").map(|s| s.id).expect("Raju Side");
+        let shapes: usize = scene.library().get(side_now).unwrap().layers.iter().map(|l| l.objects_at(0).len()).sum();
+        assert_eq!(shapes, 1, "the drawing is the Cast's again: {:?}", app.editor.status);
+        assert_eq!(buzz_act::face::animate_chart_of(scene, side_now), Some(mine), "the visemes set here are kept");
+    }
+
+    /// **Changed here, Reset, Keep, Restore** (user 2026-11-18): a Cast
+    /// character changed in the film is marked; Reset takes the Cast's version
+    /// back (the file untouched); Keep makes the change the Cast's; Restore
+    /// Previous Version puts the Cast file back as it was before.
+    #[test]
+    fn a_changed_character_is_marked_reset_kept_and_restored() {
+        use kurbo::Shape as _;
+        let dir = tempfile::tempdir().expect("temp asset folder");
+        let mut library = buzz_doc::AssetLibrary::at(dir.path());
+        for (name, x) in [("Raju", 0.0), ("Raju Side", 400.0)] {
+            let mut scene = buzz_scene::Scene::default();
+            let layer = scene.add_stage_layer("Body", buzz_scene::LayerKind::Normal);
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(kurbo::Rect::new(x, 0.0, x + 10.0, 30.0).to_path(1e-9), peniko::Color::WHITE));
+            library.save(name, "Cast/Series", &scene).expect("saved");
+        }
+        let (done, failed) = crate::cast_combine::combine_many(&mut library, None, "2026-11-17_000002");
+        assert!(failed.is_empty() && done.len() == 1, "{failed:?}");
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        let raju = app.editor.assets.assets().iter().find(|a| a.name == "Raju").cloned().expect("Raju");
+        app.apply_cast_action(buzz_ui::CastAction::Cast(raju.clone()));
+        app.note_cast_prints();
+        assert!(app.cast_edited_here().is_empty(), "just cast: unchanged");
+
+        let shapes = |app: &App| -> usize {
+            let scene = app.editor.doc.scene();
+            scene.library().find_by_name("Raju Side").map_or(0, |s| s.layers.iter().map(|l| l.objects_at(0).len()).sum())
+        };
+        let draw = |app: &mut App| {
+            app.editor.doc.edit("Draw", |scene| {
+                let side = scene.library().find_by_name("Raju Side").map(|s| s.id).unwrap();
+                let layer = scene.library().get(side).unwrap().layers.iter().next().unwrap().id;
+                let mut objects: Vec<_> = scene.library().get(side).unwrap().layers.get(layer).unwrap().objects_at(0).to_vec();
+                let id = scene.next_object_id();
+                objects.push(std::sync::Arc::new(buzz_scene::Object::shape(id, buzz_scene::ShapeData::filled(kurbo::Rect::new(0.0, 0.0, 5.0, 5.0).to_path(1e-9), peniko::Color::BLACK))));
+                scene.library_mut().update(side, |s| {
+                    s.layers.update(layer, |l| {
+                        l.frames.set_objects(0, objects);
+                    });
+                });
+            });
+        };
+
+        // Changed here: marked. Reset: the Cast's version back, the file as it was.
+        let file = std::fs::read(&raju.path).unwrap();
+        draw(&mut app);
+        assert_eq!(shapes(&app), 2);
+        assert!(app.cast_edited_here().contains(&raju.path), "the change is marked");
+        app.apply_cast_action(buzz_ui::CastAction::ResetHere(raju.clone()));
+        assert_eq!(shapes(&app), 1, "reset to the Cast: {:?}", app.editor.status);
+        assert!(app.cast_edited_here().is_empty(), "no longer marked");
+        assert_eq!(std::fs::read(&raju.path).unwrap(), file, "Reset leaves the Cast file alone");
+
+        // Changed again, Kept: it is the Cast's now.
+        draw(&mut app);
+        app.apply_cast_action(buzz_ui::CastAction::Update(raju.clone()));
+        let in_cast = |app: &App| -> usize {
+            let cast = app.editor.assets.load(&raju).unwrap();
+            cast.library().find_by_name("Raju Side").map_or(0, |s| s.layers.iter().map(|l| l.objects_at(0).len()).sum())
+        };
+        assert_eq!(in_cast(&app), 2, "kept as the Cast's default: {:?}", app.editor.status);
+        assert!(app.cast_edited_here().is_empty(), "and no longer marked");
+
+        // Restore Previous Version: the Cast as it was before Keep, and the film with it.
+        app.apply_cast_action(buzz_ui::CastAction::RestorePrevious(raju.clone()));
+        assert_eq!(in_cast(&app), 1, "the earlier Cast file is back: {:?}", app.editor.status);
+        assert_eq!(shapes(&app), 1, "and the film takes it");
+    }
+
+    /// **Update Cast** (user 2026-11-17): a pose edited in one film goes into
+    /// the Cast file and into every other open film; a change made in the
+    /// Cast reaches them all; where each film's character stands is kept;
+    /// a film that changed nothing writes nothing back; Duplicate makes
+    /// `<Name> copy` with its poses renamed.
+    #[test]
+    fn update_cast_takes_a_character_everywhere() {
+        use kurbo::Shape as _;
+        let dir = tempfile::tempdir().expect("temp asset folder");
+        let mut library = buzz_doc::AssetLibrary::at(dir.path());
+        for (name, x) in [("Raju", 0.0), ("Raju Side", 400.0)] {
+            let mut scene = buzz_scene::Scene::default();
+            let layer = scene.add_stage_layer("Body", buzz_scene::LayerKind::Normal);
+            scene.add_shape(layer, buzz_scene::ShapeData::filled(kurbo::Rect::new(x, 0.0, x + 10.0, 30.0).to_path(1e-9), peniko::Color::WHITE));
+            library.save(name, "Cast/Series", &scene).expect("saved");
+        }
+        let (done, failed) = crate::cast_combine::combine_many(&mut library, None, "2026-11-17_000001");
+        assert!(failed.is_empty() && done.len() == 1, "{failed:?}");
+
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.editor.assets = buzz_doc::AssetLibrary::at(dir.path());
+        let raju = app.editor.assets.assets().iter().find(|a| a.name == "Raju").cloned().expect("Raju");
+        let key = format!("{}/{}", raju.folder, raju.name);
+        // Two films, each with Raju cast as one symbol; the first moves him.
+        app.apply_cast_action(buzz_ui::CastAction::Cast(raju.clone()));
+        let placed = app.editor.selection.ids()[0];
+        app.editor.doc.edit("Move", |scene| {
+            scene.update_object(placed, |o| o.transform = kurbo::Affine::translate((120.0, 40.0)) * o.transform);
+        });
+        let stands = |app: &App| app.editor.doc.scene().find_object(placed).map(|(_, o)| o.transform);
+        let moved = stands(&app);
+        app.note_cast_prints();
+        app.open_document_in_new_tab(Document::new(buzz_scene::Scene::default()));
+        app.apply_cast_action(buzz_ui::CastAction::Cast(raju.clone()));
+        app.note_cast_prints();
+        app.switch_to_tab(0);
+        app.note_cast_prints();
+
+        let shapes = |scene: &buzz_scene::Scene, pose: &str| -> usize {
+            scene.library().find_by_name(pose).map_or(0, |s| s.layers.iter().map(|l| l.objects_at(0).len()).sum())
+        };
+        let film = |app: &App, i: usize| app.tab_document(i).scene().clone();
+        let cast = |app: &App| app.editor.assets.load(&raju).expect("the Cast file");
+        assert_eq!(shapes(&cast(&app), "Raju Side"), 1);
+
+        // Nothing edited: Update writes nothing back.
+        let before = std::fs::read(&raju.path).unwrap();
+        app.apply_cast_action(buzz_ui::CastAction::Update(raju.clone()));
+        assert_eq!(std::fs::read(&raju.path).unwrap(), before, "an untouched film writes nothing: {:?}", app.editor.status);
+
+        // A pose edited in film 1 (a second shape inside Raju Side)...
+        app.editor.doc.edit("Draw", |scene| {
+            let side = scene.library().find_by_name("Raju Side").map(|s| s.id).unwrap();
+            let layer = scene.library().get(side).unwrap().layers.iter().next().unwrap().id;
+            let mut objects: Vec<_> = scene.library().get(side).unwrap().layers.get(layer).unwrap().objects_at(0).to_vec();
+            let id = scene.next_object_id();
+            objects.push(std::sync::Arc::new(buzz_scene::Object::shape(id, buzz_scene::ShapeData::filled(kurbo::Rect::new(0.0, 0.0, 5.0, 5.0).to_path(1e-9), peniko::Color::BLACK))));
+            scene.library_mut().update(side, |s| {
+                s.layers.update(layer, |l| {
+                    l.frames.set_objects(0, objects);
+                });
+            });
+        });
+        app.apply_cast_action(buzz_ui::CastAction::Update(raju.clone()));
+        assert_eq!(shapes(&cast(&app), "Raju Side"), 2, "the edit went into the Cast: {:?}", app.editor.status);
+        assert_eq!(shapes(&film(&app, 1), "Raju Side"), 2, "and into the other open film");
+        assert_eq!(stands(&app), moved, "film 1's Raju stands where he was moved to");
+        let written = cast(&app);
+        let instance = written.stage_layers().iter().flat_map(|l| l.all_objects().map(|o| o.transform).collect::<Vec<_>>()).next();
+        assert_eq!(instance, Some(kurbo::Affine::IDENTITY), "where film 1 moved him is not written into the Cast");
+        let side_count = |scene: &buzz_scene::Scene| scene.library().iter().filter(|s| s.name.starts_with("Raju Side")).count();
+        assert_eq!(side_count(&film(&app, 1)), 1, "no second copy of the pose left behind");
+
+        // ...and a change made in the Cast itself reaches both films.
+        let mut changed = cast(&app);
+        let side = changed.library().find_by_name("Raju Side").map(|s| s.id).unwrap();
+        let layer = changed.library().get(side).unwrap().layers.iter().next().unwrap().id;
+        changed.library_mut().update(side, |s| {
+            s.layers.update(layer, |l| {
+                l.frames.set_objects(0, Vec::new());
+            });
+        });
+        buzz_doc::format::save(&changed, &raju.path).expect("written");
+        app.editor.assets.rescan();
+        app.apply_cast_action(buzz_ui::CastAction::Update(raju.clone()));
+        assert_eq!(shapes(&film(&app, 0), "Raju Side"), 0, "film 1 follows the Cast: {:?}", app.editor.status);
+        assert_eq!(shapes(&film(&app, 1), "Raju Side"), 0, "film 2 too");
+        assert_eq!(shapes(&cast(&app), "Raju Side"), 0, "film 1 did not write its old copy back");
+        let set = |scene: &buzz_scene::Scene| {
+            let main = scene.library().find_by_name("Raju").map(|s| s.id).unwrap();
+            scene.library().symbol_set(main).len()
+        };
+        assert_eq!(set(&film(&app, 0)), 2, "the pose menu is intact");
+        assert!(app.cast_copy_prints.contains_key(&(app.editor.doc.uid(), 0, key)), "a fresh starting point");
+
+        app.apply_cast_action(buzz_ui::CastAction::Duplicate(raju.clone()));
+        let copy = app.editor.assets.assets().iter().find(|a| a.name == "Raju copy").cloned().expect("Raju copy in the Cast");
+        assert_eq!(crate::cast_pose_edit::pose_names(&app.editor.assets.load(&copy).unwrap()), vec!["Raju copy", "Raju copy Side"]);
+        assert!(raju.path.exists(), "the original stays");
+    }
+
+    /// **Every pop-out stays open through a click on the stage and Esc**
+    /// (user 2026-11-17): Rigging above all, whose slots are filled by
+    /// clicking the part on the stage — that click closed it — and the rest
+    /// of the strip with it. Its icon again still closes it.
+    #[test]
+    fn every_strip_flyout_stays_open_through_a_stage_click() {
+        use buzz_ui::{Dock, PanelId};
+        // Panels the default layout already keeps in the strip, so the layout
+        // this test saves (into the process's shared scratch file) is the
+        // default one every other test expects.
+        for panel in [PanelId::Rig, PanelId::Layers, PanelId::Swatches] {
+            let mut app = App::new(GpuPreference::Automatic);
+            app.recovery.found.clear();
+            app.splash.dismiss();
+            app.editor.workspace = buzz_ui::Workspace::default();
+            assert!(app.editor.workspace.icon_strip && app.editor.workspace.dock_of(panel) == Dock::RightOuter, "{panel:?} is in the default strip");
+            let layout = app.editor.workspace.slots.clone();
+            let ctx = egui::Context::default();
+            buzz_ui::theme::apply(&ctx);
+            let mut t = 0.0;
+            let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+                t += 1.0 / 60.0;
+                let input = egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                    time: Some(t),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    app.build_ui(ui);
+                });
+            };
+            frame(&mut app, vec![]);
+            app.editor.workspace.scroll_to = Some(panel);
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![]);
+            assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(panel), "{panel:?} opens from the strip");
+
+            let stage = egui::pos2(500.0, 400.0);
+            let m = egui::Modifiers::default();
+            frame(&mut app, vec![egui::Event::PointerMoved(stage)]);
+            frame(&mut app, vec![egui::Event::PointerButton { pos: stage, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+            frame(&mut app, vec![egui::Event::PointerButton { pos: stage, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+            frame(&mut app, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: m }]);
+            frame(&mut app, vec![]);
+            assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(panel), "{panel:?}: a click on the stage and Esc leave it open");
+
+            // Its icon again closes it.
+            let icon = app.strip_flyout.map(|(_, r)| r.center()).unwrap();
+            frame(&mut app, vec![egui::Event::PointerMoved(icon)]);
+            frame(&mut app, vec![egui::Event::PointerButton { pos: icon, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+            frame(&mut app, vec![egui::Event::PointerButton { pos: icon, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+            frame(&mut app, vec![]);
+            assert!(app.strip_flyout.is_none(), "{panel:?}: its icon closes it");
+            let docks = |slots: &[buzz_ui::Slot]| slots.iter().map(|s| (s.id, s.dock)).collect::<Vec<_>>();
+            assert_eq!(docks(&app.editor.workspace.slots), docks(&layout), "the layout is as it was");
+        }
+    }
+
+    /// **The Cast pop-out stays open while a pose is picked on the stage**
+    /// (Add Selected as Pose), until its Close button or its icon.
+    #[test]
+    fn the_cast_flyout_stays_open_while_picking_on_the_stage() {
+        use buzz_ui::{Dock, PanelId};
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.workspace = buzz_ui::Workspace::default();
+        app.editor.workspace.icon_strip = true;
+        app.editor.workspace.move_to(PanelId::Cast, Dock::RightOuter);
+        let layout = app.editor.workspace.slots.clone();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        frame(&mut app, vec![]);
+        app.editor.workspace.scroll_to = Some(PanelId::Cast);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::Cast), "Cast opens from the strip");
+
+        let stage = egui::pos2(500.0, 400.0);
+        let m = egui::Modifiers::default();
+        frame(&mut app, vec![egui::Event::PointerMoved(stage)]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: stage, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: stage, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::Cast), "a click on the stage leaves it open");
+        let docks = |slots: &[buzz_ui::Slot]| slots.iter().map(|s| (s.id, s.dock)).collect::<Vec<_>>();
+        assert_eq!(docks(&app.editor.workspace.slots), docks(&layout), "the layout is as it was");
+    }
+}
+
+#[cfg(test)]
+mod panel_follow_tests {
+    use super::*;
+    use buzz_ui::PanelId;
+
+    fn frame(app: &mut App, ctx: &egui::Context) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            time: Some(ctx.input(|i| i.time) + 0.1),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            app.build_ui(ui);
+        });
+    }
+
+    /// The layout this was asked for in: Layers on top of the right column,
+    /// Properties below it sharing a section with Effects, Effects in front.
+    fn app() -> (App, egui::Context, buzz_scene::ObjectId) {
+        let mut app = crate::ui_snapshot::fixture_app();
+        let ws = &mut app.editor.workspace;
+        ws.locked = false;
+        ws.move_to(PanelId::Layers, buzz_ui::Dock::Right);
+        ws.raise_to_top(PanelId::Layers);
+        ws.group_with(PanelId::Filters, PanelId::Properties);
+        ws.select_tab(PanelId::Filters);
+        ws.set_collapsed(PanelId::Layers, false);
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        frame(&mut app, &ctx);
+        let id = app.editor.scene().layers().iter().find(|l| l.name == "Art").unwrap().objects_at(0)[0].id;
+        (app, ctx, id)
+    }
+
+    fn front(app: &App, id: PanelId) -> bool {
+        app.editor.workspace.slot(id).is_some_and(|s| s.selected)
+    }
+
+    #[test]
+    fn picking_an_object_brings_its_properties_forward_and_rolls_the_layers_up() {
+        let (mut app, ctx, id) = app();
+        assert!(!front(&app, PanelId::Properties) && !app.editor.workspace.is_collapsed(PanelId::Layers));
+
+        app.editor.selection.select_one(id);
+        frame(&mut app, &ctx);
+        assert!(front(&app, PanelId::Properties), "Properties comes to the front of its section");
+        assert!(!app.editor.workspace.is_collapsed(PanelId::Properties));
+        assert!(app.editor.workspace.is_collapsed(PanelId::Layers), "Layers rolls up out of the way");
+
+        app.editor.selection.clear();
+        frame(&mut app, &ctx);
+        assert!(!app.editor.workspace.is_collapsed(PanelId::Layers), "and comes back with nothing selected");
+    }
+
+    /// **A closed Properties panel reopens** when a symbol is picked, so its
+    /// Looping, First frame and Frame Picker show up without the Window menu.
+    #[test]
+    fn picking_an_object_reopens_a_closed_properties_panel() {
+        let (mut app, ctx, id) = app();
+        app.editor.workspace.toggle(PanelId::Properties);
+        assert!(!app.editor.workspace.is_open(PanelId::Properties));
+
+        app.editor.selection.select_one(id);
+        frame(&mut app, &ctx);
+        assert!(app.editor.workspace.is_open(PanelId::Properties), "Properties is back");
+        assert!(front(&app, PanelId::Properties) && !app.editor.workspace.is_collapsed(PanelId::Properties));
+    }
+
+    #[test]
+    fn layers_opened_by_hand_stay_open() {
+        let (mut app, ctx, id) = app();
+        app.editor.selection.select_one(id);
+        frame(&mut app, &ctx);
+        app.editor.workspace.set_collapsed(PanelId::Layers, false);
+        frame(&mut app, &ctx);
+        app.editor.selection.clear();
+        frame(&mut app, &ctx);
+        app.editor.selection.select_one(id);
+        frame(&mut app, &ctx);
+        assert!(!app.editor.workspace.is_collapsed(PanelId::Layers), "opened by hand: left alone");
+    }
+
+    fn drawn_rows(ctx: &egui::Context) -> Vec<buzz_scene::LayerId> {
+        ctx.data(|d| d.get_temp::<(u64, Vec<buzz_scene::LayerId>)>(egui::Id::new(buzz_ui::timeline_panel::ROWS_DRAWN)))
+            .map(|(_, rows)| rows)
+            .unwrap_or_default()
+    }
+
+    /// **Picking an object on the stage scrolls its layer into view** in the
+    /// timeline, wherever the timeline was scrolled to.
+    #[test]
+    fn picking_an_object_scrolls_its_layer_into_view() {
+        let mut app = crate::ui_snapshot::fixture_app_with_many_layers();
+        app.editor.workspace.bottom_height = 140.0;
+        let target = app.editor.scene().layers().iter().find(|l| l.name == "Layer_1").unwrap().id;
+        let mut id = None;
+        app.editor.doc.edit("Draw", |s| {
+            let object = buzz_scene::Object::shape(
+                s.next_object_id(),
+                buzz_scene::ShapeData::filled(kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 50.0, 50.0), 0.1), peniko::Color::WHITE),
+            );
+            id = Some(object.id);
+            s.add_object(target, object);
+        });
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx);
+        }
+        assert!(!drawn_rows(&ctx).contains(&target), "the layer starts out of view: {:?}", drawn_rows(&ctx));
+
+        app.editor.selection.select_one(id.unwrap());
+        // The scroll is animated: let the clock run.
+        for _ in 0..30 {
+            frame(&mut app, &ctx);
+        }
+        assert!(drawn_rows(&ctx).contains(&target), "its row is scrolled into view");
+    }
+
+    #[test]
+    fn a_frame_click_leaves_the_panels_alone() {
+        let (mut app, ctx, _) = app();
+        let layer = app.editor.scene().layers().iter().find(|l| l.name == "Art").unwrap().id;
+        app.editor.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 0, 0, layer, 0));
+        app.editor.selection.select_timeline_contents(app.editor.doc.scene(), 0);
+        frame(&mut app, &ctx);
+        assert!(!app.editor.workspace.is_collapsed(PanelId::Layers));
+        assert!(front(&app, PanelId::Filters));
+    }
+}
+
+/// The trace before a split in `look`: the Bold preset with the user's tuning, or Trace Bitmap's own.
+fn split_trace_options(look: crate::bg_objects::SplitLook) -> buzz_scene::TraceOptions {
+    match look {
+        crate::bg_objects::SplitLook::Bold => buzz_scene::TraceOptions::bold().with_saved_tuning(),
+        // Trace Bitmap's look with its gradients kept (a graded wall, a glow) as in the Bold split.
+        crate::bg_objects::SplitLook::Normal => buzz_scene::TraceOptions { keep_textures: true, ..crate::editor::quick_trace_options() },
+    }
+}
+
+#[cfg(test)]
+mod talk_range_tests {
+    use super::*;
+
+    /// A stage with two characters (symbols with a head layer), each on a
+    /// layer of its own, 100 frames long.
+    fn two_characters() -> (App, buzz_scene::ObjectId, buzz_scene::ObjectId) {
+        let mut scene = buzz_scene::Scene::default();
+        let mut place = |scene: &mut buzz_scene::Scene, name: &str, layer: Option<buzz_scene::LayerId>| {
+            let symbol = scene.add_symbol(name, buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(symbol, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| l.name = "head".into());
+            });
+            let layer = layer.unwrap_or_else(|| scene.add_layer(name, buzz_scene::LayerKind::Normal));
+            let id = scene.next_object_id();
+            scene.add_object_at(layer, 0, buzz_scene::Object::instance_of(id, symbol));
+            scene.update_layer(layer, |l| { l.frames.insert_frame(99); });
+            id
+        };
+        let first = scene.layers().iter().next().map(|l| l.id);
+        let ramesh = place(&mut scene, "Ramesh", first);
+        let sita = place(&mut scene, "Sita", None);
+        let app = App::new(GpuPreference::Automatic).with_document(Document::new(scene));
+        (app, ramesh, sita)
+    }
+
+    /// **Talks to** (user 2026-11-21): a range marked "Ramesh talks to Sita"
+    /// turns Ramesh's eyes to Sita though Gopal stands nearer; a range left
+    /// on the default turns them to the nearest, Gopal. The ruler says who.
+    #[test]
+    fn a_talk_range_turns_the_eyes_to_who_it_names_else_the_nearest() {
+        let mut scene = buzz_scene::Scene::default();
+        let mut next = 90_000u64;
+        let mut place = |scene: &mut buzz_scene::Scene, name: &str, x: f64| {
+            let symbol = scene.add_symbol(name, buzz_scene::SymbolKind::Graphic, None);
+            next += 1;
+            let face = buzz_scene::Object::shape(
+                buzz_scene::ObjectId(next),
+                buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::new(-30.0, -200.0, 30.0, 0.0), 1e-9), peniko::Color::BLACK),
+            );
+            scene.library_mut().update(symbol, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| {
+                    l.name = "head".into();
+                    l.frames.set_objects(0, vec![std::sync::Arc::new(face)]);
+                });
+            });
+            let layer = scene.add_layer(name, buzz_scene::LayerKind::Normal);
+            let id = scene.next_object_id();
+            scene.add_object_at(layer, 0, buzz_scene::Object::instance_of(id, symbol).with_transform(buzz_geom::Affine::translate((x, 600.0))));
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(99);
+            });
+        };
+        place(&mut scene, "Ramesh", 500.0);
+        place(&mut scene, "Gopal", 300.0);
+        place(&mut scene, "Sita", 1400.0);
+        let mut app = App::new(GpuPreference::Automatic).with_document(Document::new(scene));
+        app.editor.mark_talk_range_to(10, 30, vec!["Ramesh".into()], Some("Sita".into()));
+        app.editor.mark_talk_range(40, 60, vec!["Ramesh".into()]);
+        assert_eq!(app.talk_range_bands()[0].label, "Ramesh \u{2192} Sita", "the ruler says who");
+        const LOOKS: &str = r#"
+            var end = parseInt(prompt("Confirm the END frame number for the talking range:", "0"), 10);
+            var t = fl.getDocumentDOM().getTimeline();
+            var l = fl.buzzAnimate.listener();
+            t.addNewLayer("look " + t.currentFrame + " " + (l ? (l.dx > 0 ? "right" : "left") : "none"));
+        "#;
+        let pending = PendingTalkRanges {
+            name: "talk".into(),
+            source: LOOKS.into(),
+            ranges: app.editor.talk_ranges_here().into_iter().map(|(_, r)| r.clone()).collect(),
+            note: None,
+        };
+        app.talk_ranges_run(pending, None, None);
+        let mut looks: Vec<String> = app.editor.doc.scene().layers().iter().map(|l| l.name.clone()).filter(|n| n.starts_with("look ")).collect();
+        looks.sort();
+        assert_eq!(looks, vec!["look 10 right", "look 40 left"], "Sita on the right when named, else Gopal, the nearest");
+        assert_eq!(app.editor.script_listener, None, "let go after the run");
+    }
+
+    /// A stand-in for autoTalkingAnimation: asks for its end frame, and
+    /// leaves a layer saying who it ran on and over which frames.
+    const TALKING: &str = r#"
+        var end = parseInt(prompt("Confirm the END frame number for the talking range:", "0"), 10);
+        var doc = fl.getDocumentDOM();
+        var t = doc.getTimeline();
+        t.addNewLayer("ran " + doc.selection[0].libraryItem.name + " " + t.currentFrame + "-" + end);
+    "#;
+
+    fn ran(app: &App) -> Vec<String> {
+        let mut out: Vec<String> = app.editor.doc.scene().layers().iter().map(|l| l.name.clone()).filter(|n| n.starts_with("ran ")).collect();
+        out.sort();
+        out
+    }
+
+    /// **A talking command runs over every talk range, for every character
+    /// marked on it**, with the playhead on the range's first frame and the
+    /// range's last as its end frame; one undo step takes it all back, and
+    /// the playhead and ranges are where they were.
+    #[test]
+    fn a_talking_command_runs_over_each_range_for_each_character() {
+        let (mut app, _, _) = two_characters();
+        app.editor.set_frame(7);
+        app.editor.mark_talk_range(10, 30, vec!["Ramesh".into()]);
+        app.editor.mark_talk_range(60, 40, vec!["Ramesh".into(), "Sita".into()]);
+        assert_eq!(
+            app.talk_range_bands(),
+            vec![
+                buzz_ui::TalkRangeBand { start: 10, end: 30, label: "Ramesh".into() },
+                buzz_ui::TalkRangeBand { start: 40, end: 60, label: "Ramesh, Sita".into() },
+            ],
+            "drawn in frame order, the far end first or not"
+        );
+        let pending = PendingTalkRanges {
+            name: "talk".into(),
+            source: TALKING.into(),
+            ranges: app.editor.talk_ranges_here().into_iter().map(|(_, r)| r.clone()).collect(),
+            note: None,
+        };
+        app.talk_ranges_run(pending, None, None);
+        assert_eq!(ran(&app), vec!["ran Ramesh 10-30", "ran Ramesh 40-60", "ran Sita 40-60"]);
+        assert_eq!(app.editor.current_frame, 7);
+        assert!(app.editor.status.as_deref().unwrap_or("").contains("ran 3 times over 2 talk ranges"), "{:?}", app.editor.status);
+        assert_eq!(app.editor.talk_ranges_here().len(), 2, "kept until cleared");
+
+        app.editor.run(Command::Undo);
+        assert!(ran(&app).is_empty(), "one undo step: {:?}", ran(&app));
+    }
+
+    /// **Somebody marked who is not on the stage any more is said so**,
+    /// and the others still run.
+    #[test]
+    fn a_character_missing_from_a_range_is_reported() {
+        let (mut app, _, sita) = two_characters();
+        app.editor.doc.edit("gone", |scene| {
+            let layer = scene.layers().iter().find(|l| l.name == "Sita").unwrap().id;
+            scene.update_layer(layer, |l| { l.frames.set_objects(0, Vec::new()); });
+        });
+        let _ = sita;
+        app.editor.mark_talk_range(10, 30, vec!["Ramesh".into(), "Sita".into(), "Nobody".into()]);
+        let pending = PendingTalkRanges {
+            name: "talk".into(),
+            source: TALKING.into(),
+            ranges: app.editor.talk_ranges_here().into_iter().map(|(_, r)| r.clone()).collect(),
+            note: None,
+        };
+        app.talk_ranges_run(pending, None, None);
+        assert_eq!(ran(&app), vec!["ran Ramesh 10-30"]);
+        let status = app.editor.status.clone().unwrap_or_default();
+        assert!(status.contains("Nobody, frames 11\u{2013}31: not on the stage"), "{status}");
+        assert!(status.contains("Sita, frames 11\u{2013}31: not on the stage"), "{status}");
+    }
+
+    /// **The Talk Range button marks the start, End Range the end**, by
+    /// hand: the first press marks only the start — no dialog, no end worked
+    /// out, a frame selection left on the timeline ignored — and the next,
+    /// the playhead moved forward, marks the end there and opens the dialog
+    /// to pick who. Pressed again on the start frame, the end is taken for it.
+    #[test]
+    fn the_talk_range_button_marks_the_start_then_the_end() {
+        let (mut app, _, _) = two_characters();
+        app.editor.selection.set_timeline(buzz_ui::TimelineSelection::new([], 3, 8, buzz_scene::LayerId(0), 3));
+        app.editor.set_frame(10);
+        app.dispatch(Command::MarkTalkRange);
+        assert!(app.talk_range_dialog.is_none(), "only the start is marked");
+        assert_eq!(app.talk_range_marking(), Some((10, 10)));
+        app.editor.set_frame(25);
+        assert_eq!(app.talk_range_marking(), Some((10, 25)), "shown up to the playhead");
+        app.dispatch(Command::MarkTalkRange);
+        let dialog = app.talk_range_dialog.as_ref().expect("the end marked, who to pick");
+        assert_eq!((dialog.first, dialog.last), (11, 26), "frames 11–26, as marked");
+        app.editor.set_frame(30);
+        app.dispatch(Command::MarkTalkRange);
+        assert_eq!(app.talk_range_dialog.as_ref().map(|d| d.last), Some(31), "a press with it open moves the end");
+
+        app.restart_talk_range(false);
+        app.editor.set_frame(40);
+        app.dispatch(Command::MarkTalkRange);
+        app.dispatch(Command::MarkTalkRange);
+        let dialog = app.talk_range_dialog.as_ref().expect("ended on its own frame");
+        assert_eq!(dialog.first, 41);
+        assert!(dialog.last > dialog.first, "with the end taken for it");
+    }
+
+    /// **A range begun can be started over or dropped**: Start Here moves its
+    /// start to the playhead, ✕ lets it go with nothing marked.
+    #[test]
+    fn a_talk_range_begun_can_be_started_over_or_dropped() {
+        let (mut app, _, _) = two_characters();
+        app.editor.set_frame(10);
+        app.dispatch(Command::MarkTalkRange);
+        app.editor.set_frame(30);
+        app.restart_talk_range(true);
+        assert_eq!(app.talk_range_marking().map(|m| m.0), Some(30), "started over on the playhead");
+        app.editor.set_frame(40);
+        app.dispatch(Command::MarkTalkRange);
+        assert_eq!(app.talk_range_dialog.as_ref().map(|d| (d.first, d.last)), Some((31, 41)));
+
+        app.restart_talk_range(false);
+        assert!(app.talk_range_dialog.is_none() && app.talk_range_marking().is_none(), "let go of");
+        assert!(app.editor.talk_ranges_here().is_empty(), "nothing marked");
+        app.editor.set_frame(50);
+        app.dispatch(Command::MarkTalkRange);
+        assert_eq!(app.talk_range_marking().map(|m| m.0), Some(50), "the next press begins a new one");
+    }
+
+    /// Ranges belong to their scene, and come off one by one or all at once.
+    #[test]
+    fn talk_ranges_are_per_scene_and_cleared() {
+        let (mut app, _, _) = two_characters();
+        app.editor.mark_talk_range(10, 30, vec!["Ramesh".into()]);
+        app.editor.mark_talk_range(40, 60, vec!["Sita".into()]);
+        app.editor.remove_talk_range(0);
+        assert_eq!(app.talk_range_bands().iter().map(|b| b.start).collect::<Vec<_>>(), vec![40]);
+        app.editor.run(Command::AddScene);
+        assert!(app.talk_range_bands().is_empty(), "another scene has none");
+        app.editor.mark_talk_range(5, 9, vec!["Sita".into()]);
+        app.editor.run(Command::ClearTalkRanges);
+        assert!(app.editor.talk_ranges_here().is_empty());
+        assert_eq!(app.editor.talk_ranges.len(), 1, "the first scene's range is kept");
+    }
+
+    /// Only the commands whose question is the end frame run over ranges:
+    /// the talking ones, not a one-key hand move or Rename Symbol.
+    #[test]
+    fn only_commands_asking_for_an_end_frame_run_over_ranges() {
+        assert!(asks_for_end_frame(TALKING));
+        assert!(asks_for_end_frame("var input = prompt(\n \"Random\" +\n \"Enter the END frame number for the animation range:\", 120);"));
+        assert!(!asks_for_end_frame("var n = prompt(\"New name\", \"x\"); // end frame of the walk"), "the question, not a comment beyond it");
+        assert!(!asks_for_end_frame("// rotates to the end frame\nvar t = fl.getDocumentDOM().getTimeline();"));
+    }
+}
+
+#[cfg(test)]
+mod cast_window_tests {
+    use super::*;
+
+    fn frame(app: &mut App, ctx: &egui::Context, t: &mut f64, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        *t += 1.0 / 60.0;
+        let input = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            time: Some(*t),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            app.build_ui(ui);
+        });
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(x) => Some((x.galley.text().to_string(), x.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, t: &mut f64, at: egui::Pos2) {
+        let m = egui::Modifiers::default();
+        frame(app, ctx, t, vec![egui::Event::PointerMoved(at)]);
+        frame(app, ctx, t, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+        frame(app, ctx, t, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+    }
+
+    /// **Add Pose takes what is typed into its name**, and stays open until
+    /// Add or Cancel. Drawn from inside the docked Cast panel it took no
+    /// pointer: the field never had the focus, the letters went to the tool
+    /// keys (S, I, T, N, G each picked a tool) and the window was useless.
+    #[test]
+    fn add_pose_takes_typing_and_stays_open() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.workspace = buzz_ui::Workspace::default();
+        app.editor.workspace.reveal(buzz_ui::PanelId::Cast);
+        let asset = buzz_doc::Asset {
+            name: "Raju".into(),
+            folder: "Cast".into(),
+            path: "/nonexistent/Cast/Raju.buzz".into(),
+            animated: false,
+            rig_kind: None,
+            tags: Vec::new(),
+        };
+        app.editor.cast_panel.add_pose = Some(buzz_ui::AddPoseAsk::for_asset(&asset, None));
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            texts = frame(&mut app, &ctx, &mut t, vec![]);
+        }
+        // The name field, right of the character's name.
+        let name = texts.iter().filter(|(s, _)| s == "Raju").last().map(|x| x.1).expect("the window shows the character");
+        click(&mut app, &ctx, &mut t, egui::pos2(name.max.x + 60.0, name.center().y));
+        let tool = app.editor.tool();
+        let m = egui::Modifiers::default();
+        for ch in ["S", "i", "t"] {
+            let key = egui::Key::from_name(&ch.to_uppercase()).unwrap();
+            frame(&mut app, &ctx, &mut t, vec![
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m },
+                egui::Event::Text(ch.into()),
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: m },
+            ]);
+        }
+        let ask = app.editor.cast_panel.add_pose.as_ref().expect("still open while being filled in");
+        assert_eq!(ask.label, "Sit");
+        assert_eq!(app.editor.tool(), tool, "the letters went into the field, not to the tool keys");
+
+        // Cancel closes it.
+        let texts = frame(&mut app, &ctx, &mut t, vec![]);
+        let cancel = texts.iter().filter(|(s, _)| s == "Cancel").last().map(|x| x.1.center()).expect("Cancel");
+        click(&mut app, &ctx, &mut t, cancel);
+        assert!(app.editor.cast_panel.add_pose.is_none(), "Cancel closes it");
+    }
+}
+
+#[cfg(test)]
+mod one_file_tests {
+    use super::*;
+    use buzz_scene::Scene;
+
+    fn layer_names(doc: &buzz_doc::Document) -> Vec<String> {
+        doc.scene().layers().iter().map(|l| l.name.clone()).collect()
+    }
+
+    /// **A script changes only the film it ran on** (user 2026-11-24: "any
+    /// change done in one file shall never affect another file"). A script
+    /// still running when another tab is opened used to be written over that
+    /// tab when it finished — the other file became a copy of this one. Its
+    /// result now goes back to its own film, and the open one is untouched.
+    #[test]
+    fn a_script_finishing_after_a_tab_switch_changes_only_its_own_file() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let mut first = Scene::default();
+        first.add_stage_layer("First film", buzz_scene::LayerKind::Normal);
+        app.open_document_in_new_tab(Document::new(first));
+        let (ran_on, ran_index) = (app.editor.doc.uid(), app.active_document);
+        // Long enough to still be running when the other tab is opened.
+        app.editor.actions.source = "var t0 = new Date().getTime(); while (new Date().getTime() - t0 < 400) {} \
+            fl.getDocumentDOM().getTimeline().addNewLayer('From the script');"
+            .into();
+        app.run_script_async();
+        assert!(app.scripting.is_some(), "running");
+
+        let mut second = Scene::default();
+        second.add_stage_layer("Second film", buzz_scene::LayerKind::Normal);
+        app.open_document_in_new_tab(Document::new(second));
+        let other = app.editor.doc.uid();
+        assert_ne!(other, ran_on);
+        let before = layer_names(&app.editor.doc);
+        let began = std::time::Instant::now();
+        while app.scripting.is_some() {
+            app.poll_tasks();
+            assert!(began.elapsed() < Duration::from_secs(30), "the script did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(app.editor.doc.uid(), other, "the open tab stays open");
+        assert_eq!(layer_names(&app.editor.doc), before, "the other film is not touched");
+        assert!(!app.editor.doc.can_undo(), "no step in the other film's history");
+
+        app.switch_to_tab(ran_index);
+        let names = layer_names(&app.editor.doc);
+        assert!(names.iter().any(|n| n == "From the script"), "the script's film has its change: {names:?}");
+        assert!(names.iter().any(|n| n == "First film"), "and is still itself: {names:?}");
+        app.editor.doc.undo();
+        assert!(!layer_names(&app.editor.doc).iter().any(|n| n == "From the script"), "one undo step there");
+    }
+
+    /// **Copy / Paste Stage in another file at the same frame number pastes.**
+    /// The one button compared only the frame, so pressed on frame 1 of the
+    /// other file it let the copy go instead; on the frame it copied, in its
+    /// own file, it still lets go.
+    #[test]
+    fn copy_paste_stage_pastes_in_another_file_at_the_same_frame() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let mut first = Scene::default();
+        let layer = first.add_stage_layer("Deepak", buzz_scene::LayerKind::Normal);
+        let square = buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 40.0, 40.0), 1e-9);
+        first.add_shape(layer, buzz_scene::ShapeData::filled(square, peniko::Color::BLACK)).expect("drawn");
+        app.open_document_in_new_tab(Document::new(first));
+        let first_tab = app.active_document;
+        app.editor.set_frame(0);
+        app.editor.run(Command::CopyPasteStage);
+        assert!(app.editor.stage_clip.is_some(), "copied");
+
+        app.open_document_in_new_tab(Document::new(Scene::default()));
+        app.editor.set_frame(0);
+        app.editor.run(Command::CopyPasteStage);
+        let drawn = app.editor.doc.scene().layers().iter().any(|l| l.name == "Deepak" && !l.frames.objects_at(0).is_empty());
+        assert!(drawn, "pasted into the other file: {:?}", app.editor.status);
+        assert!(app.editor.stage_clip.is_some(), "and still held");
+
+        app.switch_to_tab(first_tab);
+        app.editor.set_frame(0);
+        app.editor.run(Command::CopyPasteStage);
+        assert!(app.editor.stage_clip.is_none(), "on its own frame in its own file it lets go");
     }
 }

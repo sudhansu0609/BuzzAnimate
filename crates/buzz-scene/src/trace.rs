@@ -1794,7 +1794,18 @@ fn smoothed_loop(
         // whole-path smoother, built for exactly this, handles the closed
         // loop without the seam an open Catmull-Rom would leave at an
         // arbitrary start point.
-        let poly = polygon_path(&simplify(points, tol))?;
+        let even = smooth_run(&pf, true, staircase_passes(factor));
+        let kept = simplify_points(&even, tol);
+        if kept.len() < 3 {
+            let poly = polygon_path(&simplify(points, tol))?;
+            return Some(buzz_geom::smooth(&poly, smooth));
+        }
+        let mut poly = BezPath::new();
+        poly.move_to(kept[0]);
+        for p in &kept[1..] {
+            poly.line_to(*p);
+        }
+        poly.close_path();
         return Some(buzz_geom::smooth(&poly, smooth));
     }
 
@@ -1813,12 +1824,9 @@ fn smoothed_loop(
         if run.len() < 2 {
             continue;
         }
-        let run_grid: Vec<(usize, usize)> =
-            run.iter().map(|p| (p.x as usize, p.y as usize)).collect();
-        let kept_pts: Vec<Point> = simplify(&run_grid, tol)
-            .iter()
-            .map(|&(x, y)| Point::new(x as f64, y as f64))
-            .collect();
+        // The pixel staircase smoothed out first (ends kept: they are the corners), so the curve
+        // runs along the edge instead of over every step of it.
+        let kept_pts: Vec<Point> = simplify_points(&smooth_run(&run, false, staircase_passes(factor)), tol);
         if kept_pts.len() < 2 {
             continue;
         }
@@ -1835,6 +1843,41 @@ fn smoothed_loop(
         path.close_path();
     }
     (!path.elements().is_empty()).then_some(path)
+}
+
+/// How many smoothing passes take a traced edge's pixel staircase out: about a 1.4 px Gaussian at
+/// the source's scale (each pass of [`smooth_run`] adds half a pixel² of variance).
+fn staircase_passes(factor: f64) -> usize {
+    (4.0 * factor * factor).round().clamp(2.0, 24.0) as usize
+}
+
+/// **A traced edge with its pixel staircase smoothed out** (user 2026-11-30: "in the trace bold
+/// the lines are not smooth"): `passes` rounds of each point moving halfway to the midpoint of its
+/// neighbours. An open run keeps its two ends (they are corners or line ends); a closed one is a
+/// ring. The kept points then lie along the edge, not on its steps, so the curve fitted through
+/// them is smooth where the old one went over every step.
+fn smooth_run(points: &[Point], closed: bool, passes: usize) -> Vec<Point> {
+    let n = points.len();
+    if n < 3 {
+        return points.to_vec();
+    }
+    let mut cur = points.to_vec();
+    let mut next = cur.clone();
+    for _ in 0..passes {
+        for i in 0..n {
+            let (prev, after) = if closed {
+                (cur[(i + n - 1) % n], cur[(i + 1) % n])
+            } else if i == 0 || i == n - 1 {
+                next[i] = cur[i];
+                continue;
+            } else {
+                (cur[i - 1], cur[i + 1])
+            };
+            next[i] = Point::new(0.25 * prev.x + 0.5 * cur[i].x + 0.25 * after.x, 0.25 * prev.y + 0.5 * cur[i].y + 0.25 * after.y);
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    cur
 }
 
 /// The points from index `start` to `end` inclusive, walking forward around a
@@ -2336,6 +2379,7 @@ pub(crate) fn build_outline_strokes(
                 shapes.push(ShapeData::stroked(p, stroke_color, stroke_width));
             }
         } else {
+            // As a loop's runs: the staircase smoothed out before the points are kept.
             let simplified = simplify_points(&pts, tol);
             if simplified.len() < 2 {
                 continue;
@@ -2351,7 +2395,14 @@ pub(crate) fn build_outline_strokes(
             for w in 0..corner_indices.len() - 1 {
                 let start = corner_indices[w];
                 let end = corner_indices[w + 1];
-                let run = &simplified[start..=end];
+                // The raw points between the two corners, staircase smoothed, then kept.
+                let (a, b) = (simplified[start], simplified[end]);
+                let (ia, ib) = (pts.iter().position(|p| *p == a), pts.iter().rposition(|p| *p == b));
+                let even = match (ia, ib) {
+                    (Some(ia), Some(ib)) if ib > ia + 1 => simplify_points(&smooth_run(&pts[ia..=ib], false, staircase_passes(factor)), tol),
+                    _ => simplified[start..=end].to_vec(),
+                };
+                let run = &even[..];
                 if run.len() == 2 {
                     path.line_to(run[1]);
                 } else if run.len() > 2 {
@@ -2909,6 +2960,29 @@ fn _shared(pixels: &Arc<Vec<u8>>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A traced edge's pixel staircase is smoothed out** (user 2026-11-30: "in the trace bold the
+    /// lines are not smooth"): a 1-px staircase along a diagonal comes out within a fraction of a
+    /// pixel of the straight line it steps along, its two ends where they were.
+    #[test]
+    fn a_pixel_staircase_is_smoothed_onto_its_line() {
+        let mut stairs = Vec::new();
+        for k in 0..40 {
+            stairs.push(Point::new(k as f64, k as f64));
+            stairs.push(Point::new(k as f64 + 1.0, k as f64));
+        }
+        let even = smooth_run(&stairs, false, staircase_passes(1.0));
+        assert_eq!(even.first(), stairs.first());
+        assert_eq!(even.last(), stairs.last());
+        // Distance from the line y = x - 0.5 (the staircase's middle), away from the ends.
+        let worst = even[6..even.len() - 6].iter().map(|p| (p.x - p.y - 0.5).abs() / 2f64.sqrt()).fold(0.0, f64::max);
+        let raw = stairs[6..stairs.len() - 6].iter().map(|p| (p.x - p.y - 0.5).abs() / 2f64.sqrt()).fold(0.0, f64::max);
+        assert!(worst < 0.1 && raw > 0.3, "smoothed {worst:.3} px off the line, raw {raw:.3}");
+        // A closed ring stays closed and keeps its size about right.
+        let square: Vec<Point> = (0..40).map(|i| Point::new((i % 10) as f64, 0.0)).collect();
+        assert_eq!(smooth_run(&square, true, 4).len(), 40);
+    }
+
     use buzz_geom::Shape as _;
 
     /// A picture: `w` by `h`, filled by `f` returning RGBA.

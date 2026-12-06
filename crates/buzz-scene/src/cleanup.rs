@@ -344,3 +344,222 @@ impl Scene {
         report
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::ShapeData;
+    use buzz_geom::BezPath;
+    use peniko::Color;
+
+    fn dot() -> ShapeData {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((4.0, 0.0));
+        p.line_to((4.0, 4.0));
+        p.close_path();
+        ShapeData::filled(p, Color::from_rgb8(10, 20, 30))
+    }
+
+    /// Give `layer` a blank keyframe at `frame` so its length reaches
+    /// `frame + 1` without adding content.
+    fn extend(s: &mut Scene, layer: LayerId, frame: u32) {
+        s.layers.update(layer, |l| {
+            l.frames.insert_blank_keyframe(frame);
+        });
+    }
+
+    fn ids(s: &Scene) -> Vec<LayerId> {
+        s.layers.iter().map(|l| l.id).collect()
+    }
+
+    /// An empty scene (no layers) has nothing to clean and stays untouched,
+    /// revision included.
+    #[test]
+    fn empty_scene_is_a_no_op() {
+        let mut s = Scene::empty();
+        let rev = s.revision();
+        let r = s.cleanup_layers(CleanupScope::WholeScene, CleanupOptions::default());
+        assert!(r.is_empty());
+        assert_eq!(s.revision(), rev);
+        assert!(s.layers.cleanup_plan().is_empty());
+    }
+
+    /// A lone empty layer is never deleted: a timeline keeps at least one.
+    #[test]
+    fn last_layer_is_never_deleted() {
+        let mut s = Scene::empty();
+        let a = s.add_layer("a", LayerKind::Normal);
+        let r = s.cleanup_layers(CleanupScope::Timeline, CleanupOptions::default());
+        assert_eq!(r.layers_deleted, 0);
+        assert_eq!(ids(&s), vec![a]);
+    }
+
+    /// Empty layers go, layers with artwork stay, and a second run changes
+    /// nothing (idempotent, and no revision bump).
+    #[test]
+    fn deletes_empty_layers_keeps_artwork_and_is_idempotent() {
+        let mut s = Scene::empty();
+        let keep = s.add_layer("keep", LayerKind::Normal);
+        let empty = s.add_layer("empty", LayerKind::Normal);
+        s.add_shape(keep, dot()).unwrap();
+        let r = s.cleanup_layers(CleanupScope::Timeline, CleanupOptions::default());
+        assert_eq!(r.layers_deleted, 1);
+        assert_eq!(ids(&s), vec![keep]);
+        assert!(!ids(&s).contains(&empty));
+        let rev = s.revision();
+        let r2 = s.cleanup_layers(CleanupScope::Timeline, CleanupOptions::default());
+        assert!(r2.is_empty());
+        assert_eq!(s.revision(), rev);
+    }
+
+    /// Artwork on a LATER keyframe counts as content: the layer is kept even
+    /// though frame 0 is blank.
+    #[test]
+    fn content_on_later_keyframe_keeps_layer() {
+        let mut s = Scene::empty();
+        let a = s.add_layer("late", LayerKind::Normal);
+        let b = s.add_layer("other", LayerKind::Normal);
+        s.add_shape(b, dot()).unwrap();
+        s.layers.update(a, |l| {
+            l.frames.insert_blank_keyframe(6);
+        });
+        s.add_shape_at(a, 6, dot()).unwrap();
+        let r = s.cleanup_layers(CleanupScope::Timeline, CleanupOptions::default());
+        assert_eq!(r.layers_deleted, 0);
+        assert_eq!(ids(&s).len(), 2);
+    }
+
+    /// Trailing blank frames are trimmed to the longest layer's content end,
+    /// not to each layer's own content; the content frame itself survives.
+    #[test]
+    fn trims_trailing_blank_keyframes_to_stack_content_end() {
+        let mut s = Scene::empty();
+        let a = s.add_layer("a", LayerKind::Normal);
+        let b = s.add_layer("b", LayerKind::Normal);
+        s.add_shape(a, dot()).unwrap();
+        s.add_shape(b, dot()).unwrap();
+        extend(&mut s, a, 19); // a: content 0..19, blank key at 19, length 20
+        let before = s.layers.get(a).unwrap().length();
+        assert_eq!(before, 20);
+        let plan = s.layers.cleanup_plan();
+        assert!(plan.empty_layers.is_empty());
+        // Content ends at frame 19 for a (the blank run starts there); b is
+        // length 1 and would be extended by nothing: only a is trimmed.
+        assert_eq!(plan.trims, vec![(a, 19)]);
+        assert_eq!(plan.frames_trimmed(&s.layers), 1);
+        let r = s.cleanup_layers(CleanupScope::Timeline, CleanupOptions::default());
+        assert_eq!(r.frames_trimmed, 1);
+        assert_eq!(s.layers.get(a).unwrap().length(), 19);
+        assert_eq!(s.layers.get(a).unwrap().frames.keyframe_count(), 1);
+        assert!(s.layers.get(a).unwrap().frames.keyframes().iter().all(|k| k.start < 19));
+    }
+
+    /// Turning every pass off plans nothing, even with empty layers present.
+    #[test]
+    fn all_options_off_does_nothing() {
+        let mut s = Scene::empty();
+        s.add_layer("x", LayerKind::Normal);
+        let y = s.add_layer("y", LayerKind::Normal);
+        extend(&mut s, y, 9);
+        let off = CleanupOptions { empty_layers: false, trim: false, folders: false };
+        assert!(s.layers.cleanup_plan_with(off, &HashSet::new()).is_empty());
+        assert!(s.cleanup_preview(CleanupScope::Timeline, off).is_empty());
+    }
+
+    /// Preview reports exactly what apply then does, without mutating.
+    #[test]
+    fn preview_matches_apply() {
+        let mut s = Scene::empty();
+        let keep = s.add_layer("keep", LayerKind::Normal);
+        s.add_layer("e1", LayerKind::Normal);
+        s.add_layer("e2", LayerKind::Normal);
+        s.add_shape(keep, dot()).unwrap();
+        let rev = s.revision();
+        let preview = s.cleanup_preview(CleanupScope::Timeline, CleanupOptions::default());
+        assert_eq!(s.revision(), rev);
+        assert_eq!(s.layers.len(), 3);
+        let done = s.cleanup_layers(CleanupScope::Timeline, CleanupOptions::default());
+        assert_eq!(preview, done);
+        assert_eq!(done.layers_deleted, 2);
+    }
+
+    /// An empty folder is removed; a folder with a child is kept; a folder
+    /// emptied by the same plan goes too (fixpoint).
+    #[test]
+    fn folders_removed_when_empty_including_cascade() {
+        let mut s = Scene::empty();
+        let keep = s.add_layer("keep", LayerKind::Normal);
+        s.add_shape(keep, dot()).unwrap();
+        let outer = s.add_layer("outer", LayerKind::Folder);
+        let inner = s.add_layer("inner", LayerKind::Folder);
+        let lone = s.add_layer("lone", LayerKind::Folder);
+        s.layers.update(inner, |l| l.parent = Some(outer));
+        let plan = s.layers.cleanup_plan();
+        assert!(plan.empty_folders.contains(&lone));
+        assert!(plan.empty_folders.contains(&inner));
+        assert!(plan.empty_folders.contains(&outer), "outer is emptied by the plan");
+        s.cleanup_layers(CleanupScope::Timeline, CleanupOptions::default());
+        assert_eq!(ids(&s), vec![keep]);
+
+        // A folder that still has a child is kept.
+        let mut s = Scene::empty();
+        let child = s.add_layer("child", LayerKind::Normal);
+        s.add_shape(child, dot()).unwrap();
+        let folder = s.add_layer("f", LayerKind::Folder);
+        s.layers.update(child, |l| l.parent = Some(folder));
+        assert!(s.layers.cleanup_plan().is_empty());
+    }
+
+    /// A frame label on an otherwise blank keyframe protects the layer.
+    #[test]
+    fn labelled_blank_layer_is_kept() {
+        let mut s = Scene::empty();
+        let keep = s.add_layer("keep", LayerKind::Normal);
+        s.add_shape(keep, dot()).unwrap();
+        let lab = s.add_layer("labelled", LayerKind::Normal);
+        s.layers.update(lab, |l| {
+            l.frames.set_label(0, Some("intro".into()));
+        });
+        let plan = s.layers.cleanup_plan();
+        assert!(plan.empty_layers.is_empty());
+    }
+
+    /// Protected layers (those lights sit above) are never deleted.
+    #[test]
+    fn protected_layers_survive() {
+        let mut s = Scene::empty();
+        let keep = s.add_layer("keep", LayerKind::Normal);
+        s.add_shape(keep, dot()).unwrap();
+        let guarded = s.add_layer("guarded", LayerKind::Normal);
+        let mut prot = HashSet::new();
+        prot.insert(guarded);
+        let plan = s.layers.cleanup_plan_with(CleanupOptions::default(), &prot);
+        assert!(plan.empty_layers.is_empty());
+        assert_eq!(s.layers.cleanup_plan().empty_layers, vec![guarded]);
+    }
+
+    /// Whole-scene scope also cleans library symbols and counts them; the
+    /// symbol's own last layer is spared.
+    #[test]
+    fn whole_scene_cleans_symbols() {
+        let mut s = Scene::default();
+        let stage_layer = s.layers.iter().next().unwrap().id;
+        s.add_shape(stage_layer, dot()).unwrap();
+        let sym = s.add_symbol("Sym", crate::symbol::SymbolKind::Graphic, None);
+        let sym_layers: Vec<LayerId> = s.library.get(sym).unwrap().layers.iter().map(|l| l.id).collect();
+        assert_eq!(sym_layers.len(), 1);
+        // Add a second, blank layer inside the symbol.
+        assert!(s.enter_symbol(sym));
+        let extra = s.add_layer("extra", LayerKind::Normal);
+        s.add_shape(extra, dot()).unwrap();
+        let blank = s.add_layer("blank", LayerKind::Normal);
+        s.exit_symbol();
+        let r = s.cleanup_layers(CleanupScope::WholeScene, CleanupOptions::default());
+        assert_eq!(r.symbols_touched, 1);
+        assert!(r.layers_deleted >= 1);
+        let left: Vec<LayerId> = s.library.get(sym).unwrap().layers.iter().map(|l| l.id).collect();
+        assert!(!left.contains(&blank));
+        assert!(left.contains(&extra));
+    }
+}

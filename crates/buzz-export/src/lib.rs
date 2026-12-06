@@ -312,6 +312,35 @@ impl Exporter {
         self.lights = lights;
     }
 
+    /// **Render a scene someone else built** — the stage's own encode, say
+    /// — into a `width`×`height` image on `background`, and read it back.
+    /// What the colour picker uses to read the one pixel under its tip
+    /// exactly as the stage draws it (user 2026-11-21: "the color picker is
+    /// not picking up right colors").
+    pub fn render_scene(
+        &mut self,
+        vello_scene: &buzz_render::vello::Scene,
+        width: u32,
+        height: u32,
+        background: Color,
+    ) -> Result<Frame> {
+        if width == 0 || height == 0 {
+            bail!("a render needs a width and a height");
+        }
+        self.ensure_target(width, height)?;
+        let target = self.target.as_ref().expect("target just ensured");
+        self.gpu
+            .render(vello_scene, &target.view, width, height, background)
+            .context("rendering the scene")?;
+        self.read_back(false)
+    }
+
+    /// The buffer scale this exporter's GPU renders at, for a caller that
+    /// encodes its own scene ([`Self::render_scene`]) against the same budget.
+    pub fn buffer_scale(&self) -> u32 {
+        self.gpu.buffer_scale
+    }
+
     /// Render one frame.
     pub fn render(
         &mut self,
@@ -1173,6 +1202,58 @@ mod tests {
             let [r, g, b, _] = frame.pixel(w / 2, h / 2);
             assert!(r > 200 && g < 40 && b < 40, "{w}x{h}: centre is {r},{g},{b}");
         }
+    }
+
+    /// **A keyframe's alpha is in the film.** Frame 1 made its own keyframe
+    /// at half alpha comes out pink over the white stage; frame 0, before it,
+    /// stays solid red. (Unlike the layer's alpha, which export ignores.)
+    #[test]
+    fn a_keyframes_alpha_reaches_the_export_and_only_its_frames() {
+        let Ok(mut exporter) = Exporter::new(&GpuPreference::Automatic) else {
+            eprintln!("no GPU; skipping");
+            return;
+        };
+        let mut scene = document();
+        let layer = scene.layers().iter().find(|l| l.name == "Art").expect("the layer").id;
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(1);
+        });
+        assert!(scene.set_keyframe_alpha(layer, 1, 1, 0.5, true));
+        let settings = ExportSettings::for_stage(&scene);
+        let solid = exporter.render(&scene, 0, &settings).expect("renders").pixel(275, 200);
+        let faded = exporter.render(&scene, 1, &settings).expect("renders").pixel(275, 200);
+        assert!(solid[0] > 200 && solid[1] < 40, "frame 0 stays solid red: {solid:?}");
+        assert!(
+            faded[0] > 200 && (90..170).contains(&faded[1]),
+            "frame 1 is red at half strength over white: {faded:?}"
+        );
+    }
+
+    /// Brightness on one keyframe is in the film too: frame 1 at -50 %
+    /// brightness comes out dark red, frame 0 stays bright red.
+    #[test]
+    fn a_keyframes_brightness_reaches_the_export() {
+        let Ok(mut exporter) = Exporter::new(&GpuPreference::Automatic) else {
+            eprintln!("no GPU; skipping");
+            return;
+        };
+        let mut scene = document();
+        let layer = scene.layers().iter().find(|l| l.name == "Art").expect("the layer").id;
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(1);
+        });
+        assert!(scene.set_keyframe_color(
+            layer,
+            1,
+            1,
+            buzz_scene::ColorTransform::brightness(-0.5),
+            true
+        ));
+        let settings = ExportSettings::for_stage(&scene);
+        let bright = exporter.render(&scene, 0, &settings).expect("renders").pixel(275, 200);
+        let dark = exporter.render(&scene, 1, &settings).expect("renders").pixel(275, 200);
+        assert!(bright[0] > 200, "frame 0 stays bright: {bright:?}");
+        assert!((60..170).contains(&dark[0]) && dark[1] < 40, "frame 1 is darkened: {dark:?}");
     }
 
     #[test]

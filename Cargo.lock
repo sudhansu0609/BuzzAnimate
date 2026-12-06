@@ -689,6 +689,7 @@ dependencies = [
  "buzz-script",
  "buzz-text",
  "buzz-ui",
+ "buzz-voice",
  "crossbeam-channel",
  "egui",
  "egui-wgpu",
@@ -698,6 +699,9 @@ dependencies = [
  "image",
  "kurbo",
  "lopdf",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "peniko",
  "png",
  "pollster 1.0.1",
@@ -764,6 +768,7 @@ dependencies = [
  "buzz-render",
  "buzz-scene",
  "buzz-text",
+ "image-webp",
  "kurbo",
  "peniko",
  "png",
@@ -950,6 +955,7 @@ dependencies = [
 name = "buzz-ui"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "buzz-act",
  "buzz-ai",
  "buzz-doc",
@@ -963,6 +969,8 @@ dependencies = [
  "egui",
  "image",
  "kurbo",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
  "peniko",
  "png",
  "rfd",
@@ -970,6 +978,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "buzz-voice"
+version = "0.1.0"
+dependencies = [
+ "buzz-audio",
+ "hound",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -3093,6 +3112,7 @@ dependencies = [
  "bitflags 2.13.1",
  "block2 0.6.2",
  "objc2 0.6.4",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
 ]

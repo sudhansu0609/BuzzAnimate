@@ -216,3 +216,152 @@ impl Editor {
         self.trace_in_background(options);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_geom::{Rect, Shape as _};
+    use buzz_scene::{FilterKind, Quality, ShapeData};
+    use peniko::Color;
+
+    fn blur() -> Filter {
+        Filter::new(FilterKind::Blur { x: 4.0, y: 4.0, quality: Quality::Low })
+    }
+
+    fn wiggle(amplitude: f64) -> Modifier {
+        Modifier::Wiggle { amplitude, frequency: 1.0 }
+    }
+
+    /// An editor with one shape on the first layer, held across frames 0..=20.
+    fn with_shape() -> (Editor, LayerId, ObjectId) {
+        let mut e = Editor::default();
+        let layer = e.doc.scene().layers().iter().next().expect("a default layer").id;
+        let mut id = None;
+        e.doc.edit("Add Shape", |scene| {
+            id = scene.add_shape(
+                layer,
+                ShapeData::filled(Rect::new(-5.0, -5.0, 5.0, 5.0).to_path(1e-9), Color::WHITE),
+            );
+            scene.update_layer(layer, |l| {
+                l.frames.insert_frame(20);
+            });
+        });
+        (e, layer, id.expect("a shape"))
+    }
+
+    fn modifiers_at(e: &Editor, layer: LayerId, id: ObjectId, frame: u32) -> Vec<Modifier> {
+        e.doc
+            .scene()
+            .layers()
+            .get(layer)
+            .unwrap()
+            .frames
+            .resolved_at(frame)
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| o.modifiers.clone())
+            .unwrap_or_default()
+    }
+
+    fn object_filters(e: &Editor, layer: LayerId, id: ObjectId) -> usize {
+        e.doc
+            .scene()
+            .layers()
+            .get(layer)
+            .unwrap()
+            .frames
+            .resolved_at(0)
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| o.filters.len())
+            .unwrap()
+    }
+
+    /// The Filters panel edits the selected object when its target is Object:
+    /// an animator adding a blur to one drawing must not blur the whole layer.
+    #[test]
+    fn filter_edit_on_object_target_touches_only_the_object() {
+        let (mut e, layer, id) = with_shape();
+        e.edit_filter_list(buzz_ui::FilterTarget::Object, Some(id), Some(layer), "Add Filter", &|f| f.push(blur()));
+        assert_eq!(object_filters(&e, layer, id), 1);
+        assert!(e.doc.scene().layers().get(layer).unwrap().filters.is_empty());
+    }
+
+    /// With the Layer target the same edit lands on the layer's filter list, not
+    /// the object's: one code path, one place that decides where an edit goes.
+    #[test]
+    fn filter_edit_on_layer_target_touches_only_the_layer() {
+        let (mut e, layer, id) = with_shape();
+        e.edit_filter_list(buzz_ui::FilterTarget::Layer, Some(id), Some(layer), "Add Filter", &|f| f.push(blur()));
+        assert_eq!(e.doc.scene().layers().get(layer).unwrap().filters.len(), 1);
+        assert_eq!(object_filters(&e, layer, id), 0);
+    }
+
+    /// With nothing selected (no object / no layer) the Filters panel must do
+    /// nothing at all, including not leaving an empty undo step behind.
+    #[test]
+    fn filter_edit_with_no_target_is_a_no_op() {
+        let (mut e, _layer, _id) = with_shape();
+        let depth = e.doc.can_undo();
+        let before = e.doc.scene().clone();
+        e.edit_filter_list(buzz_ui::FilterTarget::Object, None, None, "Add Filter", &|f| f.push(blur()));
+        e.edit_filter_list(buzz_ui::FilterTarget::Layer, None, None, "Add Filter", &|f| f.push(blur()));
+        assert_eq!(e.doc.can_undo(), depth);
+        assert_eq!(*e.doc.scene(), before);
+    }
+
+    /// A Live Motion modifier lives on every keyframe copy of the object, so an
+    /// animator who adds a wiggle never sees it vanish on a later key.
+    #[test]
+    fn add_modifier_lands_on_every_keyframe_copy() {
+        let (mut e, layer, id) = with_shape();
+        e.doc.edit("Key", |scene| {
+            scene.update_layer(layer, |l| {
+                l.frames.insert_keyframe(10);
+            });
+        });
+        e.add_modifier(id, wiggle(3.0));
+        assert_eq!(modifiers_at(&e, layer, id, 0), vec![wiggle(3.0)]);
+        assert_eq!(modifiers_at(&e, layer, id, 10), vec![wiggle(3.0)]);
+        assert_eq!(modifiers_at(&e, layer, id, 20), vec![wiggle(3.0)]);
+        assert_eq!(e.status.as_deref(), Some("Added Wiggle"));
+    }
+
+    /// Removing by index removes exactly that modifier everywhere, and an index
+    /// past the end is ignored rather than panicking.
+    #[test]
+    fn remove_modifier_by_index_and_out_of_range_is_ignored() {
+        let (mut e, layer, id) = with_shape();
+        e.add_modifier(id, wiggle(1.0));
+        e.add_modifier(id, wiggle(2.0));
+        e.remove_modifier(id, 7);
+        assert_eq!(modifiers_at(&e, layer, id, 0).len(), 2);
+        e.remove_modifier(id, 0);
+        assert_eq!(modifiers_at(&e, layer, id, 20), vec![wiggle(2.0)]);
+    }
+
+    /// Editing a modifier replaces its parameters in place; a stale index is a
+    /// no-op instead of appending or panicking.
+    #[test]
+    fn set_modifier_replaces_in_place_and_ignores_bad_index() {
+        let (mut e, layer, id) = with_shape();
+        e.add_modifier(id, wiggle(1.0));
+        e.set_modifier(id, 0, wiggle(9.0));
+        e.set_modifier(id, 5, wiggle(100.0));
+        assert_eq!(modifiers_at(&e, layer, id, 0), vec![wiggle(9.0)]);
+    }
+
+    /// Rigging actions on an object that is not a rig leave the document as it
+    /// was: a stray click on a non-rig must not corrupt the scene.
+    #[test]
+    fn rig_actions_on_a_non_rig_change_nothing() {
+        let (mut e, _layer, id) = with_shape();
+        let before = format!("{:?}", e.doc.scene().layers());
+        e.rig_save_pose(id, "reach".into());
+        e.rig_delete_pose(id, 0);
+        e.rig_delete_bone(id, 0);
+        e.rig_mirror_pose(id);
+        e.rig_reset_pose(id);
+        assert_eq!(format!("{:?}", e.doc.scene().layers()), before);
+    }
+}

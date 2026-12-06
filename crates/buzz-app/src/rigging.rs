@@ -218,6 +218,7 @@ pub fn rig_object(
             text: None,
             turnaround: Default::default(),
             drawing_object: false,
+            brush: None,
         };
 
         let mut rig = ArmatureData::new(armature);
@@ -551,6 +552,19 @@ pub fn loose_parts(scene: &Scene, frame: u32) -> Vec<buzz_ui::LoosePart> {
     out
 }
 
+/// Whether a layer (or part) called `name` is the one for the slot labelled
+/// `label`, as the user names layers: case aside, and with a plural or a side
+/// after it — `eyeBalls` and `eyeMaskSide` are the eyeBall and eyeMask.
+pub fn name_is_for(name: &str, label: &str) -> bool {
+    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let (name, label) = (squash(name), squash(label));
+    if label.is_empty() || name.is_empty() {
+        return false;
+    }
+    let single = |s: &str| s.strip_suffix('s').unwrap_or(s).to_string();
+    name == label || single(&name) == single(&label) || name.strip_prefix(&label).is_some_and(|rest| matches!(rest, "s" | "side" | "sside" | "front" | "back"))
+}
+
 /// The topmost unrigged drawing under `at`, for filling an armed slot.
 ///
 /// Front to back, so what is clicked is what is on top — the same rule a
@@ -558,11 +572,29 @@ pub fn loose_parts(scene: &Scene, frame: u32) -> Vec<buzz_ui::LoosePart> {
 /// exists at all: on a character standing in a rest pose the arms are over the
 /// body, and a drag cannot choose between two things under one pixel.
 pub fn part_at(scene: &Scene, frame: u32, at: Point) -> Option<buzz_ui::LoosePart> {
+    // `resolved_bounds`, not `Object::bounds`: an instance's own bounds are a
+    // small placeholder about its origin, so a head or a hand that is a symbol
+    // could not be clicked into its slot at all.
     loose_parts(scene, frame).into_iter().rev().find(|part| {
         scene
             .find_object(part.object)
-            .is_some_and(|(_, object)| object.bounds().contains(at))
+            .is_some_and(|(_, object)| scene.resolved_bounds(object).contains(at))
     })
+}
+
+/// Every loose part whose drawing's box holds `at`, front to back: what a
+/// slot's click chooses among when parts are stacked on one spot — an eye's
+/// mask, its eyeball and its white all lie over the same pixels.
+pub fn parts_under(scene: &Scene, frame: u32, at: Point) -> Vec<buzz_ui::LoosePart> {
+    loose_parts(scene, frame)
+        .into_iter()
+        .rev()
+        .filter(|part| {
+            scene
+                .find_object(part.object)
+                .is_some_and(|(_, object)| scene.resolved_bounds(object).contains(at))
+        })
+        .collect()
 }
 
 /// Build a skeleton from `pattern` and move the sorted drawings into it.
@@ -630,6 +662,7 @@ pub fn rig_character(
             text: None,
             turnaround: Default::default(),
             drawing_object: false,
+            brush: None,
         },
     )
 }
@@ -930,9 +963,7 @@ pub fn rig_parts_as_layers(scene: &mut Scene, frame: u32, pattern: &RigPattern, 
 /// [`rig_character`], but rigged by **layer parenting** instead of bones.
 ///
 /// One layer per filled slot, named after the slot, with the part alone on
-/// it; the part's transformation point on its joint — the head of the bone
-/// [`buzz_act::autorig::fit_slots`] fits to it, the same fitting
-/// [`rig_character`] uses — and its layer following the layer of the nearest
+/// it; the part's transformation point where it was, and its layer following the layer of the nearest
 /// filled ancestor slot. Posing is Free Transform rotation about the pivot.
 /// The parts leave their own layers; nothing moves. The caller wraps this in
 /// one `Document::edit`.
@@ -941,6 +972,19 @@ pub fn rig_character_layers(
     frame: u32,
     pattern: &RigPattern,
     slots: &[Option<ObjectId>],
+) -> Option<LayerRig> {
+    rig_character_layers_named(scene, frame, pattern, slots, &|slot| pattern.slots[slot].name.clone())
+}
+
+/// [`rig_character_layers`], each part's layer named by `name_of(slot)` —
+/// the user's own names for the parts (`leftArm`, `leftWrist`), which the
+/// rig is read back by just as well (see `buzz_rig::pattern::body_part`).
+pub fn rig_character_layers_named(
+    scene: &mut Scene,
+    frame: u32,
+    pattern: &RigPattern,
+    slots: &[Option<ObjectId>],
+    name_of: &dyn Fn(usize) -> String,
 ) -> Option<LayerRig> {
     // Paint order, as in `rig_character`.
     let mut ordered: Vec<(usize, ObjectId)> = Vec::new();
@@ -961,15 +1005,15 @@ pub fn rig_character_layers(
         .iter()
         .filter_map(|(slot, id)| scene.find_object(*id).map(|(_, art)| (*slot, art.clone())))
         .collect();
-    let fitted = buzz_act::autorig::fit_slots(pattern, &taken);
     let parts: Vec<LayerPart> = taken
         .iter()
         .map(|(slot, art)| LayerPart {
             slot: *slot,
-            name: pattern.slots[*slot].name.clone(),
+            name: name_of(*slot),
             artwork: (**art).clone(),
-            // A drawing too small to measure turns about its own middle.
-            joint: fitted[*slot].map_or_else(|| art.bounds().center(), |(head, _)| head),
+            // Its own transformation point, as it was drawn or imported: the
+            // pivots stay where the user put them (see `link_tagged_parts`).
+            joint: scene.pivot_of(art),
             from: None,
             lead: false,
         })
@@ -983,6 +1027,298 @@ pub fn rig_character_layers(
     }
     let parents: Vec<Option<usize>> = pattern.slots.iter().map(|s| s.parent).collect();
     place_layer_rig(scene, RigHome::Active, frame, home, parts, &parents, true)
+}
+
+/// **Rigged as it is tagged** (Rig kind: Layers): what the Rig panel does
+/// each time a slot is filled, so the character poses by layer parenting
+/// without waiting for Rig Character.
+///
+/// Every filled slot's drawing ends up alone on a layer named
+/// `name_of(slot)` — the user's tag — split off a layer it shares (the copy
+/// keeps every keyframe, just in front of it). A part in `fresh` (or joined
+/// to one) turns about **the middle of where it overlaps the part it joins**
+/// ([`joint_between`]); with no overlap its own point stays. A pivot moved by
+/// hand afterwards is never touched again. And each layer follows the layer of its nearest filled ancestor
+/// in `parents` (the naming profile's table, else the pattern's); one with
+/// none follows the rig's root with `join_roots`, so the character moves as
+/// one, or stands alone without (the user's convention: thighs and body are
+/// roots). Nothing moves. On the timeline being edited; the caller wraps it in one
+/// `Document::edit`. The layers by slot, or `None` with nothing filled.
+pub fn link_tagged_parts(
+    scene: &mut Scene,
+    frame: u32,
+    pattern: &RigPattern,
+    slots: &[Option<ObjectId>],
+    fresh: &[usize],
+    name_of: &dyn Fn(usize) -> String,
+    parents: &[Option<usize>],
+    join_roots: bool,
+) -> Option<Vec<(usize, LayerId)>> {
+    let mut layers: Vec<(usize, LayerId)> = Vec::new();
+    for (slot, held) in slots.iter().enumerate().take(pattern.slots.len()) {
+        let Some(object) = *held else { continue };
+        let Some(layer) = own_layer(scene, object) else { continue };
+        let name = name_of(slot);
+        // **Never a second layer of one name** (user 2026-11-27): the
+        // shelf's commands find `body`, `leftArm` by name, and the first of
+        // two `body` layers was the wrong one. A layer already called the
+        // slot's name elsewhere keeps it; this one keeps its own.
+        let taken = scene.layers().iter().any(|l| l.id != layer && l.name.eq_ignore_ascii_case(&name));
+        if !taken {
+            scene.edit_layers().update(layer, |l| {
+                if l.name != name {
+                    l.name = name;
+                }
+            });
+        }
+        layers.push((slot, layer));
+    }
+    if layers.is_empty() {
+        return None;
+    }
+
+    // **Each joint where the two parts meet** (user 2026-11-18: "the pivots
+    // shall be in centre of the intersection of two parts"), measured on the
+    // artwork as drawn — through symbols, so an instance is not taken for its
+    // placeholder box, which put every pivot on the registration corner.
+    if !fresh.is_empty() {
+        let layer_of = |slot: usize| layers.iter().find(|(s, _)| *s == slot).map(|(_, l)| *l);
+        let filled = |slot: usize| layer_of(slot).is_some();
+        let mut pivots: Vec<(LayerId, ObjectId, Point)> = Vec::new();
+        for &(slot, layer) in &layers {
+            let Some(other) = joined_to(pattern, parents, slot, &filled) else { continue };
+            if !fresh.contains(&slot) && !fresh.contains(&other) {
+                continue;
+            }
+            let (Some(id), Some(other_id), Some(other_layer)) = (slots[slot], slots[other], layer_of(other)) else {
+                continue;
+            };
+            let Some(at) = joint_between(scene, frame, (layer, id), (other_layer, other_id)) else { continue };
+            let stack = scene.layers();
+            let Some(object) = stack.get(layer).and_then(|l| l.frames.resolved_at(frame).iter().find(|o| o.id == id).cloned()) else {
+                continue;
+            };
+            // In the object's own coordinates, as `Object::pivot` is stored.
+            if let Some(back) = invert(stack.inherited_transform(layer, frame) * object.transform) {
+                pivots.push((layer, id, back * at));
+            }
+        }
+        let stack = scene.edit_layers();
+        for (layer, id, pivot) in pivots {
+            stack.update(layer, |l| {
+                for key in l.frames.keyframes_mut() {
+                    for each in Arc::make_mut(&mut key.objects).iter_mut() {
+                        if each.id == id {
+                            Arc::make_mut(each).pivot = Some(pivot);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // The parenting, as `place_layer_rig` links a rig it builds.
+    let layer_of = |slot: usize| layers.iter().find(|(s, _)| *s == slot).map(|(_, l)| *l);
+    let ancestor_layer = |slot: usize| {
+        let mut current = parents.get(slot).copied().flatten();
+        // Bounded by the slot count, against a parent cycle.
+        for _ in 0..parents.len() {
+            let parent = current?;
+            if let Some(layer) = layer_of(parent) {
+                return Some(layer);
+            }
+            current = parents.get(parent).copied().flatten();
+        }
+        None
+    };
+    let root = layers
+        .iter()
+        .map(|(slot, _)| *slot)
+        .filter(|slot| ancestor_layer(*slot).is_none())
+        .min()
+        .and_then(layer_of);
+    // Only the parts just tagged, and the parts hanging off them, are linked
+    // again: tagging a foot never re-parents the arms. Rig Character passes
+    // every filled slot as fresh, and links them all.
+    let ancestor_slot = |slot: usize| {
+        let mut current = parents.get(slot).copied().flatten();
+        for _ in 0..parents.len() {
+            let parent = current?;
+            if layer_of(parent).is_some() {
+                return Some(parent);
+            }
+            current = parents.get(parent).copied().flatten();
+        }
+        None
+    };
+    let touched = |slot: usize| fresh.is_empty() || fresh.contains(&slot) || ancestor_slot(slot).is_some_and(|p| fresh.contains(&p));
+    let wanted: Vec<(LayerId, Option<LayerId>)> = layers
+        .iter()
+        .filter(|(slot, _)| touched(*slot))
+        .map(|&(slot, layer)| (layer, ancestor_layer(slot).or(root.filter(|r| join_roots && *r != layer))))
+        .collect();
+    let stack = scene.edit_layers();
+    let relinks: Vec<(LayerId, Option<LayerId>)> = wanted
+        .iter()
+        .copied()
+        .filter(|(layer, parent)| stack.get(*layer).is_some_and(|l| l.follows != *parent))
+        .filter(|(layer, parent)| parent.is_none_or(|p| stack.can_follow(*layer, p)))
+        .collect();
+    if relinks.is_empty() {
+        return Some(layers);
+    }
+    // **The parenting is the rig's, and nothing moves** (user 2026-11-27:
+    // "when rig is done the same sequence shall be set in the layer
+    // parenting"). A layer that already followed another, or had animation,
+    // inherited that parent's motion; following another one now would carry
+    // it elsewhere on every animated frame. So the links are set the way
+    // Repair Layer Rigs sets them: every key rebaked to stand where it stood.
+    let relinked_animated = relinks.iter().any(|(layer, _)| {
+        stack.get(*layer).is_some_and(|l| l.follows.is_some() || l.frames.keyframes().len() > 1)
+    });
+    if !relinked_animated {
+        for (layer, parent) in relinks {
+            set_follows_in(stack, layer, parent, frame);
+        }
+        return Some(layers);
+    }
+    let plan = relink_plan(stack, &relinks);
+    apply_rig_repair(stack, &plan);
+    Some(layers)
+}
+
+/// The [`RigRepair`] that gives each layer in `relinks` its new parent: every
+/// layer of the stack (all of them may be measured from one that moves),
+/// parents before the layers following them, with its link as it will be.
+fn relink_plan(stack: &buzz_scene::LayerStack, relinks: &[(LayerId, Option<LayerId>)]) -> RigRepair {
+    let target = |id: LayerId| {
+        relinks
+            .iter()
+            .find(|(l, _)| *l == id)
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| stack.get(id).and_then(|l| l.follows))
+    };
+    let ids: Vec<LayerId> = stack.iter().filter(|l| l.kind != buzz_scene::LayerKind::Folder).map(|l| l.id).collect();
+    let mut order: Vec<LayerId> = Vec::new();
+    let mut placed = std::collections::HashSet::new();
+    // Parents first; bounded by the layer count, against a follow cycle.
+    for _ in 0..=ids.len() {
+        let before = order.len();
+        for &id in &ids {
+            if placed.contains(&id) {
+                continue;
+            }
+            if target(id).is_none_or(|p| placed.contains(&p) || !ids.contains(&p)) {
+                order.push(id);
+                placed.insert(id);
+            }
+        }
+        if order.len() == before {
+            break;
+        }
+    }
+    order.extend(ids.iter().copied().filter(|id| !placed.contains(id)));
+    let follows = order.iter().map(|&id| (id, target(id))).collect();
+    RigRepair { follows, order }
+}
+
+/// The filled part `slot` joins: its nearest filled ancestor in `parents`;
+/// for a root, the part a body is built around it — a thigh joins the hips,
+/// the chest and the hips join each other (the waist).
+fn joined_to(pattern: &RigPattern, parents: &[Option<usize>], slot: usize, filled: &dyn Fn(usize) -> bool) -> Option<usize> {
+    let mut current = parents.get(slot).copied().flatten();
+    // Bounded by the slot count, against a parent cycle.
+    for _ in 0..parents.len() {
+        let Some(parent) = current else { break };
+        if filled(parent) {
+            return Some(parent);
+        }
+        current = parents.get(parent).copied().flatten();
+    }
+    let name = pattern.slots.get(slot)?.name.as_str();
+    let to = match name.trim_end_matches(" L").trim_end_matches(" R") {
+        "Thigh" | "Chest" => "Hips",
+        "Hips" => "Chest",
+        _ => return None,
+    };
+    pattern.slot_named(to).filter(|s| filled(*s))
+}
+
+/// **The middle of where two parts overlap**, in the timeline's space: the
+/// centre of the artwork both cover on `frame` (each through its symbols and
+/// its layer's parenting), else of where their boxes cross. `None` when they
+/// do not touch.
+pub(crate) fn joint_between(scene: &Scene, frame: u32, a: (LayerId, ObjectId), b: (LayerId, ObjectId)) -> Option<Point> {
+    let table = scene.cached_bounds_table();
+    let placed = |(layer, id): (LayerId, ObjectId)| {
+        let l = scene.layers().get(layer)?;
+        let object = l.frames.resolved_at(frame).iter().find(|o| o.id == id)?.clone();
+        let inherited = scene.layers().inherited_transform(layer, frame);
+        let bounds = inherited.transform_rect_bbox(scene.resolved_bounds_with(&object, &table));
+        Some((object, invert(inherited)?, crate::editor::elapsed_on(l, frame), bounds))
+    };
+    let (a, b) = (placed(a)?, placed(b)?);
+    let cross = a.3.intersect(b.3);
+    if cross.width() <= 0.0 || cross.height() <= 0.0 {
+        return None;
+    }
+    const STEPS: usize = 48;
+    let (mut sum, mut count) = (Vec2::ZERO, 0usize);
+    for row in 0..STEPS {
+        for column in 0..STEPS {
+            let at = Point::new(
+                cross.x0 + cross.width() * (column as f64 + 0.5) / STEPS as f64,
+                cross.y0 + cross.height() * (row as f64 + 0.5) / STEPS as f64,
+            );
+            let inside = |(object, back, elapsed, _): &(Object, Affine, u32, buzz_geom::Rect)| {
+                crate::editor::object_contains(scene, object, *back * at, 0.0, *elapsed, 0, &table)
+            };
+            if inside(&a) && inside(&b) {
+                sum += at.to_vec2();
+                count += 1;
+            }
+        }
+    }
+    Some(if count == 0 { cross.center() } else { (sum / count as f64).to_point() })
+}
+
+/// The layer `object` is on in the timeline being edited, made its own: a
+/// layer it shares with other artwork is split, a copy holding only `object`
+/// on every keyframe going just in front of it, the rest staying behind.
+///
+/// **Shared means on the same keyframe.** A layer whose keyframes each hold
+/// one drawing — a mouth swapped for another every few frames, the user's
+/// lip sync — is already that part's own; splitting it (user 2026-11-18,
+/// Mishra's head) left the tagged mouth on a layer by itself and every other
+/// mouth on a second `mouth` layer behind it.
+fn own_layer(scene: &mut Scene, object: ObjectId) -> Option<LayerId> {
+    let (layer, shared) = {
+        let l = scene.layers().iter().find(|l| l.find_object(object).is_some())?;
+        let shared = l
+            .frames
+            .keyframes()
+            .iter()
+            .any(|key| key.objects.len() > 1 && key.objects.iter().any(|o| o.id == object));
+        (l.id, shared)
+    };
+    if !shared {
+        return Some(layer);
+    }
+    let fresh = LayerId(scene.next_object_id().0);
+    let stack = scene.edit_layers();
+    let mut copy = (**stack.get(layer)?).clone();
+    copy.id = fresh;
+    for key in copy.frames.keyframes_mut() {
+        key.objects = Arc::new(key.objects.iter().filter(|o| o.id == object).cloned().collect());
+    }
+    stack.update(layer, |l| {
+        for key in l.frames.keyframes_mut() {
+            key.objects = Arc::new(key.objects.iter().filter(|o| o.id != object).cloned().collect());
+        }
+    });
+    let index = stack.index_of(layer)?;
+    stack.insert(index, copy);
+    Some(fresh)
 }
 
 /// **Bones → Layers.** Take a bone rig apart into a layer rig: each rigidly
@@ -1503,6 +1839,7 @@ pub fn layers_to_bones(
             text: None,
             turnaround: Default::default(),
             drawing_object: false,
+            brush: None,
         },
     )?;
     for &id in layers {
@@ -2686,7 +3023,7 @@ use style_cut::split_merged_styled;
 /// H1: Rig Head (`HeadStyle`), `docs/HEAD_RIG_PLAN.md`.
 mod head_rig;
 mod head_cut;
-pub use head_rig::{HeadRigReport, flatten_rest, head_rig_flag, head_symbol_for, head_target, rig_head};
+pub use head_rig::{HeadRigReport, flatten_rest, head_layer_name, head_rig_flag, head_symbol_for, head_target, rig_head};
 
 /// E2: Even Out Lines, `docs/EVEN_LINES_PLAN.md`.
 mod even_lines;
@@ -4999,6 +5336,45 @@ pub fn rename_face_layers(
 
 #[cfg(test)]
 mod tests {
+    /// **A symbol is clicked into its slot**: a head that is an instance,
+    /// standing away from the origin, is the part under a click on its drawing.
+    #[test]
+    fn an_instance_is_the_part_under_a_click() {
+        use buzz_geom::Shape as _;
+        let mut scene = buzz_scene::Scene::default();
+        let head = scene.add_symbol("head", buzz_scene::SymbolKind::Graphic, None);
+        let inner = scene.library().get(head).unwrap().layers.iter().next().unwrap().id;
+        let square = buzz_scene::ShapeData::filled(buzz_geom::Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1), peniko::Color::WHITE);
+        scene.library_mut().update(head, |s| {
+            s.layers.update(inner, |l| {
+                l.frames.set_objects(0, vec![std::sync::Arc::new(buzz_scene::Object::shape(buzz_scene::ObjectId(900), square))]);
+            });
+        });
+        let layer = scene.layers().iter().next().unwrap().id;
+        let id = scene.add_instance_at(layer, 0, head, buzz_geom::Affine::translate((500.0, 300.0))).unwrap();
+        let part = super::part_at(&scene, 0, buzz_geom::Point::new(550.0, 350.0)).expect("the head is under the click");
+        assert_eq!(part.object, id);
+    }
+
+    /// Rig Head's names for a head's layers follow the user's Shift+R command
+    /// (`renameHeadLayers.jsfl`), on names from their own heads.
+    #[test]
+    fn head_layers_get_the_shift_r_names() {
+        let named = |name: &str| {
+            let layer = buzz_scene::Layer::new(buzz_scene::LayerId(1), name, buzz_scene::LayerKind::Normal);
+            super::head_layer_name(&layer)
+        };
+        assert_eq!(named("EyeWhite").as_deref(), Some("eyeWhite"));
+        assert_eq!(named("leftEyeWhite2").as_deref(), Some("leftEyeWhite"));
+        assert_eq!(named("eyeBalls").as_deref(), Some("eyeBall"));
+        assert_eq!(named("righteyebrow").as_deref(), Some("rightEyebrow"));
+        assert_eq!(named("rightEyebrow1").as_deref(), Some("rightEyebrow"));
+        assert_eq!(named("SideMouthBestPink").as_deref(), Some("mouth"));
+        assert_eq!(named("hair").as_deref(), Some("hair"));
+        assert_eq!(named("eyeLid").as_deref(), Some("eyeLid"));
+        assert_eq!(named("Layer_7"), None, "the command leaves Layer… alone");
+    }
+
     use super::*;
     use buzz_geom::{Rect, Shape as _};
     use buzz_scene::ShapeData;

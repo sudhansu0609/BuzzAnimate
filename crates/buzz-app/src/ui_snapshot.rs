@@ -354,7 +354,13 @@ fn draw_icon_contact_sheet(ui: &mut egui::Ui) {
                     range_anchor: None,
                     timeline_selection: None,
                     camera_selected: false,
+                    shadow_selected: false,
+                    show_options: true,
+                    master_audio_layer: None,
+                    reveal_layer: None,
                     selected_light: None,
+                    light_row_selected: false,
+                    light_cells: None,
                     playing: false,
                     onion_enabled: false,
                     auto_keyframe: false,
@@ -366,6 +372,8 @@ fn draw_icon_contact_sheet(ui: &mut egui::Ui) {
                     compact: false,
                     focus_folders: false,
                     protect_keyframes: None,
+                    frames_on_locked_layers: true,
+                    key_names: Default::default(),
                     layer_filter: Default::default(),
                     layer_search: String::new(),
                     row_filter: Default::default(),
@@ -376,6 +384,9 @@ fn draw_icon_contact_sheet(ui: &mut egui::Ui) {
                     waveforms: Default::default(),
                     beats: Vec::new(),
                     shot_end: None,
+        stage_copied: None,
+                    talk_ranges: Vec::new(),
+                    talk_range_marking: None,
                 };
                 let _ = buzz_ui::timeline_panel::timeline_panel(ui, scene, &state);
             });

@@ -254,3 +254,124 @@ impl Editor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_scene::SymbolKind;
+    use buzz_ui::{SceneryChoice, SceneryPartChoice, StoryState};
+
+    fn slot(part: SceneryPartChoice) -> usize {
+        SceneryPartChoice::ALL.iter().position(|p| *p == part).unwrap()
+    }
+
+    /// Every scenery the panel offers maps to the staging crate's scenery of the
+    /// same name: a "Forest" button must never lay a village.
+    #[test]
+    fn every_panel_scenery_maps_to_the_scenery_of_the_same_label() {
+        for choice in SceneryChoice::ALL {
+            assert_eq!(scenery_of(choice).label(), choice.label());
+        }
+    }
+
+    /// Likewise each scenery part (Trees, Grass, Buildings, Lamps) maps to its
+    /// namesake, so a chosen drawing for "Lamps" is not used as grass.
+    #[test]
+    fn every_panel_part_maps_to_the_part_of_the_same_label() {
+        for choice in SceneryPartChoice::ALL {
+            assert_eq!(part_of(choice).label(), choice.label());
+        }
+    }
+
+    /// When nothing in the user's assets fitted, the status line says so and
+    /// quotes the planner's notes; otherwise it reports what was placed.
+    #[test]
+    fn set_note_says_when_nothing_fitted() {
+        let dressed = crate::asset_sets::Dressed::default();
+        assert!(dressed.needs_procedural());
+        let note = set_note(&dressed);
+        assert!(note.contains("nothing in your assets fitted"), "{note}");
+    }
+
+    /// A sky alone is not a dressed set: the procedural scenery must still be
+    /// laid, so a sky-only placement still counts as needing procedural scenery.
+    #[test]
+    fn a_sky_alone_still_needs_procedural_scenery() {
+        let dressed = crate::asset_sets::Dressed {
+            placed: vec!["sky - Dusk".into()],
+            ..Default::default()
+        };
+        assert!(dressed.needs_procedural());
+    }
+
+    /// Choosing a drawing that has since been deleted from the library must
+    /// fall back to the brush rather than carry a dangling id into staging.
+    #[test]
+    fn scenery_art_drops_deleted_symbols_and_keeps_live_ones() {
+        let mut e = Editor::default();
+        let mut tree = None;
+        e.doc.edit("Add", |scene| tree = Some(scene.add_symbol("Tree", SymbolKind::Graphic, None)));
+        let tree = tree.unwrap();
+
+        let mut state = StoryState::default();
+        state.art[slot(SceneryPartChoice::Trees)] = tree.0;
+        state.art[slot(SceneryPartChoice::Lamps)] = 9_999_999; // never existed
+        let art = e.scenery_art(&state);
+        assert_eq!(art.get(SceneryPart::Trees), Some(tree));
+        assert_eq!(art.get(SceneryPart::Lamps), None);
+        assert_eq!(art.get(SceneryPart::Grass), None);
+        assert!(StoryState::default().art_for(SceneryPartChoice::Trees).is_none());
+    }
+
+    /// The panel's drawing pickers list the document's library by id and name.
+    #[test]
+    fn library_choices_lists_every_symbol() {
+        let mut e = Editor::default();
+        assert!(e.library_choices().is_empty());
+        e.doc.edit("Add", |scene| {
+            scene.add_symbol("Oak", SymbolKind::Graphic, None);
+            scene.add_symbol("Oak", SymbolKind::MovieClip, None);
+        });
+        let choices = e.library_choices();
+        assert_eq!(choices.len(), 2);
+        // Duplicate names are made unique, so the picker never shows two alike.
+        assert_ne!(choices[0].1, choices[1].1);
+        assert!(choices.iter().all(|(id, name)| *id != 0 && name.starts_with("Oak")));
+    }
+
+    /// The shot list reports one row per scene, with its frame count and the
+    /// words it was made from; a fresh film is a single shot.
+    #[test]
+    fn shot_summaries_has_a_row_per_scene() {
+        let mut e = Editor::default();
+        let rows = e.shot_summaries();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].brief.is_empty());
+        e.doc.add_scene();
+        assert_eq!(e.shot_summaries().len(), 2);
+    }
+
+    /// "Bare" scenery has nothing to lay: nothing is added, nothing is undoable,
+    /// and the status line explains why instead of staying silent.
+    #[test]
+    fn laying_bare_scenery_does_nothing_and_says_so() {
+        let mut e = Editor::default();
+        let state = StoryState { scenery: SceneryChoice::Bare, ..StoryState::default() };
+        let can_undo = e.doc.can_undo();
+        assert_eq!(e.story_lay_scenery(&state), 0);
+        assert_eq!(e.doc.can_undo(), can_undo);
+        assert_eq!(e.status.as_deref(), Some("Bare scenery has nothing to lay"));
+    }
+
+    /// Directing a draft the director cannot read must leave the open shot
+    /// exactly as it was (not an empty scene) and report the reason.
+    #[test]
+    fn directing_gibberish_leaves_the_shot_alone() {
+        let mut e = Editor::default();
+        let layers_before = e.doc.scene().layers().iter().count();
+        let mut state = StoryState { draft: "zzz qqq".into(), ..StoryState::default() };
+        e.story_direct(&mut state);
+        assert!(state.report.is_some());
+        assert_eq!(e.doc.scene().layers().iter().count(), layers_before);
+    }
+}

@@ -534,3 +534,134 @@ fn keyed(keys: &Keys, total: u32, object: impl Fn(State) -> Object) -> LayerTime
     }
     LayerTimeline::from_parts(keyframes, total)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Preset ids round-trip through `from_id`, and lookup forgives case,
+    /// spaces, hyphens and missing underscores — the agent and casting.json
+    /// spell them loosely.
+    #[test]
+    fn preset_ids_round_trip_and_forgive_spelling() {
+        for p in TitlePreset::ALL {
+            assert_eq!(TitlePreset::from_id(p.id()), Some(p));
+            assert!(!p.label().is_empty());
+        }
+        assert_eq!(TitlePreset::from_id("  Pop-Words "), Some(TitlePreset::PopWords));
+        assert_eq!(TitlePreset::from_id("popwords"), Some(TitlePreset::PopWords));
+        assert_eq!(TitlePreset::from_id("SLIDE IN"), Some(TitlePreset::SlideIn));
+        assert_eq!(TitlePreset::from_id(""), None);
+        assert_eq!(TitlePreset::from_id("sparkle"), None);
+    }
+
+    /// Position ids round-trip and the common aliases resolve.
+    #[test]
+    fn position_ids_and_aliases() {
+        for p in TitlePosition::ALL {
+            assert_eq!(TitlePosition::from_id(p.id()), Some(p));
+            assert!(!p.label().is_empty());
+        }
+        assert_eq!(TitlePosition::from_id("Center"), Some(TitlePosition::Centre));
+        assert_eq!(TitlePosition::from_id("middle"), Some(TitlePosition::Centre));
+        assert_eq!(TitlePosition::from_id("Lower-Third"), Some(TitlePosition::LowerThird));
+        assert_eq!(TitlePosition::from_id("bottom"), Some(TitlePosition::LowerThird));
+        assert_eq!(TitlePosition::from_id("left"), None);
+    }
+
+    /// The default spec is a white 64-unit fade-up in the centre starting at
+    /// frame 0, with no plate and no forced length.
+    #[test]
+    fn spec_defaults() {
+        let s = TitleSpec::new("Hello");
+        assert_eq!(s.text, "Hello");
+        assert_eq!((s.size, s.start, s.hold_seconds), (64.0, 0, 2.0));
+        assert_eq!(s.preset, TitlePreset::FadeUp);
+        assert_eq!(s.position, TitlePosition::Centre);
+        assert!(s.plate.is_none() && s.total_frames.is_none() && s.font.is_none());
+    }
+
+    /// The in-animation length per preset and unit count; zero units count
+    /// as one (no underflow in the `4 * (n - 1)` of pop-words).
+    #[test]
+    fn in_frames_per_preset() {
+        assert_eq!(in_frames(TitlePreset::Typewriter, 5), 10);
+        assert_eq!(in_frames(TitlePreset::PopWords, 1), 6);
+        assert_eq!(in_frames(TitlePreset::PopWords, 3), 14);
+        assert_eq!(in_frames(TitlePreset::PopWords, 0), 6);
+        assert_eq!(in_frames(TitlePreset::FadeUp, 9), 12);
+        assert_eq!(in_frames(TitlePreset::SlideIn, 1), 14);
+        assert_eq!(in_frames(TitlePreset::Stamp, 4), 24);
+        assert_eq!(in_frames(TitlePreset::Typewriter, 0), 2);
+    }
+
+    /// An explicit font wins; blank font names are ignored; Latin text with no
+    /// font asks for the system default (`None`).
+    #[test]
+    fn family_for_rules() {
+        assert_eq!(family_for("hi", Some("Arial")).as_deref(), Some("Arial"));
+        assert_eq!(family_for("hi", Some("   ")), None);
+        assert_eq!(family_for("hi", None), None);
+        assert_eq!(family_for("", None), None);
+    }
+
+    /// Bad input is rejected before any font is touched: blank text, then a
+    /// non-positive, NaN or infinite size.
+    #[test]
+    fn add_title_card_validates_input() {
+        let mut scene = Scene::default();
+        let before = scene.stage_layers().len();
+        assert_eq!(add_title_card(&mut scene, &TitleSpec::new("")).unwrap_err(), TitleError::NoText);
+        assert_eq!(add_title_card(&mut scene, &TitleSpec::new(" \t ")).unwrap_err(), TitleError::NoText);
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let mut spec = TitleSpec::new("Hi");
+            spec.size = bad;
+            assert_eq!(add_title_card(&mut scene, &spec).unwrap_err(), TitleError::BadSize, "size {bad}");
+        }
+        assert_eq!(scene.stage_layers().len(), before, "a refused card leaves the scene untouched");
+    }
+
+    /// Card length is in + hold + out. `total_frames` overrides the hold, and
+    /// never shrinks the hold below zero. Skipped when the machine has no font.
+    #[test]
+    fn card_length_is_in_hold_out() {
+        let mut scene = Scene::default();
+        let fps = scene.stage().frame_rate.max(1.0);
+        let mut spec = TitleSpec::new("Hello");
+        spec.hold_seconds = 1.0;
+        let card = match add_title_card(&mut scene, &spec) {
+            Ok(c) => c,
+            Err(TitleError::NoFont) => return,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(card.units, 1, "fade-up animates the whole line");
+        assert_eq!(card.start, 0);
+        assert_eq!(card.frames, 12 + (1.0 * fps).round() as u32 + OUT_FRAMES);
+
+        spec.total_frames = Some(60);
+        assert_eq!(add_title_card(&mut scene, &spec).unwrap().frames, 60);
+        spec.total_frames = Some(5);
+        assert_eq!(add_title_card(&mut scene, &spec).unwrap().frames, 12 + OUT_FRAMES, "hold floors at 0");
+        spec.hold_seconds = -3.0;
+        spec.total_frames = None;
+        assert_eq!(add_title_card(&mut scene, &spec).unwrap().frames, 12 + OUT_FRAMES, "negative hold floors at 0");
+    }
+
+    /// Word presets cut the text per word (spaces are never units); line
+    /// presets keep it whole; empty text has no units.
+    #[test]
+    fn units_split_by_preset() {
+        let w = units("one two three", 40.0, None, TitlePreset::PopWords);
+        if w.is_empty() {
+            return; // no usable font on this machine
+        }
+        let words: Vec<&str> = w.iter().map(|u| u.text.as_str()).collect();
+        assert_eq!(words, ["one", "two", "three"]);
+        let line = units("one two three", 40.0, None, TitlePreset::FadeUp);
+        assert_eq!(line.len(), 1);
+        assert_eq!(line[0].text, "one two three");
+        let chars = units("a b", 40.0, None, TitlePreset::Typewriter);
+        assert!(chars.iter().all(|u| !u.text.trim().is_empty()));
+        assert!(units("", 40.0, None, TitlePreset::Stamp).is_empty());
+    }
+}

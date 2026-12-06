@@ -30,10 +30,12 @@ pub mod background_specks;
 pub mod art;
 pub mod bucket;
 pub mod camera_track;
+pub mod shadow_layer;
 pub mod cleanup;
 pub mod effect_brush;
 pub mod even_lines;
 pub mod gradient;
+mod group_empty;
 pub mod image;
 pub mod index;
 pub mod layer;
@@ -47,6 +49,7 @@ pub mod rig;
 pub mod sound;
 pub mod stamp;
 pub mod swatch;
+pub mod secondary;
 pub mod symbol;
 pub mod texture;
 pub mod time;
@@ -70,19 +73,25 @@ use std::sync::Arc;
 /// one pass by [`Scene::symbol_bounds_table`].
 pub type BoundsTable = std::collections::HashMap<SymbolId, Rect>;
 
+/// [`Scene::cached_bounds_table`]'s entry: the symbol map it was built from
+/// (held, so its address cannot be reused by another while this lives) and
+/// the table.
+type BoundsEntry = (Arc<std::collections::BTreeMap<SymbolId, Arc<Symbol>>>, Arc<BoundsTable>);
+
 use buzz_geom::{Affine, Point, Rect, Size};
 use peniko::Color;
 use serde::{Deserialize, Serialize};
 
 pub use arrange::{ArrangeOptions, ArrangeReport, LayerGroup};
 pub use art::ArtPiece;
-pub use bucket::{Boundary, GapSize, fill_region};
+pub use bucket::{Boundary, GapSize, colour_in_gaps, fill_region};
 pub use buzz_fx::{BevelKind, Blend, ColorAdjust, Filter, FilterKind, GradientMap, Quality};
 pub use buzz_light::{
     DEFAULT_GLINT, EdgeMode, Light, LightId, LightKey, LightKind, LightRig, LightTrack,
     SHADOW_LENGTH_RANGE, ShadeModel, ShadowAdjustment, ShadowFall,
 };
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupReport, CleanupScope};
+pub use shadow_layer::{KeySpan, ObjectShadow, ShadowKey, ShadowLayer};
 pub use camera_track::{
     CameraKey, CameraMove, CameraTrack, DEFAULT_FOCAL_DISTANCE, FocusKey, MAX_TILT, NamedAngle,
 };
@@ -95,7 +104,8 @@ pub use index::{IndexEntry, SpatialIndex};
 pub use layer::{Layer, LayerHeight, LayerId, LayerKind, LayerStack, MaskGroup};
 pub use looping::{LoopRegion, MAX_REPEATS};
 pub use merge::{ImportTarget, MergeReport};
-pub use modifier::{Breath, Modifier};
+pub use modifier::{Breath, Deform, Modifier, OuterDeform};
+pub use secondary::{ChainBend, PinSide};
 pub use object::{
     FillSpec, Object, ObjectId, ObjectKind, Paint, PaintBlend, ShapeData, Spatial, StrokeSpec,
     TextData, TextRun, Turnaround, TurnaroundView, restyle_runs, shift_runs_for_edit,
@@ -123,7 +133,7 @@ pub use timeline::{FrameKind, FrameSegment, Keyframe, LayerTimeline, ResolvedFra
 pub use trace::{LineStyle, TraceMode, TraceOptions, TraceReport, adopt_texture_images, is_trace_texture, quantise, trace};
 pub use trace_tuning::{ColourTuning, InkTuning, TraceTuning};
 pub use trace_lines::is_ink_drawing;
-pub use tween::{Easing, EasingSet, Tween, TweenKind, eval_bezier_ease};
+pub use tween::{EaseForm, Easing, EasingSet, Tween, TweenKind, eval_bezier_ease};
 pub use wand::{WandOptions, region_at as wand_region};
 pub use wave::{WaveKind, WaveSettings, WaveStroke, wave_artwork, wave_bounds, wave_loop};
 
@@ -147,6 +157,64 @@ pub struct StageProperties {
     /// of one always drawing wholly in front. A mask and the layers it clips move
     /// together, or the mask would stop meaning anything.
     pub sort_by_depth: bool,
+    /// **Auto Depth**: every stage layer's depth is set from its name and its
+    /// place in the timeline ([`Scene::auto_depths`]) after every edit, until
+    /// it is turned off. Off by default; it changes no paint order.
+    pub auto_depth: bool,
+}
+
+/// The bands [`Scene::auto_depths`] puts a layer in, by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthBand {
+    /// Foreground: in front of the stage, a little larger.
+    Near,
+    /// On the stage, at its natural size: characters, and every name not
+    /// recognised.
+    Stage,
+    /// Midground: trees, buildings, hills.
+    Mid,
+    /// Sky and background.
+    Far,
+}
+
+impl DepthBand {
+    /// The band's span, front to back, in focal distances.
+    fn range(self) -> (f64, f64) {
+        match self {
+            Self::Near => (-0.12, -0.05),
+            Self::Stage => (0.0, 0.0),
+            Self::Mid => (0.1, 0.2),
+            Self::Far => (0.25, 0.35),
+        }
+    }
+}
+
+/// The band a layer called `name` belongs in, if its name says: any word of
+/// it (case and trailing numbers aside — `BG2`, `fg_1`, `Sky Day`) naming
+/// one. `None` for a name that says nothing about depth.
+pub fn depth_band_of(name: &str) -> Option<DepthBand> {
+    const FAR: &[&str] = &[
+        "sky", "bg", "bkg", "bgd", "background", "backgrounds", "backdrop", "cloud", "clouds", "mountain", "mountains", "horizon",
+        "distance", "far", "scenery",
+    ];
+    const MID: &[&str] = &["mid", "midground", "middle", "mg", "tree", "trees", "building", "buildings", "house", "houses", "hill", "hills"];
+    const NEAR: &[&str] = &["fg", "foreground", "foregrounds", "near", "overlay"];
+    let lower = name.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let says = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    if says(NEAR) {
+        Some(DepthBand::Near)
+    } else if says(FAR) {
+        Some(DepthBand::Far)
+    } else if says(MID) {
+        Some(DepthBand::Mid)
+    } else {
+        None
+    }
 }
 
 impl Default for StageProperties {
@@ -157,6 +225,7 @@ impl Default for StageProperties {
             frame_rate: 24.0,
             post: PostSettings::default(),
             sort_by_depth: false,
+            auto_depth: false,
         }
     }
 }
@@ -250,6 +319,10 @@ pub struct Scene {
     /// The animated camera. Off until the user enables it. Private for the
     /// same reason as `stage`.
     camera: CameraTrack,
+    /// The Shadow layer: each stage object's own shadow, keyed on its row
+    /// under the camera's. See [`crate::shadow_layer`]. Private for the same
+    /// reason as `stage`.
+    shadows: ShadowLayer,
     /// Reusable symbols, organised into folders. Private for the same reason.
     library: Library,
     /// Imported sounds. Private for the same reason as the library.
@@ -310,13 +383,29 @@ pub struct Scene {
     /// symbol edits ([`Scene::fork_edit_path`]) repoint exactly these. View
     /// state exactly as `editing` is.
     edit_origins: Vec<Option<EditOrigin>>,
-    /// Memoised resolved-bounds table, tagged with the revision it was built
-    /// for. Rebuilding it is linear in the library, but resolving bounds is a
+    /// The document frame and layer depth the outermost symbol was opened
+    /// in place at — the shot it was seen through. Inside, the playhead moves
+    /// to the symbol's own frames, and reading an animated camera there put
+    /// the artwork somewhere else the moment it was opened. View state
+    /// exactly as `editing` is.
+    edit_shot: Option<(u32, f64)>,
+    /// Memoised resolved-bounds table, tagged with the symbol map it was built
+    /// from. Rebuilding it is linear in the library, but resolving bounds is a
     /// per-object, per-frame operation on every selection, so even a linear
     /// rebuild every call is enough to lag a big import. Cached here so a
     /// steady document pays for it once. Interior-mutable and never part of the
     /// document's identity — not serialised, not compared, not undone.
-    bounds_cache: std::sync::RwLock<Option<(u64, Arc<BoundsTable>)>>,
+    ///
+    /// **Keyed by the library, not the revision**, and **shared with every
+    /// clone**: the table describes only the symbols, so moving or resizing
+    /// artwork on the stage — a new revision every pointer move — leaves it
+    /// standing, and the stage's per-frame snapshot finds the table its
+    /// document built (or builds it for both). Keyed by revision and empty in
+    /// every clone, it was rebuilt on every frame the stage was drawn — three
+    /// quarters of a frame's encode on a film with a big library, and why
+    /// moving and resizing felt heavy. Sharing is safe because an entry only
+    /// ever answers for the very symbol map it measured.
+    bounds_cache: Arc<std::sync::RwLock<Option<BoundsEntry>>>,
     /// Memoised live-spring pose sequences, tagged with the revision they were
     /// built for. A spring modifier must be integrated forward across the whole
     /// span, which is too costly to redo for every ghost and scrub; computed
@@ -330,6 +419,7 @@ impl Clone for Scene {
         Self {
             stage: self.stage,
             camera: self.camera.clone(),
+            shadows: self.shadows.clone(),
             library: self.library.clone(),
             sounds: self.sounds.clone(),
             images: self.images.clone(),
@@ -343,9 +433,9 @@ impl Clone for Scene {
             editing: self.editing.clone(),
             edit_places: self.edit_places.clone(),
             edit_origins: self.edit_origins.clone(),
-            // A fresh, empty cache: a snapshot rebuilds its own on first use,
-            // so a clone shares no mutable state with the scene it came from.
-            bounds_cache: std::sync::RwLock::new(None),
+            edit_shot: self.edit_shot,
+            // Shared: see `bounds_cache`.
+            bounds_cache: Arc::clone(&self.bounds_cache),
             modifier_cache: std::sync::RwLock::new(None),
         }
     }
@@ -498,6 +588,7 @@ impl PartialEq for Scene {
     fn eq(&self, other: &Self) -> bool {
         self.stage == other.stage
             && self.camera == other.camera
+            && self.shadows == other.shadows
             && self.library == other.library
             && self.sounds == other.sounds
             && self.lights == other.lights
@@ -515,6 +606,7 @@ impl Default for Scene {
         let mut scene = Self {
             stage: StageProperties::default(),
             camera: CameraTrack::new(),
+            shadows: ShadowLayer::default(),
             library: Library::new(),
             sounds: SoundLibrary::default(),
             images: ImageLibrary::default(),
@@ -529,7 +621,8 @@ impl Default for Scene {
             editing: Vec::new(),
             edit_places: Vec::new(),
             edit_origins: Vec::new(),
-            bounds_cache: std::sync::RwLock::new(None),
+            edit_shot: None,
+            bounds_cache: Arc::default(),
             modifier_cache: std::sync::RwLock::new(None),
         };
         // Animate starts every document with one layer named "Layer_1".
@@ -563,6 +656,7 @@ impl Scene {
         Self {
             stage: StageProperties::default(),
             camera: CameraTrack::new(),
+            shadows: ShadowLayer::default(),
             library: Library::new(),
             sounds: SoundLibrary::default(),
             images: ImageLibrary::default(),
@@ -578,7 +672,8 @@ impl Scene {
             editing: Vec::new(),
             edit_places: Vec::new(),
             edit_origins: Vec::new(),
-            bounds_cache: std::sync::RwLock::new(None),
+            edit_shot: None,
+            bounds_cache: Arc::default(),
             modifier_cache: std::sync::RwLock::new(None),
         }
     }
@@ -609,25 +704,6 @@ impl Scene {
     /// current view, comes here.
     pub fn stage_layers(&self) -> &LayerStack {
         &self.layers
-    }
-
-    /// The current view as a document of its own: the open symbol's timeline
-    /// becomes the main timeline (nothing open: a plain copy).
-    ///
-    /// For code that draws "what is being edited" through the exporter, which
-    /// always draws the main timeline: Split into Layers renders each object's
-    /// shapes alone this way, and inside a symbol it used to draw the main
-    /// timeline (the whole picture) instead, so every object's mask became the
-    /// full frame.
-    pub fn view_as_stage(&self) -> Scene {
-        let mut s = self.clone();
-        if let Some(open) = self.editing.last().and_then(|id| self.library.get(*id)) {
-            s.layers = open.layers.clone();
-            s.editing.clear();
-            s.edit_places.clear();
-            s.edit_origins.clear();
-        }
-        s
     }
 
     /// Symbols open for editing, outermost first. Empty on the main timeline.
@@ -710,11 +786,73 @@ impl Scene {
             .fold(Affine::IDENTITY, |acc, place| acc * *place)
     }
 
+    /// Record the shot a symbol opened in place from the main timeline was
+    /// seen through: the document `frame` it was clicked on and the `depth`
+    /// of the layer it sat on. Ignored deeper in, where the outermost shot
+    /// still frames everything.
+    pub fn set_edit_shot(&mut self, frame: u32, depth: f64) {
+        if self.editing.len() == 1 {
+            self.edit_shot = Some((frame, depth));
+        }
+    }
+
+    /// The layer depth the shot around an open symbol is seen at: the depth of
+    /// the layer it was opened from, while it is open in place; `depth`
+    /// otherwise. The partner of [`Self::context_frame`].
+    pub fn context_depth(&self, depth: f64) -> f64 {
+        match self.edit_shot {
+            Some((_, at)) if !self.editing.is_empty() => at,
+            _ => depth,
+        }
+    }
+
+    /// The document frame the stage around an open symbol shows: the one it
+    /// was opened on, not the symbol's own playhead. `frame` on the main
+    /// timeline, and for a symbol opened from the Library.
+    pub fn context_frame(&self, frame: u32) -> u32 {
+        match self.edit_shot {
+            Some((at, _)) if !self.editing.is_empty() => at,
+            _ => frame,
+        }
+    }
+
+    /// **The camera the open symbol is drawn through**, so opening a symbol
+    /// leaves it exactly where it stood on the stage — camera on or off.
+    ///
+    /// On the main timeline this is [`Self::camera_transform`]. Inside a
+    /// symbol opened in place it is the camera at the document frame and
+    /// layer depth it was opened from ([`Self::set_edit_shot`]): the symbol's
+    /// own frames are not the document's, and an animated camera read at
+    /// them, or a parallax layer read at depth zero, moved the artwork.
+    pub fn edit_camera(&self, frame: u32) -> Affine {
+        match self.edit_shot {
+            Some((at, depth)) if !self.editing.is_empty() => self
+                .camera_transform_at_depth(at, depth)
+                .unwrap_or_else(|| self.camera_transform(at)),
+            _ => self.camera_transform(frame),
+        }
+    }
+
+    /// [`Self::edit_camera`] as the editor's pointer mapping takes it: the
+    /// depth-zero shot on the main timeline (tilt included), the shot the
+    /// open symbol was entered through inside one. `None` when the shot
+    /// cannot be drawn at all.
+    pub fn edit_projection(&self, frame: u32) -> Option<buzz_geom::Projection> {
+        match self.edit_shot {
+            Some(_) if !self.editing.is_empty() => Some(buzz_geom::Projection::from_affine(self.edit_camera(frame))),
+            _ => self.camera_projection_at_depth(frame, 0.0),
+        }
+    }
+
     /// Step out one level, towards the main timeline.
     pub fn exit_symbol(&mut self) -> bool {
         self.edit_places.pop();
         self.edit_origins.pop();
-        self.editing.pop().is_some()
+        let left = self.editing.pop().is_some();
+        if self.editing.is_empty() {
+            self.edit_shot = None;
+        }
+        left
     }
 
     /// Return all the way to the main timeline.
@@ -722,6 +860,7 @@ impl Scene {
         self.editing.clear();
         self.edit_places.clear();
         self.edit_origins.clear();
+        self.edit_shot = None;
     }
 
     /// **Copy-on-write for a symbol edited in place** (*Protect Other
@@ -945,6 +1084,46 @@ impl Scene {
         &mut self.camera
     }
 
+    /// The Shadow layer. See [`crate::shadow_layer`].
+    pub fn shadow_layer(&self) -> &ShadowLayer {
+        &self.shadows
+    }
+
+    /// Mutable Shadow layer. Bumps the revision, so every change is undoable.
+    pub fn shadow_layer_mut(&mut self) -> &mut ShadowLayer {
+        self.revision += 1;
+        &mut self.shadows
+    }
+
+    /// **The run of frames an object's own keyframe covers at `frame`**, on
+    /// the main timeline: from the keyframe it stands on to the next one, a
+    /// tween carrying on through. `None` when it is not on the stage there.
+    /// See [`ShadowLayer::state_at_in`].
+    pub fn object_key_span(&self, frame: u32, id: ObjectId) -> Option<shadow_layer::KeySpan> {
+        let layer = self
+            .stage_layers()
+            .iter()
+            .find(|l| l.frames.objects_at(frame).iter().any(|o| o.id == id))?;
+        let keys = layer.frames.keyframes();
+        let here = keys.iter().rposition(|k| k.start <= frame)?;
+        let mut first = here;
+        while first > 0 && keys[first - 1].tween.is_active() {
+            first -= 1;
+        }
+        let mut last = here;
+        while keys[last].tween.is_active() && last + 1 < keys.len() {
+            last += 1;
+        }
+        let end = keys.get(last + 1).map(|k| k.start);
+        Some(shadow_layer::KeySpan { start: keys[first].start, end })
+    }
+
+    /// **Every object's shadow at `frame`, as drawn**: the Shadow row's keys,
+    /// each object's kept to its own keyframe ([`ShadowLayer::state_at_in`]).
+    pub fn shadow_state_at(&self, frame: u32) -> std::collections::BTreeMap<ObjectId, ObjectShadow> {
+        self.shadows.state_at_in(frame, |id| self.object_key_span(frame, id))
+    }
+
     /// **Move the camera nearer or further, carrying the layers with it.**
     ///
     /// A layer's depth is measured from the focal plane, so what counts as in
@@ -983,6 +1162,83 @@ impl Scene {
         }
     }
 
+    /// **Auto Depth** (user 2026-11-17: "an auto layer depth feature based on
+    /// the layers"): the depth every stage layer would be given.
+    ///
+    /// The name decides the band — sky and background far back, midground
+    /// (trees, buildings, hills) between, foreground in front of the stage,
+    /// and everything else, characters among them, on the stage itself, where
+    /// artwork keeps its size — and the timeline's order spaces the layers
+    /// out inside their band, the higher one nearer. A folder (a character, a
+    /// puppet) is one layer here: everything filed in it takes its depth, so
+    /// a character never comes apart. A mask and the layers it clips, and a
+    /// guide and the layers following it, go together. The bands are kept
+    /// shallow, so a background shrinks by a quarter at most.
+    pub fn auto_depths(&self) -> Vec<(LayerId, f64)> {
+        let layers = self.stage_layers();
+        let focal = self.camera().focal_distance;
+        let nearest = self.camera().nearest_depth();
+        // Units front first: the layers of each, and the band its lead's name gives.
+        let mut units: Vec<(Vec<LayerId>, DepthBand)> = Vec::new();
+        for layer in layers.iter().filter(|l| l.parent.is_none()) {
+            let follows = matches!(layer.kind, LayerKind::Masked | LayerKind::Guided);
+            match units.last_mut() {
+                Some((unit, _)) if follows => unit.push(layer.id),
+                _ => {
+                    let band = if layer.cast_source.is_some() || layer.puppet {
+                        DepthBand::Stage
+                    } else {
+                        depth_band_of(&layer.name).unwrap_or(DepthBand::Stage)
+                    };
+                    units.push((vec![layer.id], band));
+                }
+            }
+        }
+        let mut depth_of: std::collections::HashMap<LayerId, f64> = std::collections::HashMap::new();
+        for band in [DepthBand::Near, DepthBand::Stage, DepthBand::Mid, DepthBand::Far] {
+            let (front, back) = band.range();
+            let members: Vec<&Vec<LayerId>> = units.iter().filter(|(_, b)| *b == band).map(|(u, _)| u).collect();
+            let n = members.len();
+            for (i, unit) in members.into_iter().enumerate() {
+                let t = if n == 1 { 0.5 } else { i as f64 / (n - 1) as f64 };
+                let depth = ((front + (back - front) * t) * focal).max(nearest * 0.5);
+                for id in unit {
+                    depth_of.insert(*id, depth);
+                }
+            }
+        }
+        // Filed layers take their top folder's depth.
+        let root = |mut id: LayerId| {
+            for _ in 0..64 {
+                match layers.get(id).and_then(|l| l.parent) {
+                    Some(p) => id = p,
+                    None => break,
+                }
+            }
+            id
+        };
+        layers
+            .iter()
+            .filter_map(|l| Some((l.id, *depth_of.get(&root(l.id))?)))
+            .collect()
+    }
+
+    /// Give every stage layer its [`Self::auto_depths`] depth. Whether any
+    /// moved; a layer already there is not touched, so this is free to run
+    /// after every edit. Nothing happens while a symbol is open for editing.
+    pub fn apply_auto_depth(&mut self) -> bool {
+        if !self.edit_path().is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (id, depth) in self.auto_depths() {
+            if self.stage_layers().get(id).is_some_and(|l| (l.depth - depth).abs() > 1e-9) {
+                changed |= self.update_layer(id, |l| l.depth = depth);
+            }
+        }
+        changed
+    }
+
     pub fn library(&self) -> &Library {
         &self.library
     }
@@ -991,6 +1247,19 @@ impl Scene {
     pub fn library_mut(&mut self) -> &mut Library {
         self.revision += 1;
         &mut self.library
+    }
+
+    /// Change a symbol's type — Movie Clip, Graphic or Button — as Animate's
+    /// Symbol Properties does. Every instance of it follows: a graphic plays
+    /// on its parent's timeline (and takes Loop, Play Once or Single Frame),
+    /// a movie clip holds its first frame while authoring. The instances keep
+    /// their first frame and looping, so switching back loses nothing. False
+    /// when there is no such symbol or it is already that type.
+    pub fn set_symbol_kind(&mut self, id: SymbolId, kind: SymbolKind) -> bool {
+        if self.library.get(id).is_none_or(|s| s.kind == kind) {
+            return false;
+        }
+        self.library_mut().update(id, |s| s.kind = kind)
     }
 
     // -- lighting ------------------------------------------------------------
@@ -1265,48 +1534,59 @@ impl Scene {
     ///
     /// It is the same distinction saving makes, for the same reason.
     pub fn stage_cues(&self) -> Vec<SoundCue> {
-        let mut cues = Vec::new();
-        for layer in self.stage_layers().iter() {
-            // A hidden layer is still heard: hiding a layer hides *artwork*,
-            // and an animator hides layers constantly while working. Losing
-            // the soundtrack because a layer was hidden would be surprising in
-            // exactly the way this whole design is trying to avoid.
-            // A Master Audio guide layer is never heard.
-            if layer.audio_guide {
-                continue;
-            }
-            let keyframes = layer.frames.keyframes();
-            for (i, keyframe) in keyframes.iter().enumerate() {
-                let Some(sound) = keyframe.sound else {
-                    continue;
-                };
-                if sound.sync == SoundSync::Stop {
-                    continue;
-                }
-                // A stream is tied to the timeline, so it lasts only as long as
-                // its frames do: it stops at the next keyframe on this layer —
-                // which is how a blank keyframe cuts it short — or at the end of
-                // the layer's span. An event or start sound runs on its own
-                // clock once triggered and ignores this.
-                let end_frame = (sound.sync == SoundSync::Stream).then(|| {
-                    keyframes
-                        .get(i + 1)
-                        .map(|next| next.start)
-                        .unwrap_or_else(|| layer.frames.length())
-                });
-                cues.push(SoundCue {
-                    sound: sound.sound,
-                    start_frame: keyframe.start,
-                    end_frame,
-                    trim_start: sound.trim_start,
-                    trim_end: sound.trim_end,
-                    volume: sound.volume,
-                    sync: sound.sync,
-                });
-            }
+        cues_on(self.stage_layers())
+    }
+
+    /// Every sound on the timeline of the **symbol open for editing**: its own
+    /// dialogue or effects, heard while it is open, on top of the document's
+    /// soundtrack ([`Self::stage_cues`]) which keeps playing too. Empty on the
+    /// main timeline. Nothing inside a symbol plays from the main timeline, as
+    /// in Animate, where a graphic symbol's sounds are not heard.
+    pub fn open_symbol_cues(&self) -> Vec<SoundCue> {
+        if self.editing.is_empty() {
+            return Vec::new();
         }
-        cues.sort_by_key(|c| c.start_frame);
-        cues
+        cues_on(self.layers())
+    }
+
+    /// **The main sound** of the timeline being edited (the open symbol's, else
+    /// the main timeline's): the first cue (a streamed one first) on its layer
+    /// marked [`Layer::main_sound`]. `None` when no layer of it is marked.
+    pub fn main_sound_cue(&self) -> Option<SoundCue> {
+        main_cue_on(self.layers())
+    }
+
+    /// **Every layer as long as the longest**, on the timeline being edited:
+    /// a layer shorter than the longest is extended (held on its last
+    /// keyframe), none is shortened. What Equal Layer Lengths runs after each
+    /// edit, so a drawing put on a layer is seen for the whole timeline.
+    pub fn equalize_layer_lengths(&mut self) {
+        let longest = self.layers().iter().filter(|l| l.kind != LayerKind::Folder).map(|l| l.frames.length()).max().unwrap_or(0);
+        let short: Vec<LayerId> = self
+            .layers()
+            .iter()
+            .filter(|l| l.kind != LayerKind::Folder && l.frames.length() < longest)
+            .map(|l| l.id)
+            .collect();
+        for id in short {
+            self.update_layer(id, |l| {
+                l.frames.insert_frame(longest - 1);
+            });
+        }
+    }
+
+    /// [`Self::main_sound_cue`] of the main timeline, whatever is open.
+    pub fn stage_main_sound_cue(&self) -> Option<SoundCue> {
+        main_cue_on(self.stage_layers())
+    }
+
+    /// Make `layer` the **main sound layer** of the timeline being edited, and
+    /// no other layer of it. See [`Layer::main_sound`].
+    pub fn set_main_sound_layer(&mut self, layer: LayerId) {
+        let ids: Vec<LayerId> = self.layers().iter().map(|l| l.id).collect();
+        for id in ids {
+            self.update_layer(id, |l| l.main_sound = id == layer);
+        }
     }
 
     /// Bitmaps drawn anywhere — the stage, symbols, groups, rigs — counted as
@@ -1353,6 +1633,120 @@ impl Scene {
         counts
     }
 
+    /// **Delete a picture and every use of it**, as Animate deletes a bitmap
+    /// from the Library together with its instances.
+    ///
+    /// The picture's paint is taken off every shape that uses it — on the
+    /// main timeline and inside every symbol, on every keyframe, through
+    /// groups, warps and rig parts. A shape left with neither fill nor stroke
+    /// (a placed picture is exactly that: a rectangle filled with it) goes
+    /// too; one that also had a stroke keeps the stroke. Rig parts are kept,
+    /// paint removed, so the rig's bones still have their parts. Returns how
+    /// many uses were taken off.
+    pub fn remove_image_everywhere(&mut self, image: ImageId) -> usize {
+        use crate::object::Paint;
+        use std::sync::Arc;
+
+        fn is(paint: &Paint, image: ImageId) -> bool {
+            paint.image().is_some_and(|i| i.asset.id == image)
+        }
+        fn shape_uses(data: &ShapeData, image: ImageId) -> bool {
+            data.fill.as_ref().is_some_and(|f| is(&f.paint, image))
+                || data.stroke.as_ref().is_some_and(|s| is(&s.paint, image))
+        }
+        fn uses(object: &Object, image: ImageId) -> bool {
+            match &object.kind {
+                ObjectKind::Shape(data) => shape_uses(data, image),
+                ObjectKind::Warp(warp) => shape_uses(&warp.shape, image),
+                ObjectKind::Group(children) => children.iter().any(|c| uses(c, image)),
+                ObjectKind::Armature(rig) => rig.parts.iter().any(|p| uses(&p.artwork, image)),
+                ObjectKind::Instance(_) => false,
+            }
+        }
+        /// Take the paint off; `true` when nothing is left to draw.
+        fn strip_shape(data: &mut ShapeData, image: ImageId, removed: &mut usize) -> bool {
+            if data.fill.as_ref().is_some_and(|f| is(&f.paint, image)) {
+                data.fill = None;
+                *removed += 1;
+            }
+            if data.stroke.as_ref().is_some_and(|s| is(&s.paint, image)) {
+                data.stroke = None;
+                *removed += 1;
+            }
+            data.fill.is_none() && data.stroke.is_none()
+        }
+        /// The object without the picture, or `None` when it should go.
+        fn strip(
+            object: &Arc<Object>,
+            image: ImageId,
+            removed: &mut usize,
+            drop_empty: bool,
+        ) -> Option<Arc<Object>> {
+            if !uses(object, image) {
+                return Some(Arc::clone(object));
+            }
+            let mut copy = (**object).clone();
+            let empty = match &mut copy.kind {
+                ObjectKind::Shape(data) => strip_shape(data, image, removed),
+                ObjectKind::Warp(warp) => strip_shape(&mut warp.shape, image, removed),
+                ObjectKind::Group(children) => {
+                    *children = children
+                        .iter()
+                        .filter_map(|c| strip(c, image, removed, true))
+                        .collect();
+                    children.is_empty()
+                }
+                ObjectKind::Armature(rig) => {
+                    for part in &mut rig.parts {
+                        if let Some(artwork) = strip(&part.artwork, image, removed, false) {
+                            part.artwork = artwork;
+                        }
+                    }
+                    false
+                }
+                ObjectKind::Instance(_) => false,
+            };
+            (!(empty && drop_empty)).then(|| Arc::new(copy))
+        }
+        fn strip_stack(stack: &mut LayerStack, image: ImageId, removed: &mut usize) {
+            let affected: Vec<LayerId> = stack
+                .iter()
+                .filter(|l| l.all_objects().any(|o| uses(o, image)))
+                .map(|l| l.id)
+                .collect();
+            for id in affected {
+                stack.update(id, |layer| {
+                    for keyframe in layer.frames.keyframes_mut() {
+                        if keyframe.objects.iter().any(|o| uses(o, image)) {
+                            keyframe.objects = Arc::new(
+                                keyframe
+                                    .objects
+                                    .iter()
+                                    .filter_map(|o| strip(o, image, removed, true))
+                                    .collect(),
+                            );
+                        }
+                    }
+                });
+            }
+        }
+
+        let mut removed = 0;
+        strip_stack(&mut self.layers, image, &mut removed);
+        let symbols: Vec<SymbolId> = self
+            .library
+            .iter()
+            .filter(|s| s.layers.iter().any(|l| l.all_objects().any(|o| uses(o, image))))
+            .map(|s| s.id)
+            .collect();
+        for id in symbols {
+            self.library.update(id, |symbol| strip_stack(&mut symbol.layers, image, &mut removed));
+        }
+        self.images_mut().remove(image);
+        self.bump();
+        removed
+    }
+
     /// Sounds placed anywhere, including inside symbols, for the Library
     /// panel's use count.
     pub fn sound_usage(&self) -> std::collections::BTreeMap<SoundId, usize> {
@@ -1367,6 +1761,94 @@ impl Scene {
             }
         }
         counts
+    }
+
+    /// **What the Library holds that the film never shows**: every symbol,
+    /// picture and sound the main timeline does not reach — through instances,
+    /// groups, rigs and warps, into the symbols it places and theirs, and into
+    /// the other members of a reached symbol's set (which it switches to).
+    /// A symbol used only inside an unused one is unused too.
+    pub fn unused_library(&self) -> UnusedLibrary {
+        use std::collections::BTreeSet;
+
+        fn walk(object: &Object, symbols: &mut Vec<SymbolId>, images: &mut BTreeSet<ImageId>) {
+            let mut shape = |data: &ShapeData| {
+                let fill = data.fill.as_ref().map(|f| &f.paint);
+                let stroke = data.stroke.as_ref().map(|s| &s.paint);
+                for paint in fill.into_iter().chain(stroke) {
+                    if let Some(image) = paint.image() {
+                        images.insert(image.asset.id);
+                    }
+                }
+            };
+            match &object.kind {
+                ObjectKind::Instance(i) => symbols.push(i.symbol),
+                ObjectKind::Shape(data) => shape(data),
+                ObjectKind::Warp(warp) => shape(&warp.shape),
+                ObjectKind::Group(children) => {
+                    for c in children {
+                        walk(c, symbols, images);
+                    }
+                }
+                ObjectKind::Armature(rig) => {
+                    for part in &rig.parts {
+                        walk(&part.artwork, symbols, images);
+                    }
+                }
+            }
+        }
+
+        let mut reached: BTreeSet<SymbolId> = BTreeSet::new();
+        let mut images: BTreeSet<ImageId> = BTreeSet::new();
+        let mut sounds: BTreeSet<SoundId> = BTreeSet::new();
+        let mut stacks: Vec<&LayerStack> = vec![self.stage_layers()];
+        let mut found: Vec<SymbolId> = Vec::new();
+        while let Some(stack) = stacks.pop() {
+            for layer in stack.iter() {
+                for keyframe in layer.frames.keyframes() {
+                    if let Some(sound) = keyframe.sound {
+                        sounds.insert(sound.sound);
+                    }
+                }
+                for object in layer.all_objects() {
+                    walk(object, &mut found, &mut images);
+                }
+            }
+            while let Some(id) = found.pop() {
+                if reached.insert(id)
+                    && let Some(symbol) = self.library.get(id)
+                {
+                    stacks.push(&symbol.layers);
+                    found.extend(symbol.set.iter().copied());
+                }
+            }
+        }
+        UnusedLibrary {
+            symbols: self.library.iter().map(|s| s.id).filter(|id| !reached.contains(id)).collect(),
+            images: self.images().iter().map(|i| i.id).filter(|id| !images.contains(id)).collect(),
+            sounds: self.sounds().iter().map(|s| s.id).filter(|id| !sounds.contains(id)).collect(),
+        }
+    }
+
+    /// Delete everything [`Self::unused_library`] finds, leaving symbol
+    /// editing first. What was deleted.
+    pub fn remove_unused_library(&mut self) -> UnusedLibrary {
+        let unused = self.unused_library();
+        if unused.is_empty() {
+            return unused;
+        }
+        self.edit_document();
+        for id in &unused.symbols {
+            self.library.remove(*id);
+        }
+        for id in &unused.images {
+            self.images_mut().remove(*id);
+        }
+        for id in &unused.sounds {
+            self.sounds_mut().remove(*id);
+        }
+        self.bump();
+        unused
     }
 
     /// Add a symbol, giving it a unique name and a fresh id.
@@ -1489,7 +1971,9 @@ impl Scene {
     ///
     /// Stored in the object's own space, so it stays on the artwork.
     pub fn set_pivot_at(&mut self, frame: u32, id: ObjectId, at: Point) -> bool {
-        let Some((_, object)) = self.find_object(id) else {
+        // Measured on the copy `frame` shows: another keyframe's copy of the
+        // same part can stand somewhere else.
+        let Some((_, object)) = self.find_object_at(frame, id).or_else(|| self.find_object(id)) else {
             return false;
         };
         let local = match invert(object.transform) {
@@ -1513,21 +1997,35 @@ impl Scene {
         self.resolved_bounds_with(object, &table)
     }
 
-    /// The resolved-bounds table for the current revision, built once and
-    /// reused until an edit moves the revision on. See [`Self::bounds_cache`].
+    /// The resolved-bounds table for the current symbols, built once and
+    /// reused until a symbol changes. See [`Self::bounds_cache`].
     pub fn cached_bounds_table(&self) -> Arc<BoundsTable> {
+        let symbols = self.library.symbol_map();
         // A read lock for the common case: the table is present and current.
         if let Ok(guard) = self.bounds_cache.read()
-            && let Some((revision, table)) = guard.as_ref()
-            && *revision == self.revision
+            && let Some((built_from, table)) = guard.as_ref()
+            && Arc::ptr_eq(built_from, symbols)
         {
             return Arc::clone(table);
         }
-        // Stale or missing: build it (linear in the library) with the read lock
-        // released, then store under a write lock.
-        let table = Arc::new(self.symbol_bounds_table());
+        // Stale or missing: build it with the read lock released, then store
+        // under a write lock.
+        //
+        // **Only what changed is measured again.** Editing inside a symbol (a
+        // part of a character opened in place) gives the library a new symbol
+        // map on every pointer move, and measuring every shape of every symbol
+        // again — 668 of them in a real film — made each step of a Free
+        // Transform scale or skew there take milliseconds (user 2026-11-25:
+        // "scale and rotation, skew, squash shall all work smooth"). The
+        // previous table is kept for every symbol that is the same `Arc` as
+        // before and contains nothing that changed.
+        let previous = self.bounds_cache.read().ok().and_then(|guard| guard.clone());
+        let table = Arc::new(match previous {
+            Some((old_symbols, old_table)) => self.symbol_bounds_table_from(&old_symbols, &old_table),
+            None => self.symbol_bounds_table(),
+        });
         if let Ok(mut guard) = self.bounds_cache.write() {
-            *guard = Some((self.revision, Arc::clone(&table)));
+            *guard = Some((Arc::clone(symbols), Arc::clone(&table)));
         }
         table
     }
@@ -1544,6 +2042,76 @@ impl Scene {
     /// [`Self::symbol_bounds`] and [`Self::instance_bounds`] all read it.
     pub fn symbol_bounds_table(&self) -> std::collections::HashMap<SymbolId, Rect> {
         let mut table = std::collections::HashMap::new();
+        let mut visiting = std::collections::HashSet::new();
+        for symbol in self.library.iter() {
+            self.symbol_bounds_memo(symbol.id, &mut table, &mut visiting);
+        }
+        table
+    }
+
+    /// [`Self::symbol_bounds_table`], reusing `old_table` (measured from
+    /// `old_symbols`) for every symbol that has not changed and holds nothing
+    /// that has — directly or through symbols nested in it.
+    fn symbol_bounds_table_from(
+        &self,
+        old_symbols: &std::collections::BTreeMap<SymbolId, Arc<Symbol>>,
+        old_table: &BoundsTable,
+    ) -> BoundsTable {
+        let symbols = self.library.symbol_map();
+        // What changed: replaced, added or removed.
+        let mut dirty: std::collections::HashSet<SymbolId> = symbols
+            .iter()
+            .filter(|(id, symbol)| old_symbols.get(id).is_none_or(|old| !Arc::ptr_eq(old, symbol)))
+            .map(|(id, _)| *id)
+            .chain(old_symbols.keys().filter(|id| !symbols.contains_key(id)).copied())
+            .collect();
+        if dirty.is_empty() {
+            return old_table.clone();
+        }
+        // Who contains whom, to carry a change out to every symbol it is in. A
+        // symbol holding an armature is measured through its posed parts and
+        // is simply measured again.
+        let mut users: std::collections::HashMap<SymbolId, Vec<SymbolId>> = std::collections::HashMap::new();
+        let mut always = Vec::new();
+        fn children(object: &Object, out: &mut Vec<SymbolId>, armature: &mut bool) {
+            match &object.kind {
+                ObjectKind::Instance(instance) => out.push(instance.symbol),
+                ObjectKind::Group(children_of) => children_of.iter().for_each(|c| children(c, out, armature)),
+                ObjectKind::Armature(_) => *armature = true,
+                ObjectKind::Shape(_) | ObjectKind::Warp(_) => {}
+            }
+        }
+        for (id, symbol) in symbols.iter() {
+            let mut inner = Vec::new();
+            let mut armature = false;
+            for layer in symbol.layers.iter() {
+                for key in layer.frames.keyframes() {
+                    key.objects.iter().for_each(|o| children(o, &mut inner, &mut armature));
+                }
+            }
+            if armature {
+                always.push(*id);
+            }
+            inner.sort_unstable();
+            inner.dedup();
+            for child in inner {
+                users.entry(child).or_default().push(*id);
+            }
+        }
+        let mut queue: Vec<SymbolId> = dirty.iter().copied().collect();
+        while let Some(id) = queue.pop() {
+            for user in users.get(&id).into_iter().flatten() {
+                if dirty.insert(*user) {
+                    queue.push(*user);
+                }
+            }
+        }
+        dirty.extend(always);
+        let mut table: BoundsTable = old_table
+            .iter()
+            .filter(|(id, _)| !dirty.contains(id) && symbols.contains_key(id))
+            .map(|(id, rect)| (*id, *rect))
+            .collect();
         let mut visiting = std::collections::HashSet::new();
         for symbol in self.library.iter() {
             self.symbol_bounds_memo(symbol.id, &mut table, &mut visiting);
@@ -1940,6 +2508,15 @@ impl Scene {
         &mut self.layers
     }
 
+    /// **Change the timeline being authored** as a whole — file layers into a
+    /// folder, take one out — with the revision bumped, so everything derived
+    /// from the document sees the change. For edits [`Self::update_layer`]
+    /// cannot express, being one layer at a time.
+    pub fn edit_open_layers<R>(&mut self, f: impl FnOnce(&mut LayerStack) -> R) -> R {
+        self.bump();
+        f(self.active_layers_mut())
+    }
+
     /// Mutable access to the timeline being authored, without bumping.
     ///
     /// Private because callers that skip the bump would leave derived data
@@ -2123,6 +2700,91 @@ impl Scene {
         ok
     }
 
+    /// **Frame ▸ Alpha** over a frame selection on one layer: the keyframe
+    /// owning `first` — made a keyframe of its own first when `own` is set, so
+    /// the frames before keep their alpha — and every keyframe starting
+    /// after it up to `last`. A locked layer is left alone. False when
+    /// nothing changed.
+    pub fn set_keyframe_alpha(
+        &mut self,
+        layer: LayerId,
+        first: u32,
+        last: u32,
+        alpha: f32,
+        own: bool,
+    ) -> bool {
+        self.edit_keyframes(layer, first, last, own, |frames, at, own| {
+            frames.set_alpha(at, alpha, own)
+        })
+    }
+
+    /// **Frame ▸ Color Effect** — alpha, brightness, tint — over a frame
+    /// selection on one layer, by the same rule as
+    /// [`Self::set_keyframe_alpha`]: the keyframe owning `first` (made its own
+    /// first when `own` is set, so the frames before are untouched) and every
+    /// keyframe starting after it up to `last`.
+    pub fn set_keyframe_color(
+        &mut self,
+        layer: LayerId,
+        first: u32,
+        last: u32,
+        color: ColorTransform,
+        own: bool,
+    ) -> bool {
+        self.edit_keyframes(layer, first, last, own, |frames, at, own| {
+            frames.set_color(at, color, own)
+        })
+    }
+
+    /// **A layer's opacity, from this frame on.** Changing a layer's alpha at
+    /// the playhead makes `frame` a keyframe and sets it there and on every
+    /// later keyframe of the layer; the frames before keep what they had. In
+    /// the film as well as on the stage.
+    pub fn set_layer_alpha_from(&mut self, layer: LayerId, frame: u32, alpha: f32) -> bool {
+        self.edit_keyframes(layer, frame, u32::MAX, true, |frames, at, own| {
+            frames.set_alpha(at, alpha, own)
+        })
+    }
+
+    /// **A layer's brightness, from this frame on** — by the same rule as
+    /// [`Self::set_layer_alpha_from`], keeping each keyframe's alpha.
+    pub fn set_layer_brightness_from(&mut self, layer: LayerId, frame: u32, amount: f32) -> bool {
+        self.edit_keyframes(layer, frame, u32::MAX, true, |frames, at, own| {
+            frames.set_brightness(at, amount, own)
+        })
+    }
+
+    fn edit_keyframes(
+        &mut self,
+        layer: LayerId,
+        first: u32,
+        last: u32,
+        own: bool,
+        mut edit: impl FnMut(&mut LayerTimeline, u32, bool) -> bool,
+    ) -> bool {
+        if self.layers().is_effectively_locked(layer) {
+            return false;
+        }
+        let mut changed = false;
+        let found = self.active_layers_mut().update(layer, |l| {
+            changed |= edit(&mut l.frames, first, own);
+            let later: Vec<u32> = l
+                .frames
+                .keyframes()
+                .iter()
+                .map(|k| k.start)
+                .filter(|start| *start > first && *start <= last)
+                .collect();
+            for start in later {
+                changed |= edit(&mut l.frames, start, false);
+            }
+        });
+        if found && changed {
+            self.bump();
+        }
+        changed
+    }
+
     /// Place a shape on a layer at `frame`.
     ///
     /// The artwork lands on the keyframe governing that frame, so drawing on
@@ -2163,6 +2825,28 @@ impl Scene {
         let mut placed = false;
         self.active_layers_mut().update(layer, |l| {
             placed = l.frames.insert_object_behind(frame, object)
+        });
+        placed.then(|| {
+            self.bump();
+            id
+        })
+    }
+
+    /// Place a shape at `index` in the stacking order of the keyframe
+    /// governing `frame` (0 is the back, past the end the top) — for paint
+    /// laid under the lines it colours between, above the colour below them.
+    pub fn add_shape_at_index(
+        &mut self,
+        layer: LayerId,
+        frame: u32,
+        index: usize,
+        shape: ShapeData,
+    ) -> Option<ObjectId> {
+        let id = ObjectId(self.ids.take());
+        let object = Arc::new(Object::shape(id, shape));
+        let mut placed = false;
+        self.active_layers_mut().update(layer, |l| {
+            placed = l.frames.insert_object_at_index(frame, index, object)
         });
         placed.then(|| {
             self.bump();
@@ -2715,6 +3399,11 @@ impl Scene {
         ObjectId(self.ids.take())
     }
 
+    /// A fresh layer id, for a layer made inside a symbol (`add_layer` adds to the open timeline).
+    pub fn next_layer_id(&mut self) -> LayerId {
+        LayerId(self.ids.take())
+    }
+
     /// Guarantee future ids exceed `used`.
     ///
     /// Loading a document and importing a `.fla` both bring their own ids. The
@@ -2786,6 +3475,68 @@ impl Scene {
         out
     }
 
+    /// **Frames of several layers, as a document of their own** — what Copy
+    /// Frames carries when it is pasted somewhere other than where it was
+    /// copied (another symbol, the main timeline, another document).
+    ///
+    /// `spans` are `(layer, first, last)` on the timeline being edited, top
+    /// layer first. Each becomes a layer of the result, named and kinded like
+    /// its source (a mask stays a mask over what it masks), holding from its
+    /// own offset after the earliest span what its frames held: the drawing at
+    /// its first frame and every keyframe starting inside it, for as long. The
+    /// result's library is every symbol those drawings use, nested ones
+    /// included, as [`extract`](Self::extract) takes it.
+    pub fn extract_frames(&self, spans: &[(LayerId, u32, u32)]) -> Scene {
+        let mut out = Scene::empty();
+        let Some(first) = spans.iter().map(|(_, a, _)| *a).min() else {
+            return out;
+        };
+        let mut wanted: Vec<SymbolId> = Vec::new();
+        // Bottom layer first: `add_layer` puts each new layer on top.
+        for &(id, a, b) in spans.iter().rev() {
+            let Some(source) = self.layers().get(id) else { continue };
+            let frames = &source.frames;
+            let drawings: Vec<(u32, Vec<Arc<Object>>)> = (a..=b)
+                .filter(|&f| f == a || frames.is_keyframe(f))
+                .filter_map(|f| Some((f - first, frames.frame_contents(f)?)))
+                .collect();
+            let layer = out.add_layer(source.name.clone(), source.kind);
+            out.update_layer(layer, |l| {
+                l.frames.insert_frame(b - first);
+                for (at, objects) in &drawings {
+                    if *at > 0 {
+                        l.frames.insert_blank_keyframe(*at);
+                    }
+                    l.frames.set_objects(*at, objects.clone());
+                }
+            });
+            for (_, objects) in &drawings {
+                for object in objects {
+                    collect_symbols(object, &mut wanted);
+                    out.ids.reserve_above(object.id.0);
+                }
+            }
+        }
+        let mut seen: Vec<SymbolId> = Vec::new();
+        while let Some(id) = wanted.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let Some(symbol) = self.library.get(id) else {
+                continue;
+            };
+            for inner in symbol.layers.iter().flat_map(|l| l.frames.keyframes()) {
+                for object in inner.objects.iter() {
+                    collect_symbols(object, &mut wanted);
+                }
+            }
+            out.library.insert((**symbol).clone());
+            out.ids.reserve_above(id.0);
+        }
+        out
+    }
+
     /// **One symbol, as a document of its own** — the Library's counterpart of
     /// [`extract`](Self::extract).
     ///
@@ -2848,6 +3599,21 @@ impl Scene {
             .find_map(|l| l.find_object(id).map(|o| (l.id, o)))
     }
 
+    /// The object **as it stands on the keyframe that owns `frame`** — the
+    /// reading half of [`Self::update_object_at`]. F6 and a new keyframe leave
+    /// the same id on several keyframes, and [`Self::find_object`] meets the
+    /// earliest: a head keyed at frame 2252 with First Frame 2252 would read as
+    /// its frame-0 copy with First Frame 0. Falls back to that earliest copy
+    /// when the object is not on the keyframe at `frame`.
+    pub fn find_object_at(&self, frame: u32, id: ObjectId) -> Option<(LayerId, &Arc<Object>)> {
+        let (layer, earliest) = self.find_object(id)?;
+        let at = self
+            .layers()
+            .get(layer)
+            .and_then(|l| l.frames.objects_at(frame).iter().find(|o| o.id == id));
+        Some((layer, at.unwrap_or(earliest)))
+    }
+
     /// Edit an object in place, wherever on the current timeline it lives.
     ///
     /// Searches every keyframe rather than only the one under the playhead:
@@ -2872,6 +3638,63 @@ impl Scene {
                     }
                     break;
                 }
+            }
+        });
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// **Delete an object where the playhead is** — from the keyframe the
+    /// playhead's frame belongs to, and under Edit Multiple Frames from every
+    /// keyframe beginning in the range.
+    ///
+    /// Partway into a keyframe's span it is deleted from that keyframe, the
+    /// nearest on the left — the whole span loses it, as in Animate — and only
+    /// with Auto Keyframe on is the frame made a keyframe first. Never from an
+    /// earlier keyframe than that: [`Self::remove_object`] takes the *first*
+    /// keyframe holding the id, and F6 copies share ids, so deleting on frame
+    /// 1915 once emptied frame 537.
+    pub fn remove_object_where(&mut self, at: EditAt, id: ObjectId) -> bool {
+        let Some((layer_id, _)) = self.find_object(id) else {
+            return false;
+        };
+        let mut changed = false;
+        let graphics = if at.auto_key { self.graphic_lengths() } else { Default::default() };
+        let remove = |keyframe: &mut Keyframe| {
+            match keyframe.objects.iter().position(|o| o.id == id) {
+                Some(index) => {
+                    Arc::make_mut(&mut keyframe.objects).remove(index);
+                    true
+                }
+                None => false,
+            }
+        };
+        self.active_layers_mut().update(layer_id, |layer| {
+            let frames = &mut layer.frames;
+            if let Some((first, last)) = at.span {
+                for keyframe in frames.keyframes_mut() {
+                    if (first..=last).contains(&keyframe.start) {
+                        changed |= remove(keyframe);
+                    }
+                }
+                return;
+            }
+            let here = frames.keyframe_at(at.frame).is_some_and(|k| k.objects.iter().any(|o| o.id == id));
+            if !here {
+                return;
+            }
+            // From the keyframe the frame belongs to — the nearest one on its
+            // left — as Animate deletes. Only Auto Keyframe makes the frame a
+            // keyframe first, so the frames before it keep the object; it
+            // used to do so always, leaving a new, emptied keyframe behind
+            // every Delete partway into a span.
+            if at.auto_key && !frames.is_keyframe(at.frame) {
+                frames.insert_keyframe_carrying_on(at.frame, &graphics);
+            }
+            if let Some(keyframe) = frames.keyframe_at_mut(at.frame) {
+                changed |= remove(keyframe);
             }
         });
         if changed {
@@ -3013,11 +3836,23 @@ impl Scene {
         if target.frames.is_keyframe(frame) || frame >= target.frames.length() {
             return false;
         }
+        let graphics = self.graphic_lengths();
         let mut made = false;
         self.update_layer(layer, |layer| {
-            made = layer.frames.insert_keyframe(frame);
+            made = layer.frames.insert_keyframe_carrying_on(frame, &graphics);
         });
         made
+    }
+
+    /// Every graphic symbol's length, for
+    /// [`LayerTimeline::insert_keyframe_carrying_on`]: the symbols whose
+    /// instances play along with the timeline they are on.
+    pub fn graphic_lengths(&self) -> std::collections::HashMap<SymbolId, u32> {
+        self.library
+            .iter()
+            .filter(|s| s.kind.follows_parent_timeline())
+            .map(|s| (s.id, s.length()))
+            .collect()
     }
 
     /// Auto Keyframe for the layer an object lives on.
@@ -3083,6 +3918,31 @@ impl Scene {
             self.bump();
         }
         changed
+    }
+
+    /// **Take an object off the keyframe that owns `frame`** — not off the earliest keyframe that
+    /// holds its id, as [`Self::remove_object`] does. F6 copies an object onto the new keyframe
+    /// under the same id, so Group, Break Apart or Convert to Symbol on a later keyframe took the
+    /// frame-0 copy and left the one being looked at (user 2026-11-30). Falls back to
+    /// [`Self::remove_object`] when the object is on no keyframe owning `frame`.
+    pub fn take_object_at(&mut self, frame: u32, id: ObjectId) -> Option<(LayerId, Arc<Object>)> {
+        let here = self.layers().iter().find(|l| l.frames.objects_at(frame).iter().any(|o| o.id == id)).map(|l| l.id);
+        let Some(layer_id) = here else {
+            let layer_id = self.find_object(id).map(|(l, _)| l)?;
+            return self.remove_object(id).map(|o| (layer_id, o));
+        };
+        let mut taken = None;
+        self.active_layers_mut().update(layer_id, |l| {
+            if let Some(objects) = l.frames.objects_at_mut(frame)
+                && let Some(i) = objects.iter().position(|o| o.id == id)
+            {
+                taken = Some(objects.remove(i));
+            }
+        });
+        if taken.is_some() {
+            self.bump();
+        }
+        taken.map(|o| (layer_id, o))
     }
 
     pub fn remove_object(&mut self, id: ObjectId) -> Option<Arc<Object>> {
@@ -3351,11 +4211,145 @@ fn armature_resolved_bounds(
     }
 }
 
+
+/// The sound cues on `layers`, in start order: what [`Scene::stage_cues`] and
+/// [`Scene::open_symbol_cues`] read from their timelines.
+fn cues_on(layers: &LayerStack) -> Vec<SoundCue> {
+    let mut cues = Vec::new();
+    for layer in layers.iter() {
+        layer_cues(layer, &mut cues);
+    }
+    cues.sort_by_key(|c| c.start_frame);
+    cues
+}
+
+/// The first cue (a streamed one first) on the layer of `layers` marked as the
+/// main sound.
+fn main_cue_on(layers: &LayerStack) -> Option<SoundCue> {
+    let layer = layers.iter().find(|l| l.main_sound && !l.audio_guide)?;
+    let mut cues = Vec::new();
+    layer_cues(layer, &mut cues);
+    cues.iter().find(|c| c.sync.follows_timeline()).or(cues.first()).cloned()
+}
+
+/// The sound cues on one layer, added to `cues`.
+fn layer_cues(layer: &Layer, cues: &mut Vec<SoundCue>) {
+    {
+        // A hidden layer is still heard: hiding a layer hides *artwork*,
+        // and an animator hides layers constantly while working. Losing
+        // the soundtrack because a layer was hidden would be surprising in
+        // exactly the way this whole design is trying to avoid.
+        // A Master Audio guide layer is never heard.
+        if layer.audio_guide {
+            return;
+        }
+        let keyframes = layer.frames.keyframes();
+        for (i, keyframe) in keyframes.iter().enumerate() {
+            let Some(sound) = keyframe.sound else {
+                continue;
+            };
+            if sound.sync == SoundSync::Stop {
+                continue;
+            }
+            // A stream is tied to the timeline, so it lasts only as long as
+            // its frames do: it stops at the next keyframe on this layer —
+            // which is how a blank keyframe cuts it short — or at the end of
+            // the layer's span. An event or start sound runs on its own
+            // clock once triggered and ignores this.
+            let end_frame = (sound.sync == SoundSync::Stream).then(|| {
+                keyframes
+                    .get(i + 1)
+                    .map(|next| next.start)
+                    .unwrap_or_else(|| layer.frames.length())
+            });
+            cues.push(SoundCue {
+                sound: sound.sound,
+                start_frame: keyframe.start,
+                end_frame,
+                trim_start: sound.trim_start,
+                trim_end: sound.trim_end,
+                volume: sound.volume,
+                sync: sound.sync,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use buzz_geom::{BezPath, Point, Shape as _};
     use kurbo::Rect as KRect;
+
+    /// **A layer hidden inside a symbol is hidden only there** (user
+    /// 2026-11-17): the eye clicked while the symbol is open hides the layer
+    /// from that timeline — not drawn, not selectable — while the symbol's
+    /// instances still draw it; one click shows it again, and on the stage
+    /// the eye hides a layer everywhere, as before.
+    #[test]
+    fn a_layer_hidden_in_a_symbol_still_shows_outside_it() {
+        let mut layer = crate::Layer::new(LayerId(1), "Box", LayerKind::Normal);
+        layer.set_shown(false, true);
+        assert!(layer.visible && layer.edit_hidden && !layer.shown(), "hidden for editing only");
+        layer.set_shown(true, true);
+        assert!(layer.visible && !layer.edit_hidden && layer.shown());
+        layer.set_shown(false, false);
+        assert!(!layer.visible && !layer.shown(), "on the stage it hides the layer");
+        layer.visible = false; // hidden the old way, inside a symbol
+        layer.set_shown(true, true);
+        assert!(layer.shown(), "one click brings it back");
+
+        let mut stack = crate::LayerStack::new();
+        let mut door = crate::Layer::new(LayerId(2), "Door", LayerKind::Normal);
+        door.frames.set_objects(0, vec![std::sync::Arc::new(crate::Object::shape(ObjectId(7), crate::ShapeData::filled(KRect::new(0.0, 0.0, 5.0, 5.0).to_path(0.1), peniko::Color::BLACK)))]);
+        let mut shelf = door.clone();
+        shelf.id = LayerId(3);
+        shelf.name = "Shelf".into();
+        shelf.set_shown(false, true);
+        stack.insert(0, door);
+        stack.insert(1, shelf);
+        let ids = |v: Vec<&std::sync::Arc<crate::Layer>>| v.iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(ids(stack.drawable_at(0).collect()).len(), 2, "an instance of the symbol draws both");
+        assert_eq!(ids(stack.drawable_while_editing(0, false)), vec![LayerId(2)], "the open symbol shows only the door");
+        assert_eq!(stack.selectable().map(|l| l.id).collect::<Vec<_>>(), vec![LayerId(2)], "and only the door can be picked");
+        assert!(stack.hittable_from_outside().any(|l| l.id == LayerId(3)), "from outside, the shelf is clicked like the rest");
+    }
+
+    /// **Auto Depth** (user 2026-11-17): names pick the band, order spaces
+    /// the layers inside it (higher nearer), a character's folder moves as
+    /// one with what is filed in it, and running it again changes nothing.
+    #[test]
+    fn auto_depth_bands_layers_by_name_and_spaces_them_by_order() {
+        assert_eq!(depth_band_of("BG2"), Some(DepthBand::Far));
+        assert_eq!(depth_band_of("Sky Day"), Some(DepthBand::Far));
+        assert_eq!(depth_band_of("fg_1"), Some(DepthBand::Near));
+        assert_eq!(depth_band_of("Trees"), Some(DepthBand::Mid));
+        assert_eq!(depth_band_of("Raju"), None);
+        assert_eq!(depth_band_of("Background trees"), Some(DepthBand::Far), "far wins over mid");
+
+        let mut scene = Scene::default(); // "Layer 1": says nothing, so on the stage
+        let sky = scene.add_stage_layer("Sky", LayerKind::Normal);
+        let bg = scene.add_stage_layer("BG 2", LayerKind::Normal);
+        let trees = scene.add_stage_layer("Trees", LayerKind::Normal);
+        let raju = scene.add_stage_layer("Raju", LayerKind::Folder);
+        scene.update_layer(raju, |l| l.cast_source = Some("Cast/Series/Raju".into()));
+        let arm = scene.add_stage_layer("BG arm", LayerKind::Normal);
+        scene.update_layer(arm, |l| l.parent = Some(raju));
+        let fg = scene.add_stage_layer("FG", LayerKind::Normal);
+        let focal = scene.camera().focal_distance;
+
+        assert!(scene.apply_auto_depth());
+        let depth = |scene: &Scene, id: LayerId| scene.stage_layers().get(id).unwrap().depth;
+        assert!((depth(&scene, bg) - 0.25 * focal).abs() < 1e-6, "the higher background is the nearer of the two");
+        assert!((depth(&scene, sky) - 0.35 * focal).abs() < 1e-6);
+        assert!((depth(&scene, trees) - 0.15 * focal).abs() < 1e-6, "one midground layer sits mid-band");
+        assert_eq!(depth(&scene, raju), 0.0, "a character stays on the stage");
+        assert_eq!(depth(&scene, arm), 0.0, "and its parts with it, whatever they are called");
+        assert!(depth(&scene, fg) < 0.0 && depth(&scene, fg) >= scene.camera().nearest_depth() * 0.5, "the foreground comes forward");
+        let first = scene.stage_layers().iter().last().unwrap().id;
+        assert_eq!(depth(&scene, first), 0.0);
+        assert!(!scene.apply_auto_depth(), "already there: nothing moves");
+    }
 
     /// F7.6: an armature whose part is an *instance* measures the symbol's
     /// real extent (placed by the part and the armature transforms), not the
@@ -3537,6 +4531,29 @@ mod tests {
     }
 
     /// Cloning a scene must be a pointer copy of the library, and editing one
+    /// **A movie clip switched to a graphic plays.** The flame inside a lamp
+    /// was a movie clip and held its first frame; as a graphic the same
+    /// instance loops with the timeline it sits in, and switching back holds
+    /// it again — the instance's own settings untouched either way.
+    #[test]
+    fn changing_a_symbols_type_changes_how_its_instances_play() {
+        let mut scene = Scene::default();
+        let flame = scene.add_symbol("Flame", SymbolKind::MovieClip, None);
+        let instance = SymbolInstance::new(flame);
+        let kind = |s: &Scene| s.library().get(flame).unwrap().kind;
+        assert_eq!(instance.resolve_frame(kind(&scene), 7, 30), 0, "a movie clip holds frame 1");
+
+        let revision = scene.revision();
+        assert!(scene.set_symbol_kind(flame, SymbolKind::Graphic));
+        assert!(scene.revision() > revision, "an undoable edit");
+        assert_eq!(instance.resolve_frame(kind(&scene), 7, 30), 7, "a graphic follows the timeline");
+        assert_eq!(instance.resolve_frame(kind(&scene), 37, 30), 7, "and loops");
+
+        assert!(!scene.set_symbol_kind(flame, SymbolKind::Graphic), "already a graphic");
+        assert!(scene.set_symbol_kind(flame, SymbolKind::MovieClip));
+        assert_eq!(instance.resolve_frame(kind(&scene), 7, 30), 0);
+    }
+
     /// symbol must change **only that symbol's** `Arc` address — the invariant
     /// the thumbnail and lighting caches key on. This is the correctness pin for
     /// the Arc-wrapped library maps (plan item 1.5).
@@ -4513,6 +5530,52 @@ mod tests {
         assert_eq!(bounds, scene.resolved_bounds_with(object, &table));
     }
 
+    /// **The bounds table is brought up to date by re-measuring only what
+    /// changed** — the edited symbol and every symbol it is nested in — and
+    /// comes out exactly as a full measure does. Editing a part inside a
+    /// character is a new symbol map on every pointer move.
+    #[test]
+    fn the_cached_bounds_table_follows_an_edit_inside_a_nested_symbol() {
+        let mut scene = Scene::default();
+        let part = scene.add_symbol("Arm", SymbolKind::Graphic, None);
+        let body = scene.add_symbol("Body", SymbolKind::Graphic, None);
+        let other = scene.add_symbol("Tree", SymbolKind::Graphic, None);
+        let put = |scene: &mut Scene, id: SymbolId, layer: u64, object: Object| {
+            scene.library_mut().update(id, |symbol| {
+                let mut inner = Layer::new(LayerId(layer), "art", LayerKind::Normal);
+                Arc::make_mut(&mut inner.frames.keyframes_mut()[0].objects).push(Arc::new(object));
+                symbol.layers.push_front(inner);
+            });
+        };
+        put(&mut scene, part, 7_001, Object::shape(ObjectId(9_201), ShapeData::filled(square(0.0, 0.0, 10.0), Color::WHITE)));
+        let mut arm = Object::instance_of(ObjectId(9_202), part);
+        arm.transform = Affine::translate((100.0, 0.0));
+        put(&mut scene, body, 7_002, arm);
+        put(&mut scene, other, 7_003, Object::shape(ObjectId(9_203), ShapeData::filled(square(0.0, 0.0, 5.0), Color::WHITE)));
+        let before = scene.cached_bounds_table();
+        assert_eq!(before.get(&body).map(|r| r.x1), Some(110.0));
+
+        // The arm grows, as a Free Transform step inside the body makes it.
+        scene.library_mut().update(part, |symbol| {
+            let layer = symbol.layers.iter().next().expect("its layer").id;
+            symbol.layers.update(layer, |l| {
+                let objects = Arc::make_mut(&mut l.frames.keyframes_mut()[0].objects);
+                objects[0] = Arc::new(Object::shape(ObjectId(9_201), ShapeData::filled(square(0.0, 0.0, 30.0), Color::WHITE)));
+            });
+        });
+        let after = scene.cached_bounds_table();
+        assert_eq!(*after, scene.symbol_bounds_table(), "the same as measuring everything");
+        assert_eq!(after.get(&part).map(|r| r.x1), Some(30.0), "the edited symbol");
+        assert_eq!(after.get(&body).map(|r| r.x1), Some(130.0), "the symbol it is in");
+        assert_eq!(after.get(&other), before.get(&other), "an unrelated one kept");
+
+        // Removed from the library: gone from the table.
+        scene.library_mut().remove(other);
+        let removed = scene.cached_bounds_table();
+        assert!(!removed.contains_key(&other));
+        assert_eq!(*removed, scene.symbol_bounds_table());
+    }
+
     /// A symbol that contains an instance of itself — which an import can
     /// produce — must not send the walk round for ever.
     #[test]
@@ -4837,5 +5900,60 @@ mod tests {
         assert_eq!(keys(1, 10), Some((1, 3)), "the body is one key, same length");
         assert_eq!(keys(2, 20), Some((6, 6)), "the mouth chart is untouched");
         assert!(report.skipped >= 1);
+    }
+}
+
+/// What [`Scene::unused_library`] found: the Library's symbols, pictures and
+/// sounds nothing in the film reaches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnusedLibrary {
+    pub symbols: Vec<SymbolId>,
+    pub images: Vec<ImageId>,
+    pub sounds: Vec<SoundId>,
+}
+
+impl UnusedLibrary {
+    pub fn len(&self) -> usize {
+        self.symbols.len() + self.images.len() + self.sounds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod unused_library_tests {
+    use super::*;
+
+    /// On the stage, or in a set of something on the stage, is used; only
+    /// inside a symbol nothing places is not — and deleting takes all of it.
+    #[test]
+    fn unused_is_what_the_main_timeline_never_reaches() {
+        let mut scene = Scene::default();
+        let layer = scene.add_layer("Stage", LayerKind::Normal);
+        let used = scene.add_symbol("used", SymbolKind::Graphic, None);
+        let pose = scene.add_symbol("used pose", SymbolKind::Graphic, None);
+        let inner = scene.add_symbol("inner", SymbolKind::Graphic, None);
+        let outer = scene.add_symbol("outer", SymbolKind::Graphic, None);
+        let lone = scene.add_symbol("lone", SymbolKind::Graphic, None);
+        scene.add_instance_at(layer, 0, used, Affine::IDENTITY).unwrap();
+        assert!(scene.library_mut().include_in_set(used, pose));
+        scene.enter_symbol(outer);
+        let outer_layer = scene.layers().iter().next().unwrap().id;
+        scene.add_instance_at(outer_layer, 0, inner, Affine::IDENTITY).unwrap();
+        scene.edit_document();
+
+        let mut unused = scene.unused_library().symbols;
+        unused.sort();
+        let mut want = vec![inner, outer, lone];
+        want.sort();
+        assert_eq!(unused, want);
+
+        let removed = scene.remove_unused_library();
+        assert_eq!(removed.symbols.len(), 3);
+        assert!(scene.library().get(used).is_some() && scene.library().get(pose).is_some());
+        assert!(scene.library().get(inner).is_none() && scene.library().get(lone).is_none());
+        assert!(scene.unused_library().is_empty());
     }
 }

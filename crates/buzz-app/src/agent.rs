@@ -59,6 +59,9 @@ pub const AGENT_EXCLUDED: &[(&str, &str)] = &[
     ("snapshots", "UI-only list dialog; use save_snapshot to keep one"),
     ("about", "UI-only dialog, no document effect"),
     ("ai_models", "UI-only dialog for installing models"),
+    ("ai_generate_image", "UI-only window; needs a running ComfyUI and minutes per picture"),
+    ("next_document", "UI-only: switches which open document the window shows"),
+    ("previous_document", "UI-only: switches which open document the window shows"),
     ("voice_push_to_talk", "opens the user's microphone: only the person at the keyboard may do that"),
     ("voice_mute", "controls the user's microphone privacy switch: not the agent's to flip"),
     ("pasteboard_colour", "UI-only colour dialog, no document effect"),
@@ -68,6 +71,13 @@ pub const AGENT_EXCLUDED: &[(&str, &str)] = &[
     ("buzzedit_transcribe", "opens the Transcribe with BuzzEdit dialog; the agent uses the transcribe_with_buzzedit tool"),
     ("studio_import_script", "opens the Import Script from Studio dialog; the agent uses the studio_projects and studio_build_episode tools"),
     ("produce_episode_dialog", "opens the Produce Episode dialog; the agent uses the produce_episode tool"),
+    ("new_episode_window", "opens the New Episode window for the person to fill in; the agent uses the produce_episode tool"),
+    ("story_to_screenplay_dialog", "opens the Story to Screenplay dialog for the person to fill in; the agent uses the produce_episode tool"),
+    ("casting_dialog", "opens the Casting dialog for the person to pick characters; the agent uses the produce_episode tool"),
+    ("producer_panel", "opens the Producer window; the agent uses the producer's own tools"),
+    ("move_stage_frames", "opens the Move Stage Frames dialog for the person to pick a range and a destination"),
+    ("bring_character_here", "opens a picker for the person to choose a character from another shot"),
+    ("mark_talk_range", "a two-press marker on the person's playhead, then a dialog to pick who talks"),
 ];
 
 /// How the agent reaches a command.
@@ -121,14 +131,14 @@ pub fn route(command: Command) -> Route {
 
         // Open a dialog or panel that needs parameters: run from args.
         New | LipSync | TraceBitmapOptions | SetScene | DirectScene | SceneryFor | Perform
-        | AddFollowThrough | AddWiggle | AddTitleCard | AiIdentifyAssets | AiRigVectorCharacter | AiRigLayers
-        | AiDirectStory | AiSplitPictureIntoLayers | TraceBoldSplit | AiGenerateBackground | AiCharacterFromImage | AiMouthChart | ClearAllKeyframes | CleanUpLayers
+        | AddFollowThrough | AddWiggle | AddPendulum | AddHairMotion | AddTitleCard | AiIdentifyAssets | AiRigVectorCharacter | AiRigLayers
+        | AiDirectStory | AiSplitPictureIntoLayers | TraceBoldSplit | TraceSplit | AiGenerateBackground | AiCharacterFromImage | AiMouthChart | ClearAllKeyframes | CleanUpLayers
         | ArrangeLayers | RepairLayerRigs | RigHead | EvenLines | OptimizeShapes | RemoveBackgroundSpecks | PasteMotion | PasteMotionSpecial | PastePose | CopyPerformance
         | PastePerformance | PastePerformanceSpecial | StoryboardMake | StoryboardEdit
         | StoryboardExport | DeleteAndFill | AiRemoveObject => Route::Args,
 
         // Needs the user, or has no document effect.
-        Quit | Close | ShortcutEditor | Snapshots | About | AiModels | PasteboardColour
+        Quit | Close | MoveStageFrames | BringCharacterHere | MarkTalkRange | ShortcutEditor | Snapshots | About | AiModels | AiGenerateImage | NextDocument | PreviousDocument | PasteboardColour
         | TestMovie | RunScript | VoicePushToTalk | VoiceMute => Route::Excluded,
         // Dialogs over BuzzEdit and Buzzcaf Studio; their tools take args.
         SendToBuzzEdit | TranscribeWithBuzzEdit | ImportScriptFromStudio => Route::Excluded,
@@ -140,20 +150,21 @@ pub fn route(command: Command) -> Route {
 
         // Everything else runs as it does from the menu or the keyboard.
         SaveSnapshot | AttachSound | RemoveSound | NewMouthSymbol | DetectBeats | FitToNarration
-        | LipSyncFromCaptions | Undo | Redo | Cut | Copy | Paste | Delete | SelectAll | Deselect
+        | LipSyncFromCaptions | Undo | Redo | Cut | Copy | Paste | PasteInPlace | Delete | SelectAll | Deselect
         | DuplicateSelection | ZoomIn | ZoomOut | ZoomActual | ZoomFitInWindow | ZoomShowFrame
-        | ZoomShowAll | ToggleRulers | ToggleGrid | ToggleGuides | ToggleSnapping
-        | TogglePasteboard | ToggleNeighbours | GroupSelection | UngroupSelection | BreakApart | BringToFront
-        | BringForward | SendBackward | SendToBack | RetargetPerformance | SwapSymbol
+        | ZoomShowAll | ToggleRulers | ToggleAutoSave | ToggleGrid | ToggleGuides | ToggleSnapping
+        | TogglePasteboard | ToggleNeighbours | GroupSelection | UngroupSelection | BreakApart | DistributeToLayers | DistributeToKeyframes | BringToFront
+        | BringForward | SendBackward | SendToBack | RetargetPerformance | SwapSymbol | NextPose | PreviousPose
         | PaintThrough | ExposeOnTwos | ExposeOnThrees | SelectSameColour | ThickenStroke
         | ThinStroke | TraceBitmap | TraceLineArt | ConvertLinesToFills | ExpandFill
-        | SmoothSelection | StraightenSelection | RecogniseShape | FlipHorizontal | FlipVertical
+        | SmoothSelection | StraightenSelection | CurveSelection | RecogniseShape | FlipHorizontal | FlipVertical
         | RotateClockwise | RotateAnticlockwise | ExtendPart | NewLayer | NewLayerFolder | MoveLayerUp
         | MoveLayerDown | NewReferenceLayer | DeleteLayer | ConvertToSymbol | NewSymbol
         | EditSymbol | EditDocument | PlaceInstance | DuplicateSymbol | SymbolToAsset
         | DeleteSymbol | NewLibraryFolder | BrushFromSelection | ToggleLayoutLock | ToggleTheme
         | ToggleReduceMotion | ResetWorkspace | SaveWorkspace | AddSun | AddSky | AddLamp
         | AddGloom | AddFire | AddStorm | ToggleLightGizmos | ToggleBoneRig | ToggleBoneMode
+        | ToggleRotateMode
         | AddScene
         | DuplicateScene | AddPerson | ClearModifiers | BakeModifiers | SetReverse
         | ClearReverse | AddProfileRight | AddProfileLeft | AddThreeQuarterRight
@@ -162,12 +173,12 @@ pub fn route(command: Command) -> Route {
         | ToggleActionsPanel | ClearScriptOutput | CreateClassicTween | CreateMotionTween
         | CreateShapeTween | RemoveTween | InsertFrame | RemoveFrame | InsertKeyframe
         | InsertBlankKeyframe | ClearKeyframe | PlayPause | NextFrame | PreviousFrame
-        | FirstFrame | LastFrame | CutFrames | CopyFrames | PasteFrames | CopyMotion | CopyPose | ClearFrames
-        | ReverseFrames | ToggleOnionSkin | ToggleAutoKeyframe | ToggleEditMultipleFrames
+        | FirstFrame | LastFrame | CutFrames | CopyFrames | PasteFrames | SelectAllFrames | CopyMotion | CopyPose | ClearFrames
+        | ReverseFrames | CopyPasteStage | ClearStageCopy | ClearTalkRanges | PuppetMode | ToggleOnionSkin | ToggleAutoKeyframe | ToggleFramesOnLockedLayers | ToggleEqualLayerLengths | ToggleEditMultipleFrames
         | ToggleProtectKeyframes | ProtectThisKeyframe | ProtectFromHere
-        | ToggleCamera | AddCameraKeyframe | RemoveCameraKeyframe | ResetCamera
+        | ToggleCamera | ToggleShadowLayer | ToggleTimelineOptions | AddCameraKeyframe | RemoveCameraKeyframe | ResetCamera
         | AddLightKeyframe | RemoveLightKeyframe | SaveAsTemplate | RenameBodyLayers
-        | RenameFaceLayers => Route::Run,
+        | RenameFaceLayers | GroupEmptyLayers | RemoveFolder | RemoveAllFolders => Route::Run,
 
         // Data-carrying: the args select the value.
         TogglePanel(_) | SetTheme(_) | SetUiScale(_) | SetWorkspacePreset(_)
@@ -306,7 +317,13 @@ fn run_command(app: &mut App, args: &Value) -> AgentResult {
 
     app.agent_editor_mut().status = None;
     app.agent_forget_last_task();
-    app.dispatch(command);
+    if matches!(command, Command::ConvertToSymbol | Command::NewSymbol) {
+        // From the menu these ask for a name in a modal; the agent has no one
+        // to answer it, so it gets the editor's direct conversion.
+        app.agent_editor_mut().run(command);
+    } else {
+        app.dispatch(command);
+    }
     // Lip Sync All Characters hears the dialogue in a job: hand the model its job id.
     if id == "lip_sync_all_characters"
         && let Some(job) = app.agent_track_last_job(id)
@@ -806,11 +823,16 @@ fn script(app: &mut App, args: &Value) -> AgentResult {
         current_frame: editor.current_frame,
         selection: editor.selection.ids(),
         active_layer: editor.selection.active_layer(),
+        selected_layers: editor.selection.script_layers(),
         config_dir: buzz_script::default_config_dir(),
         asset_root: Some(buzz_doc::assets::default_root()),
         prompt_answers: Vec::new(),
         hooks: Default::default(),
             overrides: Vec::new(),
+            dialogue: None,
+            listener: None,
+            lip_sync: None,
+            master_audio: editor.script_master_audio(),
     };
     let mut working = editor.doc.scene().clone();
     // Stop reaches the interpreter between bytecodes, like the Script panel's.
@@ -919,7 +941,7 @@ pub const AGENT_TOOLS: &[(&str, &str)] = &[
     ("script", "{code: JSFL JavaScript, one undo step; returns fl.trace output and errors}"),
     ("snapshot", "{frame?: 0-based frame} -> {png_base64, width, height}, longest side <= 768"),
     ("set_property", "{target: element:<id>|layer:<index|name> (index = inspect timeline \"index\", not \"id\")|frame:<layer>:<frame>|light:<id>|light:rig|camera|document|scene, field, value}; inspect {what:\"properties\", target} lists the fields, values and hints. {target:\"document\", field:\"playhead\", value:<0-based frame>} moves the playhead (frame 24 = 23)"),
-    ("edit_list", "{target: element:<id>|layer:<index|name> (index = inspect timeline \"index\", not \"id\")|document, list: filters|modifiers|swatches|swatch_folders|poses|bones|rig, op: get|add|remove|move|set (rig list: set_rest_pose|mirror_pose|reset_pose), index?, to?, item?}; one undo step per op, returns the list. filters (element|layer): item {kind: blur|drop_shadow|glow|bevel|adjust|gradient_map, enabled?, <kind parameters>}, move uses to. modifiers (element): item {kind: wiggle|spring|look_at|squash_stretch|breathe|blink|turn|sway|drift, <parameters>}. swatches (document): add {name, color, folder?}; set index {name?, color? (repaints linked fills), folder?|null}; remove; move index to folder. swatch_folders (document): add {name}; remove {name}|index. poses (armature element): add {name} saves the pose; set index applies (item {key:true} also keys it); remove index. bones (armature element): remove index deletes a bone; move index to parent bone|null reparents"),
+    ("edit_list", "{target: element:<id>|layer:<index|name> (index = inspect timeline \"index\", not \"id\")|document, list: filters|modifiers|swatches|swatch_folders|poses|bones|rig, op: get|add|remove|move|set (rig list: set_rest_pose|mirror_pose|reset_pose), index?, to?, item?}; one undo step per op, returns the list. filters (element|layer): item {kind: blur|drop_shadow|glow|bevel|adjust|gradient_map, enabled?, <kind parameters>}, move uses to. modifiers (element): item {kind: wiggle|spring|look_at|squash_stretch|breathe|blink|turn|sway|drift|bob (amplitude, frequency)|pendulum|hair (side 0 top|1 left|2 right|3 bottom, segments, stiffness, damping, wind, wind_rate, lag), <parameters>}. swatches (document): add {name, color, folder?}; set index {name?, color? (repaints linked fills), folder?|null}; remove; move index to folder. swatch_folders (document): add {name}; remove {name}|index. poses (armature element): add {name} saves the pose; set index applies (item {key:true} also keys it); remove index. bones (armature element): remove index deletes a bone; move index to parent bone|null reparents"),
     ("wait_for_jobs", "{timeout_s?: 1..300 (default 120)} -> {jobs:[{id, kind, status: running|done|failed, result?, error?}], running, timed_out}; waits for every AI job started in this run (ai_rig_vector_character, ai_rig_layers, ai_direct_story, ai_character_from_image, ai_scene_from_image, ai_split_picture_into_layers, ai_generate_background, transcribe) and returns as soon as none is running, or at the timeout with the ones still running; the BuzzEdit and Studio tools' jobs are waited for the same way. A finished job's result is given once"),
     ("transcribe", "{sound?: name of a sound in the library, path?: audio file} (exactly one) -> {started:true, job}; Whisper runs in the background (the multilingual model when installed, else base.en); call wait_for_jobs for {text, language, model, timing, speakers:\"not identified\", segments:[{start_s, end_s, text}]}. There is no speaker separation: infer who speaks from the content"),
     ("send_to_buzzedit", "{scope?: document|scene (default document: the whole film; scene: the scene being edited), project?: BuzzEdit project id from buzzedit_projects (default: a new BuzzEdit project), path?: .mp4 to write (must not exist; default beside the document), start?: bool (launch BuzzEdit if it is not running)} -> {started:true, job}; exports an MP4 on the export queue, then imports it into BuzzEdit; wait_for_jobs gives {project_id, project_name, new_project, video}. Needs ffmpeg"),

@@ -68,12 +68,17 @@ impl StrokeSample {
 }
 
 /// What drives the width along a stroke.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum WidthResponse {
     /// Constant width, which is what Animate's plain Brush does.
     Uniform,
-    /// Follow the device's pressure.
-    Pressure,
+    /// Follow the device's pressure, read across the range `low`–`high`: a
+    /// press at or under `low` paints the thinnest line, one at or over `high`
+    /// the full width, and the pressures between are spread evenly over the
+    /// widths between. A light hand narrows `high` so it reaches full width
+    /// without bearing down; a heavy one raises `low` so resting the pen does
+    /// not already lay down a line.
+    Pressure { low: f64, high: f64 },
     /// Follow speed: fast strokes thin out, slow ones stay fat. This is the
     /// fallback on a mouse, which has no pressure to report, and it is what
     /// makes a mouse-drawn line look drawn rather than extruded.
@@ -83,12 +88,17 @@ pub enum WidthResponse {
     Speed { reference_speed: f64 },
 }
 
+impl WidthResponse {
+    /// Pressure over the device's whole range.
+    pub const PRESSURE: Self = Self::Pressure { low: 0.0, high: 1.0 };
+}
+
 /// Which ends of a stroke narrow to a point.
 ///
 /// A brush that tapers **one** end is the ordinary calligraphic mark: it
 /// starts where the nib was put down, full width, and lifts away to nothing.
 /// Tapering both is a leaf, and tapering neither is a marker pen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum TaperEnds {
     /// Neither end tapers: both get a round cap.
     Neither,
@@ -236,7 +246,7 @@ const POOL_SPEED: f64 = 400.0;
 const MAX_POOL: f64 = 0.6;
 
 /// How a brush turns a stroke into artwork.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushProfile {
     /// Width at full pressure, in document units.
     pub width: f64,
@@ -309,7 +319,16 @@ impl BrushProfile {
         let min = self.min_ratio.clamp(0.0, 1.0);
         let factor = match self.response {
             WidthResponse::Uniform => 1.0,
-            WidthResponse::Pressure => pressure.clamp(0.0, 1.0),
+            WidthResponse::Pressure { low, high } => {
+                let (low, high) = (low.clamp(0.0, 1.0), high.clamp(0.0, 1.0));
+                if high - low > 1e-6 {
+                    ((pressure - low) / (high - low)).clamp(0.0, 1.0)
+                } else if pressure >= high {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
             WidthResponse::Speed { reference_speed } => {
                 let reference = reference_speed.max(1e-6);
                 // Fast is thin. Clamped so an implausible speed spike — the
@@ -325,6 +344,7 @@ impl BrushProfile {
         Conditioning {
             smoothing: self.smoothing,
             stabiliser: self.stabiliser,
+            finished: true,
         }
     }
 
@@ -426,6 +446,593 @@ impl BrushOutput {
 }
 
 // ---------------------------------------------------------------------------
+// The spine of a drawn stroke
+// ---------------------------------------------------------------------------
+
+/// **What a brush stroke was drawn from**: the pointer samples and the profile
+/// that turned them into an outline.
+///
+/// A committed brush stroke is a filled outline, and an outline has no
+/// centreline or width left in it — smoothing it refits both edges separately
+/// and rounds off the tapers, and there is no width to change. Keeping the
+/// spine beside the outline is what lets a drawn stroke be made thicker, thinner
+/// or smoother afterwards: change the samples or the profile and build it
+/// again, with the very function that built it the first time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrushSpine {
+    pub samples: Vec<StrokeSample>,
+    pub profile: BrushProfile,
+    /// [`path_fingerprint`] of the outline this spine last produced. Anything
+    /// that edits the outline some other way — an eraser, a lasso cut, an
+    /// anchor drag — leaves the two disagreeing, and the spine is then simply
+    /// not used: see [`Self::describes`].
+    pub fingerprint: u64,
+}
+
+impl BrushSpine {
+    /// A spine, fingerprinted against the outline it builds.
+    pub fn new(samples: Vec<StrokeSample>, profile: BrushProfile) -> Self {
+        let mut spine = Self {
+            samples,
+            profile,
+            fingerprint: 0,
+        };
+        spine.fingerprint = path_fingerprint(&spine.outline());
+        spine
+    }
+
+    /// The outline these samples and this profile build — exactly what
+    /// [`fluid_outline`] gives for a finished stroke.
+    pub fn outline(&self) -> BezPath {
+        fluid_outline(&self.samples, &self.profile, &BrushBudget::default()).path
+    }
+
+    /// Is `path` still the outline this spine built?
+    pub fn describes(&self, path: &BezPath) -> bool {
+        path_fingerprint(path) == self.fingerprint
+    }
+
+    /// The same stroke with new samples or a new profile, re-fingerprinted.
+    pub fn rebuilt(samples: Vec<StrokeSample>, profile: BrushProfile) -> (Self, BezPath) {
+        let spine = Self::new(samples, profile);
+        let path = spine.outline();
+        (spine, path)
+    }
+
+    /// The samples thinned to about one per `width / 2` of travel — dense
+    /// enough to keep the stroke's shape, sparse enough that a neighbour
+    /// average actually moves something. A pointer at 1000 Hz lays samples
+    /// a fraction of a unit apart, and smoothing those is smoothing noise.
+    fn spaced_samples(&self) -> Vec<StrokeSample> {
+        let budget = BrushBudget {
+            min_spacing: (self.profile.width * 0.5).clamp(1.5, 12.0),
+            ..BrushBudget::default()
+        };
+        decimate(&self.samples, &budget)
+    }
+
+    /// **Smoother**: the centreline evened out by `strength` (`0`–`1`), and
+    /// the width along it with it, tapers kept. **Every press goes further**,
+    /// as Animate's Smooth does: the first takes out the hand's wobble, the
+    /// next the bumps a size up, and the swelling and thinning a fast or slow
+    /// hand gave the width evens out a little more each time.
+    ///
+    /// A Gaussian along the stroke rather than a neighbour average: the
+    /// neighbour average works in samples, so it barely touched a wobble a
+    /// few samples long. This one works in distance — see [`smooth_sigma`].
+    pub fn smoothed(&self, strength: f64) -> (Self, BezPath) {
+        let before = self.spaced_samples();
+        let points: Vec<Point> = before.iter().map(|s| s.point).collect();
+        let sigma = smooth_sigma(reshape_scale(self.profile.width, &points), strength);
+        let mut after = moved_samples(&before, &gaussian_along(&points, sigma));
+        even_out_width(&mut after, sigma);
+        Self::rebuilt(after, self.profile)
+    }
+
+    /// **Curvier**: the stroke bowed further from the straight line between
+    /// its ends — every point moved `amount` more of the way it already is
+    /// from that line (`0.4` is 40 % further), so a gentle arc becomes a
+    /// rounder one and an S deepens both its turns. The ends stay where they
+    /// were drawn, and a straight stroke stays straight: there is no bend in
+    /// it to grow. The opposite of [`Self::straightened`].
+    ///
+    /// The hand's wobble is evened out a little first, so it is the bend that
+    /// grows and not the jitter.
+    ///
+    /// A stroke that comes back on itself — a loop, a circle — has no line
+    /// between its ends to bow away from, and comes back unchanged.
+    pub fn curvier(&self, amount: f64) -> (Self, BezPath) {
+        let before = self.spaced_samples();
+        let points: Vec<Point> = before.iter().map(|s| s.point).collect();
+        let calm = gaussian_along(&points, reshape_scale(self.profile.width, &points) * 0.5);
+        let Some(bent) = bend_from_chord(&calm, amount.max(0.0)) else {
+            return Self::rebuilt(self.samples.clone(), self.profile);
+        };
+        Self::rebuilt(moved_samples(&before, &bent), self.profile)
+    }
+
+    /// **Straighter**, by `strength` (`0`–`1`): the wobble between the
+    /// stroke's corners pulled part of the way onto straight runs — see
+    /// [`straighten_points`]. **Every press goes further**, as Animate's
+    /// Straighten does, until the runs are straight; the width along them is
+    /// kept as drawn.
+    pub fn straightened(&self, strength: f64) -> (Self, BezPath) {
+        let before = self.spaced_samples();
+        let points: Vec<Point> = before.iter().map(|s| s.point).collect();
+        let (size, pull) = straighten_step(reshape_scale(self.profile.width, &points), strength);
+        Self::rebuilt(moved_samples(&before, &straighten_points(&points, size, pull)), self.profile)
+    }
+
+    /// The stroke following `path` instead — a recognised circle or line, say
+    /// — drawn at an even pace over the time the original took.
+    pub fn retraced(&self, path: &BezPath) -> (Self, BezPath) {
+        let mut points = Vec::new();
+        kurbo::flatten(path.iter(), 0.25, |el| match el {
+            kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push(p),
+            _ => {}
+        });
+        let (t0, t1) = (
+            self.samples.first().map_or(0.0, |s| s.time),
+            self.samples.last().map_or(0.0, |s| s.time),
+        );
+        let pressure = if self.samples.is_empty() {
+            1.0
+        } else {
+            self.samples.iter().map(|s| s.pressure).sum::<f64>() / self.samples.len() as f64
+        };
+        let n = points.len().max(2) - 1;
+        let samples: Vec<StrokeSample> = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| StrokeSample {
+                point: *p,
+                pressure,
+                time: t0 + (t1 - t0) * i as f64 / n as f64,
+            })
+            .collect();
+        let step = (self.profile.width * 0.5).clamp(1.5, 12.0);
+        Self::rebuilt(resample_samples(&samples, step), self.profile)
+    }
+
+    /// The same stroke `width` across at full pressure.
+    pub fn with_width(&self, width: f64) -> (Self, BezPath) {
+        let profile = BrushProfile {
+            width: width.max(0.1),
+            ..self.profile
+        };
+        Self::rebuilt(self.samples.clone(), profile)
+    }
+
+    /// The same samples under another profile — smoothing, taper, tip.
+    pub fn with_profile(&self, profile: BrushProfile) -> (Self, BezPath) {
+        Self::rebuilt(self.samples.clone(), profile)
+    }
+
+    /// The centreline the stroke is built along, for hit-testing and display.
+    pub fn centreline(&self) -> BezPath {
+        centreline(&condition(
+            &self.samples,
+            self.profile.conditioning(),
+            &BrushBudget::default(),
+        ))
+    }
+}
+
+/// Distance along `points` to each of them, the first at `0`.
+pub(crate) fn arc_lengths(points: &[Point]) -> Vec<f64> {
+    let mut total = 0.0;
+    let mut out = Vec::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        if i > 0 {
+            total += (*p - points[i - 1]).hypot();
+        }
+        out.push(total);
+    }
+    out
+}
+
+/// How long a wobble is, on a line `points` drawn `width` wide, for one
+/// press at middle strength to even it out: the width, or a fortieth of the
+/// length for a long thin line, whichever is more. A fixed size would be
+/// nothing on a long sweep and everything on a short flick.
+pub(crate) fn reshape_scale(width: f64, points: &[Point]) -> f64 {
+    let length = arc_lengths(points).last().copied().unwrap_or(0.0);
+    width.max(length / 40.0).clamp(1.0, 60.0)
+}
+
+/// **One press of Smooth at `strength`**: how far along the line each point
+/// is averaged over. Pressing twice is one press `√2` as far, so each press
+/// reaches bumps a size bigger than the last.
+pub(crate) fn smooth_sigma(scale: f64, strength: f64) -> f64 {
+    scale * (0.4 + 2.0 * strength.clamp(0.0, 1.0))
+}
+
+/// **One press of Straighten at `strength`**: how big a bump is wobble to be
+/// taken out rather than a corner of the drawing, and how much of the way to
+/// straight one press goes. Three presses at middle strength leave a tenth.
+pub(crate) fn straighten_step(scale: f64, strength: f64) -> (f64, f64) {
+    let strength = strength.clamp(0.0, 1.0);
+    (scale * (0.5 + strength), 0.35 + 0.4 * strength)
+}
+
+/// **A Gaussian along the line**, `sigma` long, measured in distance rather
+/// than in samples, so a stroke sampled densely and one sampled sparsely are
+/// smoothed alike.
+///
+/// The ends are held. Past each end the line is mirrored *through* it — a
+/// point reflection, not a mirror image — so an end is its own average, the
+/// direction the line was heading in carries on, and the last stretch is
+/// evened out like the rest instead of being left as drawn.
+pub fn gaussian_along(points: &[Point], sigma: f64) -> Vec<Point> {
+    let values: Vec<Vec2> = points.iter().map(|p| p.to_vec2()).collect();
+    gaussian_at(&values, &arc_lengths(points), sigma)
+        .into_iter()
+        .map(Vec2::to_point)
+        .collect()
+}
+
+/// [`gaussian_along`] for any values laid out at the distances `at` — the
+/// offsets of a stroke's edges from its middle, say. The ends are held the
+/// same way, so a taper that comes to a point still does.
+pub(crate) fn gaussian_at(values: &[Vec2], at: &[f64], sigma: f64) -> Vec<Vec2> {
+    let n = values.len().min(at.len());
+    if n < 3 || !(sigma > 0.0) {
+        return values.to_vec();
+    }
+    let s = &at[..n];
+    let total = s[n - 1] - s[0];
+    if !(total > 0.0) {
+        return values.to_vec();
+    }
+    // Each value stands for half the gap on either side of it, which is what
+    // keeps an unevenly spaced line from leaning towards its dense parts.
+    let share: Vec<f64> = (0..n)
+        .map(|i| {
+            let before = if i > 0 { s[i] - s[i - 1] } else { 0.0 };
+            let after = if i + 1 < n { s[i + 1] - s[i] } else { 0.0 };
+            0.5 * (before + after)
+        })
+        .collect();
+    let (first, last) = (values[0], values[n - 1]);
+    let (s0, s1) = (s[0], s[n - 1]);
+    let reach = 3.0 * sigma;
+    let mut out = values[..n].to_vec();
+    for i in 1..n - 1 {
+        let mut sum = Vec2::ZERO;
+        let mut weight = 0.0;
+        let mut take = |pos: f64, v: Vec2, share: f64| {
+            let d = pos - s[i];
+            if d.abs() <= reach {
+                let w = (-(d * d) / (2.0 * sigma * sigma)).exp() * share;
+                sum += v * w;
+                weight += w;
+            }
+        };
+        let lo = s.partition_point(|&x| x < s[i] - reach);
+        let hi = s.partition_point(|&x| x <= s[i] + reach);
+        for j in lo..hi {
+            take(s[j], values[j], share[j]);
+        }
+        // The stretch mirrored through the start, at 2·s0 − s[j], and through
+        // the end, at 2·s1 − s[j]. The ends themselves are not mirrored: they
+        // are already counted, and counting them twice would pin them harder.
+        for j in 1..s.partition_point(|&x| x <= 2.0 * s0 - s[i] + reach) {
+            take(2.0 * s0 - s[j], first * 2.0 - values[j], share[j]);
+        }
+        for j in s.partition_point(|&x| x < 2.0 * s1 - s[i] - reach)..n - 1 {
+            take(2.0 * s1 - s[j], last * 2.0 - values[j], share[j]);
+        }
+        if weight > 0.0 {
+            out[i] = sum / weight;
+        }
+    }
+    out
+}
+
+/// **A Gaussian round a closed outline**, `sigma` long: [`gaussian_along`]
+/// for a ring, which has no ends to hold. An outline shrinks a little under
+/// it, as a fill does under Animate's Smooth.
+pub fn gaussian_ring(points: &[Point], sigma: f64) -> Vec<Point> {
+    let n = points.len();
+    if n < 4 || !(sigma > 0.0) {
+        return points.to_vec();
+    }
+    let gaps: Vec<f64> = (0..n).map(|i| (points[(i + 1) % n] - points[i]).hypot()).collect();
+    let perimeter: f64 = gaps.iter().sum();
+    if !(perimeter > 0.0) {
+        return points.to_vec();
+    }
+    let reach = (3.0 * sigma).min(perimeter / 2.0);
+    let share = |i: usize| 0.5 * (gaps[(i + n - 1) % n] + gaps[i]);
+    let weigh = |d: f64| (-(d * d) / (2.0 * sigma * sigma)).exp();
+    (0..n)
+        .map(|i| {
+            let mut sum = points[i].to_vec2() * share(i);
+            let mut weight = share(i);
+            for forward in [true, false] {
+                let (mut j, mut d) = (i, 0.0);
+                for _ in 0..n / 2 {
+                    d += if forward { gaps[j] } else { gaps[(j + n - 1) % n] };
+                    j = if forward { (j + 1) % n } else { (j + n - 1) % n };
+                    if d > reach {
+                        break;
+                    }
+                    let w = weigh(d) * share(j);
+                    sum += points[j].to_vec2() * w;
+                    weight += w;
+                }
+            }
+            (sum / weight).to_point()
+        })
+        .collect()
+}
+
+/// **Straighten a line part of the way**: its corners found with
+/// Douglas–Peucker at `size` — a bump smaller than that is wobble, a bigger
+/// one is a corner of the drawing — and every point between two corners
+/// moved `pull` (`0`–`1`) of the way onto the straight run joining them, at
+/// the same share of its length. Pressed again it goes further, the wobble
+/// shrinking by the same share each time, until the runs are straight; the
+/// ends and the corners stay where they are.
+pub fn straighten_points(points: &[Point], size: f64, pull: f64) -> Vec<Point> {
+    let n = points.len();
+    if n < 3 || !(size > 0.0) {
+        return points.to_vec();
+    }
+    let keep = douglas_peucker_open(points, size);
+    let s = arc_lengths(points);
+    let pull = pull.clamp(0.0, 1.0);
+    let mut out = points.to_vec();
+    let mut a = 0;
+    for b in 1..n {
+        if !keep[b] {
+            continue;
+        }
+        let span = s[b] - s[a];
+        for i in a + 1..b {
+            let f = if span > 0.0 { (s[i] - s[a]) / span } else { 0.5 };
+            out[i] = points[i].lerp(points[a].lerp(points[b], f), pull);
+        }
+        a = b;
+    }
+    out
+}
+
+/// Which of `points` Douglas–Peucker keeps at `tolerance`, the ends always.
+fn douglas_peucker_open(points: &[Point], tolerance: f64) -> Vec<bool> {
+    let n = points.len();
+    let mut keep = vec![false; n];
+    if n == 0 {
+        return keep;
+    }
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (pa, pb) = (points[a], points[b]);
+        let chord = pb - pa;
+        let length = chord.hypot();
+        let mut worst = (0.0, a);
+        for (i, p) in points.iter().enumerate().take(b).skip(a + 1) {
+            let d = if length > 1e-12 {
+                (chord.cross(*p - pa) / length).abs()
+            } else {
+                (*p - pa).hypot()
+            };
+            if d > worst.0 {
+                worst = (d, i);
+            }
+        }
+        if worst.0 > tolerance {
+            keep[worst.1] = true;
+            stack.push((a, worst.1));
+            stack.push((worst.1, b));
+        }
+    }
+    keep
+}
+
+/// **The width evened out too**, over `sigma` of the stroke: the pressure,
+/// and the pace each stretch was drawn at, which is what a fluid brush's
+/// width follows. A hand that sped up and slowed down left the stroke
+/// swelling and thinning; this is what smooths the edges, not only the line.
+fn even_out_width(samples: &mut [StrokeSample], sigma: f64) {
+    let n = samples.len();
+    if n < 3 {
+        return;
+    }
+    let points: Vec<Point> = samples.iter().map(|s| s.point).collect();
+    let at = arc_lengths(&points);
+    let pressure: Vec<Vec2> = samples.iter().map(|s| Vec2::new(s.pressure, 0.0)).collect();
+    for (s, p) in samples.iter_mut().zip(gaussian_at(&pressure, &at, sigma)) {
+        s.pressure = p.x.clamp(0.0, 1.0);
+    }
+    // Seconds per unit of length, one for each stretch, at its middle. A
+    // stretch with no length has no pace and keeps its own time.
+    let mut middles = Vec::with_capacity(n - 1);
+    let mut paces = Vec::with_capacity(n - 1);
+    for i in 1..n {
+        let length = at[i] - at[i - 1];
+        if length > 1e-9 {
+            middles.push(0.5 * (at[i] + at[i - 1]));
+            paces.push(Vec2::new((samples[i].time - samples[i - 1].time) / length, 0.0));
+        }
+    }
+    if paces.len() < 3 {
+        return;
+    }
+    let even = gaussian_at(&paces, &middles, sigma);
+    let mut k = 0;
+    let mut time = samples[0].time;
+    for i in 1..n {
+        let length = at[i] - at[i - 1];
+        let dt = if length > 1e-9 {
+            let pace = even[k].x.max(0.0);
+            k += 1;
+            pace * length
+        } else {
+            samples[i].time - samples[i - 1].time
+        };
+        time += dt;
+        samples[i].time = time;
+    }
+}
+
+/// **Bow a line further from the chord between its ends**: each point moved
+/// `amount` more of the way it already is from where the chord would put it
+/// at the same fraction of the length. `None` for a line that comes back on
+/// itself, which has no chord worth bowing away from — growing one would
+/// only swell the loop.
+pub fn bend_from_chord(points: &[Point], amount: f64) -> Option<Vec<Point>> {
+    let s = arc_lengths(points);
+    let total = *s.last()?;
+    let (start, end) = (*points.first()?, *points.last()?);
+    if points.len() < 3 || total <= 0.0 || (end - start).hypot() < total * 0.15 {
+        return None;
+    }
+    Some(
+        points
+            .iter()
+            .zip(&s)
+            .map(|(p, at)| {
+                let on_chord = start.lerp(end, at / total);
+                *p + (*p - on_chord) * amount
+            })
+            .collect(),
+    )
+}
+
+/// `before` moved to `points`, **each piece still crossed at the speed it was
+/// drawn at**. The width of a fluid stroke answers to speed, and moved points
+/// with their old times would be a stroke that thickens wherever it got
+/// shorter and thins wherever it got longer — smoothing that also re-weighs
+/// the line.
+fn moved_samples(before: &[StrokeSample], points: &[Point]) -> Vec<StrokeSample> {
+    let mut out = before.to_vec();
+    for i in 0..out.len().min(points.len()) {
+        out[i].point = points[i];
+        if i > 0 {
+            let dt = before[i].time - before[i - 1].time;
+            let was = (before[i].point - before[i - 1].point).hypot();
+            let now = (points[i] - points[i - 1]).hypot();
+            let dt = if was > 1e-9 { dt * now / was } else { dt };
+            out[i].time = out[i - 1].time + dt;
+        }
+    }
+    out
+}
+
+/// Samples laid every `step` along the polyline through `samples`, with
+/// pressure and time carried linearly between the originals.
+pub fn resample_samples(samples: &[StrokeSample], step: f64) -> Vec<StrokeSample> {
+    if samples.len() < 2 || step <= 0.0 {
+        return samples.to_vec();
+    }
+    let mut out = vec![samples[0]];
+    for pair in samples.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let length = (b.point - a.point).hypot();
+        let pieces = (length / step).ceil().max(1.0) as usize;
+        for k in 1..=pieces {
+            let t = k as f64 / pieces as f64;
+            out.push(StrokeSample {
+                point: a.point.lerp(b.point, t),
+                pressure: a.pressure + (b.pressure - a.pressure) * t,
+                time: a.time + (b.time - a.time) * t,
+            });
+        }
+    }
+    out
+}
+
+/// A cheap identity for a path's exact geometry: equal paths give equal
+/// fingerprints, and any edit to an element almost certainly changes it.
+pub fn path_fingerprint(path: &BezPath) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for el in path.elements() {
+        let points: &[Point] = match el {
+            kurbo::PathEl::MoveTo(p) => {
+                0u8.hash(&mut h);
+                std::slice::from_ref(p)
+            }
+            kurbo::PathEl::LineTo(p) => {
+                1u8.hash(&mut h);
+                std::slice::from_ref(p)
+            }
+            kurbo::PathEl::QuadTo(a, b) => {
+                2u8.hash(&mut h);
+                a.x.to_bits().hash(&mut h);
+                a.y.to_bits().hash(&mut h);
+                std::slice::from_ref(b)
+            }
+            kurbo::PathEl::CurveTo(a, b, c) => {
+                3u8.hash(&mut h);
+                for q in [a, b] {
+                    q.x.to_bits().hash(&mut h);
+                    q.y.to_bits().hash(&mut h);
+                }
+                std::slice::from_ref(c)
+            }
+            kurbo::PathEl::ClosePath => {
+                4u8.hash(&mut h);
+                &[]
+            }
+        };
+        for p in points {
+            p.x.to_bits().hash(&mut h);
+            p.y.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// **Drop samples the stroke's shape does not need** — Douglas–Peucker on the
+/// sample points, keeping each survivor's pressure and time so the width it
+/// rebuilds with still answers to how the stroke was drawn.
+pub fn simplify_samples(samples: &[StrokeSample], tolerance: f64) -> Vec<StrokeSample> {
+    if samples.len() < 3 || tolerance <= 0.0 {
+        return samples.to_vec();
+    }
+    let mut keep = vec![false; samples.len()];
+    keep[0] = true;
+    keep[samples.len() - 1] = true;
+    let mut stack = vec![(0usize, samples.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (pa, pb) = (samples[a].point, samples[b].point);
+        let chord = pb - pa;
+        let length = chord.hypot();
+        let mut worst = (0.0, a);
+        for (i, s) in samples.iter().enumerate().take(b).skip(a + 1) {
+            let d = if length > 1e-12 {
+                (chord.cross(s.point - pa) / length).abs()
+            } else {
+                (s.point - pa).hypot()
+            };
+            if d > worst.0 {
+                worst = (d, i);
+            }
+        }
+        if worst.0 > tolerance {
+            keep[worst.1] = true;
+            stack.push((a, worst.1));
+            stack.push((worst.1, b));
+        }
+    }
+    samples
+        .iter()
+        .zip(keep)
+        .filter_map(|(s, k)| k.then_some(*s))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Conditioning
 // ---------------------------------------------------------------------------
 
@@ -451,6 +1058,11 @@ pub struct Conditioning {
     pub smoothing: f64,
     /// `0.0` is off; higher drags the ink further behind the pointer.
     pub stabiliser: f64,
+    /// **Has the pointer lifted?** Only a finished stroke has its stabilised
+    /// tail eased back onto the pointer — see [`stabilise`]. While the stroke
+    /// is still being drawn the ink stays behind the pen, so what is already
+    /// on the paper does not crawl back towards the jitter on every move.
+    pub finished: bool,
 }
 
 impl Default for Conditioning {
@@ -458,6 +1070,7 @@ impl Default for Conditioning {
         Self {
             smoothing: 0.5,
             stabiliser: 0.0,
+            finished: true,
         }
     }
 }
@@ -469,6 +1082,7 @@ impl Conditioning {
         Self {
             smoothing,
             stabiliser: 0.0,
+            finished: true,
         }
     }
 }
@@ -493,7 +1107,7 @@ pub fn condition(
     how: Conditioning,
     budget: &BrushBudget,
 ) -> Vec<StrokeSample> {
-    let steadied = stabilise(samples, how.stabiliser);
+    let steadied = stabilise_live(samples, how.stabiliser, how.finished);
     let decimated = decimate(&steadied, budget);
     smooth_samples(&decimated, how.smoothing)
 }
@@ -523,6 +1137,16 @@ pub fn condition(
 /// pointer let go. That is the catch-up every stabiliser does when you stop
 /// moving, and it is the reason this cannot simply be a lag.
 pub fn stabilise(samples: &[StrokeSample], strength: f64) -> Vec<StrokeSample> {
+    stabilise_live(samples, strength, true)
+}
+
+/// [`stabilise`], for a stroke that may still be in progress.
+///
+/// With `finished` false the catch-up is left out: the tail would otherwise be
+/// eased onto the raw pointer on every move and then pulled away again by the
+/// next one, so the end of a live stroke wriggled with exactly the jitter the
+/// stabiliser exists to hide. The catch-up belongs to the moment the pen lifts.
+pub fn stabilise_live(samples: &[StrokeSample], strength: f64, finished: bool) -> Vec<StrokeSample> {
     let strength = strength.clamp(0.0, 1.0);
     if strength <= 0.0 || samples.len() < 3 {
         return samples.to_vec();
@@ -538,6 +1162,9 @@ pub fn stabilise(samples: &[StrokeSample], strength: f64) -> Vec<StrokeSample> {
     for i in 1..samples.len() {
         position = position.lerp(samples[i].point.to_vec2(), follow);
         out[i].point = position.to_point();
+    }
+    if !finished {
+        return out;
     }
 
     // Ease the tail back onto the real samples, so the stroke ends where the
@@ -731,13 +1358,31 @@ pub fn fluid_outline(
     profile: &BrushProfile,
     budget: &BrushBudget,
 ) -> BrushOutput {
-    let conditioned = condition(samples, profile.conditioning(), budget);
+    fluid_outline_live(samples, profile, budget, true)
+}
+
+/// [`fluid_outline`] for a stroke that may still be in progress — the live
+/// preview passes `finished: false`. See [`Conditioning::finished`].
+pub fn fluid_outline_live(
+    samples: &[StrokeSample],
+    profile: &BrushProfile,
+    budget: &BrushBudget,
+    finished: bool,
+) -> BrushOutput {
+    let conditioned = condition(
+        samples,
+        Conditioning {
+            finished,
+            ..profile.conditioning()
+        },
+        budget,
+    );
     if conditioned.len() < 2 {
-        // A tap, not a drag. Animate paints a dot, so we do too.
+        // A tap, not a drag. Animate paints a dot, so we do too — the size of
+        // the brush, which is what the cursor ring promised. Pooling it as
+        // well made a tap visibly bigger than the brush it came from.
         if let Some(sample) = conditioned.first() {
-            let mut width = profile.width_at(sample.pressure, 0.0);
-            // A stroke that never moved has lingered completely: full pooling.
-            width *= 1.0 + MAX_POOL * profile.spread();
+            let width = profile.width_at(sample.pressure, 0.0);
             if width > 0.0 {
                 return BrushOutput::plain(tap_shape(sample.point, width, profile.tip));
             }
@@ -831,7 +1476,10 @@ fn widths_along(samples: &[StrokeSample], profile: &BrushProfile) -> Vec<f64> {
     }
 
     // Speed from the samples either side, so a single late sample does not
-    // produce a spike.
+    // produce a spike — and then eased from sample to sample, because pointer
+    // timestamps are noisy and a raw two-sample speed turns that noise into
+    // beads along the stroke. Speed is a hand's momentum, and momentum does
+    // not change between two events a few milliseconds apart.
     let mut speeds = Vec::with_capacity(n);
     for i in 0..n {
         let speed = if n < 2 {
@@ -842,8 +1490,19 @@ fn widths_along(samples: &[StrokeSample], profile: &BrushProfile) -> Vec<f64> {
             let dd = (b.point - a.point).hypot();
             if dt > 1e-6 { dd / dt } else { 0.0 }
         };
-        speeds.push(speed);
+        let eased = match speeds.last() {
+            Some(&previous) => previous * 0.7 + speed * 0.3,
+            None => speed,
+        };
+        speeds.push(eased);
     }
+
+    // The width the pressure or speed asks for, averaged over a short stretch
+    // of the stroke so it swells and thins rather than flickering.
+    let base: Vec<f64> = (0..n)
+        .map(|i| profile.width_at(samples[i].pressure, speeds[i]))
+        .collect();
+    let base = box_average(&base, &distances, profile.width.max(1.0) * 0.75);
 
     // **Pooling.** Runny paint spreads where the brush lingers: a slow or
     // stopped stroke gets fatter, exactly as thin paint pools on paper. `spread`
@@ -862,7 +1521,7 @@ fn widths_along(samples: &[StrokeSample], profile: &BrushProfile) -> Vec<f64> {
     };
 
     for i in 0..n {
-        let mut width = profile.width_at(samples[i].pressure, speeds[i]);
+        let mut width = base[i];
 
         // Applied before the taper, so a tapered end still reaches a point
         // instead of pooling into a blob.
@@ -1522,6 +2181,7 @@ mod tests {
             Conditioning {
                 smoothing: 0.0,
                 stabiliser: 0.9,
+                finished: true,
             },
             &budget,
         );
@@ -1656,7 +2316,7 @@ mod tests {
     #[test]
     fn pressure_drives_the_width_when_the_device_reports_it() {
         let profile = BrushProfile {
-            response: WidthResponse::Pressure,
+            response: WidthResponse::PRESSURE,
             taper: 0.0,
             smoothing: 0.0,
             width: 20.0,
@@ -2420,5 +3080,98 @@ mod tests {
         let samples = drag(Point::ZERO, Point::new(50.0, 0.0), 20);
         let out = fluid_outline(&samples, &profile, &BrushBudget::default());
         assert!(out.path.bounding_box().height() < 1e-6);
+    }
+
+    /// A 400-unit arc sagging 60, drawn with a 4-unit hand wobble every 35
+    /// and a finer 1.5 one every 9, sampled the way a pointer is.
+    fn wobbly_arc() -> Vec<StrokeSample> {
+        use std::f64::consts::{PI, TAU};
+        (0..=600)
+            .map(|i| {
+                let t = f64::from(i) / 600.0;
+                let x = 400.0 * t;
+                let wobble = 4.0 * (x / 35.0 * TAU).sin() + 1.5 * (x / 9.0 * TAU).sin();
+                StrokeSample {
+                    point: Point::new(x, -60.0 * (PI * t).sin() + wobble),
+                    pressure: 1.0,
+                    time: t * 0.6,
+                }
+            })
+            .collect()
+    }
+
+    /// How far, on average, a spine strays from the arc it was meant to be.
+    fn off_the_arc(spine: &BrushSpine) -> f64 {
+        let sum: f64 = spine
+            .samples
+            .iter()
+            .map(|s| (s.point.y + 60.0 * (std::f64::consts::PI * s.point.x / 400.0).sin()).powi(2))
+            .sum();
+        (sum / spine.samples.len() as f64).sqrt()
+    }
+
+    fn sag(spine: &BrushSpine) -> f64 {
+        -spine.samples.iter().map(|s| s.point.y).fold(f64::MAX, f64::min)
+    }
+
+    /// **One press of Smooth takes the wobble out and leaves the bend**, and
+    /// **every press after it still does something**, as Animate's does —
+    /// the line rounds out a little more each time, and the arc is still an
+    /// arc after five.
+    #[test]
+    fn smoothing_a_spine_removes_wobble_and_keeps_the_arc() {
+        let spine = BrushSpine::new(wobbly_arc(), BrushProfile { width: 8.0, ..Default::default() });
+        let raw = off_the_arc(&spine);
+        let once = spine.smoothed(0.5).0;
+        assert!(off_the_arc(&once) < raw * 0.25, "{} left of {raw}", off_the_arc(&once));
+        let mut again = once.clone();
+        for press in 2..=5 {
+            let next = again.smoothed(1.0).0;
+            assert!(next.outline() != again.outline(), "press {press} changed nothing");
+            again = next;
+        }
+        assert!(sag(&again) > 50.0, "the arc sags only {} after five presses", sag(&again));
+        assert!(spine.smoothed(0.0).0.samples.len() > 2);
+        let (first, last) = (spine.samples[0].point, spine.samples.last().unwrap().point);
+        assert_eq!(once.samples[0].point, first);
+        assert_eq!(once.samples.last().unwrap().point, last);
+        assert!(once.describes(&once.outline()));
+    }
+
+    /// **Curvier bows the arc further and keeps the ends**, and the stroke is
+    /// as wide as it was: moved points keep the pace they were drawn at.
+    #[test]
+    fn curvier_deepens_a_spine_and_keeps_its_ends_and_width() {
+        let profile = BrushProfile { width: 8.0, ..Default::default() };
+        let spine = BrushSpine::new(wobbly_arc(), profile).smoothed(1.0).0;
+        let bowed = spine.curvier(0.4).0;
+        assert!(
+            (sag(&bowed) / sag(&spine) - 1.4).abs() < 0.08,
+            "{} from {}",
+            sag(&bowed),
+            sag(&spine)
+        );
+        assert_eq!(bowed.samples[0].point, spine.samples[0].point);
+        assert_eq!(bowed.samples.last().unwrap().point, spine.samples.last().unwrap().point);
+        // Width: the outline's area over the centreline's length.
+        let width = |s: &BrushSpine| {
+            s.outline().area().abs() / s.centreline().segments().map(|g| g.arclen(0.1)).sum::<f64>()
+        };
+        assert!(
+            (width(&bowed) / width(&spine) - 1.0).abs() < 0.1,
+            "{} against {}",
+            width(&bowed),
+            width(&spine)
+        );
+
+        // A loop has no chord to bow away from.
+        let circle: Vec<StrokeSample> = (0..=100)
+            .map(|i| {
+                let a = f64::from(i) / 100.0 * std::f64::consts::TAU;
+                StrokeSample { point: Point::new(a.cos() * 50.0, a.sin() * 50.0), pressure: 1.0, time: f64::from(i) * 0.01 }
+            })
+            .collect();
+        let ring = BrushSpine::new(circle, profile);
+        assert_eq!(ring.curvier(0.4).0.samples, ring.samples);
     }
 }

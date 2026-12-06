@@ -200,6 +200,7 @@ impl AssetLibrary {
         }
         self.assets.sort_by_key(|a| a.label());
         self.folders.sort();
+        scan_cache::flush();
     }
 
     fn walk(&mut self, dir: &Path, folder: &str) -> std::io::Result<()> {
@@ -253,18 +254,32 @@ impl AssetLibrary {
     /// read; one that cannot be read counts as static rather than being dropped.
     /// The asset's [`Asset::rig_kind`] comes from the same read.
     fn resolve_animated(&mut self, path: &Path) -> (bool, Option<RigKind>) {
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let meta = std::fs::metadata(path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
         if let Some(mtime) = mtime
             && let Some((seen, animated, rig_kind)) = self.animation.get(path)
             && *seen == mtime
         {
             return (*animated, *rig_kind);
         }
+        // **Every library in the program shares what it has read**, and so
+        // does the next run: a new library (every `Editor::new`, so every
+        // test) used to open all ~840 asset files — 573 MB, pictures decoded —
+        // to tell animated from still, 4.5 s each time (user 2026-11-24: the
+        // full test suite "shall finish in max 10 mins").
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        if let Some(mtime) = mtime
+            && let Some(known) = scan_cache::get(path, mtime, len)
+        {
+            self.animation.insert(path.to_path_buf(), (mtime, known.0, known.1));
+            return known;
+        }
         let (animated, rig_kind) = format::load(path)
             .map(|s| (s.is_animated(), rig_kind_of(&s)))
             .unwrap_or((false, None));
         if let Some(mtime) = mtime {
             self.animation.insert(path.to_path_buf(), (mtime, animated, rig_kind));
+            scan_cache::put(path, mtime, len, (animated, rig_kind));
         }
         (animated, rig_kind)
     }
@@ -313,6 +328,47 @@ impl AssetLibrary {
     pub fn place(&self, asset: &Asset, scene: &mut Scene) -> Result<MergeReport, DocError> {
         let incoming = self.load(asset)?;
         Ok(scene.merge(&incoming, ImportTarget::Stage))
+    }
+
+    /// Place an asset so it **starts on `frame`**, as Animate places a
+    /// library item on the frame the playhead is on.
+    ///
+    /// Its layers still arrive as new layers on top of the timeline being
+    /// edited; each is pushed along so its first frame is `frame`, with blank
+    /// frames before it. They are **named after the asset** (see
+    /// [`asset_layer_name`]) — they used to keep the asset file's own names,
+    /// so every dropped asset came in as another "Layer_1".
+    pub fn place_at_frame(
+        &self,
+        asset: &Asset,
+        scene: &mut Scene,
+        frame: u32,
+    ) -> Result<MergeReport, DocError> {
+        let before: std::collections::HashSet<_> = scene.layers().iter().map(|l| l.id).collect();
+        let report = self.place(asset, scene)?;
+        let arrived: Vec<_> = scene
+            .layers()
+            .iter()
+            .map(|l| l.id)
+            .filter(|id| !before.contains(id))
+            .collect();
+        // The layers filed directly on the timeline, not inside a folder
+        // that came with them: a folder's own layers keep their names.
+        let top: Vec<_> = arrived
+            .iter()
+            .copied()
+            .filter(|id| scene.layers().get(*id).is_none_or(|l| l.parent.is_none_or(|p| !arrived.contains(&p))))
+            .collect();
+        let mut unnamed = 0;
+        for id in &top {
+            let own = scene.layers().get(*id).map(|l| l.name.clone()).unwrap_or_default();
+            let name = asset_layer_name(&asset.name, &own, &mut unnamed, top.len());
+            scene.update_layer(*id, |l| l.name = name);
+        }
+        for id in arrived {
+            scene.update_layer(id, |l| l.frames.delay(frame));
+        }
+        Ok(report)
     }
 
     /// Delete an asset from disk.
@@ -477,7 +533,7 @@ impl AssetLibrary {
 ///
 /// The name is the file's stem, so a slash in it would silently move the asset
 /// into another folder and a colon would fail to save at all on Windows.
-fn sanitise(name: &str) -> String {
+pub fn sanitise(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| match c {
@@ -494,8 +550,53 @@ fn sanitise(name: &str) -> String {
     }
 }
 
+/// The name a placed asset's layer takes: the asset's own name when it brings
+/// one layer (or one folder). With several, a layer named by default
+/// (`Layer_3`) takes the asset's name, numbered after the first — `Tree`,
+/// `Tree_2` — counted in `unnamed`; one with a name of its own keeps it after
+/// the asset's: `Tree trunk`.
+fn asset_layer_name(asset: &str, own: &str, unnamed: &mut usize, count: usize) -> String {
+    let default = own
+        .strip_prefix("Layer")
+        .map(|rest| rest.trim_start_matches(['_', ' ']))
+        .is_some_and(|n| n.is_empty() || n.chars().all(|c| c.is_ascii_digit()));
+    if count <= 1 {
+        asset.to_string()
+    } else if default {
+        *unnamed += 1;
+        if *unnamed == 1 { asset.to_string() } else { format!("{asset}_{unnamed}") }
+    } else {
+        format!("{asset} {own}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// **A placed asset's layers are named after it.** Dragging an asset onto
+    /// the stage brought its layers in under the file's own names, so every
+    /// asset arrived as another "Layer_1".
+    #[test]
+    fn placed_asset_layers_take_the_assets_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut library = AssetLibrary::at(dir.path());
+        let mut one = buzz_scene::Scene::default();
+        let first = one.layers().iter().next().unwrap().id;
+        one.update_layer(first, |l| l.name = "Layer_1".into());
+        let tree = library.save("Tree", "", &one).expect("save");
+        let mut two = one.clone();
+        two.add_layer("trunk", buzz_scene::LayerKind::Normal);
+        two.add_layer("Layer_3", buzz_scene::LayerKind::Normal);
+        let bush = library.save("Bush", "", &two).expect("save");
+
+        let mut scene = buzz_scene::Scene::default();
+        let names = |scene: &Scene| scene.layers().iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        let before = scene.layers().len();
+        library.place_at_frame(&tree, &mut scene, 0).expect("placed");
+        assert_eq!(names(&scene)[..scene.layers().len() - before], ["Tree".to_string()]);
+        library.place_at_frame(&bush, &mut scene, 4).expect("placed");
+        assert_eq!(names(&scene)[..3], ["Bush".to_string(), "Bush trunk".into(), "Bush_2".into()][..], "{:?}", names(&scene));
+    }
+
     /// **Filing an asset by dragging it onto a folder.**
     ///
     /// An asset could be made and renamed but never moved: the folder it landed
@@ -867,5 +968,97 @@ mod tests {
         library.create_folder("Backgrounds").expect("folder");
         assert_eq!(library.folders(), ["Backgrounds"]);
         assert!(library.is_empty(), "and holds no assets");
+    }
+}
+
+/// **What each asset file holds — animated or still, how it is rigged —
+/// shared by every [`AssetLibrary`] in the program and kept on disk**, so an
+/// unchanged file is read once, not once per library. Keyed by the file's
+/// path, modification time and size; a file that changed is read again.
+///
+/// Only files under [`default_root`] are written to disk (beside it, as
+/// `asset_scan_cache.json`, never inside it), so a test's temporary library
+/// leaves nothing behind.
+mod scan_cache {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use buzz_rig::RigKind;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Copy, Serialize, Deserialize)]
+    struct Entry {
+        secs: u64,
+        nanos: u32,
+        len: u64,
+        animated: bool,
+        rig_kind: Option<RigKind>,
+    }
+
+    struct Cache {
+        entries: HashMap<PathBuf, Entry>,
+        /// Something new to write to disk.
+        dirty: bool,
+    }
+
+    fn file() -> Option<PathBuf> {
+        let root = super::default_root();
+        Some(root.parent()?.join("asset_scan_cache.json"))
+    }
+
+    fn cache() -> &'static Mutex<Cache> {
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            let entries = file()
+                .and_then(|f| std::fs::read(f).ok())
+                .and_then(|bytes| serde_json::from_slice::<HashMap<PathBuf, Entry>>(&bytes).ok())
+                .unwrap_or_default();
+            Mutex::new(Cache { entries, dirty: false })
+        })
+    }
+
+    fn stamp(time: SystemTime) -> (u64, u32) {
+        let d = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+        (d.as_secs(), d.subsec_nanos())
+    }
+
+    pub(super) fn get(path: &Path, mtime: SystemTime, len: u64) -> Option<(bool, Option<RigKind>)> {
+        let (secs, nanos) = stamp(mtime);
+        let cache = cache().lock().ok()?;
+        let e = cache.entries.get(path)?;
+        (e.secs == secs && e.nanos == nanos && e.len == len).then_some((e.animated, e.rig_kind))
+    }
+
+    pub(super) fn put(path: &Path, mtime: SystemTime, len: u64, (animated, rig_kind): (bool, Option<RigKind>)) {
+        let (secs, nanos) = stamp(mtime);
+        let Ok(mut cache) = cache().lock() else { return };
+        cache.entries.insert(path.to_path_buf(), Entry { secs, nanos, len, animated, rig_kind });
+        if path.starts_with(super::default_root()) {
+            cache.dirty = true;
+        }
+    }
+
+    /// Write what is new to disk: the files under the user's library, and
+    /// only those still there.
+    pub(super) fn flush() {
+        let Some(to) = file() else { return };
+        let root = super::default_root();
+        let kept: HashMap<PathBuf, Entry> = {
+            let Ok(mut cache) = cache().lock() else { return };
+            if !cache.dirty {
+                return;
+            }
+            cache.dirty = false;
+            cache.entries.iter().filter(|(p, _)| p.starts_with(&root) && p.exists()).map(|(p, e)| (p.clone(), *e)).collect()
+        };
+        let Ok(bytes) = serde_json::to_vec(&kept) else { return };
+        // Whole or not at all: another BuzzAnimate (or test run) may be
+        // reading it.
+        let tmp = to.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &to).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }

@@ -113,6 +113,20 @@ pub enum ToolAction {
         frames: Vec<Vec<buzz_scene::ArtPiece>>,
         label: &'static str,
     },
+    /// Lay down a brush stroke **by the brush's paint mode** — Animate's Paint
+    /// Normal, Fills, Behind, Selection and Inside.
+    ///
+    /// Not an [`Self::AddShape`]: every mode but Normal clips the stroke
+    /// against what is already drawn, which only the editor can see, and Paint
+    /// Inside needs where the stroke *began*. The spine rides along so the
+    /// stroke can be re-widthed and re-smoothed once it is down.
+    PaintStroke {
+        shape: ShapeData,
+        label: &'static str,
+        spine: Option<std::sync::Arc<buzz_geom::BrushSpine>>,
+        start: Point,
+        mode: buzz_ui::PaintMode,
+    },
     /// Erase within a stroked path.
     Erase { path: BezPath, width: f64 },
     /// Fill whatever is under the point with the current fill colour.
@@ -385,6 +399,11 @@ enum Gesture {
         origin_screen: Point,
         pivot: Point,
         current: Point,
+        /// Where it snaps: the box's corners, the middles of its edges and its
+        /// centre, as Animate's transformation point catches on its handles.
+        snaps: Vec<Point>,
+        /// How near, in document units, it must come to catch.
+        reach: f64,
     },
     /// Press-drag-release from a fixed origin.
     Dragging {
@@ -409,6 +428,10 @@ enum Gesture {
         /// second step the selection is no longer where it was when the
         /// question could have been asked.
         transforming: Option<Transforming>,
+        /// How far a move has carried the selection so far: Shift holds the
+        /// whole move to a 45-degree line through where it began, as Animate
+        /// does, so each step is the held move less what was already applied.
+        moved: Vec2,
     },
     /// Accumulating freehand samples.
     ///
@@ -422,6 +445,11 @@ enum Gesture {
         /// does for a marquee — but it costs nothing to record for all of them
         /// and saves a second gesture variant that differs in one field.
         mods: Mods,
+        /// **Shift-drag with the Brush or Pencil holds the stroke level or
+        /// upright**, as in Animate: `Some(true)` horizontal, `Some(false)`
+        /// vertical, chosen by the first few units of travel; `None` until then
+        /// or when Shift was not held.
+        axis: Option<bool>,
     },
     /// Dragging the selected anchors of a path, by one of them.
     Anchor {
@@ -522,6 +550,32 @@ pub struct ToolMachine {
     /// Screen-space position, for the navigation tools.
     last_screen: Point,
     clock: Clock,
+    /// **Rotate Mode** (Shift+Q): Free Transform only turns.
+    ///
+    /// Every part of the gizmo — corner, side handle, edge, ring, and the
+    /// artwork inside the box — becomes a grip that rotates about the
+    /// transformation point, and nothing scales, skews or moves. Posing a
+    /// limb is a long run of turns about its joint, and one grab that lands a
+    /// few pixels onto a corner and stretches the forearm undoes the pose.
+    /// The transformation point itself can still be dragged, because placing
+    /// it on the joint is what makes the turns right.
+    rotate_only: bool,
+    /// **The next press moves what it lands on** — set by the editor when that
+    /// press has just picked an unselected object up with Free Transform, so
+    /// the drag carries it rather than grabbing the transformation point or a
+    /// handle of the box that has only now appeared under the pointer (Animate
+    /// moves an object dragged with Free Transform from anywhere on it).
+    /// Spent by the press.
+    press_moves: bool,
+    /// When and where the transformation point was last clicked, for
+    /// Animate's double-click that puts it back in the middle; a single click
+    /// leaves it where it is.
+    last_pivot_click: Option<(f64, Point)>,
+    /// The transformation point catches on its box's handles while dragged.
+    snap_pivot: bool,
+    /// Where the last Brush or Pencil stroke ended, for Shift-click to draw a
+    /// straight stroke on from. Forgotten when the tool changes.
+    last_stroke_end: Option<Point>,
 }
 
 /// A drag shorter than this is a click, not a drag.
@@ -540,7 +594,55 @@ impl ToolMachine {
             gesture: Gesture::Idle,
             last_screen: Point::ORIGIN,
             clock: Clock::Wall(std::time::Instant::now()),
+            rotate_only: false,
+            press_moves: false,
+            last_pivot_click: None,
+            snap_pivot: true,
+            last_stroke_end: None,
         }
+    }
+
+    /// The next press moves the selection it lands in, whatever part of the
+    /// box that is. See `press_moves`.
+    pub fn press_moves(&mut self) {
+        self.press_moves = true;
+    }
+
+    /// **Animate's double-click on the transformation point**: the second of
+    /// two clicks on it within a double-click's time and a few pixels resets
+    /// it; the first, alone, changes nothing.
+    fn pivot_double_click(&mut self, now: f64, screen: Point) -> bool {
+        let double = self
+            .last_pivot_click
+            .is_some_and(|(t, at)| now - t <= DOUBLE_CLICK_SECS && (at - screen).hypot() <= CLICK_SLOP_PX * 2.0);
+        self.last_pivot_click = if double { None } else { Some((now, screen)) };
+        double
+    }
+
+    /// Turn Rotate Mode on or off. See [`Self::rotate_only`].
+    ///
+    /// Kept across tool changes: it is a way of working, and putting Free
+    /// Transform down to pick something with the arrow must not drop it.
+    pub fn set_rotate_only(&mut self, on: bool) {
+        self.rotate_only = on;
+    }
+
+    /// Is Rotate Mode switched on, whichever tool is in hand?
+    pub fn rotate_mode(&self) -> bool {
+        self.rotate_only
+    }
+
+    /// Is Free Transform restricted to rotation? Only means anything while
+    /// Free Transform is the tool in hand.
+    pub fn rotate_only(&self) -> bool {
+        self.rotate_only && self.tool == ToolId::FreeTransform
+    }
+
+    /// The gizmo zone a press at `at` lands in, **as this machine will act on
+    /// it** — Rotate Mode folded in. Every Free Transform decision goes through
+    /// here so the press, the preview and the release agree.
+    fn zone_at(&self, frame: TransformBox, pivot: Point, at: Point, grab: f64) -> TransformZone {
+        effective_zone(self.rotate_only(), frame, pivot, at, grab)
     }
 
     /// Drive stroke timing from a supplied clock instead of wall time.
@@ -557,6 +659,9 @@ impl ToolMachine {
 
     /// Switch tools, abandoning any gesture in progress.
     pub fn set_tool(&mut self, tool: ToolId) {
+        if tool != self.tool {
+            self.last_stroke_end = None;
+        }
         self.tool = tool;
         self.gesture = Gesture::Idle;
     }
@@ -571,17 +676,52 @@ impl ToolMachine {
     }
 
     pub(crate) fn begin_pivot_drag(&mut self, doc: Point, screen: Point, pivot: Point) {
+        self.begin_pivot_drag_in(doc, screen, pivot, None, 0.0);
+    }
+
+    /// A transformation point drag that **snaps onto the handles of `frame`
+    /// and its centre** within `reach` document units, when snapping is on —
+    /// Animate's point catches on them as it is dragged past.
+    pub(crate) fn begin_pivot_drag_in(&mut self, doc: Point, screen: Point, pivot: Point, frame: Option<TransformBox>, reach: f64) {
         self.last_screen = screen;
+        let snaps = match frame.filter(|_| self.snap_pivot) {
+            Some(frame) => {
+                let mut points = frame.corners().to_vec();
+                points.extend(frame.mid_edges());
+                points.push(frame.center());
+                points
+            }
+            None => Vec::new(),
+        };
         self.gesture = Gesture::Pivot {
             origin: doc,
             origin_screen: screen,
             pivot,
             current: pivot,
+            snaps,
+            reach,
         };
+    }
+
+    /// Whether the transformation point catches on its box's handles (the
+    /// stage's snapping switch).
+    pub fn set_pivot_snapping(&mut self, on: bool) {
+        self.snap_pivot = on;
     }
 
     pub(crate) fn dragging_pivot(&self) -> bool {
         matches!(self.gesture, Gesture::Pivot { .. })
+    }
+
+    /// Is a Free Transform drag **scaling, turning or skewing** the selection
+    /// (rather than moving it)? Decided when the drag began.
+    pub(crate) fn transforming(&self) -> bool {
+        matches!(self.gesture, Gesture::Dragging { transforming: Some(_), .. })
+    }
+
+    /// No gesture under way: the next pointer event is a press.
+    pub(crate) fn idle(&self) -> bool {
+        matches!(self.gesture, Gesture::Idle)
     }
 
     /// Did the press begin a **move of the selection**?
@@ -625,6 +765,21 @@ impl ToolMachine {
             Clock::Wall(_) => time.unwrap_or_else(|| self.clock.now()),
         };
         self.last_screen = screen;
+        // A press that has just picked an object up moves it (`press_moves`).
+        if std::mem::take(&mut self.press_moves)
+            && matches!(self.tool, ToolId::FreeTransform | ToolId::Selection)
+            && ctx.selection_box.is_some()
+        {
+            self.gesture = Gesture::Dragging {
+                origin: doc,
+                current: doc,
+                mods,
+                moving: true,
+                transforming: None,
+                moved: Vec2::ZERO,
+            };
+            return ToolAction::None;
+        }
         // **The transformation point belongs to Free Transform alone.** The
         // Selection tool is Animate's arrow: it picks and it moves, and has no
         // white circle to grab.
@@ -633,8 +788,8 @@ impl ToolMachine {
         {
             let pivot = ctx.pivot.unwrap_or_else(|| frame.center());
             let grab = TRANSFORM_GRAB_PX / ctx.zoom.max(f64::MIN_POSITIVE);
-            if transform_zone(frame, pivot, doc, grab) == TransformZone::Pivot {
-                self.begin_pivot_drag(doc, screen, pivot);
+            if self.zone_at(frame, pivot, doc, grab) == TransformZone::Pivot {
+                self.begin_pivot_drag_in(doc, screen, pivot, Some(frame), grab);
                 return ToolAction::None;
             }
         }
@@ -647,6 +802,7 @@ impl ToolMachine {
                 self.gesture = Gesture::Freehand {
                     samples: vec![sample_at(doc, now, pressure)],
                     mods,
+                    axis: None,
                 };
             }
             // Subselection grabs an anchor if one is close enough; otherwise it
@@ -755,6 +911,7 @@ impl ToolMachine {
                     mods,
                     moving: self.begins_a_move(doc, ctx),
                     transforming: self.begins_a_transform(doc, ctx),
+                    moved: Vec2::ZERO,
                 };
             }
             _ => {
@@ -764,6 +921,7 @@ impl ToolMachine {
                     mods,
                     moving: self.begins_a_move(doc, ctx),
                     transforming: self.begins_a_transform(doc, ctx),
+                    moved: Vec2::ZERO,
                 };
             }
         }
@@ -798,8 +956,10 @@ impl ToolMachine {
             _ => return false,
         };
         let grab = TRANSFORM_GRAB_PX / ctx.zoom.max(f64::MIN_POSITIVE);
+        // In Rotate Mode the inside of the box turns rather than moves, so the
+        // zone is never `Inside` there and this answers no.
         if !matches!(
-            transform_zone(frame, pivot, at, grab),
+            self.zone_at(frame, pivot, at, grab),
             TransformZone::Inside
         ) {
             return false;
@@ -837,7 +997,7 @@ impl ToolMachine {
         // the pivot is explicitly moved.
         let pivot = ctx.pivot.unwrap_or_else(|| frame.center());
         let grab = TRANSFORM_GRAB_PX / ctx.zoom.max(f64::MIN_POSITIVE);
-        let zone = transform_zone(frame, pivot, at, grab);
+        let zone = self.zone_at(frame, pivot, at, grab);
         matches!(
             zone,
             TransformZone::Rotate
@@ -861,14 +1021,21 @@ impl ToolMachine {
     /// another object, and reaching for the handle to resize must not pick that
     /// object up instead. A press that grabs the gizmo is left for the gizmo.
     /// Only Free Transform has one.
+    ///
+    /// **The drawn gizmo, whatever Rotate Mode does with it.** In Rotate Mode
+    /// the artwork inside the box turns too, but a press on another part
+    /// inside the box must still be able to pick that part up — so only the
+    /// handles, ring, edges and point count here, as they always have.
     pub fn press_on_gizmo(&self, at: Point, ctx: &ToolContext<'_>) -> bool {
-        self.begins_a_transform(at, ctx).is_some()
-            || (self.tool == ToolId::FreeTransform
-                && ctx.selection_box.is_some_and(|frame| {
-                    let pivot = ctx.pivot.unwrap_or_else(|| frame.center());
-                    transform_zone(frame, pivot, at,
-                        TRANSFORM_GRAB_PX / ctx.zoom.max(f64::MIN_POSITIVE)) == TransformZone::Pivot
-                }))
+        if self.tool != ToolId::FreeTransform {
+            return false;
+        }
+        let Some(frame) = ctx.selection_box else {
+            return false;
+        };
+        let pivot = ctx.pivot.unwrap_or_else(|| frame.center());
+        let grab = TRANSFORM_GRAB_PX / ctx.zoom.max(f64::MIN_POSITIVE);
+        !matches!(transform_zone(frame, pivot, at, grab), TransformZone::Inside)
     }
 
     pub fn pointer_move(&mut self, doc: Point, screen: Point, mods: Mods) -> ToolAction {
@@ -905,8 +1072,14 @@ impl ToolMachine {
 
         match &mut self.gesture {
             Gesture::Idle => ToolAction::None,
-            Gesture::Pivot { origin, pivot, current, .. } => {
-                *current = *pivot + (doc - *origin);
+            Gesture::Pivot { origin, pivot, current, snaps, reach, .. } => {
+                let free = *pivot + (doc - *origin);
+                *current = snaps
+                    .iter()
+                    .map(|p| (*p, (*p - free).hypot()))
+                    .filter(|(_, d)| *d <= *reach)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map_or(free, |(p, _)| p);
                 ToolAction::None
             }
             // **The path is reshaped under the pointer.** An anchor drag used
@@ -989,7 +1162,16 @@ impl ToolMachine {
                     to: *anchor_at + (doc - *origin),
                 }
             }
-            Gesture::Freehand { samples, .. } => {
+            Gesture::Freehand {
+                samples,
+                mods: pressed,
+                axis,
+            } => {
+                let doc = if pressed.shift && matches!(self.tool, ToolId::Brush | ToolId::Pencil) {
+                    constrain_to_axis(samples[0].point, doc, axis)
+                } else {
+                    doc
+                };
                 // Drop samples that add nothing, so a slow drag does not build
                 // a path with thousands of coincident vertices. The brush
                 // decimates properly later; this is only to stop the list
@@ -1008,6 +1190,7 @@ impl ToolMachine {
                 mods: m,
                 moving,
                 transforming,
+                moved,
             } => {
                 let previous = *current;
                 let moving = *moving;
@@ -1056,7 +1239,11 @@ impl ToolMachine {
                 // last move, exactly as the camera already is, and collapsed
                 // into a single undo step by `end_gesture` on release.
                 if moving {
-                    let delta = doc - previous;
+                    let _ = previous;
+                    let whole = doc - origin;
+                    let held = if mods.shift { along_45(whole) } else { whole };
+                    let delta = held - *moved;
+                    *moved = held;
                     return if delta.hypot() > 0.0 {
                         ToolAction::MoveSelection { delta }
                     } else {
@@ -1096,15 +1283,17 @@ impl ToolMachine {
 
         match gesture {
             Gesture::Idle => ToolAction::None,
-            Gesture::Pivot { origin, origin_screen, pivot, .. } => {
+            Gesture::Pivot { origin_screen, current, .. } => {
                 if (screen - origin_screen).hypot() <= CLICK_SLOP_PX {
-                    if self.tool == ToolId::FreeTransform {
+                    if self.tool == ToolId::FreeTransform && self.pivot_double_click(now, screen) {
                         ToolAction::ResetTransformPoint
                     } else {
                         ToolAction::None
                     }
                 } else {
-                    ToolAction::SetTransformPoint { at: pivot + (doc - origin) }
+                    // Where the drag left it, caught on a handle or not.
+                    let _ = doc;
+                    ToolAction::SetTransformPoint { at: current }
                 }
             }
             Gesture::Anchor {
@@ -1180,9 +1369,32 @@ impl ToolMachine {
                     }
                 }
             }
-            Gesture::Freehand { mut samples, mods } => {
+            Gesture::Freehand {
+                mut samples,
+                mods,
+                mut axis,
+            } => {
+                let joins = matches!(self.tool, ToolId::Brush | ToolId::Pencil) && mods.shift;
+                let doc = if joins {
+                    constrain_to_axis(samples[0].point, doc, &mut axis)
+                } else {
+                    doc
+                };
                 if samples.last().is_none_or(|s| s.point != doc) {
                     samples.push(sample_at(doc, now, pressure));
+                }
+                // **Shift-click joins the dots**: a click with Shift held, after
+                // a stroke, draws a straight one from where that stroke ended.
+                let slop = CLICK_SLOP_PX / ctx.zoom.max(f64::MIN_POSITIVE);
+                let clicked = samples.iter().all(|s| (s.point - samples[0].point).hypot() <= slop);
+                if joins
+                    && clicked
+                    && let Some(from) = self.last_stroke_end
+                {
+                    samples = straight_samples(from, samples[0].point, samples[0].time, samples[0].pressure);
+                }
+                if matches!(self.tool, ToolId::Brush | ToolId::Pencil) {
+                    self.last_stroke_end = samples.last().map(|s| s.point);
                 }
                 self.finish_freehand(samples, mods, ctx)
             }
@@ -1192,7 +1404,7 @@ impl ToolMachine {
                 moving,
                 transforming,
                 ..
-            } => self.finish_drag(origin, doc, mods, moving || transforming.is_some(), ctx),
+            } => self.finish_drag(origin, doc, mods, moving || transforming.is_some(), ctx, now, screen),
         }
     }
 
@@ -1203,7 +1415,24 @@ impl ToolMachine {
     /// that only need the yes or no: building a brush preview costs real work
     /// per call, and it is already built once a frame to be drawn.
     pub fn painting_preview(&self) -> bool {
-        matches!(self.gesture, Gesture::Freehand { .. }) && self.tool == ToolId::Brush
+        match self.gesture {
+            Gesture::Freehand { .. } => matches!(self.tool, ToolId::Brush | ToolId::Pencil),
+            // A shape tool's drag previews the shape itself; see `preview`.
+            Gesture::Dragging {
+                moving: false,
+                transforming: None,
+                ..
+            } => self.is_shape_tool(),
+            _ => false,
+        }
+    }
+
+    /// The tools that drag out a shape from a fixed origin.
+    fn is_shape_tool(&self) -> bool {
+        matches!(
+            self.tool,
+            ToolId::Rectangle | ToolId::Oval | ToolId::PolyStar | ToolId::Line | ToolId::Pen
+        )
     }
 
     /// The current preview, for drawing feedback on the stage.
@@ -1298,7 +1527,7 @@ impl ToolMachine {
                 // release, which is the wrong trade for a drawing tool.
                 ToolId::Brush => {
                     let budget = buzz_geom::BrushBudget::default();
-                    match vector_brush_shape(samples, ctx.style, &budget) {
+                    match vector_brush_shape(samples, ctx.style, &budget, false) {
                         Some(shape) => Preview::Artwork(vec![shape]),
                         None => Preview::Stroke {
                             path: centreline_of(samples, ctx.style.brush.conditioning()),
@@ -1306,6 +1535,13 @@ impl ToolMachine {
                         },
                     }
                 }
+                // **The pencil previews its own ink**, in its colour and at its
+                // width — the line the release will commit, not a hairline
+                // that turns into something thicker when the pointer lifts.
+                ToolId::Pencil => match pencil_shape(samples, ctx.style, false) {
+                    Some(shape) => Preview::Artwork(vec![shape]),
+                    None => Preview::None,
+                },
                 _ => Preview::Stroke {
                     path: centreline_of(samples, ctx.style.brush.conditioning()),
                     width: brush_width(self.tool, ctx.style),
@@ -1331,9 +1567,23 @@ impl ToolMachine {
                 | ToolId::Oval
                 | ToolId::PolyStar
                 | ToolId::Line
-                | ToolId::Pen => build_shape_path(self.tool, *origin, *current, *mods)
-                    .map(Preview::Shape)
-                    .unwrap_or(Preview::None),
+                | ToolId::Pen => match build_shape_path(self.tool, *origin, *current, *mods) {
+                    // **The shape previews as itself** — its fill, its stroke
+                    // colour and its real stroke width — built by the same
+                    // function the release commits, so nothing changes when
+                    // the pointer lifts. A shape that would paint nothing (no
+                    // fill or stroke enabled) still shows its outline, or the
+                    // drag would be invisible.
+                    Some(path) => {
+                        let shape = new_shape_data(self.tool, path, ctx.style);
+                        if shape_paints(&shape) {
+                            Preview::Artwork(vec![shape])
+                        } else {
+                            Preview::Shape(shape.path)
+                        }
+                    }
+                    None => Preview::None,
+                },
                 ToolId::Zoom => Preview::Marquee(Rect::from_points(*origin, *current)),
 
                 // What the drag *began* on decides what it previews, exactly
@@ -1347,7 +1597,7 @@ impl ToolMachine {
                     let zone = match (ctx.pivot, ctx.selection_box) {
                         (Some(pivot), Some(frame)) if self.tool == ToolId::FreeTransform => {
                             let grab = TRANSFORM_GRAB_PX / ctx.zoom.max(f64::MIN_POSITIVE);
-                            Some((pivot, frame, transform_zone(frame, pivot, *origin, grab)))
+                            Some((pivot, frame, self.zone_at(frame, pivot, *origin, grab)))
                         }
                         _ => None,
                     };
@@ -1495,12 +1745,25 @@ impl ToolMachine {
                 // pointer move, so what was on screen while drawing is what is
                 // committed — see `Preview::Artwork`.
                 let budget = buzz_geom::BrushBudget::default();
-                match vector_brush_shape(&samples, style, &budget) {
-                    Some(shape) => ToolAction::AddShape {
-                        shape,
-                        label: "Brush",
-                    },
-                    None => ToolAction::None,
+                let Some(shape) = vector_brush_shape(&samples, style, &budget, true) else {
+                    return ToolAction::None;
+                };
+                // The outlined brushes keep what they were built from, checked
+                // against the very outline committed — see `BrushSpine`.
+                let spine = style.brush.kind.is_outlined().then(|| {
+                    let profile = brush_profile_for(&samples, &style.brush);
+                    std::sync::Arc::new(buzz_geom::BrushSpine {
+                        fingerprint: buzz_geom::brush::path_fingerprint(&shape.path),
+                        samples: samples.clone(),
+                        profile,
+                    })
+                });
+                ToolAction::PaintStroke {
+                    shape,
+                    label: "Brush",
+                    spine,
+                    start: samples[0].point,
+                    mode: style.brush.paint_mode,
                 }
             }
             // The motion-path tool hands over the drawn curve, smoothed the same
@@ -1512,36 +1775,25 @@ impl ToolMachine {
                 }
                 ToolAction::DrawMotionPath { path }
             }
-            _ => {
-                let (color, width, hairline) =
-                    ctx.style
-                        .stroke_for_new_shape()
-                        .unwrap_or((Color::BLACK, 1.0, false));
-                ToolAction::AddShape {
-                    shape: ShapeData {
-                        path: centreline_of(&samples, ctx.style.brush.conditioning()),
-                        fill: None,
-                        stroke: Some(buzz_scene::StrokeSpec {
-                            paint: buzz_scene::Paint::Solid(color),
-                            width,
-                            hairline,
-                            swatch: None,
-                        }),
-                        blend: buzz_scene::PaintBlend::Normal,
-                    },
+            _ => match pencil_shape(&samples, ctx.style, true) {
+                Some(shape) => ToolAction::AddShape {
+                    shape,
                     label: "Pencil",
-                }
-            }
+                },
+                None => ToolAction::None,
+            },
         }
     }
 
     fn finish_drag(
-        &self,
+        &mut self,
         origin: Point,
         end: Point,
         mods: Mods,
         moving: bool,
         ctx: &ToolContext<'_>,
+        now: f64,
+        screen: Point,
     ) -> ToolAction {
         let slop = CLICK_SLOP_PX / ctx.zoom.max(f64::MIN_POSITIVE);
         let was_click = (end - origin).hypot() <= slop;
@@ -1643,13 +1895,17 @@ impl ToolMachine {
                 // it does, exactly as in Animate: the pointer's shape there is
                 // the promise, and changing the answer half way through a drag
                 // would break it.
-                let zone = transform_zone(frame, pivot, origin, grab);
+                let zone = self.zone_at(frame, pivot, origin, grab);
                 match zone {
                     TransformZone::Pivot => {
                         if was_click {
-                            // A click on the circle without moving it means
-                            // "put it back", which is Animate's double-click.
-                            ToolAction::ResetTransformPoint
+                            // Animate's double-click on the circle puts it
+                            // back in the middle; one click leaves it.
+                            if self.pivot_double_click(now, screen) {
+                                ToolAction::ResetTransformPoint
+                            } else {
+                                ToolAction::None
+                            }
                         } else {
                             ToolAction::SetTransformPoint { at: end }
                         }
@@ -1659,6 +1915,17 @@ impl ToolMachine {
                     // artwork, and picking whatever happens to lie under a
                     // corner would take the selection away from the very thing
                     // the user was lining up to transform.
+                    // In Rotate Mode the artwork inside the box is a rotate
+                    // grip too, but a click on it is still how another object
+                    // inside the box gets chosen.
+                    TransformZone::Rotate
+                        if was_click && self.rotate_only() && frame.contains(origin) =>
+                    {
+                        ToolAction::PickAt {
+                            point: end,
+                            additive: mods.shift,
+                        }
+                    }
                     TransformZone::Corner
                     | TransformZone::Rotate
                     | TransformZone::Edge(_)
@@ -1709,32 +1976,8 @@ impl ToolMachine {
                 let Some(path) = build_shape_path(self.tool, origin, end, mods) else {
                     return ToolAction::None;
                 };
-                let filled = self.tool != ToolId::Line && self.tool != ToolId::Pen;
-                // The shape's own extent is what a gradient fill is laid
-                // across, so it has to be measured before the shape is built.
-                let bounds = buzz_geom::Shape::bounding_box(&path);
                 ToolAction::AddShape {
-                    shape: ShapeData {
-                        path,
-                        fill: filled
-                            .then(|| ctx.style.fill_for_new_shape(bounds))
-                            .flatten()
-                            .map(|paint| buzz_scene::FillSpec {
-                                paint,
-                                rule: buzz_geom::FillMode::NonZero,
-                                swatch: None,
-                            }),
-                        blend: buzz_scene::PaintBlend::Normal,
-                        stroke: ctx
-                            .style
-                            .stroke_for_new_shape()
-                            .map(|(color, width, hairline)| buzz_scene::StrokeSpec {
-                                paint: buzz_scene::Paint::Solid(color),
-                                width,
-                                hairline,
-                                swatch: None,
-                            }),
-                    },
+                    shape: new_shape_data(self.tool, path, ctx.style),
                     label: shape_label(self.tool),
                 }
             }
@@ -1771,6 +2014,45 @@ impl ToolMachine {
     }
 }
 
+/// **The shape a drag with `tool` lays down along `path`**, in the current
+/// fill and stroke. One function for the preview and the release, so the
+/// shape being dragged out is the one that lands.
+fn new_shape_data(tool: ToolId, path: BezPath, style: &DrawStyle) -> ShapeData {
+    let filled = tool != ToolId::Line && tool != ToolId::Pen;
+    // The shape's own extent is what a gradient fill is laid
+    // across, so it has to be measured before the shape is built.
+    let bounds = buzz_geom::Shape::bounding_box(&path);
+    ShapeData {
+        path,
+        fill: filled
+            .then(|| style.fill_for_new_shape(bounds))
+            .flatten()
+            .map(|paint| buzz_scene::FillSpec {
+                paint,
+                rule: buzz_geom::FillMode::NonZero,
+                swatch: None,
+            }),
+        blend: buzz_scene::PaintBlend::Normal,
+        stroke: style
+            .stroke_for_new_shape()
+            .map(|(color, width, hairline)| buzz_scene::StrokeSpec {
+                paint: buzz_scene::Paint::Solid(color),
+                width,
+                hairline,
+                swatch: None,
+            }),
+    }
+}
+
+/// Does `shape` put any paint down? A stroke of zero width does not.
+fn shape_paints(shape: &ShapeData) -> bool {
+    shape.fill.is_some()
+        || shape
+            .stroke
+            .as_ref()
+            .is_some_and(|s| s.hairline || s.width > 0.0)
+}
+
 fn shape_label(tool: ToolId) -> &'static str {
     match tool {
         ToolId::Rectangle => "Draw Rectangle",
@@ -1798,6 +2080,94 @@ fn brush_width(tool: ToolId, style: &DrawStyle) -> f64 {
 /// Animate's Pencil has a Smoothing setting for the same reason, and the
 /// pull-string stabiliser rides the same dial. Because the preview and the
 /// commit call this identically, what is drawn on screen is what lands.
+/// The pencil's line: the smoothed centreline, stroked in the current stroke
+/// colour and width. Shared by the preview and the commit so they are the same
+/// line; `finished` says whether the pointer has lifted (see
+/// [`buzz_geom::Conditioning::finished`]).
+fn pencil_shape(
+    samples: &[buzz_geom::StrokeSample],
+    style: &DrawStyle,
+    finished: bool,
+) -> Option<ShapeData> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let (color, width, hairline) = style
+        .stroke_for_new_shape()
+        .unwrap_or((Color::BLACK, 1.0, false));
+    let conditioning = buzz_geom::Conditioning {
+        finished,
+        ..style.brush.conditioning()
+    };
+    Some(ShapeData {
+        path: centreline_of(samples, conditioning),
+        fill: None,
+        stroke: Some(buzz_scene::StrokeSpec {
+            paint: buzz_scene::Paint::Solid(color),
+            width,
+            hairline,
+            swatch: None,
+        }),
+        blend: buzz_scene::PaintBlend::Normal,
+    })
+}
+
+/// **A move held to the nearest 45-degree line**, as Shift holds a drag in
+/// Animate: horizontal, vertical or diagonal, the length along it kept.
+fn along_45(d: Vec2) -> Vec2 {
+    let length = d.hypot();
+    if length == 0.0 {
+        return d;
+    }
+    let step = std::f64::consts::FRAC_PI_4;
+    let angle = (d.y.atan2(d.x) / step).round() * step;
+    let (sin, cos) = angle.sin_cos();
+    // The length projected on that line, so the pointer stays beside it.
+    let along = d.x * cos + d.y * sin;
+    Vec2::new(along * cos, along * sin)
+}
+
+/// `to`, held to the horizontal or vertical through `from` — whichever the
+/// stroke set out along. The choice is made once, when the stroke has gone a
+/// couple of units, and kept, so the line does not flip between the two as it
+/// passes the diagonal.
+fn constrain_to_axis(from: Point, to: Point, axis: &mut Option<bool>) -> Point {
+    let d = to - from;
+    if axis.is_none() && d.hypot() > 2.0 {
+        *axis = Some(d.x.abs() >= d.y.abs());
+    }
+    match axis {
+        Some(true) => Point::new(to.x, from.y),
+        Some(false) => Point::new(from.x, to.y),
+        None => from,
+    }
+}
+
+/// A straight stroke from `from` to `to`, sampled every couple of units at an
+/// even pace, ending at `time` — what Shift-click lays down.
+fn straight_samples(
+    from: Point,
+    to: Point,
+    time: f64,
+    pressure: f64,
+) -> Vec<buzz_geom::StrokeSample> {
+    // A steady, unhurried pace: the width a speed brush gives it is its
+    // ordinary drawn width rather than the thinnest a flick would make.
+    let length = (to - from).hypot();
+    let duration = (length / 300.0).max(0.05);
+    let steps = ((length / 2.0).ceil() as usize).max(1);
+    (0..=steps)
+        .map(|i| {
+            let t = i as f64 / steps as f64;
+            buzz_geom::StrokeSample::with_pressure(
+                from.lerp(to, t),
+                pressure,
+                time - duration * (1.0 - t),
+            )
+        })
+        .collect()
+}
+
 fn centreline_of(
     samples: &[buzz_geom::StrokeSample],
     how: buzz_geom::brush::Conditioning,
@@ -1884,6 +2254,7 @@ fn build_brush_path(
     samples: &[buzz_geom::StrokeSample],
     style: &DrawStyle,
     budget: &buzz_geom::BrushBudget,
+    finished: bool,
 ) -> Option<BezPath> {
     let settings = &style.brush;
 
@@ -1891,7 +2262,13 @@ fn build_brush_path(
         // Both outlined brushes are the same construction; what differs is
         // whether the width answers to anything, which the profile says.
         buzz_ui::BrushKind::Fluid | buzz_ui::BrushKind::Normal => Some(
-            buzz_geom::fluid_outline(samples, &brush_profile_for(samples, settings), budget).path,
+            buzz_geom::brush::fluid_outline_live(
+                samples,
+                &brush_profile_for(samples, settings),
+                budget,
+                finished,
+            )
+            .path,
         ),
         // Not a single path at all: a soft stroke is pixels, built by
         // `paint_soft_stroke`; an effect stroke is a list of pieces, built by
@@ -1902,7 +2279,11 @@ fn build_brush_path(
             let source = settings.pattern_path()?;
             // The stroke is conditioned first, so stamps follow the smoothed
             // curve rather than the jitter of the raw pointer.
-            let conditioned = buzz_geom::brush::condition(samples, settings.conditioning(), budget);
+            let how = buzz_geom::Conditioning {
+                finished,
+                ..settings.conditioning()
+            };
+            let conditioned = buzz_geom::brush::condition(samples, how, budget);
             if conditioned.len() < 2 {
                 // A tap with a pattern brush lays down a single stamp, which
                 // is what a stamp tool should do.
@@ -1946,7 +2327,7 @@ pub(crate) fn brush_profile_for(
 ) -> buzz_geom::BrushProfile {
     let mut profile = settings.profile();
     let saw_pressure = samples.iter().any(|s| s.pressure < 1.0);
-    if matches!(profile.response, buzz_geom::WidthResponse::Pressure) && !saw_pressure {
+    if matches!(profile.response, buzz_geom::WidthResponse::Pressure { .. }) && !saw_pressure {
         profile.response = buzz_geom::WidthResponse::Speed {
             reference_speed: settings.reference_speed.max(1.0),
         };
@@ -1966,8 +2347,9 @@ fn vector_brush_shape(
     samples: &[buzz_geom::StrokeSample],
     style: &DrawStyle,
     budget: &buzz_geom::BrushBudget,
+    finished: bool,
 ) -> Option<ShapeData> {
-    let path = build_brush_path(samples, style, budget)?;
+    let path = build_brush_path(samples, style, budget, finished)?;
     if path.elements().is_empty() {
         return None;
     }
@@ -2170,6 +2552,8 @@ fn star_path(center: Point, radius: f64, points: usize) -> BezPath {
 /// Scale the selection by dragging, anchored at the opposite corner.
 /// How far from a handle a grab still counts, in screen pixels.
 pub(crate) const TRANSFORM_GRAB_PX: f64 = 8.0;
+/// The longest gap between the two clicks of a double-click, in seconds.
+pub(crate) const DOUBLE_CLICK_SECS: f64 = 0.5;
 
 /// Which part of the Free Transform gizmo a drag started on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2364,11 +2748,6 @@ pub(crate) fn transform_zone(
     if nearest <= grab {
         return TransformZone::Corner;
     }
-    // Animate's rotate ring: just *outside* a corner, where the pointer turns
-    // into the rotation cursor.
-    if nearest <= grab * 3.0 && !frame.contains(at) {
-        return TransformZone::Rotate;
-    }
 
     // **The mid-edge handles**, which are drawn as squares exactly here — see
     // `stage::draw_selection_chrome`. Tested before the edge lines they sit
@@ -2406,7 +2785,45 @@ pub(crate) fn transform_zone(
         return TransformZone::Edge(false);
     }
 
+    // Animate's rotate ring: just *outside* a corner, where the pointer turns
+    // into the rotation cursor.
+    //
+    // **After the edges, not before** (user 2026-11-25: skew "shall work
+    // smooth"). The ring reaches three handles out from each corner, so on a
+    // small part — an arm inside a character, a few dozen pixels long — the
+    // rings of its two corners met along the whole edge, and a press on the
+    // edge turned the part instead of skewing it. The edge line is skew all
+    // the way between its handles; the ring is what is left round the corner.
+    if nearest <= grab * 3.0 && !frame.contains(at) {
+        return TransformZone::Rotate;
+    }
+
     TransformZone::Inside
+}
+
+/// [`transform_zone`], with **Rotate Mode** folded in when `rotate_only`.
+///
+/// The transformation point stays the transformation point, and empty stage
+/// outside the box stays `Inside` (a marquee). Everything else — every handle,
+/// every edge, the ring and the artwork within the box — turns.
+///
+/// Public to the crate so the cursor asks the same question the press does.
+pub(crate) fn effective_zone(
+    rotate_only: bool,
+    frame: TransformBox,
+    pivot: Point,
+    at: Point,
+    grab: f64,
+) -> TransformZone {
+    let zone = transform_zone(frame, pivot, at, grab);
+    if !rotate_only {
+        return zone;
+    }
+    match zone {
+        TransformZone::Pivot => TransformZone::Pivot,
+        TransformZone::Inside if !frame.contains(at) => TransformZone::Inside,
+        _ => TransformZone::Rotate,
+    }
 }
 
 /// The corner of the box opposite the one nearest `at` — what an Alt-rotation
@@ -2697,6 +3114,32 @@ mod tests {
 
     fn box_10() -> Rect {
         Rect::new(0.0, 0.0, 100.0, 100.0)
+    }
+
+    /// **Rotate Mode turns every grip into a rotation** — corners, side
+    /// handles, edges and the inside of the box — but keeps the
+    /// transformation point draggable and empty stage a marquee.
+    #[test]
+    fn rotate_mode_folds_every_grip_into_rotation() {
+        let frame = TransformBox::axis_aligned(box_10());
+        let pivot = Point::new(50.0, 50.0);
+        let zone = |x: f64, y: f64| effective_zone(true, frame, pivot, Point::new(x, y), 8.0);
+        assert_eq!(zone(50.0, 50.0), TransformZone::Pivot, "the point");
+        for (x, y, what) in [
+            (0.0, 0.0, "a corner"),
+            (50.0, 0.0, "a side handle"),
+            (75.0, 0.0, "an edge"),
+            (-15.0, -15.0, "the ring"),
+            (30.0, 30.0, "inside"),
+        ] {
+            assert_eq!(zone(x, y), TransformZone::Rotate, "{what}");
+        }
+        assert_eq!(zone(300.0, 300.0), TransformZone::Inside, "empty stage");
+        // Off, it is exactly the plain zone.
+        assert_eq!(
+            effective_zone(false, frame, pivot, Point::new(0.0, 0.0), 8.0),
+            TransformZone::Corner
+        );
     }
 
     /// Which part of the gizmo a drag lands on. Getting this wrong means a
@@ -3084,9 +3527,6 @@ mod tests {
         if nearest <= grab {
             return TransformZone::Corner;
         }
-        if nearest <= grab * 3.0 && !contains(bounds, at) {
-            return TransformZone::Rotate;
-        }
         let mid = bounds.center();
         for (p, horizontal) in [
             (Point::new(mid.x, bounds.y0), true),
@@ -3111,6 +3551,9 @@ mod tests {
         }
         if near_vertical_edge {
             return TransformZone::Edge(false);
+        }
+        if nearest <= grab * 3.0 && !contains(bounds, at) {
+            return TransformZone::Rotate;
         }
         TransformZone::Inside
     }
@@ -3603,7 +4046,7 @@ mod tests {
         );
 
         match action {
-            ToolAction::AddShape { shape, label } => {
+            ToolAction::AddShape { shape, label } | ToolAction::PaintStroke { shape, label, .. } => {
                 assert_eq!(label, "Draw Rectangle");
                 let bb = shape.path.bounding_box();
                 assert!((bb.width() - 50.0).abs() < 1e-6, "{bb:?}");
@@ -3660,7 +4103,7 @@ mod tests {
             Point::new(50.0, 50.0),
             &ctx(&style),
         ) {
-            ToolAction::AddShape { shape, .. } => {
+            ToolAction::AddShape { shape, .. } | ToolAction::PaintStroke { shape, .. } => {
                 assert!(shape.stroke.is_some());
                 assert!(shape.fill.is_none(), "a line must not be filled");
             }
@@ -3845,7 +4288,7 @@ mod tests {
             m.pointer_move(p, p, Mods::default());
         }
         match m.pointer_up(Point::new(20.0, 0.0), Point::ORIGIN, &ctx(&style)) {
-            ToolAction::AddShape { shape, label } => {
+            ToolAction::AddShape { shape, label } | ToolAction::PaintStroke { shape, label, .. } => {
                 assert_eq!(label, "Pencil");
                 assert!(shape.path.elements().len() > 10);
                 assert!(shape.stroke.is_some() && shape.fill.is_none());
@@ -3871,7 +4314,7 @@ mod tests {
             m.pointer_move(p, p, Mods::default());
         }
         match m.pointer_up(Point::new(50.0, 0.0), Point::ORIGIN, &ctx(&style)) {
-            ToolAction::AddShape { shape, label } => {
+            ToolAction::AddShape { shape, label } | ToolAction::PaintStroke { shape, label, .. } => {
                 assert_eq!(label, "Brush");
                 assert!(shape.fill.is_some(), "the brush fills");
                 assert!(shape.stroke.is_none(), "the brush does not stroke");
@@ -3899,7 +4342,7 @@ mod tests {
                 m.pointer_move(p, p, mods);
             }
             match m.pointer_up(Point::new(50.0, 0.0), Point::ORIGIN, &ctx(&style)) {
-                ToolAction::AddShape { shape, .. } => shape.blend,
+                ToolAction::AddShape { shape, .. } | ToolAction::PaintStroke { shape, .. } => shape.blend,
                 other => panic!("got {other:?}"),
             }
         };
@@ -3961,7 +4404,7 @@ mod tests {
         let area_for = |seconds: f64| -> f64 {
             let mut m = ToolMachine::new(ToolId::Brush);
             match draw_stroke(&mut m, &style, &points, seconds) {
-                ToolAction::AddShape { shape, .. } => shape.path.area().abs(),
+                ToolAction::AddShape { shape, .. } | ToolAction::PaintStroke { shape, .. } => shape.path.area().abs(),
                 other => panic!("got {other:?}"),
             }
         };
@@ -3986,7 +4429,7 @@ mod tests {
 
         let mut m = ToolMachine::new(ToolId::Brush);
         match draw_stroke(&mut m, &style, &wavy(60, 400.0), 1.0) {
-            ToolAction::AddShape { shape, label } => {
+            ToolAction::AddShape { shape, label } | ToolAction::PaintStroke { shape, label, .. } => {
                 assert_eq!(label, "Brush");
                 assert!(shape.fill.is_some(), "stamps are filled artwork");
 
@@ -4014,7 +4457,7 @@ mod tests {
 
         let mut m = ToolMachine::new(ToolId::Brush);
         match draw_stroke(&mut m, &style, &wavy(40, 300.0), 1.0) {
-            ToolAction::AddShape { shape, .. } => {
+            ToolAction::AddShape { shape, .. } | ToolAction::PaintStroke { shape, .. } => {
                 let stamps = shape
                     .path
                     .elements()
@@ -4056,7 +4499,7 @@ mod tests {
         let mut brush = ToolMachine::new(ToolId::Brush);
         brush.pointer_down(p, p, Mods::default(), &ctx(&style));
         match brush.pointer_up(p, p, &ctx(&style)) {
-            ToolAction::AddShape { shape, .. } => {
+            ToolAction::AddShape { shape, .. } | ToolAction::PaintStroke { shape, .. } => {
                 assert!(shape.path.area().abs() > 0.0, "a tap should leave a mark");
             }
             other => panic!("got {other:?}"),
@@ -4080,10 +4523,10 @@ mod tests {
             let mut style = DrawStyle::default();
             style.brush.kind = kind;
             style.brush.smoothing = 0.8;
-            // With the stabiliser on too: a lagging filter that was not
-            // deterministic would show up here as a stroke that changed on
-            // release, which is exactly what this test exists to catch.
-            style.brush.stabiliser = 0.7;
+            // Stabiliser off: a stabilised stroke catches up to the pointer
+            // when it lifts — the one change a release is allowed to make,
+            // and only to the tail (see `buzz_geom::Conditioning::finished`).
+            style.brush.stabiliser = 0.0;
 
             let mut m = ToolMachine::new(ToolId::Brush);
             let points = wavy(300, 900.0);
@@ -4101,7 +4544,7 @@ mod tests {
             };
             let last = *points.last().unwrap();
             let committed = match m.pointer_up(last, last, &ctx(&style)) {
-                ToolAction::AddShape { shape, .. } => shape,
+                ToolAction::AddShape { shape, .. } | ToolAction::PaintStroke { shape, .. } => shape,
                 other => panic!("{kind:?} committed {other:?}"),
             };
 
@@ -4284,7 +4727,7 @@ mod tests {
         let elapsed = started.elapsed();
 
         match action {
-            ToolAction::AddShape { shape, .. } => {
+            ToolAction::AddShape { shape, .. } | ToolAction::PaintStroke { shape, .. } => {
                 assert!(!shape.path.elements().is_empty());
                 // Bounded, so the document does not grow without limit either.
                 assert!(
@@ -4332,7 +4775,7 @@ mod tests {
             }
             let end = *points.last().unwrap();
             m.set_time(1.0);
-            if let ToolAction::AddShape { .. } = m.pointer_up(end, end, &ctx(&style)) {
+            if let ToolAction::AddShape { .. } | ToolAction::PaintStroke { .. } = m.pointer_up(end, end, &ctx(&style)) {
                 painted += 1;
             }
         }
@@ -4410,10 +4853,33 @@ mod tests {
             &ctx(&style),
         );
         m.pointer_move(Point::new(40.0, 30.0), Point::ORIGIN, Mods::default());
-        assert!(matches!(m.preview(&c), Preview::Shape(_)));
+        assert!(matches!(m.preview(&c), Preview::Artwork(_)));
 
         m.pointer_up(Point::new(40.0, 30.0), Point::ORIGIN, &c);
         assert_eq!(m.preview(&c), Preview::None);
+    }
+
+    #[test]
+    fn a_shape_previews_its_real_stroke_width_and_commits_it_unchanged() {
+        let mut style = DrawStyle::default();
+        style.stroke_enabled = true;
+        style.stroke_width = 12.0;
+        style.hairline = false;
+        let c = ctx(&style);
+        for tool in [ToolId::Rectangle, ToolId::Oval, ToolId::PolyStar, ToolId::Line] {
+            let mut m = ToolMachine::new(tool);
+            m.pointer_down(Point::new(0.0, 0.0), Point::ORIGIN, Mods::default(), &c);
+            m.pointer_move(Point::new(80.0, 60.0), Point::ORIGIN, Mods::default());
+            assert!(m.painting_preview(), "{tool:?}");
+            let Preview::Artwork(previewed) = m.preview(&c) else {
+                panic!("{tool:?} previewed only an outline");
+            };
+            assert_eq!(previewed[0].stroke.as_ref().map(|s| s.width), Some(12.0));
+            match m.pointer_up(Point::new(80.0, 60.0), Point::ORIGIN, &c) {
+                ToolAction::AddShape { shape, .. } => assert_eq!(shape, previewed[0], "{tool:?}"),
+                other => panic!("{tool:?}: {other:?}"),
+            }
+        }
     }
 
     #[test]

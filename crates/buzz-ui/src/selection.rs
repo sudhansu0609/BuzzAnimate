@@ -114,6 +114,13 @@ pub struct Selection {
     /// Not saved with the document — it is as much a view thing as the rest
     /// of `Selection`.
     range_anchor: Option<LayerId>,
+    /// **The layers were picked by their names** (a click or a sweep down
+    /// the layer list), which in Animate selects every frame on them: a
+    /// tween command then acts on all their spans, not just the one under
+    /// the playhead (user 2026-11-28: "select all classic tween layers and
+    /// remove tween"). Any other way of choosing layers or objects — a
+    /// frame range, a pick on the stage — clears it.
+    whole_layers: bool,
 }
 
 impl Selection {
@@ -147,12 +154,14 @@ impl Selection {
 
     pub fn select_one(&mut self, id: ObjectId) {
         self.timeline = None;
+        self.whole_layers = false;
         self.objects.clear();
         self.objects.insert(id);
     }
 
     pub fn add(&mut self, id: ObjectId) {
         self.timeline = None;
+        self.whole_layers = false;
         self.objects.insert(id);
     }
 
@@ -170,6 +179,7 @@ impl Selection {
 
     pub fn set(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
         self.timeline = None;
+        self.whole_layers = false;
         self.objects = ids.into_iter().collect();
     }
 
@@ -189,10 +199,50 @@ impl Selection {
         self.timeline.as_ref()
     }
 
+    /// **The layers a script's `getSelectedLayers()` answers with**: the
+    /// layers picked in the layer column and those the frame selection spans,
+    /// as Animate counts both as selected. Empty when neither is.
+    pub fn script_layers(&self) -> Vec<LayerId> {
+        let mut out = self.selected_layers.clone();
+        if let Some(t) = &self.timeline {
+            out.extend(t.layers.iter().copied().filter(|l| !self.selected_layers.contains(l)));
+        }
+        out
+    }
+
+    /// The layers picked by their names — every frame on them — or `None`
+    /// when the layers in hand came some other way. See `whole_layers`.
+    pub fn whole_layers(&self) -> Option<&[LayerId]> {
+        (self.whole_layers && self.timeline.is_none() && !self.selected_layers.is_empty()).then_some(&self.selected_layers[..])
+    }
+
     pub fn set_timeline(&mut self, selection: TimelineSelection) {
+        self.whole_layers = false;
         self.selected_layers = selection.layers.iter().copied().collect();
         self.active_layer = Some(selection.anchor_layer);
         self.timeline = Some(selection);
+    }
+
+    /// **Select what is on the selected frames**, as clicking a frame does in
+    /// Animate: every visible, unlocked object on the timeline selection's
+    /// layers, at `frame`. The frame selection is kept, so the frame commands
+    /// (Copy Frames and the rest) and the object commands (Copy, Delete, a
+    /// transform) both have something to act on.
+    pub fn select_timeline_contents(&mut self, scene: &Scene, frame: u32) {
+        self.objects.clear();
+        let Some(timeline) = &self.timeline else {
+            return;
+        };
+        for layer in scene.layers().selectable() {
+            if !timeline.layers.contains(&layer.id) {
+                continue;
+            }
+            for object in layer.objects_at(frame).iter() {
+                if object.visible && !object.locked {
+                    self.objects.insert(object.id);
+                }
+            }
+        }
     }
 
     pub fn clear_timeline(&mut self) {
@@ -204,6 +254,7 @@ impl Selection {
     }
 
     pub fn set_selected_layers(&mut self, layers: &[LayerId]) {
+        self.whole_layers = false;
         self.selected_layers = layers.to_vec();
         if self.active_layer.is_none() || !layers.iter().any(|&l| Some(l) == self.active_layer) {
             self.active_layer = layers.first().copied();
@@ -211,6 +262,7 @@ impl Selection {
     }
 
     pub fn set_active_layer(&mut self, layer: Option<LayerId>) {
+        self.whole_layers = false;
         self.active_layer = layer;
         self.selected_layers = layer.into_iter().collect();
         self.timeline = None;
@@ -355,6 +407,15 @@ impl Selection {
             .reduce(|a, b| a.union(b))
     }
 
+    /// [`Self::local_bounds`] of each object **as it stands on the keyframe owning `frame`**
+    /// (F6 copies share ids; the earliest copy is not the one being looked at).
+    pub fn local_bounds_at(&self, scene: &Scene, frame: u32) -> Option<Rect> {
+        self.objects
+            .iter()
+            .filter_map(|id| scene.find_object_at(frame, *id).map(|(_, o)| scene.resolved_bounds(o)))
+            .reduce(|a, b| a.union(b))
+    }
+
     pub fn bounds_at(&self, scene: &Scene, frame: u32) -> Option<Rect> {
         // A big selection (a traced picture is thousands of shapes) is found in
         // one walk of the scene; `find_object` per id is quadratic. The same
@@ -405,6 +466,7 @@ impl Selection {
         self.active_layer = Some(layer);
         self.selected_layers = vec![layer];
         self.timeline = None;
+        self.whole_layers = true;
         self.objects.clear();
         // I1: a plain click is always the new anchor a Shift+click sweeps from.
         self.range_anchor = Some(layer);
@@ -433,6 +495,7 @@ impl Selection {
         }
         self.selected_layers = layers.to_vec();
         self.timeline = None;
+        self.whole_layers = !layers.is_empty();
         self.objects.clear();
 
         for &layer in layers {
@@ -768,6 +831,45 @@ mod tests {
 
         s.set(ids.iter().copied());
         assert_eq!(s.describe(&scene), "3 objects selected");
+    }
+
+    /// **Clicking a frame selects what is on it**, as in Animate, and keeps
+    /// the frame selected too — so the frame clipboard and the object
+    /// commands both have something to act on. Only the clicked layers, only
+    /// the clicked frame, and nothing locked or hidden.
+    #[test]
+    fn a_frame_selection_selects_the_artwork_on_that_frame() {
+        let mut scene = Scene::empty();
+        let l1 = scene.add_layer("L1", LayerKind::Normal);
+        let l2 = scene.add_layer("L2", LayerKind::Normal);
+        let square = |x: f64| {
+            ShapeData::filled(KRect::new(x, 0.0, x + 10.0, 10.0).to_path(1e-9), Color::WHITE)
+        };
+        let a = scene.add_shape(l1, square(0.0)).unwrap();
+        let b = scene.add_shape(l2, square(20.0)).unwrap();
+        scene.update_layer(l1, |l| {
+            l.frames.insert_blank_keyframe(10);
+        });
+        let later = scene.add_shape_at(l1, 10, square(40.0)).unwrap();
+
+        let mut s = Selection::new();
+        s.select_one(b);
+        s.set_timeline(TimelineSelection::cell(l1, 0));
+        s.select_timeline_contents(&scene, 0);
+        assert_eq!(s.ids(), vec![a], "only the clicked layer's artwork, and nothing left over");
+        assert!(s.timeline().is_some(), "the frame stays selected");
+
+        s.set_timeline(TimelineSelection::cell(l1, 10));
+        s.select_timeline_contents(&scene, 10);
+        assert_eq!(s.ids(), vec![later], "the artwork on the clicked frame");
+
+        s.set_timeline(TimelineSelection::new([l1, l2], 0, 0, l1, 0));
+        s.select_timeline_contents(&scene, 0);
+        assert_eq!(s.ids(), vec![a, b], "every selected layer");
+
+        scene.update_layer(l2, |l| l.locked = true);
+        s.select_timeline_contents(&scene, 0);
+        assert_eq!(s.ids(), vec![a], "a locked layer is left alone");
     }
 
     #[test]

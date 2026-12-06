@@ -26,6 +26,7 @@
 # local image datasets (staging/storyboard reference stills)
 /dataset2/
 installer/setup.running
+/dist
 
 # macOS app bundle made by tools/make-macos-app.sh
 /BuzzAnimate.app/

@@ -181,7 +181,7 @@ pub fn sequence_panel(ui: &mut Ui, view: &SequenceView) -> SequenceResponse {
             egui::pos2(x + 2.0, ruler_rect.min.y),
             Align2::LEFT_TOP,
             timecode(tick, fps),
-            FontId::proportional(9.0),
+            FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
             Palette::ruler_text(),
         );
         tick = tick.saturating_add(frames_per_tick);

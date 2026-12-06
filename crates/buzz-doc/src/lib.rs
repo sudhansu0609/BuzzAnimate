@@ -105,6 +105,9 @@ pub struct Document {
     /// symbol opened in place forks the path for the clicked keyframe. View
     /// state, set by the editor from the workspace; never saved.
     protect_keyframes: Option<ProtectScope>,
+    /// **Equal Layer Lengths**: after each edit every layer of the timeline
+    /// being edited is extended to the longest, in the same undo step.
+    equal_layer_lengths: bool,
     /// What the last protected edit copied, until the editor takes it.
     last_fork: Option<ForkReport>,
 }
@@ -140,6 +143,7 @@ impl Document {
             master_audio: None,
             master_audio_mode: false,
             protect_keyframes: None,
+            equal_layer_lengths: false,
             last_fork: None,
         }
     }
@@ -1020,10 +1024,29 @@ impl Document {
         let slot = &mut self.scenes[self.active];
         let before = slot.scene.clone();
         f(&mut slot.scene);
+        // **The master audio stays the first layer**, just under the camera,
+        // whatever the edit did — a new layer, a drag, Arrange Layers, a
+        // paste — inside this same undo step.
+        if let Some((key, layer)) = self.master_audio
+            && key == slot.key
+        {
+            slot.scene.pin_layer_to_top(layer);
+        }
 
         // Nothing actually changed, so there is nothing to undo.
         if slot.scene.revision() == before.revision() {
             return;
+        }
+        // Equal Layer Lengths, inside this same undo step: undoing the edit
+        // undoes the extension with it.
+        if self.equal_layer_lengths {
+            slot.scene.equalize_layer_lengths();
+        }
+        // Auto Depth: a layer added, renamed or moved takes its depth, inside
+        // this same undo step. (`edit_scene_at` does not: nothing that adds
+        // or moves stage layers goes through it.)
+        if slot.scene.stage().auto_depth {
+            slot.scene.apply_auto_depth();
         }
         // Protect Other Keyframes: an edit inside a shared symbol opened in
         // place forks the path, inside this same undo step.
@@ -1034,6 +1057,11 @@ impl Document {
             self.last_fork = Some(report);
         }
         slot.history.record(before, label);
+    }
+
+    /// Turn **Equal Layer Lengths** on or off for this document's edits.
+    pub fn set_equal_layer_lengths(&mut self, on: bool) {
+        self.equal_layer_lengths = on;
     }
 
     /// **Protect Other Keyframes** scope, or `None` when it is off.
@@ -1102,6 +1130,13 @@ impl Document {
 
     pub fn can_undo(&self) -> bool {
         self.active_slot().history.can_undo()
+    }
+
+    /// This document's process-unique identity: two open documents never share
+    /// one, and a document keeps its own however it is edited (Paste Frames
+    /// tells "where these frames were copied" from it).
+    pub fn uid(&self) -> u64 {
+        self.uid
     }
 
     /// Remember where the active scene's history stands, to collapse a run of
@@ -1222,6 +1257,58 @@ impl Document {
         Ok(())
     }
 
+    /// **A save to the document's own file, to write off the main thread** —
+    /// what File ▸ Auto-Save does after each change. `None` for a document
+    /// with no file yet (it has nowhere to go but Save As) and for one with
+    /// nothing unsaved. The snapshot is the whole document as it stands, in
+    /// exactly the format [`Self::save_as`] writes, and costs a pointer copy
+    /// per scene; hand it to [`Self::mark_saved`] once it is on disk.
+    pub fn save_plan(&self) -> Option<SavePlan> {
+        let path = self.path.clone()?;
+        // Only ever a document file of our own: never written over anything
+        // else, whatever a path was set to.
+        let ours = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION));
+        if !ours || !self.is_dirty() {
+            return None;
+        }
+        let refs: Vec<(&str, &Scene)> = self
+            .scenes
+            .iter()
+            .map(|s| (s.name.as_str(), &s.scene))
+            .collect();
+        let plan = crate::autosave::crash_plan(&refs, self.active, self.combined_revision(), path.clone())
+            .with_sequence(self.sequence_meta());
+        Some(SavePlan {
+            plan,
+            path,
+            revisions: self.scenes.iter().map(|s| s.scene.revision()).collect(),
+        })
+    }
+
+    /// Record that `saved` reached disk: each scene is clean **as of the
+    /// revision the snapshot was taken at**, so an edit made while it was
+    /// being written stays unsaved and is picked up by the next one. False
+    /// (and nothing marked) if the document moved to another file or gained
+    /// or lost a scene meanwhile.
+    pub fn mark_saved(&mut self, saved: &SavePlan) -> bool {
+        if self.path.as_deref() != Some(saved.path.as_path()) || self.scenes.len() != saved.revisions.len() {
+            return false;
+        }
+        for (slot, revision) in self.scenes.iter_mut().zip(&saved.revisions) {
+            slot.history.mark_saved(*revision);
+        }
+        if !self.is_dirty() {
+            let _ = self.autosave.discard_recovery();
+        }
+        true
+    }
+
+    /// Delete this document's recovery copy: it is being closed without
+    /// saving, on purpose, so there is nothing to offer back next launch.
+    pub fn discard_recovery(&mut self) {
+        let _ = self.autosave.discard_recovery();
+    }
+
     /// Forget where this document came from: it becomes untitled.
     ///
     /// For a recovered autosave. The recovery file is *evidence of a crash*,
@@ -1300,6 +1387,26 @@ impl Document {
     }
 }
 
+/// A whole document on its way to its own file — see
+/// [`Document::save_plan`]. `Send`, so it can be written on a worker.
+pub struct SavePlan {
+    plan: AutosavePlan,
+    path: PathBuf,
+    revisions: Vec<u64>,
+}
+
+impl SavePlan {
+    /// Serialise and write, atomically. Intended for the background pool.
+    pub fn write(&self) -> Result<(), DocError> {
+        self.plan.write()
+    }
+
+    /// The file it writes.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,6 +1414,27 @@ mod tests {
     use buzz_scene::{LayerKind, ShapeData};
     use kurbo::Rect;
     use peniko::Color;
+
+    /// **Auto Depth stays live**: with it on, a layer added later takes its
+    /// depth in the same undo step, and one undo takes both away.
+    #[test]
+    fn auto_depth_follows_every_edit_in_the_same_undo_step() {
+        let mut doc = Document::new(Scene::default());
+        doc.edit("Auto Depth", |scene| scene.stage_mut().auto_depth = true);
+        doc.edit("New Layer", |scene| {
+            scene.add_layer("Sky", LayerKind::Normal);
+        });
+        let sky = doc.scene().stage_layers().iter().find(|l| l.name == "Sky").map(|l| l.depth);
+        assert!(sky.is_some_and(|d| d > 0.0), "the sky went back: {sky:?}");
+        doc.undo();
+        assert!(doc.scene().stage_layers().iter().all(|l| l.name != "Sky"));
+        doc.edit("Auto Depth", |scene| scene.stage_mut().auto_depth = false);
+        doc.edit("New Layer", |scene| {
+            scene.add_layer("Sky", LayerKind::Normal);
+        });
+        let sky = doc.scene().stage_layers().iter().find(|l| l.name == "Sky").map(|l| l.depth);
+        assert_eq!(sky, Some(0.0), "off, a layer keeps the depth it is given");
+    }
 
     fn add_shape(scene: &mut Scene) {
         let layer = scene
@@ -1319,6 +1447,38 @@ mod tests {
             layer,
             ShapeData::filled(Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9), Color::WHITE),
         );
+    }
+
+    /// Auto-Save's round trip: the plan writes the document to its own file
+    /// in the format Save writes, and marking it saved leaves an edit made
+    /// meanwhile still unsaved.
+    #[test]
+    fn a_save_plan_writes_the_file_and_keeps_later_edits_dirty() {
+        let dir = std::env::temp_dir().join(format!("buzz-save-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("film.buzz");
+        let mut doc = Document::default();
+        assert!(doc.save_plan().is_none(), "no file yet: nowhere to auto-save");
+        doc.save_as(&path).unwrap();
+        assert!(doc.save_plan().is_none(), "nothing unsaved");
+
+        doc.edit("Draw", add_shape);
+        let plan = doc.save_plan().expect("an edit makes a save due");
+        plan.write().unwrap();
+        doc.edit("Draw again", add_shape); // while it was writing
+        assert!(doc.mark_saved(&plan));
+        assert!(doc.is_dirty(), "the edit made during the write is still unsaved");
+
+        let reopened = Document::open(&path).unwrap();
+        let shapes = |d: &Document| d.scene().layers().iter().map(|l| l.objects_at(0).len()).sum::<usize>();
+        assert_eq!(shapes(&reopened), 1, "the file holds what the plan saw");
+
+        let plan = doc.save_plan().expect("still due");
+        plan.write().unwrap();
+        assert!(doc.mark_saved(&plan));
+        assert!(!doc.is_dirty());
+        assert_eq!(shapes(&Document::open(&path).unwrap()), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1948,6 +2108,135 @@ mod tests {
         let layer_id = layer_id.unwrap();
         doc.set_master_audio(scene_key, layer_id);
         layer_id
+    }
+
+    /// **Master Audio reaches every pose of a cast character.** The character
+    /// filed under Cast gets the master's guide layer, and so does each other
+    /// pose in its set, wherever that pose is filed; a symbol that is no
+    /// character gets none.
+    #[test]
+    fn master_audio_guides_every_pose_of_a_character() {
+        let mut doc = Document::default();
+        stub_master_audio(&mut doc, 240);
+        let mut ids = None;
+        doc.edit("Cast", |scene| {
+            let main = scene.add_symbol("Ana", buzz_scene::SymbolKind::Graphic, Some("Cast"));
+            let back = scene.add_symbol("Ana Back", buzz_scene::SymbolKind::Graphic, Some("Poses"));
+            let tree = scene.add_symbol("Tree", buzz_scene::SymbolKind::Graphic, None);
+            assert!(scene.library_mut().include_in_set(main, back));
+            ids = Some((main, back, tree));
+        });
+        let (main, back, tree) = ids.unwrap();
+        doc.set_master_audio_mode(true);
+        doc.enforce_master_audio().expect("enforced");
+        let guided = |id| doc.scene().library().get(id).is_some_and(|s| s.layers.iter().any(|l| l.audio_guide));
+        assert!(guided(main), "the character");
+        assert!(guided(back), "its other pose, filed elsewhere");
+        assert!(!guided(tree), "not a character");
+    }
+
+    /// **A head named "Face" and a body found by its limbs get the master too**,
+    /// on top of their timelines and locked.
+    #[test]
+    fn master_audio_guides_heads_and_bodies_by_what_is_in_them() {
+        let mut doc = Document::default();
+        stub_master_audio(&mut doc, 240);
+        let mut ids = None;
+        doc.edit("Parts", |scene| {
+            let face = scene.add_symbol("rajuFaceFront", buzz_scene::SymbolKind::Graphic, None);
+            let body = scene.add_symbol("shirtFront", buzz_scene::SymbolKind::Graphic, None);
+            let prop = scene.add_symbol("Tree", buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(face, |s| {
+                for name in ["eyeLid", "eyeBall", "mouth", "base"] {
+                    let id = LayerId(1100 + s.layers.len() as u64);
+                    s.layers.insert(0, buzz_scene::Layer::new(id, name, LayerKind::Normal));
+                }
+            });
+            scene.library_mut().update(body, |s| {
+                for name in ["leftArm", "leftWrist", "body"] {
+                    let id = LayerId(1000 + s.layers.len() as u64);
+                    s.layers.insert(0, buzz_scene::Layer::new(id, name, LayerKind::Normal));
+                }
+            });
+            ids = Some((face, body, prop));
+        });
+        let (face, body, prop) = ids.unwrap();
+        doc.add_master_audio_guides().expect("a master is set");
+        let top_guide = |id| {
+            doc.scene().library().get(id).and_then(|s| s.layers.iter().next().cloned()).is_some_and(|l| l.audio_guide && l.locked)
+        };
+        assert!(top_guide(face), "the face: guide on top, locked");
+        assert!(top_guide(body), "the body found by its limbs");
+        assert!(!doc.scene().library().get(prop).unwrap().layers.iter().any(|l| l.audio_guide), "not a prop");
+
+        // A head's base drawing — one layer, "head" in its name — gets none,
+        // and one it was given before is taken out.
+        let mut base = None;
+        doc.edit("Base", |scene| {
+            let id = scene.add_symbol("frontHeadbase", buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(id, |s| {
+                let mut guide = buzz_scene::Layer::new(LayerId(2000), "Master Audio", LayerKind::Normal);
+                guide.audio_guide = true;
+                s.layers.insert(0, guide);
+            });
+            base = Some(id);
+        });
+        let base = base.unwrap();
+        doc.add_master_audio_guides().expect("a master is set");
+        assert!(!doc.scene().library().get(base).unwrap().layers.iter().any(|l| l.audio_guide), "a base drawing carries no master");
+    }
+
+    /// **A head's master plays frame for frame with the stage**, however late
+    /// it is first placed: its frame N hears the scene's frame N, the whole
+    /// dialogue its timeline is long enough for. Placed at frame 100 it used
+    /// to hear only from 100 on, from its own frame 0, and ran out early.
+    #[test]
+    fn a_heads_master_plays_frame_for_frame_with_the_stage() {
+        let mut doc = Document::default();
+        stub_master_audio(&mut doc, 240);
+        let mut ana = None;
+        doc.edit("Cast", |scene| {
+            let id = scene.add_symbol("Ana", buzz_scene::SymbolKind::Graphic, Some("Cast"));
+            scene.library_mut().update(id, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| { l.frames.insert_frame(199); });
+            });
+            let layer = scene.add_stage_layer("Ana", LayerKind::Normal);
+            scene.update_stage_layer(layer, |l| { l.frames.insert_frame(239); });
+            scene.update_stage_layer(layer, |l| { l.frames.insert_blank_keyframe(100); });
+            let object = scene.next_object_id();
+            scene.add_object_at(layer, 100, buzz_scene::Object::instance_of(object, id));
+            ana = Some(id);
+        });
+        doc.add_master_audio_guides().expect("a master is set");
+        let symbol = doc.scene().library().get(ana.unwrap()).unwrap();
+        let guide = symbol.layers.iter().find(|l| l.audio_guide).expect("a guide");
+        let sound = guide.frames.keyframes()[0].sound.expect("the master on it");
+        assert_eq!(sound.trim_start, 0.0, "from the scene's start, not where it was placed");
+        assert!((sound.trim_end.unwrap() - 200.0 / 24.0).abs() < 1e-4, "as long as the head: {:?}", sound.trim_end);
+    }
+
+    /// With Master Audio mode off, a master set still guides every pose of a
+    /// character — and leaves every other sound alone.
+    #[test]
+    fn master_audio_guides_without_the_mode() {
+        let mut doc = Document::default();
+        stub_master_audio(&mut doc, 240);
+        let mut ids = None;
+        doc.edit("Cast", |scene| {
+            let main = scene.add_symbol("Ana", buzz_scene::SymbolKind::Graphic, Some("Cast"));
+            let back = scene.add_symbol("Ana Back", buzz_scene::SymbolKind::Graphic, Some("Poses"));
+            assert!(scene.library_mut().include_in_set(main, back));
+            ids = Some((main, back));
+        });
+        let (main, back) = ids.unwrap();
+        let stage_before = doc.scene().stage_layers().len();
+        let report = doc.add_master_audio_guides().expect("a master is set");
+        assert_eq!(report.symbols_given_guide, 2);
+        let guided = |id| doc.scene().library().get(id).is_some_and(|s| s.layers.iter().any(|l| l.audio_guide));
+        assert!(guided(main) && guided(back));
+        assert_eq!(doc.scene().stage_layers().len(), stage_before, "the stage is left alone");
+        assert_eq!(doc.add_master_audio_guides().unwrap().symbols_given_guide, 0, "only once");
     }
 
     /// **A stamped shot's Dialogue plays the master audio from `audio_in`** —

@@ -131,6 +131,74 @@ impl ToolDrawingModes {
     }
 }
 
+/// **Where a brush stroke is allowed to land** — Animate's brush modes.
+///
+/// A mode changed as often as the eraser's, and for the same reason: colouring
+/// line art with a brush that paints over the lines means every slip costs a
+/// line. Each mode is a clip applied to the finished stroke, so the preview is
+/// the stroke as drawn and the commit is that stroke with the forbidden parts
+/// taken away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaintMode {
+    /// Over everything: lines and fills alike.
+    #[default]
+    Normal,
+    /// Over fills and empty stage, never over a line.
+    Fills,
+    /// Only where nothing is drawn yet: the stroke goes behind everything on
+    /// the layer.
+    Behind,
+    /// Only inside the fills that are selected.
+    Selection,
+    /// Only inside the fill the stroke began on — colour inside the lines.
+    Inside,
+    /// **Colour between the lines, open or closed** (user 2026-11-22): under
+    /// every line it crosses, replacing the colour it paints over — whole,
+    /// where it covers most of a piece — and filling the small gaps it leaves
+    /// beside the lines. For traced line art with many inner lines.
+    ColourIn,
+}
+
+impl PaintMode {
+    pub const ALL: [PaintMode; 6] = [
+        Self::Normal,
+        Self::Fills,
+        Self::Behind,
+        Self::Selection,
+        Self::Inside,
+        Self::ColourIn,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Paint normal",
+            Self::Fills => "Paint fills",
+            Self::Behind => "Paint behind",
+            Self::Selection => "Paint selection",
+            Self::Inside => "Paint inside",
+            Self::ColourIn => "Colour in",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Normal => "Paint over lines and fills alike.",
+            Self::Fills => "Paint over fills and empty areas, leaving the lines on top.",
+            Self::Behind => "Paint only where nothing is drawn: the stroke goes behind the artwork.",
+            Self::Selection => "Paint only inside the selected fills.",
+            Self::Inside => {
+                "Paint only inside the fill the stroke starts on \u{2014} never over its lines. \
+                 Starting on empty stage paints behind."
+            }
+            Self::ColourIn => {
+                "Colour between the lines, closed or open: the paint goes under every line, \
+                 replaces the colour it paints over (a piece it mostly covers turns whole) and \
+                 fills the little gaps left beside the lines."
+            }
+        }
+    }
+}
+
 /// Stroke style options offered in the Properties panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StrokeKind {
@@ -267,6 +335,14 @@ pub struct DrawStyle {
     /// Paint Bucket gap closing — how large a gap in the outline the bucket
     /// bridges before filling. Animate's Gap Size.
     pub gap_size: buzz_scene::GapSize,
+    /// **The Paint Bucket colours in** (user 2026-11-22: "was it not
+    /// supposed to be in the paint bucket tool? I use that to colour"): a
+    /// click fills the area the *lines* close — traced colour pieces inside
+    /// do not stop it — replaces the colours in it, closes the little gaps
+    /// beside the lines, and goes under the lines, as the Colour In brush
+    /// does. Off, the bucket fills between whatever shapes are there, as
+    /// Animate's does. On by default.
+    pub bucket_colour_in: bool,
     /// Symmetry drawing — every stroke mirrored across the stage centre.
     pub symmetry: SymmetrySettings,
     /// Recently used colours, most recent first.
@@ -467,6 +543,7 @@ impl Default for DrawStyle {
             brush_zoom_size: true,
             wand: buzz_scene::WandOptions::default(),
             gap_size: buzz_scene::GapSize::default(),
+            bucket_colour_in: true,
             symmetry: SymmetrySettings::default(),
             swatches: default_swatches(),
         }

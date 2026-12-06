@@ -661,3 +661,219 @@ impl Scene {
         report
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::ShapeData;
+    use crate::symbol::SymbolKind;
+    use buzz_geom::{Affine, BezPath};
+    use peniko::Color;
+
+    fn sq(x: f64, y: f64, s: f64) -> ShapeData {
+        let mut p = BezPath::new();
+        p.move_to((x, y));
+        p.line_to((x + s, y));
+        p.line_to((x + s, y + s));
+        p.line_to((x, y + s));
+        p.close_path();
+        ShapeData::filled(p, Color::from_rgb8(9, 9, 9))
+    }
+
+    /// Layers top to bottom with parent names for display.
+    fn dump(s: &Scene) -> Vec<(String, Option<String>)> {
+        s.layers
+            .iter()
+            .map(|l| {
+                let parent = l.parent.and_then(|p| s.layers.get(p)).map(|p| p.name.clone());
+                (l.name.clone(), parent)
+            })
+            .collect()
+    }
+
+    fn named(s: &mut Scene, name: &str, x: f64) -> LayerId {
+        let id = s.add_layer(name, LayerKind::Normal);
+        s.add_shape(id, sq(x, 0.0, 10.0)).unwrap();
+        id
+    }
+
+    fn parent_name(s: &Scene, layer: &str) -> Option<String> {
+        dump(s).into_iter().find(|(n, _)| n == layer).and_then(|(_, p)| p)
+    }
+
+    /// Layer-name words pick the group: bg/sky -> Background, glow -> FX,
+    /// anything else -> Props, each filed under a folder of that name.
+    #[test]
+    fn files_layers_into_named_folders() {
+        let mut s = Scene::empty();
+        named(&mut s, "sky", 0.0);
+        named(&mut s, "prop a", 100.0);
+        named(&mut s, "bg wall", 200.0);
+        named(&mut s, "glow", 300.0);
+        let r = s.arrange_layers(ArrangeOptions::default());
+        assert_eq!(r.folders_made, 3);
+        assert!(r.changed());
+        assert_eq!(parent_name(&s, "sky").as_deref(), Some("Background"));
+        assert_eq!(parent_name(&s, "bg wall").as_deref(), Some("Background"));
+        assert_eq!(parent_name(&s, "glow").as_deref(), Some("FX"));
+        assert_eq!(parent_name(&s, "prop a").as_deref(), Some("Props"));
+    }
+
+    /// Running twice equals running once: the second run reuses the folders,
+    /// reports no change and does not bump the revision.
+    #[test]
+    fn arrange_is_idempotent() {
+        let mut s = Scene::empty();
+        named(&mut s, "sky", 0.0);
+        named(&mut s, "p", 100.0);
+        named(&mut s, "bg2", 200.0);
+        s.arrange_layers(ArrangeOptions::default());
+        let once = dump(&s);
+        let rev = s.revision();
+        let r = s.arrange_layers(ArrangeOptions::default());
+        assert!(!r.changed(), "{r:?}");
+        assert_eq!(dump(&s), once);
+        assert_eq!(s.revision(), rev);
+    }
+
+    /// Preview reports what apply does and leaves the scene alone.
+    #[test]
+    fn preview_matches_apply_without_mutating() {
+        let mut s = Scene::empty();
+        named(&mut s, "sky", 0.0);
+        named(&mut s, "x", 100.0);
+        named(&mut s, "bg2", 200.0);
+        let before = dump(&s);
+        let rev = s.revision();
+        let preview = s.arrange_preview(ArrangeOptions::default());
+        assert_eq!(dump(&s), before);
+        assert_eq!(s.revision(), rev);
+        assert_eq!(preview, s.arrange_layers(ArrangeOptions::default()));
+    }
+
+    /// An empty scene and a scene with a single layer are handled (no panic;
+    /// nothing moves besides, at most, the lone layer's own folder).
+    #[test]
+    fn empty_and_single_layer_scenes() {
+        let mut s = Scene::empty();
+        let r = s.arrange_layers(ArrangeOptions::default());
+        assert!(!r.changed());
+        assert_eq!(s.layers.len(), 0);
+        named(&mut s, "solo", 0.0);
+        s.arrange_layers(ArrangeOptions::default());
+        assert!(s.layers.iter().any(|l| l.name == "solo"));
+        assert_eq!(s.layers.iter().filter(|l| l.name == "solo").count(), 1);
+    }
+
+    /// The core safety rule: a layer is never moved past an overlapping one,
+    /// because that would change the picture. bg2 (bottom) overlaps the middle
+    /// prop, so it stays out of the Background folder and is counted.
+    #[test]
+    fn never_moves_past_overlapping_artwork() {
+        let mut s = Scene::empty();
+        let bg2 = s.add_layer("bg2", LayerKind::Normal); // bottom
+        s.add_shape(bg2, sq(0.0, 0.0, 50.0)).unwrap();
+        let mid = s.add_layer("prop", LayerKind::Normal);
+        s.add_shape(mid, sq(10.0, 10.0, 50.0)).unwrap(); // overlaps bg2
+        let bg1 = s.add_layer("bg1", LayerKind::Normal); // top, overlaps prop too
+        s.add_shape(bg1, sq(20.0, 20.0, 50.0)).unwrap();
+        let r = s.arrange_layers(ArrangeOptions::default());
+        let order: Vec<String> = s.layers.iter().filter(|l| l.kind != LayerKind::Folder).map(|l| l.name.clone()).collect();
+        // All three overlap, so nothing may pass anything: order is unchanged.
+        assert_eq!(order, vec!["bg1", "prop", "bg2"]);
+        assert!(r.layers_left_in_place >= 1, "{r:?}");
+        assert_ne!(parent_name(&s, "bg2"), parent_name(&s, "bg1"));
+    }
+
+    /// Non-overlapping artwork WITH a gap, on a LATER keyframe, still counts
+    /// for overlap tests (bounds are the union over every frame).
+    #[test]
+    fn overlap_considers_later_keyframes() {
+        let mut s = Scene::empty();
+        let bg2 = s.add_layer("bg2", LayerKind::Normal);
+        s.add_shape(bg2, sq(0.0, 0.0, 10.0)).unwrap();
+        let mid = s.add_layer("prop", LayerKind::Normal);
+        s.add_shape(mid, sq(300.0, 0.0, 10.0)).unwrap(); // far at frame 0
+        s.layers.update(mid, |l| {
+            l.frames.insert_blank_keyframe(5);
+        });
+        s.add_shape_at(mid, 5, sq(0.0, 0.0, 10.0)).unwrap(); // lands on bg2 later
+        let bg1 = s.add_layer("bg1", LayerKind::Normal);
+        s.add_shape(bg1, sq(2.0, 2.0, 10.0)).unwrap();
+        s.arrange_layers(ArrangeOptions::default());
+        let order: Vec<String> = s.layers.iter().filter(|l| l.kind != LayerKind::Folder).map(|l| l.name.clone()).collect();
+        assert_eq!(order, vec!["bg1", "prop", "bg2"]);
+    }
+
+    /// `delete_empty` removes empty layers first and reports them; the active
+    /// layer is protected.
+    #[test]
+    fn deletes_empty_layers_but_not_the_active_one() {
+        let mut s = Scene::empty();
+        named(&mut s, "sky", 0.0);
+        let blank = s.add_layer("blank", LayerKind::Normal);
+        let active = s.add_layer("active empty", LayerKind::Normal);
+        let r = s.arrange_layers(ArrangeOptions { active: Some(active), delete_empty: true });
+        assert_eq!(r.emptied, 1);
+        assert!(s.layers.get(blank).is_none());
+        assert!(s.layers.get(active).is_some());
+        let mut s2 = Scene::empty();
+        named(&mut s2, "sky", 0.0);
+        let blank2 = s2.add_layer("blank", LayerKind::Normal);
+        let r2 = s2.arrange_layers(ArrangeOptions { active: None, delete_empty: false });
+        assert_eq!(r2.emptied, 0);
+        assert!(s2.layers.get(blank2).is_some());
+    }
+
+    /// A layer holding an instance of a symbol filed under `Cast/<name>` goes
+    /// into a folder named after the character, whatever the layer is called.
+    #[test]
+    fn character_symbols_file_by_cast_name() {
+        let mut s = Scene::empty();
+        let sym = s.add_symbol("Body", SymbolKind::MovieClip, Some("Cast/Hero"));
+        let l = s.add_layer("whatever", LayerKind::Normal);
+        s.add_instance_at(l, 0, sym, Affine::IDENTITY).unwrap();
+        named(&mut s, "other", 500.0);
+        s.arrange_layers(ArrangeOptions::default());
+        assert_eq!(parent_name(&s, "whatever").as_deref(), Some("Hero"));
+    }
+
+    /// Name matching is by word prefix and case-insensitive: "Background 2"
+    /// and "BG_left" match, "bgx-ish" words that merely contain it do not.
+    #[test]
+    fn name_matching_rules() {
+        assert!(name_matches("Background 2", BACKGROUND_WORDS));
+        assert!(name_matches("BG_left", BACKGROUND_WORDS));
+        assert!(name_matches("Sky", BACKGROUND_WORDS));
+        assert!(!name_matches("Layer 1", BACKGROUND_WORDS));
+        assert!(!name_matches("", FX_WORDS));
+        assert!(name_matches("sparkle glow", FX_WORDS));
+    }
+
+    /// Rig-part stems are the common prefix before " part"; with no " part"
+    /// in any name there is no stem.
+    #[test]
+    fn part_stem_cases() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(part_stem(&n(&["LALTEN part 1", "LALTEN part 11"])).as_deref(), Some("LALTEN"));
+        assert_eq!(part_stem(&n(&["Arm part 1"])).as_deref(), Some("Arm"));
+        assert_eq!(part_stem(&n(&["alpha", "beta"])), None);
+        assert_eq!(part_stem(&[]), None);
+        assert_eq!(part_stem(&n(&["A part 1", "B part 2"])), None);
+    }
+
+    /// Extent algebra: Empty is the identity, Everywhere absorbs, touching
+    /// within the 2 unit margin counts as meeting, far apart does not.
+    #[test]
+    fn extent_union_and_meets() {
+        let a = Extent::Area(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let near = Extent::Area(Rect::new(11.0, 0.0, 20.0, 10.0));
+        let far = Extent::Area(Rect::new(30.0, 0.0, 40.0, 10.0));
+        assert_eq!(Extent::Empty.union(a), a);
+        assert_eq!(a.union(Extent::Everywhere), Extent::Everywhere);
+        assert!(a.meets(near));
+        assert!(!a.meets(far));
+        assert!(!Extent::Empty.meets(Extent::Everywhere));
+        assert!(Extent::Everywhere.meets(a));
+    }
+}

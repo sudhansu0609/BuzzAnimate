@@ -26,9 +26,9 @@ use crate::theme::Palette;
 
 /// Edge of a symbol's picture in the list, in points.
 ///
-/// Matches the row height a symbol already had, so adding pictures did not
-/// make the library taller per entry.
-const THUMBNAIL: f32 = 20.0;
+/// Was 20, the row height a symbol had before it had a picture; a little
+/// bigger (user 2026-11-17) so a pose can be told apart without hovering.
+const THUMBNAIL: f32 = 28.0;
 
 /// Room kept on the right of a symbol row for its use count.
 const USE_COUNT: f32 = 26.0;
@@ -39,6 +39,24 @@ const DURATION: f32 = 48.0;
 /// Longest side of a bitmap's thumbnail texture, in pixels. Drawn at
 /// [`THUMBNAIL`] points, so this is generous even on a dense display.
 const PICTURE_THUMB: usize = 64;
+
+/// Edge of the big picture shown while a thumbnail is hovered, in points: big
+/// enough to tell two poses of a character apart, small enough to sit beside
+/// the Library without covering the stage.
+pub const PREVIEW: f32 = 320.0;
+
+/// Longest side of a bitmap's hover preview texture, in pixels (2x
+/// [`PREVIEW`]).
+const PICTURE_PREVIEW: usize = 640;
+
+/// Which picture of a symbol a [`ThumbnailSource`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbnailSize {
+    /// The small one on the row.
+    Row,
+    /// The big one in the hover tooltip.
+    Preview,
+}
 
 /// A bitmap or a sound in the document's own libraries — the two things that
 /// are listed beside the symbols (Animate's Library shows them too).
@@ -58,6 +76,9 @@ pub enum MediaRequest {
     Place(LibraryMedia),
     /// Take it out of the library (the bin button, the menu).
     Delete(LibraryMedia),
+    /// Delete every symbol, picture and sound the film never reaches
+    /// (`Scene::unused_library`), as one undo step.
+    DeleteUnused,
 }
 
 /// A picture or sound being dragged out of the Library, on its way to the
@@ -71,6 +92,8 @@ pub struct DraggedMedia(pub LibraryMedia);
 struct PictureThumb {
     asset: Arc<ImageAsset>,
     texture: egui::TextureHandle,
+    /// The big hover picture, made the first time the row is hovered.
+    preview: Option<egui::TextureHandle>,
 }
 
 // By hand: the derived `Debug` would print the bitmap's pixels.
@@ -167,11 +190,21 @@ pub struct LibraryState {
     /// Clear All Keyframes was raised from this panel's menu, so it targets
     /// `selected` rather than a selected stage instance. Taken by the editor.
     pub clear_keys_from_library: bool,
+    /// Duplicate Symbol was raised from this panel, so it copies `selected`
+    /// rather than a selected stage instance's symbol. Taken by the editor.
+    pub duplicate_from_library: bool,
     /// The picture or sound highlighted in the list. Exclusive with `selected`
     /// and `selected_folder`: the strip along the bottom acts on one thing.
     pub selected_media: Option<LibraryMedia>,
     /// Place or Delete asked of a picture or sound. Taken by the editor.
     pub media_request: Option<MediaRequest>,
+    /// How many times each picture and sound is used, counted off the UI
+    /// thread by the shell as the symbols' counts are.
+    pub image_uses: std::collections::BTreeMap<ImageId, usize>,
+    pub sound_uses: std::collections::BTreeMap<SoundId, usize>,
+    /// Delete Unused asked, waiting on the confirmation: how many of each
+    /// (symbols, pictures, sounds) would go, and the first few names.
+    confirm_unused: Option<((usize, usize, usize), Vec<String>)>,
     /// Folder paths the user has opened.
     expanded: BTreeSet<String>,
     /// Rename buffer, live only while a rename is in progress.
@@ -231,7 +264,7 @@ impl LibraryState {
         }
         let texture = ctx.load_texture(
             format!("library-picture-{}", asset.id.0),
-            picture_thumbnail_image(asset),
+            picture_thumbnail_image(asset, PICTURE_THUMB),
             egui::TextureOptions::LINEAR,
         );
         self.picture_thumbs.insert(
@@ -239,21 +272,41 @@ impl LibraryState {
             PictureThumb {
                 asset: Arc::clone(asset),
                 texture: texture.clone(),
+                preview: None,
             },
         );
         texture
     }
+
+    /// The big picture of a bitmap for its hover preview, made on first hover.
+    fn picture_preview(&mut self, ctx: &egui::Context, asset: &Arc<ImageAsset>) -> egui::TextureHandle {
+        let _ = self.picture_thumbnail(ctx, asset);
+        let thumb = self
+            .picture_thumbs
+            .get_mut(&asset.id)
+            .expect("made just above");
+        thumb
+            .preview
+            .get_or_insert_with(|| {
+                ctx.load_texture(
+                    format!("library-picture-preview-{}", asset.id.0),
+                    picture_thumbnail_image(asset, PICTURE_PREVIEW),
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .clone()
+    }
 }
 
-/// A bitmap shrunk to at most [`PICTURE_THUMB`] pixels a side, each pixel the
+/// A bitmap shrunk to at most `max` pixels a side, each pixel the
 /// average of up to nine samples of the block it stands for. Averaged with
 /// the alpha as a weight, so a transparent edge does not darken the colour.
-fn picture_thumbnail_image(asset: &ImageAsset) -> egui::ColorImage {
+fn picture_thumbnail_image(asset: &ImageAsset, max: usize) -> egui::ColorImage {
     let (w, h) = (asset.width as usize, asset.height as usize);
     if w == 0 || h == 0 || asset.pixels.len() < w * h * 4 {
         return egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT);
     }
-    let scale = (PICTURE_THUMB as f32 / w.max(h) as f32).min(1.0);
+    let scale = (max as f32 / w.max(h) as f32).min(1.0);
     let tw = ((w as f32 * scale).round() as usize).max(1);
     let th = ((h as f32 * scale).round() as usize).max(1);
     let mut rgba = Vec::with_capacity(tw * th * 4);
@@ -292,7 +345,21 @@ fn picture_thumbnail_image(asset: &ImageAsset) -> egui::ColorImage {
 ///
 /// A closure rather than a type, because the pictures live on the GPU and this
 /// crate has no device — the shell owns them and hands in a way to ask.
-pub type ThumbnailSource<'a> = &'a mut dyn FnMut(SymbolId) -> Option<egui::TextureId>;
+pub type ThumbnailSource<'a> =
+    &'a mut dyn FnMut(SymbolId, ThumbnailSize) -> Option<egui::TextureId>;
+
+/// The hover tooltip of a thumbnail: the picture, big, fitted at its own
+/// proportions, with the drag hint under it. `None` (not drawn yet) shows the
+/// hint alone; the shell repaints until the picture arrives.
+fn preview_tooltip(ui: &mut Ui, texture: Option<(egui::TextureId, egui::Vec2)>, hint: &str) {
+    if let Some((id, [w, h])) = texture.map(|(id, size)| (id, [size.x, size.y])) {
+        let scale = PREVIEW / w.max(h).max(1.0);
+        let size = egui::vec2(w * scale, h * scale);
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(PREVIEW, PREVIEW), egui::Sense::hover());
+        egui::Image::new((id, size)).paint_at(ui, egui::Rect::from_center_size(slot.center(), size));
+    }
+    ui.label(RichText::new(hint).small().weak());
+}
 
 /// Draw the Library panel.
 ///
@@ -309,6 +376,11 @@ impl LibraryState {
     /// in the way: type over it, or press Enter and keep the default.
     pub fn start_naming(&mut self, id: SymbolId, name: impl Into<String>) {
         self.renaming = Some((id, name.into()));
+    }
+
+    /// Put the name field away without renaming anything.
+    pub fn stop_naming(&mut self) {
+        self.renaming = None;
     }
 
     /// The symbol whose name is being typed, if one is. For tests and for
@@ -391,7 +463,7 @@ pub fn library_panel(
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "The library is empty.\n\n\
+                        "No symbols yet.\n\n\
                          Select artwork and press F8 to convert it to a symbol, \
                          or use File > Import to Library to bring in a picture, \
                          a sound or an Animate document.",
@@ -462,10 +534,114 @@ pub fn library_panel(
             });
     }
 
+    images_section(ui, scene, &state.image_uses);
+
     ui.separator();
     draw_footer(ui, scene, state, usage, &mut command);
 
     command
+}
+
+/// A picture dragged out of the Library's Images folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraggedImage(pub buzz_scene::ImageId);
+
+/// Library names Generate Image gives its pictures (`gen_<words>_<seed>`).
+fn is_generated(name: &str) -> bool {
+    name.starts_with("gen_")
+}
+
+/// **The Library's Images folder**: every picture in the document — imported
+/// ones, and an "AI Generated" folder for Generate Image's — each with a
+/// thumbnail, to drag onto the stage as Animate's bitmaps are. A picture sent
+/// to the Library used to be stored in the file but listed nowhere.
+fn images_section(ui: &mut Ui, scene: &Scene, uses: &std::collections::BTreeMap<ImageId, usize>) {
+    let images: Vec<std::sync::Arc<buzz_scene::ImageAsset>> = scene.images().iter().cloned().collect();
+    if images.is_empty() {
+        return;
+    }
+    ui.separator();
+    let (generated, imported): (Vec<_>, Vec<_>) = images.into_iter().partition(|i| is_generated(&i.name));
+    egui::CollapsingHeader::new(RichText::new(format!("Images ({})", generated.len() + imported.len())).strong())
+        .id_salt("library-images")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("library-images-list")
+                .auto_shrink([false, true])
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    if !generated.is_empty() {
+                        egui::CollapsingHeader::new(format!("AI Generated ({})", generated.len()))
+                            .id_salt("library-images-generated")
+                            .default_open(true)
+                            .show(ui, |ui| generated.iter().for_each(|i| image_row(ui, i, uses)));
+                    }
+                    for image in &imported {
+                        image_row(ui, image, uses);
+                    }
+                });
+        });
+}
+
+/// One picture: thumbnail, name and use count, dragged onto the stage to
+/// place it; hovering shows it big, as a symbol's thumbnail does.
+fn image_row(ui: &mut Ui, image: &buzz_scene::ImageAsset, uses: &std::collections::BTreeMap<ImageId, usize>) {
+    let texture = image_thumbnail(ui.ctx(), image, 48);
+    let id = egui::Id::new(("library-image", image.id.0));
+    ui.dnd_drag_source(id, DraggedImage(image.id), |ui| {
+        ui.horizontal(|ui| {
+            match &texture {
+                Some(t) => {
+                    let size = t.size_vec2();
+                    let scale = (THUMBNAIL / size.x.max(size.y)).min(1.0);
+                    ui.add(egui::Image::new(t).fit_to_exact_size(size * scale));
+                }
+                None => {
+                    ui.add_space(THUMBNAIL);
+                }
+            }
+            ui.label(&image.name);
+            let count = uses.get(&image.id).copied().unwrap_or(0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| use_count(ui, count));
+        });
+    })
+    .response
+    .on_hover_ui(|ui| {
+        let preview = image_thumbnail(ui.ctx(), image, PICTURE_PREVIEW);
+        preview_tooltip(
+            ui,
+            preview.map(|t| (t.id(), t.size_vec2())),
+            &format!("{} \u{d7} {} \u{2014} drag onto the stage to place it", image.width, image.height),
+        );
+    });
+}
+
+/// A small texture of `image`, made once and kept in egui's memory by id.
+fn image_thumbnail(ctx: &egui::Context, image: &buzz_scene::ImageAsset, side: usize) -> Option<egui::TextureHandle> {
+    let key = egui::Id::new(("library-image-thumb", image.id.0, image.width, image.height, side));
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return Some(t);
+    }
+    let (w, h) = (image.width as usize, image.height as usize);
+    if w == 0 || h == 0 || image.pixels.len() < w * h * 4 {
+        return None;
+    }
+    let scale = (side as f32 / w.max(h) as f32).min(1.0);
+    let (tw, th) = (((w as f32 * scale).round() as usize).max(1), ((h as f32 * scale).round() as usize).max(1));
+    let mut rgba = Vec::with_capacity(tw * th * 4);
+    for y in 0..th {
+        for x in 0..tw {
+            let sx = (x * w / tw).min(w - 1);
+            let sy = (y * h / th).min(h - 1);
+            let at = (sy * w + sx) * 4;
+            rgba.extend_from_slice(&image.pixels[at..at + 4]);
+        }
+    }
+    let colour = egui::ColorImage::from_rgba_unmultiplied([tw, th], &rgba);
+    let texture = ctx.load_texture(format!("library-image-{}-{side}", image.id.0), colour, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(key, texture.clone()));
+    Some(texture)
 }
 
 /// One level of the tree: the folders directly inside `parent`, then the
@@ -685,7 +861,7 @@ fn draw_symbol_row(
         let dragged = ui.dnd_drag_source(drag_id, DraggedSymbol(id), |ui| {
             let (slot, _) =
                 ui.allocate_exact_size(egui::vec2(THUMBNAIL, THUMBNAIL), egui::Sense::hover());
-            match thumbnail(id) {
+            match thumbnail(id, ThumbnailSize::Row) {
                 Some(texture) => {
                     egui::Image::new((texture, egui::vec2(THUMBNAIL, THUMBNAIL)))
                         .paint_at(ui, slot);
@@ -703,9 +879,13 @@ fn draw_symbol_row(
             }
             slot
         });
-        dragged
-            .response
-            .on_hover_text("Drag onto the stage to place an instance");
+        // Hovering shows the picture big, as a tooltip, and leaving shrinks it
+        // back: telling poses apart at 20 points was guesswork.
+        dragged.response.on_hover_ui(|ui| {
+            let texture = thumbnail(id, ThumbnailSize::Preview)
+                .map(|t| (t, egui::vec2(1.0, 1.0)));
+            preview_tooltip(ui, texture, "Drag onto the stage to place an instance");
+        });
 
         // A one-letter kind marker, as Animate's icon column does.
         let mark = match kind {
@@ -773,6 +953,7 @@ fn draw_symbol_row(
                 if ui.button(c.label()).clicked() {
                     state.selected = Some(id);
                     state.clear_keys_from_library = c == Command::ClearAllKeyframes;
+                    state.duplicate_from_library = c == Command::DuplicateSymbol;
                     *command = Some(c);
                     ui.close();
                 }
@@ -782,6 +963,17 @@ fn draw_symbol_row(
                 state.renaming = Some((id, name.to_string()));
                 ui.close();
             }
+            // Animate's Symbol Properties ▸ Type: a movie clip holds its first
+            // frame while authoring, a graphic plays on the timeline it sits
+            // in — the switch that makes a nested animation play.
+            ui.menu_button("Type", |ui| {
+                for to in [SymbolKind::Graphic, SymbolKind::MovieClip, SymbolKind::Button] {
+                    if ui.radio(kind == to, to.label()).clicked() {
+                        scene.set_symbol_kind(id, to);
+                        ui.close();
+                    }
+                }
+            });
         });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -797,8 +989,19 @@ fn draw_symbol_row(
     });
 }
 
+/// A row's use count, on its right: weak at zero, the safe-to-delete signal.
+fn use_count(ui: &mut Ui, uses: usize) {
+    let text = RichText::new(format!("{uses}")).small();
+    let text = if uses == 0 { text.weak() } else { text };
+    ui.label(text).on_hover_text(if uses == 0 {
+        "Not used anywhere".to_string()
+    } else {
+        format!("Used {uses} time(s), including inside symbols")
+    });
+}
+
 /// One bitmap row: its small picture (the drag handle, as a symbol's is), a
-/// "P" marker, and its name.
+/// "P" marker, its name and its use count.
 fn draw_picture_row(
     ui: &mut Ui,
     scene: &mut Scene,
@@ -830,12 +1033,20 @@ fn draw_picture_row(
             );
             slot
         });
-        dragged
-            .response
-            .on_hover_text("Drag onto the stage to place it");
+        dragged.response.on_hover_ui(|ui| {
+            let preview = state.picture_preview(ui.ctx(), &asset);
+            let [w, h] = preview.size();
+            preview_tooltip(
+                ui,
+                Some((preview.id(), egui::vec2(w as f32, h as f32))),
+                "Drag onto the stage to place it",
+            );
+        });
         ui.label(RichText::new("P").small().weak())
             .on_hover_text(format!("Picture, {} x {}", asset.width, asset.height));
-        draw_media_name(ui, scene, state, LibraryMedia::Picture(id), name, 0.0);
+        draw_media_name(ui, scene, state, LibraryMedia::Picture(id), name, USE_COUNT);
+        let uses = state.image_uses.get(&id).copied().unwrap_or(0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| use_count(ui, uses));
     });
 }
 
@@ -871,8 +1082,10 @@ fn draw_sound_row(ui: &mut Ui, scene: &mut Scene, state: &mut LibraryState, id: 
             .on_hover_text("Drag onto the stage to put it on a layer");
         ui.label(RichText::new("S").small().weak())
             .on_hover_text("Sound");
-        draw_media_name(ui, scene, state, LibraryMedia::Sound(id), name, DURATION);
+        draw_media_name(ui, scene, state, LibraryMedia::Sound(id), name, DURATION + USE_COUNT);
+        let uses = state.sound_uses.get(&id).copied().unwrap_or(0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            use_count(ui, uses);
             ui.label(RichText::new(format!("{seconds:.1} s")).small().weak());
         });
     });
@@ -1043,6 +1256,7 @@ fn draw_footer(
             .on_hover_text(Command::DuplicateSymbol.label())
             .clicked()
         {
+            state.duplicate_from_library = true;
             *command = Some(Command::DuplicateSymbol);
         }
         // **Out of the document and onto the shelf.** A symbol could be kept as
@@ -1073,7 +1287,55 @@ fn draw_footer(
                 None => *command = Some(Command::DeleteSymbol),
             }
         }
+        // Animate's Select Unused Items, carried through: what the film never
+        // shows, found when asked (it walks the whole document) and deleted
+        // only once confirmed.
+        if ui
+            .button("Unused")
+            .on_hover_text("Delete every symbol, picture and sound that is not used anywhere in the film")
+            .clicked()
+        {
+            let unused = scene.unused_library();
+            let mut names: Vec<String> = unused
+                .symbols
+                .iter()
+                .filter_map(|id| scene.library().get(*id).map(|s| s.name.clone()))
+                .chain(unused.images.iter().filter_map(|id| scene.images().get(*id).map(|i| i.name.clone())))
+                .chain(unused.sounds.iter().filter_map(|id| scene.sounds().get(*id).map(|s| s.name.clone())))
+                .collect();
+            names.truncate(8);
+            state.confirm_unused =
+                Some(((unused.symbols.len(), unused.images.len(), unused.sounds.len()), names));
+        }
     });
+
+    if let Some(((symbols, pictures, sounds), names)) = state.confirm_unused.clone() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let total = symbols + pictures + sounds;
+            if total == 0 {
+                ui.label("Everything in the Library is used.");
+                if ui.button("OK").clicked() {
+                    state.confirm_unused = None;
+                }
+                return;
+            }
+            ui.label(format!(
+                "Delete {symbols} unused symbol(s), {pictures} picture(s) and {sounds} sound(s)?"
+            ));
+            let more = if total > names.len() { format!(", and {} more", total - names.len()) } else { String::new() };
+            ui.label(RichText::new(format!("{}{more}", names.join(", "))).small().weak());
+            ui.label(RichText::new("Used only inside an unused symbol counts as unused. Undo brings them back.").small().weak());
+            ui.horizontal(|ui| {
+                if ui.button("Delete Unused").clicked() {
+                    state.media_request = Some(MediaRequest::DeleteUnused);
+                    state.confirm_unused = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    state.confirm_unused = None;
+                }
+            });
+        });
+    }
 
     let Some(id) = selected else { return };
     let Some(symbol) = scene.library().get(id) else {

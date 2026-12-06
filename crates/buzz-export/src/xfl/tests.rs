@@ -480,3 +480,476 @@ fn an_instances_colour_effect_survives() {
         }
     }
 }
+
+// ---- XML-level tests: what the writer puts in the files --------------------
+//
+// The round trip proves the reader agrees with the writer; these pin the
+// attribute names and values Animate itself looks for, which a reader that
+// shares our own assumptions could not catch.
+
+/// One entry of the package as text.
+fn entry(bytes: &[u8], name: &str) -> String {
+    use std::io::Read as _;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
+    let mut file = zip.by_name(name).unwrap_or_else(|_| panic!("no {name} in package"));
+    let mut text = String::new();
+    file.read_to_string(&mut text).expect("utf-8 text");
+    text
+}
+
+fn entry_names(bytes: &[u8]) -> Vec<String> {
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
+    zip.file_names().map(str::to_string).collect()
+}
+
+fn dom(scene: &Scene) -> String {
+    let (bytes, _) = fla_bytes(scene).expect("writes");
+    entry(&bytes, "DOMDocument.xml")
+}
+
+/// A scene with one normal layer holding a square at frame 0.
+fn one_layer(name: &str) -> (Scene, buzz_scene::LayerId) {
+    let mut scene = Scene::default();
+    let layer = scene.add_layer(name, LayerKind::Normal);
+    scene.add_shape(layer, ShapeData::filled(square(0.0, 0.0, 10.0), Color::WHITE));
+    (scene, layer)
+}
+
+/// Pins the package layout: Animate recognises an XFL package by its
+/// metadata entry and `DOMDocument.xml`; a missing one means "not a .fla".
+#[test]
+fn the_package_has_the_entries_animate_looks_for() {
+    let mut scene = Scene::default();
+    scene.add_symbol("Hero", SymbolKind::Graphic, None);
+    let (bytes, _) = fla_bytes(&scene).unwrap();
+    let names = entry_names(&bytes);
+    for want in ["META-INF/metadata.xml", "DOMDocument.xml", "LIBRARY/Hero.xml"] {
+        assert!(names.iter().any(|n| n == want), "missing {want} in {names:?}");
+    }
+}
+
+/// Pins the root element's stage attributes (size, rate, background) and the
+/// identifying GUID attributes Animate uses to accept the file.
+#[test]
+fn the_document_header_carries_stage_and_identity() {
+    let mut scene = Scene::default();
+    scene.stage_mut().size = buzz_geom::Size::new(640.0, 360.5);
+    scene.stage_mut().frame_rate = 12.0;
+    scene.stage_mut().background = Color::from_rgba8(0x11, 0x22, 0x33, 0xFF);
+    let xml = dom(&scene);
+    assert!(xml.contains("xmlns=\"http://ns.adobe.com/xfl/2008/\""));
+    assert!(xml.contains("width=\"640\""), "{xml}");
+    assert!(xml.contains("height=\"360.5\""));
+    assert!(xml.contains("frameRate=\"12\""));
+    assert!(xml.contains("backgroundColor=\"#112233\""));
+    assert!(xml.contains("filetypeGUID=\""));
+    assert!(xml.contains("fileGUID=\""));
+}
+
+/// Pins determinism: ids and GUIDs derive from content, so exporting the same
+/// scene twice gives identical bytes of XML (diffable, cache-friendly).
+#[test]
+fn exporting_twice_gives_the_same_xml() {
+    let (scene, _) = one_layer("Art");
+    assert_eq!(dom(&scene), dom(&scene));
+}
+
+/// Pins layer switches and the layer type attributes Animate reads.
+#[test]
+fn layer_attributes_are_written() {
+    let mut scene = Scene::default();
+    let hidden = scene.add_layer("Ghost", LayerKind::Normal);
+    scene.add_layer("Frame", LayerKind::Mask);
+    scene.add_layer("Guide", LayerKind::Guide);
+    scene.add_layer("Group", LayerKind::Folder);
+    scene.edit_layers().update(hidden, |l| {
+        l.visible = false;
+        l.locked = true;
+    });
+    let xml = dom(&scene);
+    assert!(xml.contains("name=\"Ghost\""));
+    let ghost = xml.lines().find(|l| l.contains("name=\"Ghost\"")).unwrap();
+    assert!(ghost.contains("visible=\"false\"") && ghost.contains("locked=\"true\""), "{ghost}");
+    let line = |n: &str| xml.lines().find(|l| l.contains(&format!("name=\"{n}\""))).unwrap().to_string();
+    assert!(line("Frame").contains("layerType=\"mask\""));
+    assert!(line("Guide").contains("layerType=\"guide\""));
+    let folder = line("Group");
+    assert!(folder.contains("layerType=\"folder\"") && folder.trim_end().ends_with("/>"), "{folder}");
+}
+
+/// Pins that a masked layer under a mask names the mask by index rather than
+/// carrying `layerType="masked"` (which Animate ignores, opening it unmasked).
+#[test]
+fn a_masked_layer_points_at_its_mask() {
+    let mut scene = Scene::default();
+    let masked = scene.add_layer("Under", LayerKind::Masked);
+    let mask = scene.add_layer("Hole", LayerKind::Mask);
+    let _ = (masked, mask);
+    let xml = dom(&scene);
+    let under = xml.lines().find(|l| l.contains("name=\"Under\"")).unwrap();
+    assert!(!under.contains("layerType"), "{under}");
+    assert!(under.contains("parentLayerIndex=\""), "{under}");
+}
+
+/// Pins that an inverse mask is downgraded to an ordinary mask and the loss
+/// is reported, rather than silently written as something else.
+#[test]
+fn an_inverse_mask_is_written_as_a_mask_and_reported() {
+    let mut scene = Scene::default();
+    scene.add_layer("Inv", LayerKind::InverseMask);
+    let (bytes, report) = fla_bytes(&scene).unwrap();
+    let xml = entry(&bytes, "DOMDocument.xml");
+    let line = xml.lines().find(|l| l.contains("name=\"Inv\"")).unwrap();
+    assert!(line.contains("layerType=\"mask\""));
+    assert!(report.skipped.iter().any(|s| s.contains("inverse mask")), "{:?}", report.skipped);
+}
+
+/// Pins that a layer name with XML metacharacters is escaped; an unescaped
+/// `"` would produce a file no XML parser accepts.
+#[test]
+fn layer_names_are_xml_escaped() {
+    let (scene, _) = one_layer("A&B <\"x\">");
+    let xml = dom(&scene);
+    assert!(xml.contains("name=\"A&amp;B &lt;&quot;x&quot;&gt;\""), "{xml}");
+}
+
+/// Pins keyframe indices and durations: duration is the span up to the next
+/// key (or the layer end), and is omitted when one frame long.
+#[test]
+fn keyframes_write_index_and_duration() {
+    let (mut scene, layer) = one_layer("Art");
+    scene.edit_layers().update(layer, |l| {
+        l.frames.insert_keyframe(4);
+        l.frames.insert_frame(9);
+    });
+    let xml = dom(&scene);
+    let frames: Vec<&str> = xml.lines().filter(|l| l.contains("<DOMFrame ")).collect();
+    // The default layer has its own frame; find ours by index.
+    assert!(frames.iter().any(|l| l.contains("index=\"0\"") && l.contains("duration=\"4\"")), "{frames:?}");
+    assert!(frames.iter().any(|l| l.contains("index=\"4\"") && l.contains("duration=\"6\"")), "{frames:?}");
+}
+
+/// Pins that a frame label is written as the frame's `name`.
+#[test]
+fn a_frame_label_becomes_the_frame_name() {
+    let (mut scene, layer) = one_layer("Art");
+    scene.edit_layers().update(layer, |l| {
+        l.frames.keyframes_mut()[0].label = Some("intro".into());
+    });
+    assert!(dom(&scene).contains("name=\"intro\""));
+}
+
+/// Pins the classic tween attributes: `tweenType="motion"` on the starting
+/// key, the negated ease slider as `acceleration`, and whole extra turns.
+#[test]
+fn a_classic_tween_writes_type_ease_and_rotation() {
+    let (mut scene, layer) = one_layer("Art");
+    scene.edit_layers().update(layer, |l| {
+        l.frames.insert_keyframe(10);
+        let mut t = buzz_scene::Tween::classic();
+        t.easing = buzz_scene::Easing::Strength(50.0);
+        t.extra_rotations = -2;
+        l.frames.set_tween(0, t);
+    });
+    let xml = dom(&scene);
+    let start = xml
+        .lines()
+        .find(|l| l.contains("<DOMFrame ") && l.contains("tweenType"))
+        .expect("a tweened frame");
+    assert!(start.contains("tweenType=\"motion\""), "{start}");
+    assert!(start.contains("acceleration=\"-50\""), "ease out 50 is acceleration -50: {start}");
+    assert!(start.contains("motionTweenRotate=\"counter-clockwise\""), "{start}");
+    assert!(start.contains("motionTweenRotateTimes=\"2\""), "{start}");
+    assert!(start.contains("keyMode=\"22017\""), "{start}");
+}
+
+/// Pins that a tween on the layer's last key (nothing to tween to) is not
+/// written; Animate draws such a tween as broken.
+#[test]
+fn a_tween_with_no_next_key_is_dropped() {
+    let (mut scene, layer) = one_layer("Art");
+    scene.edit_layers().update(layer, |l| {
+        l.frames.set_tween(0, buzz_scene::Tween::classic());
+    });
+    let xml = dom(&scene);
+    assert!(!xml.contains("tweenType=\"motion\""), "{xml}");
+}
+
+/// Pins shape tweens (`tweenType="shape"` with its own keyMode) and that a
+/// cubic-Bezier ease goes out as a CustomEase of 1+3n points.
+#[test]
+fn a_shape_tween_and_a_custom_ease_are_written() {
+    let (mut scene, layer) = one_layer("Art");
+    scene.edit_layers().update(layer, |l| {
+        l.frames.insert_keyframe(6);
+        let mut t = buzz_scene::Tween::default();
+        t.kind = buzz_scene::TweenKind::Shape;
+        t.easing = buzz_scene::Easing::CubicBezier { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 };
+        l.frames.set_tween(0, t);
+    });
+    let xml = dom(&scene);
+    assert!(xml.contains("tweenType=\"shape\""));
+    assert!(xml.contains("keyMode=\"17922\""));
+    assert!(xml.contains("hasCustomEase=\"true\""));
+    assert!(xml.contains("<CustomEase target=\"all\">"));
+    let points = xml.matches("<Point").count();
+    assert_eq!(points, 4, "one cubic segment is four points: {xml}");
+    assert!(xml.contains("<Point x=\"0.25\" y=\"0.1\"/>"));
+}
+
+/// Pins the easing-curve fit for the slider: 1+3n points from (0,0) to (1,1).
+#[test]
+fn easing_points_for_the_slider_run_corner_to_corner() {
+    let pts = easing_points(buzz_scene::Easing::Strength(80.0));
+    assert_eq!(pts.len(), 13);
+    assert_eq!((pts[0].x, pts[0].y), (0.0, 0.0));
+    let last = pts.last().unwrap();
+    assert!((last.x - 1.0).abs() < 1e-9 && (last.y - 1.0).abs() < 1e-6);
+}
+
+/// Pins an instance's element: library path, symbol type, graphic playback
+/// attributes (loop mode, first frame) and the matrix.
+#[test]
+fn an_instance_writes_its_symbol_playback_and_matrix() {
+    let mut scene = Scene::default();
+    let layer = scene.add_layer("Cast", LayerKind::Normal);
+    let symbol = scene.add_symbol("Walker", SymbolKind::Graphic, None);
+    let id = scene
+        .add_instance_at(layer, 0, symbol, Affine::translate((12.5, -3.0)))
+        .unwrap();
+    scene.update_object_at(0, id, |o| {
+        if let ObjectKind::Instance(i) = &mut o.kind {
+            i.first_frame = 3;
+            i.loop_mode = buzz_scene::LoopMode::PlayOnce;
+        }
+    });
+    let xml = dom(&scene);
+    let line = xml.lines().find(|l| l.contains("<DOMSymbolInstance")).unwrap();
+    assert!(line.contains("libraryItemName=\"Walker\""), "{line}");
+    assert!(line.contains("symbolType=\"graphic\""));
+    assert!(line.contains("loop=\"play once\""));
+    assert!(line.contains("firstFrame=\"3\""));
+    assert!(xml.contains("tx=\"12.5\"") && xml.contains("ty=\"-3\""), "{xml}");
+}
+
+/// Pins that movie clips and buttons do not get graphic-only playback
+/// attributes, and that their symbol type names are Animate's.
+#[test]
+fn movie_clips_and_buttons_have_no_loop_attribute() {
+    let mut scene = Scene::default();
+    let layer = scene.add_layer("Cast", LayerKind::Normal);
+    for (name, kind, word) in [("Clip", SymbolKind::MovieClip, "movie clip"), ("Btn", SymbolKind::Button, "button")] {
+        let s = scene.add_symbol(name, kind, None);
+        scene.add_instance_at(layer, 0, s, Affine::IDENTITY);
+        let _ = word;
+    }
+    let xml = dom(&scene);
+    let clip = xml.lines().find(|l| l.contains("libraryItemName=\"Clip\"")).unwrap();
+    let btn = xml.lines().find(|l| l.contains("libraryItemName=\"Btn\"")).unwrap();
+    assert!(clip.contains("symbolType=\"movie clip\"") && !clip.contains("loop="), "{clip}");
+    assert!(btn.contains("symbolType=\"button\"") && !btn.contains("loop="), "{btn}");
+}
+
+/// Pins the sync-to-root rewrite: a looping graphic locked to the stage and
+/// keyed at frame N starts at `first_frame + N` wrapped into its length, since
+/// Animate has no such lock.
+#[test]
+fn a_synced_looping_instance_starts_on_its_frame_offset() {
+    let mut scene = Scene::default();
+    let layer = scene.add_layer("Cast", LayerKind::Normal);
+    let symbol = scene.add_symbol("Mouth", SymbolKind::Graphic, None);
+    let inner = scene.library().get(symbol).unwrap().layers.iter().next().unwrap().id;
+    scene.library_mut().update(symbol, |s| {
+        s.layers.update(inner, |l| {
+            l.frames.insert_frame(4); // length 5
+        });
+    });
+    let length = scene.library().get(symbol).unwrap().length();
+    assert!(length >= 2, "symbol length {length}");
+    scene.edit_layers().update(layer, |l| {
+        l.frames.insert_keyframe(3);
+    });
+    let id = scene.add_instance_at(layer, 3, symbol, Affine::IDENTITY).unwrap();
+    scene.update_object_at(3, id, |o| {
+        if let ObjectKind::Instance(i) = &mut o.kind {
+            i.sync_to_root = true;
+        }
+    });
+    let xml = dom(&scene);
+    let lines = xml.lines().filter(|l| l.contains("<DOMSymbolInstance")).collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1, "{xml}");
+    let want = 3 % length;
+    if want > 0 {
+        assert!(lines[0].contains(&format!("firstFrame=\"{want}\"")), "{lines:?}");
+    } else {
+        assert!(!lines[0].contains("firstFrame"), "{lines:?}");
+    }
+}
+
+/// Pins colour effects: the named effects use Animate's attribute names.
+#[test]
+fn colour_effects_use_animates_attribute_names() {
+    use buzz_scene::ColorTransform;
+    let cases = [
+        (ColorTransform::brightness(0.5), "brightness=\"0.5\""),
+        (ColorTransform::alpha(0.25), "alphaMultiplier=\"0.25\""),
+        (ColorTransform::tint(Color::from_rgba8(255, 0, 0, 255), 0.5), "tintColor=\"#FF0000\""),
+    ];
+    for (fx, want) in cases {
+        let xml = color_xml(&fx, 0);
+        assert!(xml.contains("<color>") && xml.contains(want), "{want} not in {xml}");
+    }
+    assert_eq!(color_xml(&ColorTransform::default(), 0), "", "identity writes nothing");
+}
+
+/// Pins that nested symbols are written as separate library entries, with the
+/// outer symbol's timeline referencing the inner by library path.
+#[test]
+fn nested_symbols_reference_each_other_by_library_path() {
+    let mut scene = Scene::default();
+    let inner = scene.add_symbol("Eye", SymbolKind::Graphic, Some("Face/Parts"));
+    let outer = scene.add_symbol("Head", SymbolKind::MovieClip, None);
+    let outer_layer = scene.library().get(outer).unwrap().layers.iter().next().unwrap().id;
+    let obj = scene.next_object_id();
+    scene.library_mut().update(outer, |s| {
+        s.layers.update(outer_layer, |l| {
+            l.frames.set_objects(0, vec![std::sync::Arc::new(Object::instance_of(obj, inner))]);
+        });
+    });
+    let (bytes, report) = fla_bytes(&scene).unwrap();
+    assert_eq!(report.symbols, 2);
+    let names = entry_names(&bytes);
+    assert!(names.iter().any(|n| n == "LIBRARY/Face/Parts/Eye.xml"), "{names:?}");
+    let head = entry(&bytes, "LIBRARY/Head.xml");
+    assert!(head.contains("symbolType=\"movie clip\""));
+    assert!(head.contains("libraryItemName=\"Face/Parts/Eye\""), "{head}");
+    let doc = entry(&bytes, "DOMDocument.xml");
+    assert!(doc.contains("<DOMFolderItem name=\"Face\""));
+    assert!(doc.contains("<DOMFolderItem name=\"Face/Parts\""));
+    assert!(doc.contains("<Include href=\"Face/Parts/Eye.xml\""));
+
+    // And it round-trips: both symbols come back.
+    let (back, _) = round_trip(&scene);
+    assert!(back.library().find_by_name("Head").is_some());
+    assert!(back.library().find_by_name("Eye").is_some());
+}
+
+/// Pins library path uniqueness, ignoring case: two symbols with one name
+/// must not share a `LIBRARY/` entry (the package would be unwritable).
+#[test]
+fn symbols_with_colliding_names_get_distinct_entries() {
+    let mut scene = Scene::default();
+    scene.library_mut().insert(Symbol::new(buzz_scene::SymbolId(9001), "Dup", SymbolKind::Graphic));
+    scene.library_mut().insert(Symbol::new(buzz_scene::SymbolId(9002), "dup", SymbolKind::Graphic));
+    let (bytes, report) = fla_bytes(&scene).expect("must not fail on a duplicate zip entry");
+    assert_eq!(report.symbols, 2);
+    let n = entry_names(&bytes).iter().filter(|n| n.to_lowercase().starts_with("library/dup")).count();
+    assert_eq!(n, 2);
+}
+
+/// Pins sound export: a WAV is stored under LIBRARY/, indexed in `<media>`,
+/// and a keyframe's sound sets the sync, loop, trim and volume attributes.
+#[test]
+fn a_sound_is_stored_indexed_and_attached_to_its_frame() {
+    // A minimal valid 16-bit mono PCM WAV with 4 samples.
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32 + 8).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&44100u32.to_le_bytes());
+    wav.extend_from_slice(&88200u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&8u32.to_le_bytes());
+    wav.extend_from_slice(&[0u8; 8]);
+
+    let (mut scene, layer) = one_layer("Sfx");
+    let sound = scene.add_sound("Boom", std::sync::Arc::new(wav), "wav", 44100, 1, 4);
+    let mut r = buzz_scene::SoundRef::stream(sound);
+    r.loops = 0;
+    r.volume = 0.5;
+    r.trim_start = 0.5;
+    assert!(scene.set_frame_sound(layer, 0, Some(r)));
+
+    let (bytes, report) = fla_bytes(&scene).unwrap();
+    assert!(!report.skipped.iter().any(|s| s.contains("sound")), "{:?}", report.skipped);
+    assert!(entry_names(&bytes).iter().any(|n| n == "LIBRARY/Boom.wav"));
+    let xml = entry(&bytes, "DOMDocument.xml");
+    assert!(xml.contains("<DOMSoundItem name=\"Boom\"") && xml.contains("href=\"Boom.wav\""), "{xml}");
+    assert!(xml.contains("format=\"44kHz 16bit Mono\""), "{xml}");
+    let frame = xml.lines().find(|l| l.contains("soundName=")).expect("a sound frame");
+    assert!(frame.contains("soundName=\"Boom\""));
+    assert!(frame.contains("soundSync=\"stream\""));
+    assert!(frame.contains("soundLoopMode=\"loop\" soundLoop=\"32767\""));
+    assert!(frame.contains("inPoint44=\"22050\""));
+    assert!(frame.contains("soundEffect=\"custom\""));
+    assert!(xml.contains("level0=\"16384\""), "half volume is 16384 of 32768");
+}
+
+/// Pins that a sound in a format Animate cannot import is reported, not
+/// silently written as a broken media item.
+#[test]
+fn an_unsupported_sound_is_reported_not_written() {
+    let (mut scene, _) = one_layer("Sfx");
+    scene.add_sound("Odd", std::sync::Arc::new(vec![1, 2, 3, 4]), "ogg", 44100, 2, 1);
+    let (bytes, report) = fla_bytes(&scene).unwrap();
+    assert!(report.skipped.iter().any(|s| s.contains("neither WAV nor MP3")));
+    assert!(!entry_names(&bytes).iter().any(|n| n.contains("Odd")));
+    assert!(!entry(&bytes, "DOMDocument.xml").contains("DOMSoundItem"));
+}
+
+/// Pins the small formatting helpers the XML depends on.
+#[test]
+fn number_hex_and_escape_helpers() {
+    assert_eq!(number(3.0), "3");
+    assert_eq!(number(-0.5), "-0.5");
+    assert_eq!(number(1.0 / 3.0), "0.333333");
+    assert_eq!(number(f64::NAN), "0");
+    assert_eq!(hex(Color::from_rgba8(0, 15, 255, 255)), "#000FFF");
+    assert_eq!(escape("a&b<c>\"'"), "a&amp;b&lt;c&gt;&quot;&apos;");
+}
+
+/// Pins that symbol names cannot climb out of `LIBRARY/` or contain
+/// characters a file system rejects.
+#[test]
+fn file_names_are_made_safe() {
+    assert_eq!(file_name("a/b\\c:d"), "a_b_c_d");
+    assert_eq!(file_name("../evil"), "_/evil".replace('/', "_"));
+    assert_eq!(file_name("   "), "Symbol");
+    assert_eq!(file_name(".hidden"), "hidden");
+}
+
+/// Pins the report: counts, summary wording and de-duplicated skips.
+#[test]
+fn the_report_counts_and_summarises() {
+    let mut r = FlaReport { symbols: 1, objects: 1, skipped: vec![] };
+    assert_eq!(r.summary(), "Exported 1 object and 1 symbol");
+    r.skip("gradients");
+    r.skip("gradients");
+    r.objects = 3;
+    assert_eq!(r.skipped.len(), 1);
+    assert!(r.summary().starts_with("Exported 3 objects and 1 symbol"));
+    assert!(r.summary().contains("not carried: gradients"));
+}
+
+/// Pins the export-to-disk wrapper writing a file the importer opens, using
+/// only the system temp dir.
+#[test]
+fn export_fla_writes_a_file_that_reads_back() {
+    let (scene, _) = one_layer("Art");
+    let dir = std::env::temp_dir().join(format!("buzz_xfl_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("out.fla");
+    let report = export_fla(&scene, &path).unwrap();
+    assert!(report.objects >= 1);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(buzz_import_xfl::import_fla_bytes(&bytes).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+    // A path in a missing directory is an Io error naming the path.
+    let bad = dir.join("nope").join("x.fla");
+    assert!(matches!(export_fla(&scene, &bad), Err(FlaError::Io { .. })));
+}

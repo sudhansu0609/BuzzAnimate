@@ -14,6 +14,7 @@ use crate::command::{Command, shortcut_text};
 use crate::selection::Selection;
 use crate::style::{DrawStyle, DrawingMode, FillKind, StrokeKind, SymmetryMode};
 use crate::theme::{Metrics, Palette, Tokens};
+use crate::menu_ui::MenuUi;
 use crate::tools::{TOOL_FAMILIES, ToolId, ToolStatus};
 use crate::view::ViewSettings;
 
@@ -72,6 +73,8 @@ pub struct MenuState<'a> {
     /// A symbol is chosen in the Library — with a stage instance selected,
     /// what AI ▸ Rig Character as Layers… works on.
     pub library_symbol: bool,
+    /// Free Transform is in Rotate Mode, for the tick in Modify ▸ Transform.
+    pub rotate_mode: bool,
 }
 
 /// What the Sequence and Shot menus need about the active scene and the
@@ -103,6 +106,21 @@ pub struct SequenceMenuInfo {
 
 /// Draw the menu bar. Returns whatever the user chose.
 pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
+    let mut raised = Vec::new();
+    egui::MenuBar::new().ui(ui, |ui| {
+        raised = build_menus(&mut MenuUi::Egui(ui), state);
+
+        // Reset Layout lives in Window ▸ Workspace only (user 2026-11-28):
+        // a button at the end of the menu bar was one stray click from
+        // throwing the whole layout away.
+    });
+    raised
+}
+
+/// **The menus**, written once against [`MenuUi`]: drawn into the window's
+/// menu row by [`menu_bar`], and walked into the macOS menu bar at the top of
+/// the screen (see `crate::menu_ui`). Returns whatever the user chose.
+pub fn build_menus(ui: &mut MenuUi<'_>, state: &MenuState<'_>) -> Vec<Command> {
     let MenuState {
         scene,
         selection,
@@ -114,17 +132,15 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
         templates,
         sequence,
         library_symbol,
+        rotate_mode,
     } = *state;
     let mut raised = Vec::new();
-
-    egui::MenuBar::new().ui(ui, |ui| {
+    {
         let has_selection = !selection.is_empty();
 
-        let item = |ui: &mut Ui, command: Command, enabled: bool, out: &mut Vec<Command>| {
-            let shortcut =
-                crate::command::format_shortcut(ui.ctx(), workspace.shortcut_for(command));
-            let button = egui::Button::new(command.label()).shortcut_text(shortcut);
-            if ui.add_enabled(enabled, button).clicked() {
+        let item = |ui: &mut MenuUi<'_>, command: Command, enabled: bool, out: &mut Vec<Command>| {
+            let shortcut = ui.shortcut(workspace.shortcut_for(command));
+            if ui.button_with(command.label(), shortcut, enabled).clicked() {
                 out.push(command);
                 ui.close();
             }
@@ -188,6 +204,19 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
             for c in [Command::Save, Command::SaveAs] {
                 item(ui, c, true, &mut raised);
             }
+            // Saved documents write themselves back after each change. Ticked
+            // the way the View menu's switches are.
+            {
+                let mark = if workspace.auto_save { "✔ " } else { "   " };
+                if ui
+                    .button(format!("{mark}{}", Command::ToggleAutoSave.label()))
+                    .on_hover_text("Write a saved document back to its file a moment after each change")
+                    .clicked()
+                {
+                    raised.push(Command::ToggleAutoSave);
+                    ui.close();
+                }
+            }
             ui.separator();
             for c in [Command::SaveSnapshot, Command::Snapshots] {
                 item(ui, c, true, &mut raised);
@@ -202,8 +231,15 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
             item(ui, Command::Undo, can_undo, &mut raised);
             item(ui, Command::Redo, can_redo, &mut raised);
             ui.separator();
-            for c in [Command::Cut, Command::Copy, Command::Paste, Command::Delete, Command::DeleteAndFill] {
-                let enabled = c == Command::Paste || has_selection;
+            for c in [
+                Command::Cut,
+                Command::Copy,
+                Command::Paste,
+                Command::PasteInPlace,
+                Command::Delete,
+                Command::DeleteAndFill,
+            ] {
+                let enabled = matches!(c, Command::Paste | Command::PasteInPlace) || has_selection;
                 item(ui, c, enabled, &mut raised);
             }
             ui.separator();
@@ -266,17 +302,16 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
             }
             ui.separator();
 
-            let toggle = |ui: &mut Ui, command: Command, on: bool, out: &mut Vec<Command>| {
+            let toggle = |ui: &mut MenuUi<'_>, command: Command, on: bool, out: &mut Vec<Command>| {
                 let mark = if on { "✔ " } else { "   " };
-                let shortcut = shortcut_text(ui.ctx(), command);
-                let button =
-                    egui::Button::new(format!("{mark}{}", command.label())).shortcut_text(shortcut);
-                if ui.add(button).clicked() {
+                let shortcut = ui.command_shortcut(command);
+                if ui.button_with(format!("{mark}{}", command.label()), shortcut, true).clicked() {
                     out.push(command);
                     ui.close();
                 }
             };
             toggle(ui, Command::ToggleRulers, view.show_rulers, &mut raised);
+            toggle(ui, Command::ToggleTimelineOptions, workspace.timeline_options, &mut raised);
             toggle(ui, Command::ToggleGrid, view.show_grid, &mut raised);
             toggle(ui, Command::ToggleGuides, view.show_guides, &mut raised);
             toggle(
@@ -351,11 +386,9 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 // panel with its shortcut, not just a name and a tick — most
                 // have none, and the button is simply blank at the right.
                 let shortcut =
-                    crate::command::format_shortcut(ui.ctx(), workspace.shortcut_for(Command::TogglePanel(id)));
+                    ui.shortcut(workspace.shortcut_for(Command::TogglePanel(id)));
                 if ui
-                    .add(
-                        egui::Button::new(format!("{mark}{}", id.title())).shortcut_text(shortcut),
-                    )
+                    .button_with(format!("{mark}{}", id.title()), shortcut, true)
                     .clicked()
                 {
                     raised.push(Command::TogglePanel(id));
@@ -423,12 +456,9 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                     }
                 }
                 ui.separator();
-                let shortcut = shortcut_text(ui.ctx(), Command::ToggleTheme);
+                let shortcut = ui.command_shortcut(Command::ToggleTheme);
                 if ui
-                    .add(
-                        egui::Button::new(format!("   {}", Command::ToggleTheme.label()))
-                            .shortcut_text(shortcut),
-                    )
+                    .button_with(format!("   {}", Command::ToggleTheme.label()), shortcut, true)
                     .on_hover_text("Step to the next theme in the list")
                     .clicked()
                 {
@@ -439,9 +469,9 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
             ui.separator();
 
             let mark = if workspace.locked { "\u{2714} " } else { "   " };
-            let shortcut = shortcut_text(ui.ctx(), Command::ToggleLayoutLock);
+            let shortcut = ui.command_shortcut(Command::ToggleLayoutLock);
             if ui
-                .add(egui::Button::new(format!("{mark}Lock Layout")).shortcut_text(shortcut))
+                .button_with(format!("{mark}Lock Layout"), shortcut, true)
                 .on_hover_text("Stop panels being dragged, resized or moved")
                 .clicked()
             {
@@ -536,6 +566,8 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 item(ui, Command::Perform, true, &mut raised);
                 item(ui, Command::AddFollowThrough, true, &mut raised);
                 item(ui, Command::AddWiggle, true, &mut raised);
+                item(ui, Command::AddPendulum, true, &mut raised);
+                item(ui, Command::AddHairMotion, true, &mut raised);
                 item(ui, Command::BakeModifiers, has_selection, &mut raised);
                 item(ui, Command::ClearModifiers, has_selection, &mut raised);
                 ui.separator();
@@ -581,7 +613,14 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 Command::CopyFrames,
                 Command::PasteFrames,
                 Command::ClearFrames,
+                Command::SelectAllFrames,
                 Command::ReverseFrames,
+                Command::CopyPasteStage,
+                Command::ClearStageCopy,
+                Command::BringCharacterHere,
+                Command::MoveStageFrames,
+                Command::MarkTalkRange,
+                Command::ClearTalkRanges,
                 Command::ExposeOnTwos,
                 Command::ExposeOnThrees,
                 Command::PaintThrough,
@@ -606,6 +645,33 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
             ui.separator();
             item(ui, Command::ToggleOnionSkin, true, &mut raised);
             item(ui, Command::ToggleAutoKeyframe, true, &mut raised);
+            if ui
+                .button(format!(
+                    "{}{}",
+                    if state.workspace.frames_on_locked_layers { "\u{2714} " } else { "   " },
+                    Command::ToggleFramesOnLockedLayers.label()
+                ))
+                .on_hover_text(
+                    "Insert and remove frames and keyframes on locked layers too; \
+                     the lock still protects their artwork on the stage",
+                )
+                .clicked()
+            {
+                raised.push(Command::ToggleFramesOnLockedLayers);
+                ui.close();
+            }
+            if ui
+                .button(format!(
+                    "{}{}",
+                    if state.workspace.equal_layer_lengths { "\u{2714} " } else { "   " },
+                    Command::ToggleEqualLayerLengths.label()
+                ))
+                .on_hover_text("Every layer runs as long as the longest, whatever is put on one")
+                .clicked()
+            {
+                raised.push(Command::ToggleEqualLayerLengths);
+                ui.close();
+            }
             item(ui, Command::ToggleEditMultipleFrames, true, &mut raised);
             ui.separator();
             // Animate keeps sound on the frame it starts from, so its commands
@@ -622,6 +688,12 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 .clicked()
             {
                 raised.push(Command::ToggleCamera);
+                ui.close();
+            }
+            let shadows = scene.shadow_layer().enabled;
+            let mark = if shadows { "✔ " } else { "   " };
+            if ui.button(format!("{mark}{}", Command::ToggleShadowLayer.label())).clicked() {
+                raised.push(Command::ToggleShadowLayer);
                 ui.close();
             }
             ui.separator();
@@ -748,10 +820,7 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                     ui.close();
                 }
                 if ui
-                    .add_enabled(
-                        sequence.active_shot_setup.is_some(),
-                        egui::Button::new("Edit Setup"),
-                    )
+                    .button_with("Edit Setup", String::new(), sequence.active_shot_setup.is_some())
                     .clicked()
                     && let Some(setup) = sequence.active_shot_setup
                 {
@@ -793,7 +862,7 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
             item(ui, Command::ClearScriptOutput, true, &mut raised);
             ui.separator();
             // The user's Animate scripts, one item each (JSFL_COMMANDS_PLAN J1).
-            crate::jsfl_menu::show(ui);
+            ui.jsfl_commands();
             ui.separator();
             ui.label(
                 RichText::new("Write scripts in the Actions panel")
@@ -810,16 +879,24 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
             item(ui, Command::AddLifeToAllCharacters, true, &mut raised);
             ui.menu_button("Symbol", |ui| {
                 // The selected instance's symbol, else the Library's.
+                item(ui, Command::DuplicateSymbol, true, &mut raised);
                 item(ui, Command::ClearAllKeyframes, true, &mut raised);
             });
             // Animate's Modify ▸ Timeline: layer housekeeping (L2).
             ui.menu_button("Timeline", |ui| {
+                item(ui, Command::DistributeToLayers, has_selection, &mut raised);
+                item(ui, Command::DistributeToKeyframes, has_selection, &mut raised);
+                ui.separator();
                 item(ui, Command::CleanUpLayers, true, &mut raised);
                 item(ui, Command::ArrangeLayers, true, &mut raised);
+                item(ui, Command::GroupEmptyLayers, true, &mut raised);
+                item(ui, Command::RemoveFolder, true, &mut raised);
+                item(ui, Command::RemoveAllFolders, true, &mut raised);
                 item(ui, Command::RepairLayerRigs, true, &mut raised);
                 item(ui, Command::RenameBodyLayers, true, &mut raised);
                 item(ui, Command::RenameFaceLayers, true, &mut raised);
                 item(ui, Command::RigHead, true, &mut raised);
+                item(ui, Command::PuppetMode, true, &mut raised);
             });
             ui.separator();
             item(ui, Command::GroupSelection, has_selection, &mut raised);
@@ -836,7 +913,7 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 // out beats a checkbox whose state you cannot see from here.
                 for op in crate::align::Align::ALL {
                     if ui
-                        .add_enabled(has_selection, egui::Button::new(op.label()))
+                        .button_with(op.label(), String::new(), has_selection)
                         .clicked()
                     {
                         raised.push(Command::Align {
@@ -850,7 +927,7 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 ui.menu_button("To Stage", |ui| {
                     for op in crate::align::Align::ALL {
                         if ui
-                            .add_enabled(has_selection, egui::Button::new(op.label()))
+                            .button_with(op.label(), String::new(), has_selection)
                             .clicked()
                         {
                             raised.push(Command::Align { op, to_stage: true });
@@ -863,7 +940,7 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 ui.label(RichText::new("Distribute").small().weak());
                 for op in crate::align::Distribute::ALL {
                     if ui
-                        .add_enabled(has_selection, egui::Button::new(op.label()))
+                        .button_with(op.label(), String::new(), has_selection)
                         .on_hover_text(match op {
                             crate::align::Distribute::HorizontalSpacing
                             | crate::align::Distribute::VerticalSpacing => {
@@ -883,7 +960,7 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 ui.label(RichText::new("Match Size").small().weak());
                 for op in crate::align::MatchSize::ALL {
                     if ui
-                        .add_enabled(has_selection, egui::Button::new(op.label()))
+                        .button_with(op.label(), String::new(), has_selection)
                         .on_hover_text("Scale everything up to the largest, about its own centre")
                         .clicked()
                     {
@@ -917,6 +994,7 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 Command::ExpandFill,
                 Command::SmoothSelection,
                 Command::StraightenSelection,
+                Command::CurveSelection,
                 Command::RecogniseShape,
             ] {
                 item(ui, c, has_selection, &mut raised);
@@ -937,6 +1015,24 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
                 ] {
                     item(ui, c, has_selection, &mut raised);
                 }
+                ui.separator();
+                // A mode, not an action, so it carries a tick like the View
+                // toggles do — and is always enabled: it can be set up before
+                // anything is selected.
+                let mark = if rotate_mode { "✔ " } else { "   " };
+                let command = Command::ToggleRotateMode;
+                let shortcut = ui.command_shortcut(command);
+                if ui
+                    .button_with(format!("{mark}{}", command.label()), shortcut, true)
+                    .on_hover_text(
+                        "Free Transform only rotates, about the transformation point. \
+                         Scaling, skewing and moving are switched off.",
+                    )
+                    .clicked()
+                {
+                    raised.push(command);
+                    ui.close();
+                }
             });
         });
 
@@ -944,17 +1040,18 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
         // characters) was the one menu that fell under Stage 6, item 3's
         // 24 px hit-target minimum on width alone; every longer label already
         // clears it from its own text.
-        egui::containers::menu::MenuButton::from_button(
-            egui::Button::new("AI").min_size(egui::vec2(24.0, 0.0)),
-        )
-        .ui(ui, |ui| {
+        ui.menu_button("AI", |ui| {
             // **One place for everything that uses a model**
             // (docs/MENU_CLEANUP_PLAN.md M2), in groups. Tracing a picture and
             // splitting it into layers are here, not under Modify; the
             // producer's steps are here, not under File.
             ui.label(RichText::new("Picture").small().weak());
+            item(ui, Command::AiGenerateImage, true, &mut raised);
             item(ui, Command::TraceBitmapOptions, has_selection, &mut raised);
             item(ui, Command::AiSplitPictureIntoLayers, true, &mut raised);
+            // The same as Split Picture into Layers on a picture, named for what it does.
+            item(ui, Command::TraceBoldSplit, has_selection, &mut raised);
+            item(ui, Command::TraceSplit, has_selection, &mut raised);
             item(ui, Command::AiRemoveObject, true, &mut raised);
             item(ui, Command::AiGenerateBackground, true, &mut raised);
             item(ui, Command::AiSceneFromImage, true, &mut raised);
@@ -990,22 +1087,20 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
             item(ui, Command::About, true, &mut raised);
         });
 
-        // **Reset Layout, in plain sight.** It is on the Window menu too, but
-        // the moment somebody wants it is the moment the layout has gone
-        // wrong on them, and a button at the end of the menu bar is there
-        // whatever state the panels are in.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button("Reset Layout")
-                .on_hover_text("Put every panel back where it started")
-                .clicked()
-            {
-                raised.push(Command::ResetWorkspace);
-            }
-        });
-    });
-
+    }
     raised
+}
+
+/// [`build_menus`] as a tree, every item knowing its command — for the macOS
+/// menu bar. See [`crate::menu_ui::record_menus`].
+pub fn menu_model(state: &MenuState<'_>, jsfl: &crate::jsfl_menu::JsflMenu) -> Vec<crate::menu_ui::MenuNode> {
+    crate::menu_ui::record_menus(jsfl, |ui| build_menus(ui, state))
+}
+
+/// What [`menu_model`] would draw, commands left blank: compared each frame to
+/// decide whether the macOS menus need building again.
+pub fn menu_shape(state: &MenuState<'_>, jsfl: &crate::jsfl_menu::JsflMenu) -> Vec<crate::menu_ui::MenuNode> {
+    crate::menu_ui::record_shape(jsfl, |ui| build_menus(ui, state))
 }
 
 /// The vertical tool strip — Stage 3 of `docs/WORKSPACE_DESIGN_PLAN.md`, as
@@ -1025,8 +1120,14 @@ pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
 /// Actions panel or a tall timeline takes that height away — which is
 /// exactly the case the column-count decision below exists for.
 pub fn tool_bar(ui: &mut Ui, active: ToolId, style: &mut DrawStyle) -> Option<ToolId> {
+    tool_bar_with_keys(ui, active, style, &|tool: ToolId| tool.shortcut().map(|key| key.name().to_string()).into_iter().collect())
+}
+
+/// [`tool_bar`], each tool's tooltip naming the keys that really select it
+/// (`keys`: the user's keymap, so a tool moved to another key, or given a
+/// second one, says so; none when it has no key).
+pub fn tool_bar_with_keys(ui: &mut Ui, active: ToolId, style: &mut DrawStyle, keys: &dyn Fn(ToolId) -> Vec<String>) -> Option<ToolId> {
     let mut chosen = None;
-    let tools = crate::tools::all_tools();
 
     // **No scroll area of its own.** The dock column it sits in already
     // scrolls, and a vertical scroll area inside another one is told it has
@@ -1037,50 +1138,122 @@ pub fn tool_bar(ui: &mut Ui, active: ToolId, style: &mut DrawStyle) -> Option<To
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(Tokens::SPACE_1, Tokens::SPACE_1);
 
-        // **`ui.clip_rect().height()`, not `ui.available_height()`.** The
-        // tool strip sits inside the dock column's own `ScrollArea` (see
-        // above), and a `ScrollArea`'s content `Ui` reports its *layout*
-        // space as tall as the content wants to be — effectively unbounded —
-        // while `clip_rect` stays the scroll viewport actually on screen.
-        // Measured against `available_height` here, the two-column fallback
-        // this decides between never fired: a panel too short to show
-        // twenty-four 28 px buttons in one column still measured "plenty of
-        // room" and stayed one column, scrollable but not what item (b) of
-        // the workspace defects brief asks for.
-        let columns = tool_strip_columns(
-            ui.clip_rect().height(),
-            tools.len(),
-            tool_strip_footer_height(),
-        );
-
         // Anchors for the optional flyout: the rect of whichever button
         // happens to be its family's first member, the only one the flyout
         // ever needs to position itself against (see `flyout_id`).
         let mut anchors: Vec<(ToolId, egui::Rect)> = Vec::new();
 
-        if columns == 1 {
-            for tool in tools.iter().copied() {
-                place_tool_button(ui, tool, active, &mut chosen, &mut anchors);
+        // **Related tools on one line**, sections between dividers, as
+        // Animate's toolbar groups them (`TOOL_ROWS`). Dragged narrower than
+        // a line of three, the column **collapses to one tool per line**: each
+        // line shows its group's tool in use (or last used), and the rest of
+        // the group opens beside it — see `collapsed_tool_row`.
+        // A little slack: the column's scroll bar floats over its right edge,
+        // and a third button under it reads as cut off.
+        let three = 3.0 * Metrics::TOOL_BUTTON + 2.0 * Tokens::SPACE_1 + Tokens::SPACE_1;
+        let one_per_line = ui.available_width() < three;
+        for (i, section) in crate::tools::TOOL_ROWS.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(Tokens::SPACE_1);
+                ui.separator();
             }
-        } else {
-            for pair in tools.chunks(2) {
-                ui.horizontal(|ui| {
-                    for tool in pair.iter().copied() {
-                        place_tool_button(ui, tool, active, &mut chosen, &mut anchors);
-                    }
-                });
+            for row in section.iter() {
+                if one_per_line {
+                    collapsed_tool_row(ui, row, active, &mut chosen, keys);
+                } else {
+                    // Flush left, so the tools stand in columns from the
+                    // column's edge with no space wasted before them.
+                    ui.horizontal(|ui| {
+                        for tool in row.iter().copied() {
+                            place_tool_button(ui, tool, active, &mut chosen, &mut anchors, keys);
+                        }
+                    });
+                }
             }
         }
-
-        draw_family_flyouts(ui, active, &anchors, &mut chosen);
+        draw_family_flyouts(ui, active, &anchors, &mut chosen, keys);
 
         ui.add_space(Tokens::SPACE_2);
         ui.separator();
         ui.add_space(Tokens::SPACE_1);
-        color_wells(ui, style);
+        color_wells(ui, style, one_per_line);
     });
 
     chosen
+}
+
+/// **One line of related tools, collapsed to a single button**, for a tool
+/// column dragged narrower than a line of three: the line's tool in use, else
+/// the one last used from it, else its first. A click takes that tool; a
+/// right-click or a press held for half a second opens the whole line beside
+/// it, a small corner mark saying there is more, as Animate's toolbar does.
+fn collapsed_tool_row(
+    ui: &mut Ui,
+    row: &[ToolId],
+    active: ToolId,
+    chosen: &mut Option<ToolId>,
+    keys: &dyn Fn(ToolId) -> Vec<String>,
+) {
+    let remembered = egui::Id::new(("tool-row-last", row[0]));
+    if row.contains(&active) {
+        ui.memory_mut(|m| m.data.insert_temp(remembered, active));
+    }
+    let shown = if row.contains(&active) {
+        active
+    } else {
+        ui.memory(|m| m.data.get_temp::<ToolId>(remembered)).unwrap_or(row[0])
+    };
+    let response = tool_button(ui, shown, shown == active, keys);
+    if response.clicked() {
+        *chosen = Some(shown);
+    }
+    if row.len() < 2 {
+        return;
+    }
+    // The corner mark: there is more on this line.
+    let r = response.rect;
+    let mark = ui.visuals().widgets.inactive.fg_stroke.color;
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![r.right_bottom() + egui::vec2(-2.0, -2.0), r.right_bottom() + egui::vec2(-7.0, -2.0), r.right_bottom() + egui::vec2(-2.0, -7.0)],
+        mark,
+        egui::Stroke::NONE,
+    ));
+    let open_key = egui::Id::new(("tool-row-flyout", row[0]));
+    let held = response.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.press_start_time().is_some_and(|t| i.time - t > 0.5));
+    let mut open = ui.memory(|m| m.data.get_temp::<bool>(open_key)).unwrap_or(false);
+    if response.secondary_clicked() || (held && !open) {
+        open = !open || held;
+    }
+    if !open {
+        ui.memory_mut(|m| m.data.insert_temp(open_key, false));
+        return;
+    }
+    let mut picked = None;
+    let area = egui::Area::new(egui::Id::new(("tool-row-flyout-area", row[0])))
+        .fixed_pos(r.right_top() + egui::vec2(Tokens::SPACE_1, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for tool in row.iter().copied() {
+                        if tool_button(ui, tool, tool == active, keys).clicked() {
+                            picked = Some(tool);
+                        }
+                    }
+                });
+            });
+        })
+        .response;
+    let on_button = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| r.contains(p));
+    if picked.is_some() || (ui.input(|i| i.pointer.any_click()) && !area.contains_pointer() && !on_button) {
+        open = false;
+    }
+    if let Some(tool) = picked {
+        *chosen = Some(tool);
+        ui.memory_mut(|m| m.data.insert_temp(remembered, tool));
+    }
+    ui.memory_mut(|m| m.data.insert_temp(open_key, open));
 }
 
 /// One column when the panel is tall enough to stack every tool with no
@@ -1134,8 +1307,9 @@ fn place_tool_button(
     active: ToolId,
     chosen: &mut Option<ToolId>,
     anchors: &mut Vec<(ToolId, egui::Rect)>,
+    keys: &dyn Fn(ToolId) -> Vec<String>,
 ) {
-    let response = tool_button(ui, tool, tool == active);
+    let response = tool_button(ui, tool, tool == active, keys);
     if response.clicked() {
         *chosen = Some(tool);
     }
@@ -1167,6 +1341,7 @@ fn draw_family_flyouts(
     active: ToolId,
     anchors: &[(ToolId, egui::Rect)],
     chosen: &mut Option<ToolId>,
+    keys: &dyn Fn(ToolId) -> Vec<String>,
 ) {
     for family in TOOL_FAMILIES {
         if family.len() <= 1 {
@@ -1191,7 +1366,7 @@ fn draw_family_flyouts(
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for tool in family.iter().copied() {
-                            if tool_button(ui, tool, tool == active).clicked() {
+                            if tool_button(ui, tool, tool == active, keys).clicked() {
                                 picked = Some(tool);
                             }
                         }
@@ -1224,7 +1399,7 @@ fn draw_family_flyouts(
     }
 }
 
-fn tool_button(ui: &mut Ui, tool: ToolId, active: bool) -> egui::Response {
+fn tool_button(ui: &mut Ui, tool: ToolId, active: bool, keys: &dyn Fn(ToolId) -> Vec<String>) -> egui::Response {
     let size = egui::vec2(Metrics::TOOL_BUTTON, Metrics::TOOL_BUTTON);
     let ready = tool.is_ready();
     // Hover only, not click, when the tool is not ready — the tooltip still
@@ -1279,9 +1454,9 @@ fn tool_button(ui: &mut Ui, tool: ToolId, active: bool) -> egui::Response {
     }
 
     let tip = match tool.status() {
-        ToolStatus::Ready => match tool.shortcut() {
-            Some(key) => format!("{} ({})", tool.name(), key.name()),
-            None => tool.name().to_string(),
+        ToolStatus::Ready => match keys(tool).as_slice() {
+            [] => tool.name().to_string(),
+            keys => format!("{} ({})", tool.name(), keys.join(" or ")),
         },
         ToolStatus::Planned(note) => format!("{} — not yet available\n{note}", tool.name()),
     };
@@ -1289,12 +1464,27 @@ fn tool_button(ui: &mut Ui, tool: ToolId, active: bool) -> egui::Response {
     // doc comment gives — so without this a screen reader has no name for
     // any tool in the strip. The tooltip string already carries the name and
     // the shortcut both.
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, tip.clone()));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, tip.clone()));
     response.on_hover_text(tip)
 }
 
 /// Stroke and fill wells, with Animate's swap and reset controls.
-fn color_wells(ui: &mut Ui, style: &mut DrawStyle) {
+/// The stroke and fill wells, Swap and Black-and-white. `narrow`: a column of
+/// one tool per line, where each well and its on/off switch stack, and so do
+/// the two buttons, rather than being cut off at the column's edge.
+fn color_wells(ui: &mut Ui, style: &mut DrawStyle, narrow: bool) {
+    if narrow {
+        well_narrow(ui, "Stroke", &mut style.stroke_color, &mut style.stroke_enabled);
+        well_narrow(ui, "Fill", &mut style.fill_color, &mut style.fill_enabled);
+        if crate::widgets::icon_button(ui, "X", "Swap stroke and fill", Some("X")).clicked() {
+            style.swap_colors();
+        }
+        if crate::widgets::icon_button(ui, "D", "Black and white", Some("D")).clicked() {
+            style.reset_colors();
+        }
+        return;
+    }
     ui.horizontal(|ui| {
         ui.add_space(2.0);
         ui.vertical(|ui| {
@@ -1322,10 +1512,39 @@ fn color_wells(ui: &mut Ui, style: &mut DrawStyle) {
     });
 }
 
+/// A well on its own line, its on/off switch on the right-click.
+fn well_narrow(ui: &mut Ui, label: &str, color: &mut Color, enabled: &mut bool) {
+    let mut rgba = to_egui(*color);
+    // As wide as a tool button, so a one-button column holds it whole.
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().interact_size = egui::vec2(Metrics::TOOL_BUTTON, 20.0);
+            crate::widgets::color_button(ui, &mut rgba)
+        })
+        .inner;
+    if response.changed() {
+        *color = from_egui(rgba);
+        *enabled = true;
+    }
+    let response = response.on_hover_text(format!(
+        "{label} ({}) \u{2014} right-click to turn it {}",
+        if *enabled { "on" } else { "off" },
+        if *enabled { "off" } else { "on" }
+    ));
+    if !*enabled {
+        // Struck through while off.
+        let r = response.rect;
+        ui.painter().line_segment([r.left_bottom(), r.right_top()], egui::Stroke::new(1.5, ui.visuals().error_fg_color));
+    }
+    if response.secondary_clicked() {
+        *enabled = !*enabled;
+    }
+}
+
 fn well(ui: &mut Ui, label: &str, color: &mut Color, enabled: &mut bool) {
     ui.horizontal(|ui| {
         let mut rgba = to_egui(*color);
-        if ui.color_edit_button_srgba(&mut rgba).changed() {
+        if crate::widgets::color_button(ui, &mut rgba).changed() {
             *color = from_egui(rgba);
             *enabled = true;
         }
@@ -1498,7 +1717,7 @@ fn color_effect_section(
             let mut tint = to_egui(color);
             let mut percent = amount * 100.0;
             property_row(ui, "Tint", None, |ui| {
-                if ui.color_edit_button_srgba(&mut tint).changed() {
+                if crate::widgets::color_button(ui, &mut tint).changed() {
                     out = Some(ColorTransform::tint(from_egui(tint), percent / 100.0));
                 }
             });
@@ -1560,11 +1779,310 @@ fn multi_instance_color_effect(
 /// Everything here is a property of the *placement*, not of the symbol: two
 /// instances of one symbol can start on different frames, loop differently and
 /// carry different colour effects, which is what makes symbols worth using.
+/// **Color Effect** — Animate's Style menu (None, Brightness, Tint, Alpha)
+/// and the controls for the one chosen, over `current`. Shared by an
+/// instance's properties and a keyframe's, so both work alike. Returns the new
+/// transform when something was changed.
+///
+/// **The style picked is remembered** for `key` (the instance, or the
+/// keyframe). Alpha starts at 100 % and Brightness at 0, both of which are no
+/// effect at all — so read back from the transform alone the choice vanished
+/// on the next frame, the slider never appeared, and picking Alpha "did
+/// nothing".
+fn color_effect_controls(
+    ui: &mut Ui,
+    salt: &str,
+    key: egui::Id,
+    current: &buzz_scene::ColorTransform,
+) -> Option<buzz_scene::ColorTransform> {
+    use buzz_scene::ColorEffect;
+    let memory = egui::Id::new(("color-effect-style", salt)).with(key);
+    let remembered: Option<u8> = ui.data(|d| d.get_temp(memory));
+    let effect = match (ColorEffect::from_transform(current), remembered) {
+        (ColorEffect::None, Some(1)) => ColorEffect::Brightness(0.0),
+        (ColorEffect::None, Some(3)) => ColorEffect::Alpha(1.0),
+        (derived, _) => derived,
+    };
+    let mut picked = None;
+
+    property_row(ui, "Style", None, |ui| {
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(effect.label())
+            .show_ui(ui, |ui| {
+                // Switching style starts that effect at a visible amount,
+                // rather than at zero where it would look broken.
+                let options = [
+                    ColorEffect::None,
+                    ColorEffect::Brightness(0.0),
+                    ColorEffect::Tint {
+                        color: Color::from_rgba8(0xFF, 0x00, 0x00, 0xFF),
+                        amount: 0.5,
+                    },
+                    ColorEffect::Alpha(1.0),
+                ];
+                for option in options {
+                    let selected =
+                        std::mem::discriminant(&option) == std::mem::discriminant(&effect);
+                    if ui.selectable_label(selected, option.label()).clicked() && !selected {
+                        let code: u8 = match option {
+                            ColorEffect::Brightness(_) => 1,
+                            ColorEffect::Tint { .. } => 2,
+                            ColorEffect::Alpha(_) => 3,
+                            _ => 0,
+                        };
+                        ui.data_mut(|d| d.insert_temp(memory, code));
+                        picked = Some(option.to_transform().unwrap_or_default());
+                    }
+                }
+            });
+    });
+
+    match effect {
+        ColorEffect::Brightness(amount) => {
+            property_row(ui, "Brightness", None, |ui| {
+                let mut percent = amount * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut percent, -100.0..=100.0).suffix("%"))
+                    .changed()
+                {
+                    picked = Some(buzz_scene::ColorTransform::brightness(percent / 100.0));
+                }
+            });
+        }
+        ColorEffect::Alpha(amount) => {
+            property_row(ui, "Alpha", None, |ui| {
+                let mut percent = amount * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"))
+                    .changed()
+                {
+                    picked = Some(buzz_scene::ColorTransform::alpha(percent / 100.0));
+                }
+            });
+        }
+        ColorEffect::Tint { color, amount } => {
+            let mut tint = to_egui(color);
+            let mut percent = amount * 100.0;
+
+            property_row(ui, "Tint", None, |ui| {
+                if crate::widgets::color_button(ui, &mut tint).changed() {
+                    picked = Some(buzz_scene::ColorTransform::tint(from_egui(tint), percent / 100.0));
+                }
+            });
+
+            property_row(ui, "Amount", None, |ui| {
+                if ui
+                    .add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"))
+                    .changed()
+                {
+                    picked = Some(buzz_scene::ColorTransform::tint(from_egui(tint), percent / 100.0));
+                }
+            });
+        }
+        ColorEffect::Advanced => {
+            property_row(ui, "Advanced", None, |ui| {
+                ui.label(RichText::new("Set by a tween or an import").small().weak())
+                    .on_hover_text(
+                        "This colour effect is not one of Animate's four named ones. \
+                     Choosing a style above replaces it.",
+                    );
+            });
+        }
+        ColorEffect::None => {}
+    }
+    picked
+}
+
+/// **Frame** — the selected frames' own Color Effect (alpha, brightness,
+/// tint) over everything on the keyframe, in the film as well as on the stage.
+/// A frame that is not a keyframe becomes one first while Auto Keyframe is
+/// on, so the frames before it keep theirs; with a tween to the next keyframe
+/// the effect blends across the span. Applied on every selected, unlocked
+/// layer.
+fn frame_properties(
+    ui: &mut Ui,
+    scene: &mut Scene,
+    frames: &crate::selection::TimelineSelection,
+    at: EditAt,
+) -> bool {
+    let shown = frames
+        .layers
+        .iter()
+        .find_map(|id| scene.layers().get(*id))
+        .map_or_else(buzz_scene::ColorTransform::default, |l| {
+            l.frames.color_at(frames.first_frame)
+        });
+    let mut changed = false;
+    let title = if frames.first_frame == frames.last_frame {
+        format!("Frame {}", frames.first_frame + 1)
+    } else {
+        format!("Frames {}\u{2013}{}", frames.first_frame + 1, frames.last_frame + 1)
+    };
+    property_section(ui, "frame-section", &title, true, |ui| {
+        ui.label(
+            RichText::new("Color Effect \u{2014} this keyframe only")
+                .small()
+                .weak(),
+        )
+        .on_hover_text(
+            "Alpha, brightness or tint for everything on this keyframe, in the film too. \
+             Earlier keyframes keep theirs; tween to the next keyframe to blend across the frames.",
+        );
+        let key = egui::Id::new((frames.layers.iter().next().copied(), frames.first_frame));
+        if let Some(color) = color_effect_controls(ui, "frame-effect", key, &shown) {
+            for layer in frames.layers.iter().copied().collect::<Vec<_>>() {
+                changed |= scene.set_keyframe_color(
+                    layer,
+                    frames.first_frame,
+                    frames.last_frame,
+                    color,
+                    at.auto_key,
+                );
+            }
+        }
+    });
+    changed
+}
+
+/// The Frame Picker: a grid of the symbol's frames as pictures, the one the
+/// instance starts on outlined. Clicking a picture makes it the first frame;
+/// with **Hold** on, a graphic also switches to Single Frame so it stays on
+/// the picked drawing instead of playing on from it. Only the pictures on
+/// screen are asked for, so a symbol a thousand frames long costs what its
+/// visible rows cost.
+#[allow(clippy::too_many_arguments, reason = "one caller, the instance section")]
+fn frame_picker(
+    ui: &mut Ui,
+    symbol: buzz_scene::SymbolId,
+    length: u32,
+    key_frames: &[u32],
+    is_graphic: bool,
+    first_frame: &mut u32,
+    loop_mode: &mut buzz_scene::LoopMode,
+    edited: &mut bool,
+    thumbnail: FrameThumbnails<'_>,
+    open: Option<bool>,
+) {
+    const TILE: f32 = 56.0;
+    const LABEL: f32 = 14.0;
+    let keys_id = egui::Id::new("frame-picker-keys-only");
+    let hold_id = egui::Id::new("frame-picker-hold");
+    let mut keys_only: bool = ui.data_mut(|d| d.get_persisted(keys_id)).unwrap_or(false);
+    let mut hold: bool = ui.data_mut(|d| d.get_persisted(hold_id)).unwrap_or(true);
+
+    egui::CollapsingHeader::new(format!("Frame Picker \u{2014} {length} frames"))
+        .id_salt("frame-picker")
+        // **Open by default** (user 2026-11-29); folded once shut, for the
+        // rest of the session.
+        .default_open(true)
+        .open(open)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut keys_only, "Keyframes only")
+                    .on_hover_text("Show only the frames where the symbol's drawing changes")
+                    .changed()
+                {
+                    ui.data_mut(|d| d.insert_persisted(keys_id, keys_only));
+                }
+                if is_graphic
+                    && ui
+                        .checkbox(&mut hold, "Hold")
+                        .on_hover_text(
+                            "Picking a frame also sets Looping to Single Frame, so the instance \
+                             stays on it. Off: it plays on from the picked frame.",
+                        )
+                        .changed()
+                {
+                    ui.data_mut(|d| d.insert_persisted(hold_id, hold));
+                }
+            });
+            let frames: Vec<u32> = if keys_only { key_frames.to_vec() } else { (0..length).collect() };
+            egui::ScrollArea::vertical()
+                .id_salt("frame-picker-scroll")
+                .max_height(3.0 * (TILE + LABEL + 4.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        for frame in frames {
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(TILE, TILE + LABEL),
+                                egui::Sense::click(),
+                            );
+                            if ui.is_rect_visible(rect) {
+                                let picture = egui::Rect::from_min_size(rect.min, egui::vec2(TILE, TILE));
+                                let visuals = ui.visuals();
+                                let painter = ui.painter();
+                                painter.rect_filled(picture, 3.0, visuals.extreme_bg_color);
+                                if let Some(texture) = thumbnail(symbol, frame) {
+                                    painter.image(
+                                        texture,
+                                        picture.shrink(2.0),
+                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                let picked = frame == *first_frame;
+                                let stroke = if picked {
+                                    egui::Stroke::new(2.0, visuals.selection.stroke.color)
+                                } else if response.hovered() {
+                                    visuals.widgets.hovered.bg_stroke
+                                } else {
+                                    visuals.widgets.noninteractive.bg_stroke
+                                };
+                                painter.rect_stroke(picture, 3.0, stroke, egui::StrokeKind::Inside);
+                                painter.text(
+                                    egui::pos2(picture.center().x, picture.bottom() + LABEL / 2.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("{}", frame + 1),
+                                    egui::FontId::proportional(crate::theme::Tokens::TEXT_SMALL),
+                                    if picked { visuals.strong_text_color() } else { visuals.weak_text_color() },
+                                );
+                            }
+                            if response.on_hover_text(format!("Frame {}", frame + 1)).clicked() {
+                                *first_frame = frame;
+                                if is_graphic && hold {
+                                    *loop_mode = buzz_scene::LoopMode::SingleFrame;
+                                }
+                                *edited = true;
+                            }
+                        }
+                    });
+                });
+        });
+}
+
+/// **Brightness and Alpha, always in view.** The two colour effects reached
+/// for most, as sliders rather than behind Animate's Style menu, where
+/// Brightness was not there to find until a style was picked. They combine
+/// — a diya dimmed and half faded — and each keeps the other. Tint and
+/// Advanced stay in the Style menu. Returns the new transform.
+fn brightness_alpha_rows(ui: &mut Ui, current: &buzz_scene::ColorTransform) -> Option<buzz_scene::ColorTransform> {
+    let mut out = None;
+    property_row(ui, "Brightness", Some("Darker to the left, lighter to the right. 0 is as drawn."), |ui| {
+        let mut percent = current.brightness_part() * 100.0;
+        if ui.add(egui::Slider::new(&mut percent, -100.0..=100.0).suffix("%")).changed() {
+            out = Some(current.with_brightness(percent / 100.0));
+        }
+    });
+    property_row(ui, "Alpha", Some("How see-through it is. 100 is solid."), |ui| {
+        let mut percent = current.multiply[3] * 100.0;
+        if ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%")).changed() {
+            let mut t = out.unwrap_or(*current);
+            t.multiply[3] = (percent / 100.0).clamp(0.0, 1.0);
+            out = Some(t);
+        }
+    });
+    out
+}
+
 fn instance_properties(
     ui: &mut Ui,
     scene: &mut Scene,
     id: buzz_scene::ObjectId,
     at: EditAt,
+    thumbnail: FrameThumbnails<'_>,
 ) -> bool {
     use buzz_scene::LoopMode;
 
@@ -1598,6 +2116,19 @@ fn instance_properties(
     };
     let (symbol_name, symbol_kind, symbol_length) =
         (symbol.name.clone(), symbol.kind, symbol.length());
+    // Where something changes inside the symbol, for the Frame Picker's
+    // "Keyframes only": a mouth chart is a handful of drawings held for
+    // dozens of frames each, and those few are the frames worth picking.
+    let key_frames: Vec<u32> = {
+        let mut starts: std::collections::BTreeSet<u32> = symbol
+            .layers
+            .iter()
+            .flat_map(|l| l.frames.keyframes().iter().map(|k| k.start))
+            .filter(|f| *f < symbol_length)
+            .collect();
+        starts.insert(0);
+        starts.into_iter().collect()
+    };
 
     // Collected first, applied after the widgets, so the scene is not borrowed
     // while the panel is drawn.
@@ -1606,6 +2137,7 @@ fn instance_properties(
     let mut new_color = instance.color;
     let mut new_symbol = instance.symbol;
     let mut new_sync_to_root = instance.sync_to_root;
+    let mut new_kind = symbol_kind;
     let mut edited = false;
 
     // What Swap… offers first: the symbols similar to this one, ranked
@@ -1615,15 +2147,16 @@ fn instance_properties(
     let similar: std::sync::Arc<Vec<(buzz_scene::SymbolId, u32)>> = {
         let cache_key = egui::Id::new("swap-similar-cache");
         let stamp = (instance.symbol.0, scene.library().content_id());
-        let cached: Option<((u64, usize), std::sync::Arc<Vec<(buzz_scene::SymbolId, u32)>>)> =
-            ui.data(|d| d.get_temp(cache_key));
+        let cached: Option<(
+            (u64, usize),
+            std::sync::Arc<Vec<(buzz_scene::SymbolId, u32)>>,
+        )> = ui.data(|d| d.get_temp(cache_key));
         match cached {
             Some((at, list)) if at == stamp => list,
             _ => {
                 let bounds = scene.cached_bounds_table();
-                let list = std::sync::Arc::new(
-                    scene.library().similar_symbols(instance.symbol, &bounds),
-                );
+                let list =
+                    std::sync::Arc::new(scene.library().similar_symbols(instance.symbol, &bounds));
                 ui.data_mut(|d| d.insert_temp(cache_key, (stamp, list.clone())));
                 list
             }
@@ -1636,12 +2169,8 @@ fn instance_properties(
     // what the Set dropdown has to name.
     let shown_symbol = instance.symbol;
     let library = scene.library();
-    let symbol_name_of = |sid: buzz_scene::SymbolId| {
-        library
-            .get(sid)
-            .map(|s| s.name.clone())
-            .unwrap_or_default()
-    };
+    let symbol_name_of =
+        |sid: buzz_scene::SymbolId| library.get(sid).map(|s| s.name.clone()).unwrap_or_default();
     // Owner first, then the members; empty when the symbol is in no set.
     let set: Vec<(buzz_scene::SymbolId, String)> = library
         .symbol_set(shown_symbol)
@@ -1679,16 +2208,40 @@ fn instance_properties(
     let mut from_start: bool = ui
         .data_mut(|d| d.get_persisted(start_key))
         .unwrap_or(is_character);
+    // What else fades it on screen: its layer's old whole-layer opacity
+    // and its keyframe's own alpha. Shown under its Alpha, so a 100 % there
+    // is not taken for what the stage shows.
+    let fade = scene.layers().get(layer).map(|l| (l.name.clone(), l.alpha, f64::from(l.frames.alpha_at(at.frame))));
+    let mut reset_whole_layer = false;
     let mut picked: Option<buzz_scene::SymbolId> = None;
     let mut include: Option<buzz_scene::SymbolId> = None;
     let mut remove: Option<buzz_scene::SymbolId> = None;
 
+    // **A newly picked symbol shows its properties**, whatever was rolled up
+    // for the last one: the section and the Frame Picker open themselves the
+    // first frame a different instance is selected, and are the user's to
+    // roll up again after that.
+    let last_key = egui::Id::new("instance-section-last");
+    let fresh = ui.data(|d| d.get_temp::<buzz_scene::ObjectId>(last_key)) != Some(id);
+    if fresh {
+        ui.data_mut(|d| d.insert_temp(last_key, id));
+    }
+    let force_open = fresh.then_some(true);
+
     ui.add_space(Tokens::SPACE_2);
-    property_section(ui, "instance-section", "Symbol Instance", true, |ui| {
+    property_section_open(ui, "instance-section", "Symbol Instance", true, force_open, |ui| {
         property_row(ui, "Symbol", None, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&symbol_name).strong())
-                    .on_hover_text(symbol_kind.label());
+            // **Wrapped, never wider than the panel** (user 2026-11-28: Swap
+            // and Include ran off the narrow column, and the row's width
+            // widened the whole panel, cutting off the sliders below it): the
+            // name, shortened with "…" if it must be, and Swap and Include on
+            // the next line when they do not fit beside it.
+            ui.horizontal_wrapped(|ui| {
+                let room = ui.available_width().max(48.0);
+                ui.allocate_ui(egui::vec2(room.min(200.0), Tokens::CONTROL_H), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&symbol_name).strong()).truncate())
+                        .on_hover_text(format!("{symbol_name} \u{2014} {}", symbol_kind.label()));
+                });
 
                 // Animate's **Swap**: point this instance at a different
                 // symbol and keep everything else — where it is, how it is
@@ -1815,7 +2368,11 @@ fn instance_properties(
                 Some("Which frame of the picked symbol it starts on"),
                 |ui| {
                     let label = |from_start: bool| {
-                        if from_start { "From frame 1" } else { "Same frame" }
+                        if from_start {
+                            "From frame 1"
+                        } else {
+                            "Same frame"
+                        }
                     };
                     egui::ComboBox::from_id_salt("instance-set-start")
                         .selected_text(label(from_start))
@@ -1833,9 +2390,96 @@ fn instance_properties(
             );
         }
 
-        property_row(ui, "Frames", None, |ui| {
-            ui.label(RichText::new(format!("{symbol_length}")).weak());
-        });
+        // **What is changed most, first**: how it looks (Color Effect —
+        // brightness, alpha, tint) and how it plays (Looping, First frame).
+        // The symbol's type, its length and the Frame Picker follow.
+        // -- colour effect ---------------------------------------------------
+        ui.add_space(Tokens::SPACE_1);
+        if let Some(t) = brightness_alpha_rows(ui, &instance.color) {
+            new_color = t;
+            edited = true;
+        }
+        let tinted = matches!(
+            buzz_scene::ColorEffect::from_transform(&instance.color),
+            buzz_scene::ColorEffect::Tint { .. } | buzz_scene::ColorEffect::Advanced
+        );
+        egui::CollapsingHeader::new(RichText::new("Tint and Advanced").small())
+            .id_salt(("instance-tint", id))
+            .default_open(tinted)
+            .show(ui, |ui| {
+                if let Some(t) = color_effect_controls(ui, "instance-effect", egui::Id::new(id), &new_color) {
+                    new_color = t;
+                    edited = true;
+                }
+            });
+        if let Some((name, whole, keyed)) = &fade
+            && (*whole < 0.999 || *keyed < 0.999)
+        {
+            let own = f64::from(instance.color.multiply[3]);
+            let mut parts = Vec::new();
+            if *whole < 0.999 {
+                parts.push(format!("the whole layer \u{201c}{name}\u{201d} at {:.0}%", whole * 100.0));
+            }
+            if *keyed < 0.999 {
+                parts.push(format!("this keyframe at {:.0}%", keyed * 100.0));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "\u{26a0} Shown at {:.0}%: {}.",
+                        own * whole * keyed * 100.0,
+                        parts.join(" and ")
+                    ))
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+                )
+                .on_hover_text(
+                    "The keyframe's alpha is in the Frame section (select the frame). The whole-layer \
+                     opacity is from before opacity was per frame and shows on the stage only.",
+                );
+                if *whole < 0.999
+                    && ui
+                        .small_button("Layer to 100%")
+                        .on_hover_text("Put the layer's old whole-layer opacity back to 100%")
+                        .clicked()
+                {
+                    reset_whole_layer = true;
+                }
+            });
+        }
+
+        // Only a graphic follows the parent playhead, so only a graphic has
+        // anything to loop. Showing the control for a movie clip would
+        // promise behaviour that cannot happen.
+        // All five modes in view as buttons, as Animate's Looping section shows
+        // them, rather than behind a menu: which one is on is read at a glance.
+        if symbol_kind.follows_parent_timeline() {
+            // **A dropdown, as Animate's Looping "Options" is** (user
+            // 2026-11-28, "optimise the space"): five choices laid out as
+            // buttons took five rows of a narrow panel.
+            property_row(ui, "Looping", None, |ui| {
+                egui::ComboBox::from_id_salt("instance-looping")
+                    .selected_text(new_loop.label())
+                    .show_ui(ui, |ui| {
+                        for mode in LoopMode::ALL {
+                            let hover = match mode {
+                                LoopMode::Loop => "Play on from the first frame, and start again after the last",
+                                LoopMode::PlayOnce => "Play on from the first frame once, then hold the last",
+                                LoopMode::SingleFrame => "Hold the first frame",
+                                LoopMode::PlayOnceReverse => "Play backwards from the first frame once, then hold frame 1",
+                                LoopMode::LoopReverse => "Play backwards from the first frame, and wrap round to the last",
+                            };
+                            if ui
+                                .selectable_value(&mut new_loop, mode, mode.label())
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                edited = true;
+                            }
+                        }
+                    });
+            });
+        }
 
         property_row(ui, "First frame", None, |ui| {
             // Frames are shown one-based, as Animate numbers them, while the
@@ -1850,25 +2494,35 @@ fn instance_properties(
             }
         });
 
-        // Only a graphic follows the parent playhead, so only a graphic has
-        // anything to loop. Showing the control for a movie clip would
-        // promise behaviour that cannot happen.
-        if symbol_kind.follows_parent_timeline() {
-            property_row(ui, "Looping", None, |ui| {
-                egui::ComboBox::from_id_salt("instance-loop")
-                    .selected_text(new_loop.label())
+        // **The symbol's type, changeable here** — Animate's Symbol
+        // Properties ▸ Type. It belongs to the symbol, so every instance
+        // changes with it; a graphic plays on the timeline it sits in and gets
+        // the Looping control below, a movie clip shows its first frame.
+        property_row(
+            ui,
+            "Type",
+            Some(
+                "Graphic: plays on the timeline it is placed in (Loop, Play Once, Single Frame, Reverse). \
+                 Movie Clip: shows its first frame. Changes every instance of this symbol.",
+            ),
+            |ui| {
+                egui::ComboBox::from_id_salt("instance-symbol-kind")
+                    .selected_text(new_kind.label())
                     .show_ui(ui, |ui| {
-                        for mode in [LoopMode::Loop, LoopMode::PlayOnce, LoopMode::SingleFrame] {
-                            if ui
-                                .selectable_value(&mut new_loop, mode, mode.label())
-                                .clicked()
-                            {
-                                edited = true;
-                            }
+                        for kind in [
+                            buzz_scene::SymbolKind::Graphic,
+                            buzz_scene::SymbolKind::MovieClip,
+                            buzz_scene::SymbolKind::Button,
+                        ] {
+                            ui.selectable_value(&mut new_kind, kind, kind.label());
                         }
                     });
-            });
-        }
+            },
+        );
+
+        property_row(ui, "Frames", None, |ui| {
+            ui.label(RichText::new(format!("{symbol_length}")).weak());
+        });
 
         // **Sync to root.** Lock this instance — and everything nested in
         // it — to the stage's own frame, so a lip sync generated against
@@ -1882,18 +2536,38 @@ fn instance_properties(
                  rather than from where it was placed. Turn off for manual timing.",
             ),
             |ui| {
-                if ui.checkbox(&mut new_sync_to_root, "Match the stage frame").changed() {
+                if ui
+                    .checkbox(&mut new_sync_to_root, "Stage frame")
+                    .changed()
+                {
                     edited = true;
                 }
             },
         );
 
-        // -- colour effect ---------------------------------------------------
-        if let Some(t) = color_effect_section(ui, egui::Id::new(("instance-effect", id.0)), instance.color) {
-            new_color = t;
-            edited = true;
-        }
+
+        // **Frame Picker** — Animate's: every frame of the symbol as a
+        // picture, and a click shows that one. What a lip sync or a set of
+        // hand poses is picked from by eye instead of by number.
+        frame_picker(
+            ui,
+            instance.symbol,
+            symbol_length,
+            &key_frames,
+            symbol_kind.follows_parent_timeline(),
+            &mut new_first_frame,
+            &mut new_loop,
+            &mut edited,
+            thumbnail,
+            // Its own open or shut, as left — not forced open with the
+            // instance section each time a new instance is picked.
+            None,
+        );
     });
+    if reset_whole_layer {
+        scene.update_layer(layer, |l| l.alpha = 1.0);
+        edited = true;
+    }
 
     if edited {
         scene.update_object_where(at, id, |o| {
@@ -1921,6 +2595,10 @@ fn instance_properties(
                 }
             });
         }
+    }
+
+    if new_kind != symbol_kind {
+        edited |= scene.set_symbol_kind(instance.symbol, new_kind);
     }
 
     // The set actions, each its own edit. A pick keys the layer at the
@@ -1969,6 +2647,29 @@ fn wand_properties(ui: &mut Ui, style: &mut DrawStyle) {
              colour in the picture — all of the sky, even where a tree divides it.",
         );
         ui.end_row();
+
+        ui.label("Stop at lines");
+        ui.checkbox(&mut style.wand.stop_at_lines, "").on_hover_text(
+            "Stop at drawn outlines and edges, judge colours against the picture's \
+             own contrast (a night scene is all dark), and follow a sky's gradient \
+             down to the horizon. Off is the plain wand: the colour clicked and the \
+             tolerance, nothing else.",
+        );
+        ui.end_row();
+
+        ui.label("Catch gaps");
+        ui.add_enabled(style.wand.contiguous, egui::Checkbox::new(&mut style.wand.catch_gaps, "")).on_hover_text(
+            "Take the same colour in pockets close by — sky between the fronds \
+             of a palm, ground between blades of grass — with the region.",
+        );
+        ui.end_row();
+
+        ui.label("Smooth edges");
+        ui.checkbox(&mut style.wand.smooth, "").on_hover_text(
+            "Fill specks left inside, shave off one-pixel spikes and round the \
+             outline, so nothing sticks out or stays behind.",
+        );
+        ui.end_row();
     });
 }
 
@@ -2000,7 +2701,9 @@ fn bone_properties(ui: &mut Ui, rig: &mut crate::workspace::RigOptions) {
         }
         if ui
             .selectable_label(rig.mode == BoneMode::Move, BoneMode::Move.label())
-            .on_hover_text("Drag any part of a bone, including its end, to move the limb (Shift+M toggles)")
+            .on_hover_text(
+                "Drag any part of a bone, including its end, to move the limb (Shift+M toggles)",
+            )
             .clicked()
         {
             rig.mode = BoneMode::Move;
@@ -2022,17 +2725,86 @@ fn bone_properties(ui: &mut Ui, rig: &mut crate::workspace::RigOptions) {
     );
 
     ui.add_space(4.0);
-    ui.checkbox(&mut rig.show_bones, "Show bones while the Bone tool is active")
-        .on_hover_text(
-            "Draw the skeleton over the artwork. Hidden, it is also out of the \
+    ui.checkbox(
+        &mut rig.show_bones,
+        "Show bones while the Bone tool is active",
+    )
+    .on_hover_text(
+        "Draw the skeleton over the artwork. Hidden, it is also out of the \
              pointer's way. With any other tool the bones are never drawn.",
-        );
+    );
 }
 
 /// How far the stage moves for a given drag of the Hand tool, a Space-drag or
 /// the middle mouse button. `1.0` (the default) tracks the pointer exactly;
 /// see I4b of `docs/INTERACTION_FIXES_PLAN.md`.
 const PAN_SPEED_OPTIONS: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
+
+/// **Smooth, Straighten and Curvier**, under the Selection tool where Animate
+/// keeps its Smooth and Straighten, with the Strength Animate asks for in
+/// Advanced Smooth and Advanced Straighten. Returns the button pressed, for
+/// the app to run as the command — so the buttons, Modify ▸ Shape and the
+/// keys are one thing. `keys` gives a command's shortcut as the keymap has it.
+pub fn reshape_properties(
+    ui: &mut Ui,
+    strength: &mut f32,
+    has_selection: bool,
+    keys: &dyn Fn(Command) -> String,
+) -> Option<Command> {
+    let mut pressed = None;
+    ui.label(RichText::new("Shape").strong());
+    ui.horizontal_wrapped(|ui| {
+        for (command, what) in [
+            (
+                Command::SmoothSelection,
+                "Even out the wobble and the width of the selected strokes, a \
+                 little more each press. The bend of the line stays.",
+            ),
+            (
+                Command::StraightenSelection,
+                "Pull the selected strokes towards straight lines, a little more \
+                 each press. A rough circle or box becomes a true one.",
+            ),
+            (
+                Command::CurveSelection,
+                "Bow the selected strokes further from the straight line between \
+                 their ends, a little more each press. The ends stay put.",
+            ),
+        ] {
+            let key = keys(command);
+            let tip = if key.is_empty() { what.to_string() } else { format!("{what} ({key})") };
+            if ui
+                .add_enabled(has_selection, egui::Button::new(command.label()))
+                .on_hover_text(tip)
+                .on_disabled_hover_text("Click a stroke with this tool to select it first")
+                .clicked()
+            {
+                pressed = Some(command);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Strength");
+        let mut percent = (*strength * 100.0).round();
+        if ui
+            .add(egui::Slider::new(&mut percent, 0.0..=100.0).step_by(1.0))
+            .on_hover_text("How far one press goes. Press again to go further.")
+            .changed()
+        {
+            *strength = (percent / 100.0).clamp(0.0, 1.0);
+        }
+    });
+    ui.label(
+        RichText::new(if has_selection {
+            "Press again to go further."
+        } else {
+            "Click a stroke to select it, then press a button."
+        })
+        .small()
+        .weak(),
+    );
+    pressed
+}
 
 fn hand_properties(ui: &mut Ui, pan_speed: &mut f32) {
     ui.label(RichText::new("Pan speed").small().weak());
@@ -2118,29 +2890,31 @@ fn bucket_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
     // decision made at one moment. Here they were in different panels: the
     // bucket's only setting was the gap, and the colour it was about to lay
     // down lived in Colour, which might not even be open.
-    fill_paint_properties(ui, scene, style, "bucket");
-
-    ui.add_space(6.0);
-    ui.label(RichText::new("Gaps").strong());
-    egui::Grid::new("bucket-props")
-        .num_columns(2)
-        .show(ui, |ui| {
-            ui.label("Gap size");
-            egui::ComboBox::from_id_salt("bucket-gap")
-                .selected_text(style.gap_size.label())
-                .show_ui(ui, |ui| {
-                    for gap in buzz_scene::GapSize::ALL {
-                        ui.selectable_value(&mut style.gap_size, gap, gap.label());
-                    }
-                })
-                .response
-                .on_hover_text(
-                    "How large a gap in the outline the bucket will close before it \
-                 fills. Larger settings fill sketchier line art but can spill \
-                 through wider openings.",
-                );
-            ui.end_row();
-        });
+    //
+    // **Gap Size on the colour's own line** (user 2026-11-17), as Animate's
+    // options strip has them side by side.
+    fill_paint_properties_with(ui, scene, style, "bucket", |ui, style| {
+        egui::ComboBox::from_id_salt("bucket-gap")
+            .selected_text(format!("Gaps: {}", style.gap_size.label()))
+            .width(118.0)
+            .show_ui(ui, |ui| {
+                for gap in buzz_scene::GapSize::ALL {
+                    ui.selectable_value(&mut style.gap_size, gap, gap.label());
+                }
+            })
+            .response
+            .on_hover_text(
+                "Gap size: how large a gap in the outline the bucket will close before it \
+                 fills. A closed area always fills exactly; larger settings fill sketchier \
+                 line art but can spill through wider openings.",
+            );
+    });
+    ui.checkbox(&mut style.bucket_colour_in, "Colour in")
+        .on_hover_text(
+            "For traced characters: a click fills the whole area the lines close, replacing the \
+             colours already in it (traced colour pieces do not stop it) and the little gaps beside \
+             the lines, under the lines. Off: fill between whatever shapes are there, as Animate does.",
+        );
 }
 
 /// Ink Bottle settings: the line it is about to lay on whatever is clicked.
@@ -2259,11 +3033,22 @@ pub fn tool_options_panel(
         // **Everything that lays a fill gets to choose it here.** A shape tool
         // is about to draw a filled shape; asking what colour in another panel
         // is the same detour the bucket had.
+        //
+        // **And its outline, apart from it** (user 2026-11-17: "it does not
+        // have fill and outline different option"): Animate's shape tools
+        // have a stroke colour and a fill colour, either of which can be
+        // None — a shape that is only an outline, or only a fill.
         ToolId::Rectangle | ToolId::Oval | ToolId::PolyStar => {
+            stroke_paint_controls(ui, scene, style, "shape");
+            ui.add_space(6.0);
             fill_paint_properties(ui, scene, style, "shape");
         }
         ToolId::Bone => bone_properties(ui, rig),
         ToolId::Hand => hand_properties(ui, pan_speed),
+        // Smooth, Straighten and Curvier are commands, so the app draws them
+        // — see `reshape_properties` — and the text editor needs the fonts the
+        // app holds.
+        ToolId::Selection | ToolId::Subselection | ToolId::Text => {}
         _ => anything = false,
     }
 
@@ -2443,6 +3228,21 @@ fn brush_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
                 }
             });
         ui.end_row();
+
+        if style.brush.kind.has_paint_modes() {
+            ui.label("Paint");
+            egui::ComboBox::from_id_salt("brush-paint-mode")
+                .selected_text(style.brush.paint_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in crate::PaintMode::ALL {
+                        ui.selectable_value(&mut style.brush.paint_mode, mode, mode.label())
+                            .on_hover_text(mode.description());
+                    }
+                })
+                .response
+                .on_hover_text(style.brush.paint_mode.description());
+            ui.end_row();
+        }
 
         if style.brush.kind == BrushKind::Effect {
             ui.label("Effect");
@@ -2639,9 +3439,41 @@ fn brush_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
             ui.checkbox(&mut style.brush.use_pressure, "")
                 .on_hover_text(
                     "Follow pen pressure instead of speed. A mouse reports no \
-                     pressure, so with this on a mouse paints a constant width.",
+                     pressure, so a mouse stroke is still drawn by its speed.",
                 );
             ui.end_row();
+
+            if style.brush.use_pressure {
+                // Kept a little apart, so the range never collapses into a
+                // switch between the thinnest line and the full width.
+                ui.label("Min pressure");
+                if ui
+                    .add(egui::Slider::new(&mut style.brush.pressure_min, 0.0..=0.95))
+                    .on_hover_text(
+                        "The lightest press that counts: at or under it the line \
+                         is its thinnest. Raise it if resting the pen already draws.",
+                    )
+                    .changed()
+                {
+                    style.brush.pressure_max =
+                        style.brush.pressure_max.max(style.brush.pressure_min + 0.05);
+                }
+                ui.end_row();
+
+                ui.label("Max pressure");
+                if ui
+                    .add(egui::Slider::new(&mut style.brush.pressure_max, 0.05..=1.0))
+                    .on_hover_text(
+                        "The press that reaches full size. Lower it for a light \
+                         hand, so the whole width comes without bearing down.",
+                    )
+                    .changed()
+                {
+                    style.brush.pressure_min =
+                        style.brush.pressure_min.min(style.brush.pressure_max - 0.05);
+                }
+                ui.end_row();
+            }
 
             if !style.brush.use_pressure {
                 ui.label("Fastest at");
@@ -3344,6 +4176,10 @@ pub(crate) fn property_row<R>(
         if let Some(hover) = hover {
             label_response.on_hover_text(hover);
         }
+        // **A slider fits what is left of the row** (user 2026-11-28: the
+        // Brightness and Alpha values were cut off in a narrow panel): the
+        // track shrinks, the value box beside it stays whole.
+        ui.spacing_mut().slider_width = (ui.available_width() - 64.0).clamp(40.0, 200.0);
         result = Some(add_field(ui));
     });
     result.expect("add_field always runs inside the horizontal closure")
@@ -3361,6 +4197,19 @@ fn property_section<R>(
     default_open: bool,
     add_body: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
+    property_section_open(ui, id, title, default_open, None, add_body)
+}
+
+/// [`property_section`] with `open` forcing the header open or shut for this
+/// frame (`Some`), or leaving it to the user's last click (`None`).
+fn property_section_open<R>(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    add_body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     let mut result = None;
     // `.strong()` alone resolves to `Visuals::strong_text_color()` —
     // `widgets.active.fg_stroke`, meant to read *on the accent fill* — not
@@ -3372,6 +4221,7 @@ fn property_section<R>(
     egui::CollapsingHeader::new(RichText::new(title).strong().color(Palette::text()))
         .id_salt(id)
         .default_open(default_open)
+        .open(open)
         .show(ui, |ui| {
             result = Some(add_body(ui));
         });
@@ -3389,10 +4239,35 @@ pub fn properties_panel(
     view: &mut ViewSettings,
     at: EditAt,
 ) -> bool {
+    properties_panel_with(ui, scene, selection, style, view, at, &mut |_, _| None)
+}
+
+/// A picture of one frame of a symbol, for the Frame Picker: `None` until the
+/// app has drawn it. The app's thumbnail cache answers; see
+/// `buzz_app::thumbnails`.
+pub type FrameThumbnails<'a> =
+    &'a mut dyn FnMut(buzz_scene::SymbolId, u32) -> Option<egui::TextureId>;
+
+/// [`properties_panel`], with pictures for the instance's Frame Picker.
+pub fn properties_panel_with(
+    ui: &mut Ui,
+    scene: &mut Scene,
+    selection: &Selection,
+    style: &mut DrawStyle,
+    view: &mut ViewSettings,
+    at: EditAt,
+    thumbnail: FrameThumbnails<'_>,
+) -> bool {
     let mut changed = false;
 
     ui.heading(selection.describe(scene));
     ui.separator();
+
+    // Frames picked in the timeline: what belongs to the keyframe rather than
+    // to any one thing on it.
+    if let Some(frames) = selection.timeline() {
+        changed |= frame_properties(ui, scene, frames, at);
+    }
 
     if selection.is_empty() {
         property_section(ui, "doc-section", "Document", true, |ui| {
@@ -3468,25 +4343,27 @@ pub fn properties_panel(
         // film, not its dimensions.
         changed |= effects_properties(ui, scene);
     } else if let Some(bounds) = selection.bounds_at(scene, at.frame) {
-        property_row(ui, "X", None, |ui| {
-            ui.label(format!("{:.2}", bounds.x0));
-        });
-        property_row(ui, "Y", None, |ui| {
-            ui.label(format!("{:.2}", bounds.y0));
-        });
-        property_row(ui, "W", None, |ui| {
-            ui.label(format!("{:.2}", bounds.width()));
-        });
-        property_row(ui, "H", None, |ui| {
-            ui.label(format!("{:.2}", bounds.height()));
-        });
+        // **Two to a row** (user 2026-11-28, "optimise the space"): position
+        // and size are pairs, read as pairs — four rows for four numbers was
+        // two rows of the Properties panel given to nothing.
+        let pair = |ui: &mut Ui, a: &str, x: f64, b: &str, y: f64| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(Tokens::CONTROL_H);
+                for (name, value) in [(a, x), (b, y)] {
+                    ui.label(RichText::new(name).color(Palette::text_dim()));
+                    ui.add_sized([72.0, Tokens::CONTROL_H], egui::Label::new(format!("{value:.2}")));
+                }
+            });
+        };
+        pair(ui, "X", bounds.x0, "Y", bounds.y0);
+        pair(ui, "W", bounds.width(), "H", bounds.height());
     }
 
     // A single selected instance gets Animate's instance properties. More than
     // one would need a multi-edit model that Animate itself does not have here,
     // so the section only appears for one.
     if let Some(id) = single_selected_instance(scene, selection) {
-        changed |= instance_properties(ui, scene, id, at);
+        changed |= instance_properties(ui, scene, id, at, thumbnail);
     }
     let multi = multi_selected_instances(scene, selection);
     if !multi.is_empty() {
@@ -3507,6 +4384,12 @@ pub fn properties_panel(
         changed |= spatial_properties(ui, scene, id, at);
     }
 
+    // **The selected strokes themselves** — width, and for a brush stroke the
+    // smoothing, taper and nib it was drawn with, all still changeable.
+    if !selection.is_empty() {
+        changed |= drawn_stroke_properties(ui, scene, selection, at);
+    }
+
     // The Brush, Eraser, Magic Wand, Paint Bucket and Symmetry sections used
     // to be here, rolled up. They are the Tool Options panel now — see
     // `tool_options_panel` for why one tool's settings, shown for the tool in
@@ -3517,7 +4400,8 @@ pub fn properties_panel(
     // selection rather than with whichever tool happens to be held.
 
     ui.add_space(Tokens::SPACE_2);
-    property_section(ui, "stroke-fill-section", "Stroke and Fill", true, |ui| {
+    // Folded by default (user 2026-11-29), like View and 3D.
+    property_section(ui, "stroke-fill-section", "Stroke and Fill", false, |ui| {
         property_row(ui, "Width", None, |ui| {
             let mut width = style.stroke_width;
             if ui
@@ -3573,6 +4457,160 @@ pub fn properties_panel(
     changed
 }
 
+/// **The strokes in the selection, as drawn** — changed after the fact.
+///
+/// Two kinds of stroke, because this program has two. A line (pencil, line
+/// tool, ink bottle) is a path with a stroke width, which is simply edited. A
+/// brush stroke is a filled outline; it can be widened, smoothed and re-tapered
+/// only because it keeps the spine it was drawn from (see
+/// [`buzz_geom::BrushSpine`]), and each change builds the outline again from
+/// that, exactly as the brush built it the first time.
+///
+/// Every selected stroke of a kind takes the value shown, which is the first
+/// one's — so a row of strokes drawn at different sizes can be set to one.
+fn drawn_stroke_properties(
+    ui: &mut Ui,
+    scene: &mut Scene,
+    selection: &Selection,
+    at: EditAt,
+) -> bool {
+    let mut brushes: Vec<(buzz_scene::ObjectId, buzz_geom::BrushProfile)> = Vec::new();
+    let mut lines: Vec<(buzz_scene::ObjectId, f64, bool)> = Vec::new();
+    for id in selection.iter() {
+        let Some((_, object)) = scene.find_object(id) else {
+            continue;
+        };
+        if let Some(spine) = object.brush_spine() {
+            brushes.push((id, spine.profile));
+        } else if let buzz_scene::ObjectKind::Shape(s) = &object.kind
+            && let Some(stroke) = &s.stroke
+        {
+            lines.push((id, stroke.width, stroke.hairline));
+        }
+    }
+    if brushes.is_empty() && lines.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    ui.add_space(Tokens::SPACE_2);
+    property_section(ui, "drawn-stroke-section", "Stroke", true, |ui| {
+        if let Some(&(_, first)) = brushes.first() {
+            let mut profile = first;
+            property_row(ui, "Brush size", Some("Width of the selected brush strokes at full pressure"), |ui| {
+                ui.add(
+                    egui::Slider::new(&mut profile.width, 0.5..=200.0)
+                        .logarithmic(true)
+                        .suffix(" px"),
+                );
+            });
+            property_row(ui, "Smoothing", Some("How much the stroke's line is evened out"), |ui| {
+                ui.add(egui::Slider::new(&mut profile.smoothing, 0.0..=1.0));
+            });
+            property_row(ui, "Taper", Some("How much of the stroke narrows to a point"), |ui| {
+                ui.add(egui::Slider::new(&mut profile.taper, 0.0..=0.5));
+            });
+            if profile.taper > 0.0 {
+                property_row(ui, "Taper ends", None, |ui| {
+                    egui::ComboBox::from_id_salt("drawn-taper-ends")
+                        .selected_text(profile.taper_ends.label())
+                        .show_ui(ui, |ui| {
+                            for ends in buzz_geom::TaperEnds::ALL {
+                                ui.selectable_value(&mut profile.taper_ends, ends, ends.label());
+                            }
+                        });
+                });
+            }
+            // A stroke drawn with a pen kept every pressure it was drawn at, so
+            // its range can be re-read afterwards: a line that came out too
+            // thin from a light hand is widened by lowering Max pressure.
+            if let buzz_geom::WidthResponse::Pressure { low, high } = &mut profile.response {
+                property_row(ui, "Min pressure", Some("At or under this press the stroke is its thinnest"), |ui| {
+                    if ui.add(egui::Slider::new(low, 0.0..=0.95)).changed() {
+                        *high = high.max(*low + 0.05);
+                    }
+                });
+                property_row(ui, "Max pressure", Some("At or over this press the stroke is its full size"), |ui| {
+                    if ui.add(egui::Slider::new(high, 0.05..=1.0)).changed() {
+                        *low = low.min(*high - 0.05);
+                    }
+                });
+            }
+            property_row(ui, "Tip", None, |ui| {
+                egui::ComboBox::from_id_salt("drawn-tip")
+                    .selected_text(profile.tip.label())
+                    .show_ui(ui, |ui| {
+                        for kind in buzz_geom::TipShape::KINDS {
+                            ui.selectable_value(&mut profile.tip, kind, kind.label());
+                        }
+                    });
+            });
+            if profile != first {
+                // Only what was touched is carried to the others, so setting
+                // the size of five strokes does not also flatten their tapers
+                // to the first one's.
+                for (id, own) in &brushes {
+                    let mut next = *own;
+                    if profile.width != first.width {
+                        next.width = profile.width;
+                    }
+                    if profile.smoothing != first.smoothing {
+                        next.smoothing = profile.smoothing;
+                    }
+                    if profile.taper != first.taper {
+                        next.taper = profile.taper;
+                    }
+                    if profile.taper_ends != first.taper_ends {
+                        next.taper_ends = profile.taper_ends;
+                    }
+                    if profile.tip != first.tip {
+                        next.tip = profile.tip;
+                    }
+                    // Only onto strokes that were drawn by pressure.
+                    if profile.response != first.response
+                        && matches!(next.response, buzz_geom::WidthResponse::Pressure { .. })
+                    {
+                        next.response = profile.response;
+                    }
+                    scene.update_object_where(at, *id, |o| {
+                        o.rebuild_brush(|spine| spine.with_profile(next));
+                    });
+                }
+                changed = true;
+            }
+        }
+
+        if let Some(&(_, first_width, first_hairline)) = lines.first() {
+            let (mut width, mut hairline) = (first_width, first_hairline);
+            property_row(ui, "Line width", Some("Width of the selected lines"), |ui| {
+                ui.add_enabled(
+                    !hairline,
+                    egui::DragValue::new(&mut width).range(0.05..=200.0).speed(0.1),
+                );
+            });
+            property_row(ui, "Hairline", None, |ui| {
+                ui.checkbox(&mut hairline, "");
+            });
+            if width != first_width || hairline != first_hairline {
+                for (id, _, _) in &lines {
+                    scene.update_object_where(at, *id, |o| {
+                        if let buzz_scene::ObjectKind::Shape(s) = &mut o.kind
+                            && let Some(stroke) = s.stroke.as_mut()
+                        {
+                            if width != first_width {
+                                stroke.width = width;
+                            }
+                            stroke.hairline = hairline;
+                        }
+                    });
+                }
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 /// The document's palette, and the colours most recently used.
 ///
 /// **Two rows, because they answer different questions.** The palette is what
@@ -3588,6 +4626,16 @@ pub fn properties_panel(
 /// under a heading called "Stroke and Fill" that reads as being about the
 /// selection.
 pub fn stroke_paint_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle, id: &str) {
+    if stroke_paint_controls(ui, scene, style, id) {
+        swatch_strips(ui, scene, style);
+    }
+}
+
+/// [`stroke_paint_properties`] without the swatch strips under it, for a tool
+/// that shows its fill's strips below (the shape tools): one set of strips
+/// answers both, a click for the fill and Shift+click for the stroke. Whether
+/// a stroke is on.
+fn stroke_paint_controls(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle, id: &str) -> bool {
     ui.horizontal(|ui| {
         ui.label("Stroke");
         // Animate's crossed swatch: the tool stays the tool and lays no line.
@@ -3606,7 +4654,7 @@ pub fn stroke_paint_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle
                 .small()
                 .weak(),
         );
-        return;
+        return false;
     }
 
     let mut c = style.stroke_color;
@@ -3660,8 +4708,7 @@ pub fn stroke_paint_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle
                 });
             ui.end_row();
         });
-
-    swatch_strips(ui, scene, style);
+    true
 }
 
 /// **What a fill is painted with**, as a block any tool that lays one can show.
@@ -3677,6 +4724,12 @@ pub fn stroke_paint_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle
 /// `id` keeps two of these on screen at once from sharing widget state — the
 /// Colour panel's and a tool's.
 pub fn fill_paint_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle, id: &str) {
+    fill_paint_properties_with(ui, scene, style, id, |_, _| {});
+}
+
+/// [`fill_paint_properties`] with `beside` drawn at the end of the colour's
+/// own line (the bucket's Gap Size), or on a line of its own under a gradient.
+fn fill_paint_properties_with(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle, id: &str, beside: impl FnOnce(&mut Ui, &mut DrawStyle)) {
     ui.horizontal(|ui| {
         ui.label("Fill");
         // **No fill is a mode, not a colour.** Animate's swatch with the red
@@ -3710,11 +4763,14 @@ pub fn fill_paint_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle, 
     }
 
     if style.fill_kind == FillKind::Solid {
-        let mut c = style.fill_color;
-        if color_row(ui, &format!("{id}-fill"), &mut c) {
-            style.fill_color = c;
-            style.remember(c);
-        }
+        ui.horizontal(|ui| {
+            let mut c = style.fill_color;
+            if color_row(ui, &format!("{id}-fill"), &mut c) {
+                style.fill_color = c;
+                style.remember(c);
+            }
+            beside(ui, style);
+        });
         if let Some(swatch) = scene.swatches().find_color(style.fill_color) {
             ui.label(RichText::new(&swatch.name).small().weak());
         }
@@ -3738,6 +4794,7 @@ pub fn fill_paint_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle, 
         }
     } else {
         gradient_editor(ui, &mut style.fill_gradient);
+        ui.horizontal(|ui| beside(ui, style));
     }
 
     swatch_strips(ui, scene, style);
@@ -3805,6 +4862,44 @@ pub fn color_panel(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
     ui.heading("Color");
     ui.separator();
 
+    // **The colour mixer, large** (user 2026-11-17: the Eyedropper "shall
+    // open the colour palette, the large one"). Animate's Color panel mixes
+    // the stroke or the fill on a big field with the exact code under it; the
+    // Eyedropper opens this panel, so what it takes is shown here at once and
+    // can be set to the digit.
+    let mixes_stroke = egui::Id::new("color-panel-mixes-stroke");
+    let mut stroke = ui.memory(|m| m.data.get_temp::<bool>(mixes_stroke)).unwrap_or(false);
+    ui.horizontal(|ui| {
+        if ui.selectable_label(!stroke, "Fill").on_hover_text("Mix the fill colour").clicked() {
+            stroke = false;
+        }
+        if ui.selectable_label(stroke, "Stroke").on_hover_text("Mix the stroke colour").clicked() {
+            stroke = true;
+        }
+    });
+    ui.memory_mut(|m| m.data.insert_temp(mixes_stroke, stroke));
+    if stroke || style.fill_kind == FillKind::Solid {
+        let field = (ui.available_width() - 24.0).clamp(120.0, 240.0);
+        let mut c = to_egui(if stroke { style.stroke_color } else { style.fill_color });
+        let changed = ui
+            .scope(|ui| crate::widgets::color_picker_sized(ui, egui::Id::new(("color-panel-mixer", stroke)), &mut c, true, field))
+            .inner;
+        crate::widgets::add_to_swatches_button(ui, c);
+        if changed {
+            let c = from_egui(c);
+            if stroke {
+                style.stroke_color = c;
+                style.stroke_enabled = true;
+            } else {
+                style.fill_color = c;
+                style.fill_enabled = true;
+            }
+        }
+    } else {
+        ui.label(RichText::new("The fill is a gradient \u{2014} set its stops below.").small().weak());
+    }
+    ui.separator();
+
     ui.horizontal(|ui| {
         ui.label("Stroke");
         let mut c = style.stroke_color;
@@ -3817,6 +4912,9 @@ pub fn color_panel(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
             ui.label(RichText::new(&swatch.name).small().weak());
         }
     });
+    if alpha_slider(ui, &mut style.stroke_color, "How much of what is underneath shows through the line") {
+        style.stroke_enabled = true;
+    }
     ui.horizontal(|ui| {
         ui.label("Fill");
         egui::ComboBox::from_id_salt("fill kind")
@@ -3842,6 +4940,9 @@ pub fn color_panel(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
                 ui.label(RichText::new(&swatch.name).small().weak());
             }
         });
+        if alpha_slider(ui, &mut style.fill_color, "How much of what is underneath shows through the fill") {
+            style.fill_enabled = true;
+        }
     } else {
         gradient_editor(ui, &mut style.fill_gradient);
         style.fill_enabled = true;
@@ -3955,7 +5056,7 @@ pub fn gradient_editor(ui: &mut Ui, gradient: &mut Gradient) -> bool {
     for (i, stop) in stops.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             let mut c = to_egui(stop.color);
-            if ui.color_edit_button_srgba(&mut c).changed() {
+            if crate::widgets::color_button(ui, &mut c).changed() {
                 stop.color = from_egui(c);
                 changed = true;
             }
@@ -4066,17 +5167,66 @@ fn swatch_chip(ui: &mut Ui, color: Color, name: &str) -> bool {
 /// palette, every style guide and every other program already uses.
 ///
 /// Returns whether the colour changed.
+/// An **Alpha** slider, 0–100 %, for a colour in the Color panel — the
+/// colour's own transparency, which the picker hid inside its popup. Changing
+/// it changes the colour, so it reaches the selection the way picking a new
+/// colour does. True when it moved.
+fn alpha_slider(ui: &mut Ui, color: &mut Color, hint: &str) -> bool {
+    let mut percent = f64::from(color.components[3]) * 100.0;
+    let moved = ui
+        .horizontal(|ui| {
+            ui.add_space(38.0);
+            ui.add(
+                egui::Slider::new(&mut percent, 0.0..=100.0)
+                    .text("Alpha")
+                    .suffix(" %")
+                    .fixed_decimals(0),
+            )
+            .on_hover_text(hint)
+            .changed()
+        })
+        .inner;
+    if moved {
+        color.components[3] = (percent / 100.0) as f32;
+    }
+    moved
+}
+
+/// A colour swatch with its picker, a screen eyedropper and a hex field.
+///
+/// Clicking the swatch opens the picker: a colour field and hue strip, the
+/// eyedropper, and (on macOS) the system Colors window. The eyedropper beside
+/// the swatch takes the exact colour of any pixel on the screen — the stage,
+/// a placed picture, another program — which the Eyedropper tool, reading
+/// vector paint, cannot.
 pub fn color_row(ui: &mut Ui, id: &str, color: &mut Color) -> bool {
     let mut changed = false;
+    let target = egui::Id::new(("color-row", id));
+    if let Some(picked) = crate::screen_color::take(target)
+        .or_else(|| crate::screen_color::poll_panel(ui.ctx(), target))
+        && picked != *color
+    {
+        *color = picked;
+        changed = true;
+    }
     ui.horizontal(|ui| {
         let mut egui_color = to_egui(*color);
-        if ui
-            .color_edit_button_srgba(&mut egui_color)
-            .on_hover_text("Pick a colour")
-            .changed()
-        {
+        let (picked, popup) = color_swatch_picker(ui, target, &mut egui_color);
+        if picked {
             *color = from_egui(egui_color);
             changed = true;
+        }
+        // **The drop opens the whole picker** (user 2026-11-17: "when I click
+        // the drop symbol the whole colour picker shall open and I shall be
+        // able to select"), the same one the swatch opens; Pick in it takes a
+        // pixel from anywhere on the screen.
+        if ui
+            .button("\u{1F4A7}")
+            .on_hover_text("Open the colour picker \u{2014} choose a colour, type its code, or Pick one off the screen")
+            .clicked()
+        {
+            egui::Popup::open_id(ui.ctx(), popup);
+            crate::screen_color::offer(ui.ctx(), target);
         }
 
         // The field is authoritative only while it is being typed in: while
@@ -4107,6 +5257,58 @@ pub fn color_row(ui: &mut Ui, id: &str, color: &mut Color) -> bool {
         }
     });
     changed
+}
+
+/// The swatch itself, and the picker it opens when clicked: whether the
+/// colour changed, and the picker's popup id (the drop beside it opens it too).
+fn color_swatch_picker(ui: &mut Ui, target: egui::Id, color: &mut Color32) -> (bool, egui::Id) {
+    let size = egui::vec2(ui.spacing().interact_size.x, ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response.on_hover_text("Click to choose a colour");
+    if ui.is_rect_visible(rect) {
+        egui::color_picker::show_color_at(ui.painter(), *color, rect);
+        let stroke = if response.hovered() {
+            ui.visuals().widgets.hovered.fg_stroke
+        } else {
+            egui::Stroke::new(1.0, Palette::hairline())
+        };
+        ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+    }
+
+    let mut changed = false;
+    let popup = egui::Popup::default_response_id(&response);
+    // Opening the picker offers the stage eyedropper too (see
+    // `screen_color::offer`).
+    if response.clicked() && !egui::Popup::is_id_open(ui.ctx(), popup) {
+        crate::screen_color::offer(ui.ctx(), target);
+    }
+    egui::Popup::from_toggle_button_response(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            // Opacity has its own slider under the swatch in the Color panel.
+            changed |= crate::widgets::compact_color_picker(ui, target, color, false);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("\u{1F4A7} Pick")
+                    .on_hover_text("The eyedropper: click the artwork on the stage to take its colour exactly (Esc to stop)")
+                    .clicked()
+                {
+                    crate::screen_color::pick(ui.ctx(), target);
+                    ui.close();
+                }
+                if crate::screen_color::available()
+                    && ui
+                        .button("Colours\u{2026}")
+                        .on_hover_text("Open the macOS Colors window, linked to this swatch (its own sampler takes a colour from another program)")
+                        .clicked()
+                {
+                    crate::screen_color::open_panel(target, from_egui(*color));
+                    ui.close();
+                }
+            });
+        });
+    (changed, popup)
 }
 
 /// A colour as `#RRGGBB`, or `#RRGGBBAA` when it is not opaque.
@@ -4221,8 +5423,7 @@ pub fn highlight_menu_body(
 ) {
     for (name, color) in HIGHLIGHT_SWATCHES {
         ui.horizontal(|ui| {
-            let (chip, _) =
-                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            let (chip, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().rect_filled(chip, 2.0, to_egui(color));
             if ui.selectable_label(current == Some(color), name).clicked() {
                 on_pick(Some(color));
@@ -4364,8 +5565,13 @@ fn light_list_row(
     let slot = scene.light_slot(id);
     let mut dropped = None;
     ui.horizontal(|ui| {
-        let (mark, _) = ui.allocate_exact_size(egui::vec2(14.0, Tokens::ROW_H), egui::Sense::hover());
-        let ink = if on { Palette::warning() } else { Palette::text_dim() };
+        let (mark, _) =
+            ui.allocate_exact_size(egui::vec2(14.0, Tokens::ROW_H), egui::Sense::hover());
+        let ink = if on {
+            Palette::warning()
+        } else {
+            Palette::text_dim()
+        };
         let c = mark.center();
         ui.painter().circle_filled(c, 2.5, ink);
         for k in 0..8 {
@@ -4440,6 +5646,8 @@ pub fn layers_panel_filtered(
 ) -> Option<Command> {
     let mut command = None;
     let can_delete = scene.layers().len() > 1;
+    // The layer being renamed here, if one is; the timeline keeps its own.
+    let rename_key = egui::Id::new("layers-panel-rename");
 
     ui.horizontal(|ui| {
         ui.heading("Layers");
@@ -4455,8 +5663,8 @@ pub fn layers_panel_filtered(
                     crate::icon_sheet::SheetIcon::DeleteLayer,
                     "Delete the selected layer",
                 )
-                    .on_disabled_hover_text("A document must keep at least one layer")
-                    .clicked()
+                .on_disabled_hover_text("A document must keep at least one layer")
+                .clicked()
                 {
                     command = Some(Command::DeleteLayer);
                 }
@@ -4464,7 +5672,13 @@ pub fn layers_panel_filtered(
             if ui.small_button("Fld").on_hover_text("New folder").clicked() {
                 command = Some(Command::NewLayerFolder);
             }
-            if crate::widgets::sheet_icon_button(ui, crate::icon_sheet::SheetIcon::NewLayer, "New layer").clicked() {
+            if crate::widgets::sheet_icon_button(
+                ui,
+                crate::icon_sheet::SheetIcon::NewLayer,
+                "New layer",
+            )
+            .clicked()
+            {
                 command = Some(Command::NewLayer);
             }
         });
@@ -4578,10 +5792,10 @@ pub fn layers_panel_filtered(
         let Some(layer) = scene.layers().get(id) else {
             continue;
         };
-        let (name, kind, visible, locked, outline, alpha, color, depth, highlight, collapsed) = (
+        let (name, kind, visible, locked, outline, _view_alpha, color, depth, highlight, collapsed) = (
             layer.name.clone(),
             layer.kind,
-            layer.visible,
+            layer.shown(),
             layer.locked,
             layer.outline,
             layer.alpha,
@@ -4595,6 +5809,10 @@ pub fn layers_panel_filtered(
         let mut set_locked = locked;
         let mut set_outline = outline;
         let mut select_this = false;
+        // **Rename a layer**: double-click its name (or Rename Layer in its
+        // menu), type, Enter — here as in the timeline. The name typed, on the
+        // frame it is kept.
+        let mut rename_to: Option<String> = None;
 
         // **The switches sit in a column of their own, hard against the right
         // edge; the name takes what is left.**
@@ -4608,210 +5826,243 @@ pub fn layers_panel_filtered(
         // H2: captured so the highlight bar and wash below can be painted
         // over the row exactly as drawn, switches and chip included — the
         // same two marks the timeline gives a highlighted layer.
-        let row = ui.horizontal(|ui| {
-            ui.add_space(depth as f32 * 12.0);
+        let row = ui
+            .horizontal(|ui| {
+                ui.add_space(depth as f32 * 12.0);
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // **Drawn, not lettered.** These three columns were an
-                // `O`, a padlock and a second `O` — the same glyph for
-                // "visible" and for "outlines", which is no way to tell
-                // two switches apart. Animate draws an eye, a padlock and
-                // a hollow square, and so does this: see `layer_toggle`.
-                //
-                // Laid out right to left, so this reads back to front: the
-                // outline box is the rightmost of the three.
-                if layer_toggle(ui, LayerIcon::Outline, set_outline, color)
-                    .on_hover_text(LayerIcon::Outline.hint(set_outline))
-                    .clicked()
-                {
-                    set_outline = !set_outline;
-                }
-                if layer_toggle(ui, LayerIcon::Lock, set_locked, color)
-                    .on_hover_text(LayerIcon::Lock.hint(set_locked))
-                    .clicked()
-                {
-                    set_locked = !set_locked;
-                }
-                if layer_toggle(ui, LayerIcon::Eye, set_visible, color)
-                    .on_hover_text(LayerIcon::Eye.hint(set_visible))
-                    .clicked()
-                {
-                    set_visible = !set_visible;
-                }
-
-                // The layer's colour chip, used for outline view.
-                let (chip, _) =
-                    ui.allocate_exact_size(egui::vec2(CHIP_WIDTH, 12.0), egui::Sense::hover());
-                ui.painter().rect_filled(chip, 1.0, to_egui(color));
-
-                // Whatever the switches left over belongs to the name.
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    // I2: the disclosure triangle, one column reserved on
-                    // every row (blank unless this is a Folder) so a
-                    // folder's name and a plain layer's name still line up
-                    // with the timeline's own rows.
-                    let is_folder = kind == LayerKind::Folder;
-                    let (triangle_rect, triangle_resp) = ui.allocate_exact_size(
-                        egui::vec2(12.0, Tokens::ROW_H),
-                        if is_folder {
-                            egui::Sense::click()
-                        } else {
-                            egui::Sense::hover()
-                        },
-                    );
-                    if is_folder {
-                        let ink = if triangle_resp.hovered() {
-                            Palette::text()
-                        } else {
-                            Palette::text_dim()
-                        };
-                        let c = triangle_rect.center();
-                        let pts = if collapsed {
-                            // Pointing right: there is more here than the row shows.
-                            vec![
-                                egui::pos2(c.x - 3.0, c.y - 4.0),
-                                egui::pos2(c.x - 3.0, c.y + 4.0),
-                                egui::pos2(c.x + 4.0, c.y),
-                            ]
-                        } else {
-                            // Pointing down: everything under this folder is already shown.
-                            vec![
-                                egui::pos2(c.x - 4.0, c.y - 3.0),
-                                egui::pos2(c.x + 4.0, c.y - 3.0),
-                                egui::pos2(c.x, c.y + 4.0),
-                            ]
-                        };
-                        ui.painter()
-                            .add(egui::Shape::convex_polygon(pts, ink, egui::Stroke::NONE));
-                        if triangle_resp.clicked() {
-                            toggle_collapsed = Some(id);
-                        }
-                    }
-
-                    let mark = match kind {
-                        LayerKind::Folder => "F ",
-                        LayerKind::Mask => "M ",
-                        // The mask that hides rather than reveals. Marked with
-                        // a letter rather than a struck-through M: a combining
-                        // stroke is one of the glyphs the interface font does
-                        // not have, and would draw as a box.
-                        LayerKind::InverseMask => "iM ",
-                        LayerKind::Masked => ". ",
-                        LayerKind::Guide => "G ",
-                        LayerKind::Guided => ". ",
-                        LayerKind::Normal => "",
-                    };
-                    let width = ui.available_width().max(1.0);
-                    // **A layer row is a drag source, for the Rigging panel.**
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // **Drawn, not lettered.** These three columns were an
+                    // `O`, a padlock and a second `O` — the same glyph for
+                    // "visible" and for "outlines", which is no way to tell
+                    // two switches apart. Animate draws an eye, a padlock and
+                    // a hollow square, and so does this: see `layer_toggle`.
                     //
-                    // Sorting a character's parts into a skeleton is done by
-                    // name, by clicking, or by dragging — and the drawings are
-                    // already listed here, one to a layer, which is where an
-                    // animator who has just imported a character is looking.
-                    // Dropping anywhere else does nothing at all: only a rig
-                    // slot accepts this payload. See `rig_panel::DraggedPart`.
-                    let drag_id = ui.id().with(("layer-drag", id.0));
-                    let response = ui
-                        .dnd_drag_source(drag_id, crate::rig_panel::DraggedPart::Layer(id), |ui| {
-                            // Stage 5, item 2: rows at `Tokens::ROW_H` (20 px),
-                            // not the taller general control height.
-                            ui.add_sized(
-                                egui::vec2(width, Tokens::ROW_H),
-                                egui::Button::selectable(
-                                    active == Some(id) || selection.is_layer_selected(id),
-                                    format!("{mark}{name}"),
-                                )
-                                .truncate(),
-                            )
-                        })
-                        .inner;
-                    if on_stage
-                        && let Some(drop) = crate::timeline_panel::light_drop_target(
-                            ui,
-                            ui.painter(),
-                            response.rect,
-                            scene,
-                            crate::timeline_panel::DropRow::Layer(id),
-                        )
+                    // Laid out right to left, so this reads back to front: the
+                    // outline box is the rightmost of the three.
+                    if layer_toggle(ui, LayerIcon::Outline, set_outline, color)
+                        .on_hover_text(LayerIcon::Outline.hint(set_outline))
+                        .clicked()
                     {
-                        place_light = Some(drop);
+                        set_outline = !set_outline;
                     }
-                    if response.clicked() {
-                        let shift = ui.input(|i| i.modifiers.shift);
-                        let toggle = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-                        if shift {
-                            // I1: sweep from the anchor (or the active layer,
-                            // if there is no anchor yet) to the layer just
-                            // clicked, in stack order — pulling in a
-                            // collapsed folder's hidden children when the
-                            // folder itself falls inside the range. The
-                            // anchor itself does not move.
-                            let anchor = selection.range_anchor().or(active).unwrap_or(id);
-                            let order = row_filter.visible_row_order(scene.layers());
-                            let range = crate::selection::layer_range(&order, anchor, id);
-                            let expanded = crate::selection::expand_collapsed_folders(scene, &range);
-                            selection.select_layers(scene, &expanded, frame);
-                        } else if toggle {
-                            let mut current = selection.selected_layers().to_vec();
-                            if !current.contains(&id) {
-                                current.push(id);
-                            } else {
-                                current.retain(|&lid| lid != id);
-                            }
-                            selection.select_layers(scene, &current, frame);
-                            // Ctrl/Cmd+click moves the anchor, so a
-                            // Shift+click right after sweeps from the layer
-                            // just toggled.
-                            selection.set_range_anchor(Some(id));
-                        } else {
-                            select_this = true;
-                        }
+                    if layer_toggle(ui, LayerIcon::Lock, set_locked, color)
+                        .on_hover_text(LayerIcon::Lock.hint(set_locked))
+                        .clicked()
+                    {
+                        set_locked = !set_locked;
+                    }
+                    if layer_toggle(ui, LayerIcon::Eye, set_visible, color)
+                        .on_hover_text(LayerIcon::Eye.hint(set_visible))
+                        .clicked()
+                    {
+                        set_visible = !set_visible;
                     }
 
-                    if let Some(dragged) =
-                        egui::DragAndDrop::payload::<crate::rig_panel::DraggedPart>(ui.ctx())
-                    {
-                        if let crate::rig_panel::DraggedPart::Layer(dragged_layer_id) = *dragged {
-                            if let Some(hover_pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
-                                if response.rect.contains(hover_pos) {
-                                    let above = hover_pos.y < response.rect.center().y;
-                                    if let Some(from) = scene.layer_index(dragged_layer_id) {
-                                        let target_slot = if above {
-                                            if from < row_idx {
-                                                row_idx.saturating_sub(1)
+                    // The layer's colour chip, used for outline view.
+                    let (chip, _) =
+                        ui.allocate_exact_size(egui::vec2(CHIP_WIDTH, 12.0), egui::Sense::hover());
+                    ui.painter().rect_filled(chip, 1.0, to_egui(color));
+
+                    // Whatever the switches left over belongs to the name.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        // I2: the disclosure triangle, one column reserved on
+                        // every row (blank unless this is a Folder) so a
+                        // folder's name and a plain layer's name still line up
+                        // with the timeline's own rows.
+                        let is_folder = kind == LayerKind::Folder;
+                        let (triangle_rect, triangle_resp) = ui.allocate_exact_size(
+                            egui::vec2(12.0, Tokens::ROW_H),
+                            if is_folder {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            },
+                        );
+                        if is_folder {
+                            let ink = if triangle_resp.hovered() {
+                                Palette::text()
+                            } else {
+                                Palette::text_dim()
+                            };
+                            let c = triangle_rect.center();
+                            let pts = if collapsed {
+                                // Pointing right: there is more here than the row shows.
+                                vec![
+                                    egui::pos2(c.x - 3.0, c.y - 4.0),
+                                    egui::pos2(c.x - 3.0, c.y + 4.0),
+                                    egui::pos2(c.x + 4.0, c.y),
+                                ]
+                            } else {
+                                // Pointing down: everything under this folder is already shown.
+                                vec![
+                                    egui::pos2(c.x - 4.0, c.y - 3.0),
+                                    egui::pos2(c.x + 4.0, c.y - 3.0),
+                                    egui::pos2(c.x, c.y + 4.0),
+                                ]
+                            };
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                pts,
+                                ink,
+                                egui::Stroke::NONE,
+                            ));
+                            if triangle_resp.clicked() {
+                                toggle_collapsed = Some(id);
+                            }
+                        }
+
+                        let mark = match kind {
+                            LayerKind::Folder => "F ",
+                            LayerKind::Mask => "M ",
+                            // The mask that hides rather than reveals. Marked with
+                            // a letter rather than a struck-through M: a combining
+                            // stroke is one of the glyphs the interface font does
+                            // not have, and would draw as a box.
+                            LayerKind::InverseMask => "iM ",
+                            LayerKind::Masked => ". ",
+                            LayerKind::Guide => "G ",
+                            LayerKind::Guided => ". ",
+                            LayerKind::Normal => "",
+                        };
+                        let width = ui.available_width().max(1.0);
+                        // **A layer row is a drag source, for the Rigging panel.**
+                        //
+                        // Sorting a character's parts into a skeleton is done by
+                        // name, by clicking, or by dragging — and the drawings are
+                        // already listed here, one to a layer, which is where an
+                        // animator who has just imported a character is looking.
+                        // Dropping anywhere else does nothing at all: only a rig
+                        // slot accepts this payload. See `rig_panel::DraggedPart`.
+                        // Being renamed: the field takes the name's place, and
+                        // the row answers nothing else until it is done.
+                        let renaming = crate::timeline_panel::layer_rename_in(ui.ctx(), rename_key)
+                            .is_some_and(|(renaming, ..)| renaming == id);
+                        if renaming {
+                            rename_to = crate::timeline_panel::layer_rename_field(
+                                ui,
+                                rename_key,
+                                id,
+                                &name,
+                                |ui, edit| ui.add_sized(egui::vec2(width, Tokens::ROW_H), edit),
+                            );
+                            return;
+                        }
+                        //
+                        // **Not through `dnd_drag_source`.** That wrapper counts a
+                        // press as the start of a drag at once — its own handle
+                        // senses drags alone, so egui has no click to wait for —
+                        // and from the next frame on paints the row in a layer
+                        // nothing can click. A click that lasted longer than one
+                        // frame (every click does) never reached the row's button,
+                        // so a layer could not be selected here, let alone renamed
+                        // by double-clicking it. The timeline's rows carry the same
+                        // payload the other way round: a button that senses drags
+                        // as well as clicks, with the payload set only once the
+                        // press has become a drag.
+                        // Stage 5, item 2: rows at `Tokens::ROW_H` (20 px), not the
+                        // taller general control height.
+                        let response = ui.add_sized(
+                            egui::vec2(width, Tokens::ROW_H),
+                            egui::Button::selectable(
+                                active == Some(id) || selection.is_layer_selected(id),
+                                format!("{mark}{name}"),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click_and_drag()),
+                        );
+                        response.dnd_set_drag_payload(crate::rig_panel::DraggedPart::Layer(id));
+                        if on_stage
+                            && let Some(drop) = crate::timeline_panel::light_drop_target(
+                                ui,
+                                ui.painter(),
+                                response.rect,
+                                scene,
+                                crate::timeline_panel::DropRow::Layer(id),
+                            )
+                        {
+                            place_light = Some(drop);
+                        }
+                        if response.clicked() {
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            let toggle = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                            if shift {
+                                // I1: sweep from the anchor (or the active layer,
+                                // if there is no anchor yet) to the layer just
+                                // clicked, in stack order — pulling in a
+                                // collapsed folder's hidden children when the
+                                // folder itself falls inside the range. The
+                                // anchor itself does not move.
+                                let anchor = selection.range_anchor().or(active).unwrap_or(id);
+                                let order = row_filter.visible_row_order(scene.layers());
+                                let range = crate::selection::layer_range(&order, anchor, id);
+                                let expanded =
+                                    crate::selection::expand_collapsed_folders(scene, &range);
+                                selection.select_layers(scene, &expanded, frame);
+                            } else if toggle {
+                                let mut current = selection.selected_layers().to_vec();
+                                if !current.contains(&id) {
+                                    current.push(id);
+                                } else {
+                                    current.retain(|&lid| lid != id);
+                                }
+                                selection.select_layers(scene, &current, frame);
+                                // Ctrl/Cmd+click moves the anchor, so a
+                                // Shift+click right after sweeps from the layer
+                                // just toggled.
+                                selection.set_range_anchor(Some(id));
+                            } else {
+                                select_this = true;
+                            }
+                        }
+                        if response.double_clicked() {
+                            crate::timeline_panel::start_layer_rename_in(ui.ctx(), rename_key, id, &name);
+                        }
+
+                        if let Some(dragged) =
+                            egui::DragAndDrop::payload::<crate::rig_panel::DraggedPart>(ui.ctx())
+                        {
+                            if let crate::rig_panel::DraggedPart::Layer(dragged_layer_id) = *dragged
+                            {
+                                if let Some(hover_pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                                    if response.rect.contains(hover_pos) {
+                                        let above = hover_pos.y < response.rect.center().y;
+                                        if let Some(from) = scene.layer_index(dragged_layer_id) {
+                                            let target_slot = if above {
+                                                if from < row_idx {
+                                                    row_idx.saturating_sub(1)
+                                                } else {
+                                                    row_idx
+                                                }
                                             } else {
-                                                row_idx
-                                            }
-                                        } else {
-                                            if from < row_idx { row_idx } else { row_idx + 1 }
-                                        };
-                                        if from != target_slot {
-                                            let line_y = if above {
-                                                response.rect.top()
-                                            } else {
-                                                response.rect.bottom()
+                                                if from < row_idx { row_idx } else { row_idx + 1 }
                                             };
-                                            ui.painter().line_segment(
-                                                [
-                                                    egui::pos2(response.rect.min.x, line_y),
-                                                    egui::pos2(response.rect.max.x, line_y),
-                                                ],
-                                                egui::Stroke::new(2.0, Palette::active()),
-                                            );
-                                            if ui.input(|i| i.pointer.any_released()) {
-                                                if let Some(dropped) =
-                                                    egui::DragAndDrop::take_payload::<
-                                                        crate::rig_panel::DraggedPart,
-                                                    >(
-                                                        ui.ctx()
-                                                    )
-                                                {
-                                                    if let crate::rig_panel::DraggedPart::Layer(
+                                            if from != target_slot {
+                                                let line_y = if above {
+                                                    response.rect.top()
+                                                } else {
+                                                    response.rect.bottom()
+                                                };
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(response.rect.min.x, line_y),
+                                                        egui::pos2(response.rect.max.x, line_y),
+                                                    ],
+                                                    egui::Stroke::new(2.0, Palette::active()),
+                                                );
+                                                if ui.input(|i| i.pointer.any_released()) {
+                                                    if let Some(dropped) =
+                                                        egui::DragAndDrop::take_payload::<
+                                                            crate::rig_panel::DraggedPart,
+                                                        >(
+                                                            ui.ctx()
+                                                        )
+                                                    {
+                                                        if let crate::rig_panel::DraggedPart::Layer(
                                                         dropped_id,
                                                     ) = *dropped
                                                     {
                                                         reorder_to =
                                                             Some((dropped_id, target_slot));
+                                                    }
                                                     }
                                                 }
                                             }
@@ -4820,110 +6071,114 @@ pub fn layers_panel_filtered(
                                 }
                             }
                         }
-                    }
 
-                    // **The same switches again, by name, on the right button.**
-                    //
-                    // The painted icons are the fast way once you know them, and
-                    // nothing on a 15-point square says which one hides a layer.
-                    // A menu that spells it out is how somebody finds these the
-                    // first time, and it is where Delete belongs anyway: a
-                    // destructive action does not want to be a 15-point square
-                    // beside three toggles.
-                    response.context_menu(|ui| {
-                        ui.label(RichText::new(&name).small().weak());
-                        ui.separator();
-                        if ui
-                            .button(if visible { "Hide Layer" } else { "Show Layer" })
-                            .clicked()
-                        {
-                            set_visible = !visible;
-                            ui.close();
-                        }
-                        if ui
-                            .button(if locked { "Unlock Layer" } else { "Lock Layer" })
-                            .clicked()
-                        {
-                            set_locked = !locked;
-                            ui.close();
-                        }
-                        if ui
-                            .button(if outline {
-                                "Show Layer Filled"
-                            } else {
-                                "Show Layer as Outlines"
-                            })
-                            .clicked()
-                        {
-                            set_outline = !outline;
-                            ui.close();
-                        }
-                        ui.separator();
-                        // H2: Animate's Highlight Layer — a colour to pick this
-                        // layer out in the timeline and here, independent of
-                        // its automatic colour chip.
-                        ui.menu_button("Highlight", |ui| {
-                            highlight_menu_body(ui, highlight, |picked| {
-                                set_highlight = Some((vec![id], picked));
-                            });
-                        });
-                        let selected_layers = selection.selected_layers().to_vec();
-                        if selected_layers.len() > 1 {
-                            ui.menu_button("Highlight Selected Layers", |ui| {
-                                highlight_menu_body(ui, None, |picked| {
-                                    set_highlight = Some((selected_layers.clone(), picked));
+                        // **The same switches again, by name, on the right button.**
+                        //
+                        // The painted icons are the fast way once you know them, and
+                        // nothing on a 15-point square says which one hides a layer.
+                        // A menu that spells it out is how somebody finds these the
+                        // first time, and it is where Delete belongs anyway: a
+                        // destructive action does not want to be a 15-point square
+                        // beside three toggles.
+                        response.context_menu(|ui| {
+                            ui.label(RichText::new(&name).small().weak());
+                            if ui.button("Rename Layer").clicked() {
+                                crate::timeline_panel::start_layer_rename_in(ui.ctx(), rename_key, id, &name);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(if visible { "Hide Layer" } else { "Show Layer" })
+                                .clicked()
+                            {
+                                set_visible = !visible;
+                                ui.close();
+                            }
+                            if ui
+                                .button(if locked { "Unlock Layer" } else { "Lock Layer" })
+                                .clicked()
+                            {
+                                set_locked = !locked;
+                                ui.close();
+                            }
+                            if ui
+                                .button(if outline {
+                                    "Show Layer Filled"
+                                } else {
+                                    "Show Layer as Outlines"
+                                })
+                                .clicked()
+                            {
+                                set_outline = !outline;
+                                ui.close();
+                            }
+                            ui.separator();
+                            // H2: Animate's Highlight Layer — a colour to pick this
+                            // layer out in the timeline and here, independent of
+                            // its automatic colour chip.
+                            let selected_layers = selection.selected_layers().to_vec();
+                            ui.menu_button("Highlight", |ui| {
+                                highlight_menu_body(ui, highlight, |picked| {
+                                    set_highlight = Some((vec![id], picked));
                                 });
                             });
-                        }
-                        ui.separator();
-                        if ui.button(Command::NewLayer.label()).clicked() {
-                            command = Some(Command::NewLayer);
-                            ui.close();
-                        }
-                        if ui.button(Command::NewLayerFolder.label()).clicked() {
-                            command = Some(Command::NewLayerFolder);
-                            ui.close();
-                        }
-                        if ui.button(Command::MoveLayerUp.label()).clicked() {
-                            select_this = true;
-                            command = Some(Command::MoveLayerUp);
-                            ui.close();
-                        }
-                        if ui.button(Command::MoveLayerDown.label()).clicked() {
-                            select_this = true;
-                            command = Some(Command::MoveLayerDown);
-                            ui.close();
-                        }
-                        if ui.button("Select All Layers").clicked() {
-                            let all_layers: Vec<_> = scene.layers().iter().map(|l| l.id).collect();
-                            selection.select_layers(scene, &all_layers, frame);
-                            ui.close();
-                        }
-                        ui.separator();
-                        // Delete acts on the *active* layer, so the row being
-                        // right-clicked has to become the active one first.
-                        // Selecting happens below, before the command is
-                        // dispatched, which is what makes that safe.
-                        if ui
-                            .add_enabled(
-                                can_delete,
-                                egui::Button::new(Command::DeleteLayer.label()),
-                            )
-                            .on_disabled_hover_text("A document must keep at least one layer")
-                            .clicked()
-                        {
-                            select_this = true;
-                            command = Some(Command::DeleteLayer);
-                            ui.close();
-                        }
+                            if selected_layers.len() > 1 {
+                                ui.menu_button("Highlight Selected Layers", |ui| {
+                                    highlight_menu_body(ui, None, |picked| {
+                                        set_highlight = Some((selected_layers.clone(), picked));
+                                    });
+                                });
+                            }
+                            ui.separator();
+                            if ui.button(Command::NewLayer.label()).clicked() {
+                                command = Some(Command::NewLayer);
+                                ui.close();
+                            }
+                            if ui.button(Command::NewLayerFolder.label()).clicked() {
+                                command = Some(Command::NewLayerFolder);
+                                ui.close();
+                            }
+                            if ui.button(Command::MoveLayerUp.label()).clicked() {
+                                select_this = true;
+                                command = Some(Command::MoveLayerUp);
+                                ui.close();
+                            }
+                            if ui.button(Command::MoveLayerDown.label()).clicked() {
+                                select_this = true;
+                                command = Some(Command::MoveLayerDown);
+                                ui.close();
+                            }
+                            if ui.button("Select All Layers").clicked() {
+                                let all_layers: Vec<_> =
+                                    scene.layers().iter().map(|l| l.id).collect();
+                                selection.select_layers(scene, &all_layers, frame);
+                                ui.close();
+                            }
+                            ui.separator();
+                            // Delete acts on the *active* layer, so the row being
+                            // right-clicked has to become the active one first.
+                            // Selecting happens below, before the command is
+                            // dispatched, which is what makes that safe.
+                            if ui
+                                .add_enabled(
+                                    can_delete,
+                                    egui::Button::new(Command::DeleteLayer.label()),
+                                )
+                                .on_disabled_hover_text("A document must keep at least one layer")
+                                .clicked()
+                            {
+                                select_this = true;
+                                command = Some(Command::DeleteLayer);
+                                ui.close();
+                            }
+                        });
                     });
                 });
-            });
-        })
-        .response;
+            })
+            .response;
 
-        // H2: the highlight bar and wash — a solid 4 px bar at the row's left
-        // edge plus a ~22% wash over it, so a highlighted layer is easy to
+        // H2: the highlight bar and wash — a solid bar at the row's left
+        // edge plus a strong wash over it, so a highlighted layer is easy to
         // find scrolling down the list. The wash is skipped on the active
         // row: the selection's own blue already owns that row, and the bar
         // is what stays visible on top of it.
@@ -4934,23 +6189,30 @@ pub fn layers_panel_filtered(
                 ui.painter().rect_filled(
                     row.rect,
                     0.0,
-                    egui::Color32::from_rgba_unmultiplied(r, g, b, 56),
+                    egui::Color32::from_rgba_unmultiplied(r, g, b, crate::timeline_panel::HIGHLIGHT_WASH_ALPHA),
                 );
             }
             let bar = egui::Rect::from_min_max(
                 row.rect.min,
-                egui::pos2(row.rect.min.x + 4.0, row.rect.max.y),
+                egui::pos2(row.rect.min.x + crate::timeline_panel::HIGHLIGHT_BAR_WIDTH, row.rect.max.y),
             );
-            ui.painter().rect_filled(bar, 0.0, egui::Color32::from_rgb(r, g, b));
+            ui.painter()
+                .rect_filled(bar, 0.0, egui::Color32::from_rgb(r, g, b));
         }
 
         if select_this {
             selection.select_layer(scene, id, frame);
         }
+        if let Some(new_name) = rename_to {
+            scene.update_layer(id, |l| l.name = new_name);
+        }
 
         if set_visible != visible || set_locked != locked || set_outline != outline {
+            let in_symbol = !scene.edit_path().is_empty();
             scene.update_layer(id, |l| {
-                l.visible = set_visible;
+                if set_visible != visible {
+                    l.set_shown(set_visible, in_symbol);
+                }
                 l.locked = set_locked;
                 l.outline = set_outline;
             });
@@ -4988,6 +6250,15 @@ pub fn layers_panel_filtered(
         // point number field, and three of the panel's width went on it for
         // every layer in the document — width the layer's own *name* then did
         // not have. Animate keeps it in Layer Properties for the same reason.
+        // **Opacity from this frame on.** It is the layer's alpha at the
+        // playhead, and changing it makes a keyframe there and changes that
+        // keyframe and every later one — the frames before keep theirs, and
+        // the film shows it. (It used to be a working-view dimmer for the
+        // whole layer, which changed every frame at once.)
+        let alpha = scene
+            .layers()
+            .get(id)
+            .map_or(1.0, |l| f64::from(l.frames.alpha_at(frame)));
         let mut set_alpha = alpha;
         ui.horizontal(|ui| {
             ui.add_space(depth as f32 * 12.0 + 18.0);
@@ -5002,9 +6273,8 @@ pub fn layers_panel_filtered(
                         .fixed_decimals(0),
                 )
                 .on_hover_text(
-                    "How solid this layer is drawn while you work \u{2014} dim one \
-                     to draw over it, or to see what is behind it. A working \
-                     view only: the export draws every layer at full strength.",
+                    "How solid this layer is from this frame on \u{2014} the frames \
+                     before keep their opacity. In the film too.",
                 )
                 .changed()
             {
@@ -5012,7 +6282,7 @@ pub fn layers_panel_filtered(
             }
         });
         if set_alpha != alpha {
-            scene.update_layer(id, |l| l.alpha = set_alpha);
+            scene.set_layer_alpha_from(id, frame, set_alpha as f32);
         }
 
         // **Ignore lights** (F1): captions, title cards and other overlays sit
@@ -5270,56 +6540,57 @@ fn spatial_properties(
     let turned = !spatial.is_flat();
 
     ui.add_space(Tokens::SPACE_2);
-    property_section(ui, "spatial-section", "3D", true, |ui| {
+    // Folded by default (user 2026-11-29): opened when a part is to be turned.
+    property_section(ui, "spatial-section", "3D", false, |ui| {
         if turned {
             ui.label(RichText::new("turned").small().weak());
         }
 
         changed |= angle(
-                ui,
-                "Rotate X",
-                &mut spatial.rotation_x,
-                "Tip the object away from the viewer, about the horizontal",
-            );
-            changed |= angle(
-                ui,
-                "Rotate Y",
-                &mut spatial.rotation_y,
-                "Turn the object about the vertical — the one that makes a card read \
+            ui,
+            "Rotate X",
+            &mut spatial.rotation_x,
+            "Tip the object away from the viewer, about the horizontal",
+        );
+        changed |= angle(
+            ui,
+            "Rotate Y",
+            &mut spatial.rotation_y,
+            "Turn the object about the vertical — the one that makes a card read \
                  as a wall when the camera passes it",
-            );
-            changed |= angle(
-                ui,
-                "Rotate Z",
-                &mut spatial.rotation_z,
-                "Spin it in its own plane",
-            );
+        );
+        changed |= angle(
+            ui,
+            "Rotate Z",
+            &mut spatial.rotation_z,
+            "Spin it in its own plane",
+        );
 
-            property_row(
-                ui,
-                "Z",
-                Some(
-                    "How far in front of or behind its layer the object sits. \
+        property_row(
+            ui,
+            "Z",
+            Some(
+                "How far in front of or behind its layer the object sits. \
                      Negative is towards the camera.",
-                ),
-                |ui| {
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut spatial.z, -800.0..=800.0)
-                                .suffix(" px")
-                                .fixed_decimals(0),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                },
-            );
+            ),
+            |ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut spatial.z, -800.0..=800.0)
+                            .suffix(" px")
+                            .fixed_decimals(0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            },
+        );
 
-            if turned && ui.small_button("Flatten").clicked() {
-                spatial = buzz_scene::Spatial::default();
-                changed = true;
-            }
+        if turned && ui.small_button("Flatten").clicked() {
+            spatial = buzz_scene::Spatial::default();
+            changed = true;
+        }
     });
 
     if changed && spatial != before {
@@ -5353,6 +6624,31 @@ pub fn timeline_placeholder(ui: &mut Ui, scene: &Scene) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The drop beside a colour opens the whole picker** (user
+    /// 2026-11-17), the same one the swatch opens.
+    #[test]
+    fn the_drop_beside_a_colour_opens_the_picker() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut colour = Color::from_rgb8(0x63, 0x35, 0x06);
+        let mut run = |events: Vec<egui::Event>, colour: &mut Color| {
+            let out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let _ = color_row(ui, "test", colour);
+            });
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "\u{1F4A7}" => Some(t.pos + t.galley.rect.center().to_vec2()),
+                _ => None,
+            })
+        };
+        let at = run(vec![], &mut colour).expect("the drop is drawn");
+        assert!(!egui::Popup::is_any_open(&ctx));
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        run(vec![egui::Event::PointerMoved(at), press(true)], &mut colour);
+        run(vec![press(false)], &mut colour);
+        run(vec![], &mut colour);
+        assert!(egui::Popup::is_any_open(&ctx), "the picker is open");
+    }
 
     #[test]
     fn opaque_colours_round_trip_exactly() {
@@ -5455,8 +6751,11 @@ mod tests {
     /// What can be clicked in `opened` that was not there in `closed` — the
     /// items of the menu that just opened, top to bottom.
     fn new_items(closed: &egui::FullOutput, opened: &egui::FullOutput) -> Vec<egui::Pos2> {
-        let before: std::collections::HashSet<_> =
-            widget_tree(closed).nodes.iter().map(|(id, _)| *id).collect();
+        let before: std::collections::HashSet<_> = widget_tree(closed)
+            .nodes
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
         let mut found: Vec<_> = widget_tree(opened)
             .nodes
             .iter()
@@ -5643,11 +6942,58 @@ mod tests {
             }
         }
 
-        assert!(failures.is_empty(), "picks that crashed:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "picks that crashed:\n{}",
+            failures.join("\n")
+        );
         assert!(
             pairs > 100,
             "only {pairs} pairs were picked, so the walk never reached the menus"
         );
+    }
+
+    /// **The menus, recorded for the macOS menu bar**: every top menu there,
+    /// and each item knows what it does — File ▸ Save saves, a View switch
+    /// keeps its tick, a disabled item stays disabled.
+    #[test]
+    fn the_menus_record_with_their_commands() {
+        use crate::menu_ui::{MenuAction, MenuNode};
+        let scene = Scene::default();
+        let selection = Selection::new();
+        let view = ViewSettings::default();
+        let workspace = crate::workspace::Workspace::animate();
+        let sequence = SequenceMenuInfo::default();
+        let state = MenuState {
+            scene: &scene,
+            selection: &selection,
+            view: &view,
+            can_undo: false,
+            can_redo: false,
+            workspace: &workspace,
+            light_gizmos: true,
+            templates: &[],
+            sequence: &sequence,
+            library_symbol: false,
+            rotate_mode: false,
+        };
+        let menus = menu_model(&state, &Default::default());
+        let titles: Vec<&str> = menus.iter().filter_map(|m| match m { MenuNode::Menu { title, .. } => Some(title.as_str()), _ => None }).collect();
+        assert_eq!(&titles[..3], ["File", "Edit", "View"]);
+        assert!(titles.contains(&"Help") && titles.contains(&"AI"));
+        fn find<'a>(nodes: &'a [MenuNode], label: &str) -> Option<&'a MenuNode> {
+            nodes.iter().find_map(|n| match n {
+                MenuNode::Item { label: l, .. } if l == label => Some(n),
+                MenuNode::Menu { items, .. } => find(items, label),
+                _ => None,
+            })
+        }
+        let item = |label: &str| find(&menus, label).cloned().unwrap_or_else(|| panic!("no {label}"));
+        assert!(matches!(item(Command::Save.label()), MenuNode::Item { action: Some(MenuAction::Command(Command::Save)), enabled: true, .. }));
+        assert!(matches!(item(Command::Undo.label()), MenuNode::Item { enabled: false, action: Some(MenuAction::Command(Command::Undo)), .. }));
+        assert!(matches!(item(Command::ToggleRulers.label()), MenuNode::Item { checked, action: Some(MenuAction::Command(Command::ToggleRulers)), .. } if checked == view.show_rulers));
+        // (An item that does nothing in this state — the Shot menu's, with
+        // no shot open — has no action, and the macOS menu greys it out.)
     }
 
     /// Panels must not panic on an empty document, which is the state the app
@@ -5680,6 +7026,7 @@ mod tests {
                     templates: &[],
                     sequence: &sequence,
                     library_symbol: false,
+                    rotate_mode: false,
                 },
             );
             let _ = tool_bar(ui, ToolId::Selection, &mut style);
@@ -5876,6 +7223,7 @@ mod tests {
                     templates: &[],
                     sequence: &sequence,
                     library_symbol: false,
+                    rotate_mode: false,
                 },
             );
             let _ = properties_panel(
@@ -5916,7 +7264,10 @@ mod tests {
         // does — it draws, and wide enough to hold a button for every member
         // `family_of` names: one flyout button per tool, laid out in a row,
         // so its width is the test that every member actually got one.
-        ctx.memory_mut(|m| m.data.insert_temp(flyout_id(ToolId::Selection, "open"), true));
+        ctx.memory_mut(|m| {
+            m.data
+                .insert_temp(flyout_id(ToolId::Selection, "open"), true)
+        });
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = tool_bar(ui, ToolId::Selection, &mut style);
         });
@@ -5933,7 +7284,6 @@ mod tests {
             family.len()
         );
     }
-
 }
 
 #[cfg(test)]
@@ -6117,3 +7467,4 @@ mod layout_tests {
         }
     }
 }
+

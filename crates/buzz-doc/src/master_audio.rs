@@ -6,12 +6,12 @@
 //! master so its waveform shows while animating inside it. See
 //! `docs/MASTER_AUDIO_AND_PROTECT_PLAN.md` Part M (step M2).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use buzz_scene::{
-    Layer, LayerId, LayerKind, LayerStack, LayerTimeline, Object, ObjectKind, Scene, SoundAsset,
-    SoundId, SoundRef, SoundSync, Symbol, SymbolId, SymbolInstance,
+    Layer, LayerId, LayerKind, LayerStack, LayerTimeline, Scene, SoundAsset, SoundId, SoundRef,
+    SoundSync, Symbol, SymbolId,
 };
 
 use crate::{Document, SceneRole};
@@ -120,7 +120,23 @@ fn scene_fps(scene: &Scene) -> f64 {
 
 /// Does this symbol get a Master Audio guide layer: a character (tag, or
 /// filed under `Cast`) or a head (tag, or "head" in its name)?
+///
+/// **Every part of a character a dialogue is animated in**, found by what is
+/// in it too, since imported characters are named anything: a head (a
+/// `mouth` layer, or "head" / "face" in its name — `rajuFaceFront`) and a body
+/// (two or more limb layers: arm, wrist, palm, thigh, shin…).
 fn wants_guide(symbol: &Symbol) -> bool {
+    let name = symbol.name.to_lowercase();
+    let layer_names: Vec<String> = symbol.layers.iter().filter(|l| !l.audio_guide).map(|l| l.name.to_lowercase()).collect();
+    let limbs = ["arm", "wrist", "palm", "plam", "hand", "thigh", "shin", "leg", "feet", "foot"];
+    let face_parts = ["mouth", "eye", "brow", "lip"];
+    // **The character's working levels only**: the body (its limbs are
+    // layers here) and the head (its eyes and mouth are layers here). A
+    // part drawn as a symbol of its own — a head's base, a single eye, a
+    // sleeve — has one or two layers and gets none, however it is named.
+    let is_body = layer_names.iter().filter(|n| limbs.iter().any(|w| n.contains(w))).count() >= 2;
+    let is_head = layer_names.iter().filter(|n| face_parts.iter().any(|w| n.contains(w))).count() >= 2
+        || ((name.contains("head") || name.contains("face")) && layer_names.len() >= 3);
     symbol
         .tags
         .iter()
@@ -129,7 +145,19 @@ fn wants_guide(symbol: &Symbol) -> bool {
             .folder
             .as_deref()
             .is_some_and(|f| f == "Cast" || f.starts_with("Cast/"))
-        || symbol.name.to_lowercase().contains("head")
+        || is_body
+        || is_head
+}
+
+/// **Does `symbol` get a Master Audio guide?** A character or a head
+/// ([`wants_guide`]) — or any pose of one, wherever in the Library it is
+/// filed. The rule Enforce and Re-apply use, for anything that wants to know
+/// before running them.
+pub fn wants_master_guide(scene: &Scene, symbol: SymbolId) -> bool {
+    let library = scene.library();
+    let set = library.symbol_set(symbol);
+    let members = if set.is_empty() { vec![symbol] } else { set };
+    members.iter().any(|m| library.get(*m).is_some_and(|s| wants_guide(s)))
 }
 
 /// ~100 Hz RMS envelope of a clip's mono mix, or `None` if it can't be decoded.
@@ -191,93 +219,6 @@ fn format_time(seconds: f64) -> String {
     let s = seconds.max(0.0);
     let minutes = (s / 60.0).floor() as u64;
     format!("{minutes}:{:04.1}", s - minutes as f64 * 60.0)
-}
-
-/// Every symbol instance in a layer stack, with the keyframe start it sits
-/// on. Hidden layers and hidden objects are left out: only *visible* uses
-/// decide where a symbol is first seen.
-fn instances_in(stack: &LayerStack) -> Vec<(u32, SymbolInstance)> {
-    fn walk(object: &Object, start: u32, out: &mut Vec<(u32, SymbolInstance)>) {
-        if !object.visible {
-            return;
-        }
-        match &object.kind {
-            ObjectKind::Instance(inst) => out.push((start, inst.clone())),
-            ObjectKind::Group(children) => {
-                for child in children {
-                    walk(child, start, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for layer in stack.iter() {
-        if !layer.visible || layer.audio_guide {
-            continue;
-        }
-        for keyframe in layer.frames.keyframes() {
-            for object in keyframe.objects.iter() {
-                walk(object, keyframe.start, &mut out);
-            }
-        }
-    }
-    out
-}
-
-/// For every symbol shown in the scene: the stage frame of its first visible
-/// use, and its **anchor** — the stage frame its own frame 0 corresponds to
-/// (`s0 - f0`, nested uses composing). Unused symbols are absent.
-fn symbol_anchors(scene: &Scene) -> HashMap<SymbolId, (i64, i64)> {
-    let library = scene.library();
-    let f0 = |inst: &SymbolInstance| -> i64 {
-        match library.get(inst.symbol) {
-            Some(s) if s.kind.follows_parent_timeline() => inst.first_frame as i64,
-            _ => 0,
-        }
-    };
-    let mut anchors: HashMap<SymbolId, (i64, i64)> = HashMap::new();
-    let offer = |anchors
-: &mut HashMap<SymbolId, (i64, i64)>, id: SymbolId, visible: i64, anchor: i64| -> bool {
-        match anchors.get(&id) {
-            Some(&(v, _)) if v <= visible => false,
-            _ => {
-                anchors.insert(id, (visible, anchor));
-                true
-            }
-        }
-    };
-    for (start, inst) in instances_in(scene.stage_layers()) {
-        let start = start as i64;
-        let anchor = if inst.sync_to_root { 0 } else { start - f0(&inst) };
-        offer(&mut anchors, inst.symbol, start, anchor);
-    }
-    let nested: HashMap<SymbolId, Vec<(u32, SymbolInstance)>> = library
-        .iter()
-        .map(|s| (s.id, instances_in(&s.layers)))
-        .collect();
-    for _ in 0..=library.len() {
-        let mut changed = false;
-        let known: Vec<(SymbolId, (i64, i64))> = anchors.iter().map(|(k, v)| (*k, *v)).collect();
-        for (parent, (parent_visible, parent_anchor)) in known {
-            let Some(children) = nested.get(&parent) else {
-                continue;
-            };
-            for (start, inst) in children {
-                let visible = (parent_anchor + *start as i64).max(parent_visible);
-                let anchor = if inst.sync_to_root {
-                    0
-                } else {
-                    parent_anchor + *start as i64 - f0(inst)
-                };
-                changed |= offer(&mut anchors, inst.symbol, visible, anchor);
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    anchors
 }
 
 /// Set a layer's span to exactly `frames` (at least 1).
@@ -399,7 +340,7 @@ impl Document {
         for index in 0..self.scenes.len() {
             let target = self.master_target(index, &ctx);
             let source = &self.scenes[index].scene;
-            let planned = plan_scene(index, source, &ctx, target, &mut aligner);
+            let planned = plan_scene(index, source, &ctx, target, &mut aligner, false);
             if scenes_differ(&planned.work, source) {
                 report.scenes_touched += 1;
             }
@@ -409,6 +350,28 @@ impl Document {
             report.notes.extend(planned.notes);
         }
         report
+    }
+
+    /// **The master's guide layers only**, in the active scene: every character
+    /// and head symbol (every pose of a character) without one gets the silent
+    /// guide carrying its slice of the master. Nothing is removed and the
+    /// stage's sound is left alone — what casting a character does when a
+    /// master audio is set but Master Audio mode is off. One undo step.
+    pub fn add_master_audio_guides(&mut self) -> Result<MasterAudioReport, String> {
+        let ctx = self
+            .master_context()
+            .ok_or_else(|| "No master audio is set (Sequence ▸ Set Master Audio…)".to_string())?;
+        let index = self.active_scene();
+        let target = self.master_target(index, &ctx);
+        let mut aligner = Aligner::default();
+        let planned = plan_scene(index, &self.scenes[index].scene, &ctx, target, &mut aligner, true);
+        let mut report = MasterAudioReport { symbols_given_guide: planned.symbols_given_guide, notes: planned.notes, ..Default::default() };
+        if scenes_differ(&planned.work, &self.scenes[index].scene) {
+            report.scenes_touched = 1;
+            let work = planned.work;
+            self.edit_scene_at(index, MASTER_AUDIO_LABEL, move |scene| *scene = work);
+        }
+        Ok(report)
     }
 
     /// **Enforce Master Audio mode**: give every scene its slice of the master
@@ -435,7 +398,7 @@ impl Document {
             let target = self.master_target(index, &ctx);
             let planned = {
                 let source = retrimmed.as_ref().unwrap_or(&self.scenes[index].scene);
-                plan_scene(index, source, &ctx, target, &mut aligner)
+                plan_scene(index, source, &ctx, target, &mut aligner, false)
             };
             report.sounds_removed += planned.sounds_removed;
             report.layers_removed += planned.layers_removed;
@@ -581,6 +544,7 @@ fn plan_scene(
     ctx: &MasterContext,
     target: Target,
     aligner: &mut Aligner,
+    guides_only: bool,
 ) -> PlannedScene {
     let master = ctx.asset.clone();
     let mut notes = Vec::new();
@@ -609,7 +573,11 @@ fn plan_scene(
 
     let mut sounds_removed = 0;
     let mut layers_removed = 0;
+    let symbol_ids: Vec<SymbolId> = work.library().iter().map(|s| s.id).collect();
 
+    // Guides only (a character cast while Master Audio mode is off): nothing
+    // is removed and the stage's own sound is left as it is.
+    if !guides_only {
     // Stage: only the target's frame-0 master survives (rewritten below).
     let mut stage = work.stage_layers().clone();
     let (removed, touched) = clear_sounds(&mut stage, |layer, start, sound| {
@@ -644,7 +612,6 @@ fn plan_scene(
     }
 
     // Symbols: only master clips on guide layers survive.
-    let symbol_ids: Vec<SymbolId> = work.library().iter().map(|s| s.id).collect();
     for id in &symbol_ids {
         let Some(symbol) = work.library().get(*id) else {
             continue;
@@ -672,21 +639,22 @@ fn plan_scene(
         }
         work.library_mut().update(*id, |s| s.layers = stack);
     }
+    }
 
     // -- 3. One stage layer carrying the master. ---------------------------
     let target_id = match existing_target {
-        Some(id) => id,
+        Some(id) => Some(id),
+        None if guides_only => None,
         None => {
             let name = match target {
                 Target::Shot { .. } => "Dialogue",
                 _ => MASTER_AUDIO_LAYER,
             };
-            work.add_stage_layer(name, LayerKind::Normal)
+            Some(work.add_stage_layer(name, LayerKind::Normal))
         }
     };
-    let current = work
-        .stage_layers()
-        .get(target_id)
+    let current = target_id
+        .and_then(|id| work.stage_layers().get(id))
         .and_then(|l| l.frames.keyframe_at(0).and_then(|k| k.sound));
     let sound_id = match current.filter(|s| master_ids.contains(&s.sound)) {
         Some(s) => s.sound,
@@ -714,30 +682,52 @@ fn plan_scene(
         trim_end: slice.end.map(|e| e as f32),
     };
     let frames = slice.frames;
-    work.update_stage_layer(target_id, |l| {
-        set_length(l, frames);
-        if let Some(keyframe) = l.frames.keyframe_at_mut(0) {
-            keyframe.sound = Some(reference);
-        }
-    });
+    if let Some(target_id) = target_id.filter(|_| !guides_only) {
+        work.update_stage_layer(target_id, |l| {
+            set_length(l, frames);
+            if let Some(keyframe) = l.frames.keyframe_at_mut(0) {
+                keyframe.sound = Some(reference);
+            }
+        });
+    }
 
     // -- 4. Guide layers inside characters and heads. ----------------------
     // Measured from the trim actually written, so a re-run lands on the same
     // `f32` values.
     let slice_start = reference.trim_start as f64;
-    let anchors = symbol_anchors(&work);
     let master_seconds = master.duration_seconds();
     let mut symbols_given_guide = 0;
+    // **Every pose of a character**: a symbol in a character's pose set gets
+    // the guide too, wherever in the Library it is filed, so every pose shows
+    // the dialogue it is animated against.
+    let guided: std::collections::HashSet<SymbolId> =
+        symbol_ids.iter().copied().filter(|id| wants_master_guide(&work, *id)).collect();
     for id in &symbol_ids {
         let Some(symbol) = work.library().get(*id).cloned() else {
             continue;
         };
-        if !wants_guide(&symbol) {
+        if !guided.contains(id) {
+            // A part that is no character level (a head's base drawing, an
+            // eye) carries no master: one put there by an earlier, wider
+            // rule is taken out again.
+            if symbol.layers.iter().any(|l| l.audio_guide) {
+                let mut stack = symbol.layers.clone();
+                for g in stack.iter().filter(|l| l.audio_guide).map(|l| l.id).collect::<Vec<_>>() {
+                    stack.remove(g);
+                    layers_removed += 1;
+                }
+                work.library_mut().update(*id, |s| s.layers = stack);
+            }
             continue;
         }
-        let anchor = anchors.get(id).map_or(0, |&(_, a)| a);
-        let trim_start = (slice_start + anchor as f64 / fps)
-.clamp(0.0, master_seconds.max(0.0));
+        // **Frame for frame with the stage**: the symbol's frame N hears what
+        // the scene's frame N does. Symbols here are set to the frame they
+        // are on (F, Paste Stage), so that is the dialogue their frames are
+        // animated against. It used to be anchored where the symbol was first
+        // seen with its frame 0 — a head placed at 160 s heard only the last
+        // 18 s, from its frame 0, and a head placed at 108 s ran out of
+        // dialogue 70 s in, the rest of it silent and with no waveform.
+        let trim_start = slice_start.clamp(0.0, master_seconds.max(0.0));
         let length = symbol
             .layers
             .iter()
@@ -785,8 +775,9 @@ fn plan_scene(
             l.follows = None;
             l.frames = timeline;
         });
-        let bottom = stack.len().saturating_sub(1);
-        stack.reorder(guide_id, bottom);
+        // On top of the timeline, locked: the dialogue is the first thing seen
+        // in every part, and nothing drawn lands on it by accident.
+        stack.reorder(guide_id, 0);
         if stack != symbol.layers {
             symbols_given_guide += 1;
             work.library_mut().update(*id, |s| s.layers = stack);
@@ -831,5 +822,192 @@ fn plan_scene(
         layers_removed,
         symbols_given_guide,
         notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_scene::SymbolKind;
+
+    fn asset(data: Vec<u8>, rate: u32, length: u64) -> SoundAsset {
+        SoundAsset {
+            id: SoundId(1),
+            name: "m.wav".into(),
+            data: Arc::new(data),
+            format: "wav".into(),
+            sample_rate: rate,
+            channels: 1,
+            length,
+        }
+    }
+
+    /// 16-bit mono PCM WAV bytes.
+    fn wav(rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        b
+    }
+
+    /// Time labels are `m:ss.s`, with negative input clamped to zero so a
+    /// bad slice start never prints a minus sign.
+    #[test]
+    fn format_time_minutes_and_clamp() {
+        assert_eq!(format_time(0.0), "0:00.0");
+        assert_eq!(format_time(5.25), "0:05.2");
+        assert_eq!(format_time(65.5), "1:05.5");
+        assert_eq!(format_time(-3.0), "0:00.0");
+    }
+
+    /// A cut taken from inside the master is located at exactly its lag with
+    /// correlation ~1; this is what places a scene's slice.
+    #[test]
+    fn best_offset_finds_embedded_cut() {
+        let master: Vec<f32> = (0..200).map(|i| ((i * 37 % 23) as f32) / 23.0 + (i % 7) as f32 * 0.1).collect();
+        let cut = master[60..100].to_vec();
+        let (lag, r) = best_offset(&master, &cut).unwrap();
+        assert_eq!(lag, 60);
+        assert!(r > 0.999, "r = {r}");
+    }
+
+    /// Too-short cuts (< 10 envelope steps), cuts longer than the master,
+    /// and constant (zero-variance) cuts cannot be aligned: `None`, not a guess.
+    #[test]
+    fn best_offset_rejects_degenerate_input() {
+        let master = vec![0.5f32; 100];
+        assert!(best_offset(&master, &[]).is_none());
+        assert!(best_offset(&master, &[1.0; 9]).is_none());
+        assert!(best_offset(&[1.0; 5], &[1.0; 20]).is_none());
+        // flat cut: zero norm after centring
+        assert!(best_offset(&master, &[0.3; 20]).is_none());
+        // flat master windows are skipped, so nothing matches
+        let varied: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        assert!(best_offset(&master, &varied).is_none());
+    }
+
+    /// A cut exactly as long as the master has one candidate lag, 0.
+    #[test]
+    fn best_offset_equal_length_is_lag_zero() {
+        let m: Vec<f32> = (0..30).map(|i| (i % 5) as f32 + i as f32 * 0.01).collect();
+        let (lag, r) = best_offset(&m, &m).unwrap();
+        assert_eq!(lag, 0);
+        assert!(r > 0.999);
+    }
+
+    /// Master identity: the same Arc, or equal bytes plus equal metadata;
+    /// any differing metadata field means a different clip.
+    #[test]
+    fn is_master_clip_rules() {
+        let m = asset(vec![1, 2, 3], 44100, 3);
+        let shared = SoundAsset { id: SoundId(2), ..m.clone() };
+        assert!(is_master_clip(&shared, &m));
+        let copy = asset(vec![1, 2, 3], 44100, 3);
+        assert!(is_master_clip(&copy, &m));
+        assert!(!is_master_clip(&asset(vec![1, 2, 4], 44100, 3), &m));
+        assert!(!is_master_clip(&asset(vec![1, 2, 3], 48000, 3), &m));
+        assert!(!is_master_clip(&asset(vec![1, 2, 3], 44100, 4), &m));
+    }
+
+    /// The envelope is ~100 values/s of RMS; silence is 0 and a constant
+    /// full-scale-half signal gives ~0.5. Undecodable bytes give `None`.
+    #[test]
+    fn decode_envelope_rate_and_values() {
+        let mut s = vec![0i16; 1000];
+        s.extend(vec![16384i16; 1000]);
+        let a = asset(wav(1000, &s), 1000, 2000);
+        let env = decode_envelope(&a).unwrap();
+        assert_eq!(env.len(), 200, "window = rate/100 = 10 samples");
+        assert!(env[..100].iter().all(|&x| x == 0.0));
+        assert!(env[100..].iter().all(|&x| (x - 0.5).abs() < 1e-3));
+        assert!(decode_envelope(&asset(vec![0, 1, 2], 1000, 1)).is_none());
+    }
+
+    /// Sample rates under 100 Hz must not make a zero-length window (would
+    /// panic in `chunks`).
+    #[test]
+    fn decode_envelope_low_rate_window_is_one() {
+        let a = asset(wav(50, &[1000, -1000, 1000, -1000]), 50, 4);
+        assert_eq!(decode_envelope(&a).unwrap().len(), 4);
+    }
+
+    /// Invalid/zero frame rates fall back to 24 fps.
+    #[test]
+    fn scene_fps_falls_back() {
+        let mut scene = Scene::default();
+        let default = scene.stage().frame_rate;
+        assert_eq!(scene_fps(&scene), if default.is_finite() && default > 0.0 { default } else { 24.0 });
+        scene.stage_mut().frame_rate = 0.0;
+        assert_eq!(scene_fps(&scene), 24.0);
+        scene.stage_mut().frame_rate = f64::NAN;
+        assert_eq!(scene_fps(&scene), 24.0);
+        scene.stage_mut().frame_rate = 30.0;
+        assert_eq!(scene_fps(&scene), 30.0);
+    }
+
+    /// `set_length` grows and shrinks to the exact frame count and never
+    /// goes below one frame.
+    #[test]
+    fn set_length_grows_shrinks_and_floors_at_one() {
+        let mut layer = Layer::new(LayerId(1), "L", LayerKind::Normal);
+        set_length(&mut layer, 10);
+        assert_eq!(layer.length(), 10);
+        set_length(&mut layer, 4);
+        assert_eq!(layer.length(), 4);
+        set_length(&mut layer, 0);
+        assert_eq!(layer.length(), 1);
+    }
+
+    fn symbol(name: &str, tags: &[&str], folder: Option<&str>, layers: &[&str]) -> Symbol {
+        let mut s = Symbol::new(SymbolId(1), name, SymbolKind::Graphic);
+        s.tags = tags.iter().map(|t| t.to_string()).collect();
+        s.folder = folder.map(|f| f.to_string());
+        for (i, n) in layers.iter().enumerate() {
+            s.layers.push_front(Layer::new(LayerId(i as u64 + 1), *n, LayerKind::Normal));
+        }
+        s
+    }
+
+    /// Characters are recognised by tag (case-insensitive), `Cast` folder,
+    /// two+ limb layers or two+ face layers; plain props are not.
+    #[test]
+    fn wants_guide_rules() {
+        assert!(wants_guide(&symbol("x", &["Character"], None, &[])));
+        assert!(wants_guide(&symbol("x", &["HEAD"], None, &[])));
+        assert!(wants_guide(&symbol("x", &[], Some("Cast"), &[])));
+        assert!(wants_guide(&symbol("x", &[], Some("Cast/Raju"), &[])));
+        assert!(!wants_guide(&symbol("x", &[], Some("Castle"), &[])));
+        assert!(wants_guide(&symbol("x", &[], None, &["Left Arm", "Right Arm"])));
+        assert!(!wants_guide(&symbol("x", &[], None, &["Left Arm"])));
+        assert!(wants_guide(&symbol("x", &[], None, &["mouth", "eyes"])));
+        assert!(wants_guide(&symbol("rajuFace", &[], None, &["a", "b", "c"])));
+        assert!(!wants_guide(&symbol("rajuFace", &[], None, &["a", "b"])));
+        assert!(!wants_guide(&symbol("tree", &["prop"], None, &["leaves", "trunk"])));
+    }
+
+    /// With no master set, preview only reports a note and Enforce /
+    /// add-guides return an error, changing nothing.
+    #[test]
+    fn no_master_means_note_and_error() {
+        let mut doc = Document::default();
+        let p = doc.master_audio_preview();
+        assert_eq!(p.notes.len(), 1);
+        assert_eq!((p.sounds_removed, p.layers_removed, p.scenes_touched, p.symbols_given_guide), (0, 0, 0, 0));
+        assert!(doc.enforce_master_audio().is_err());
+        assert!(doc.add_master_audio_guides().is_err());
     }
 }

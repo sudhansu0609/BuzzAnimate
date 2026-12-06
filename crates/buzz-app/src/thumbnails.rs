@@ -52,6 +52,13 @@ use buzz_scene::{Scene, SymbolId};
 /// Big enough to tell two characters apart at a glance, small enough that a
 /// hundred of them are a few megabytes of texture.
 pub const SIZE: u32 = 96;
+/// The big picture the Library shows while a thumbnail is hovered. Drawn at
+/// [`buzz_ui::library_panel::PREVIEW`] points, sharp on a 2x screen.
+pub const PREVIEW_SIZE: u32 = 640;
+/// An asset's picture, in pixels: the Assets panel draws them up to
+/// [`buzz_ui::assets_panel::MAX_EDGE`] points across, which this keeps sharp
+/// on a Retina screen down to 1.4x.
+pub const ASSET_SIZE: u32 = 192;
 
 /// How many new pictures may be drawn in one frame.
 ///
@@ -86,19 +93,24 @@ struct Entry {
     used: u64,
 }
 
+/// One picture: a symbol at one of its frames, at one size in pixels. The
+/// Library shows frame 0 (and a bigger one on hover); the Frame Picker asks
+/// for every frame it has on screen.
+type Key = (SymbolId, u32, u32);
+
 /// Pictures of symbols, drawn once and kept until the symbol changes.
 #[derive(Default)]
 pub struct Thumbnails {
-    entries: HashMap<SymbolId, Entry>,
+    entries: HashMap<Key, Entry>,
     /// What the panels asked for while the frame was being built, in the order
     /// they asked. The front [`PER_FRAME`] are drawn each frame; the rest stay
     /// queued rather than being thrown away and re-asked, which on a large
     /// library was pure churn proportional to its size.
-    wanted: Vec<SymbolId>,
+    wanted: Vec<Key>,
     /// The set of everything in `wanted`, so [`Self::get`] can dedupe a request
     /// in O(1) rather than scanning the queue — the difference between O(n) and
     /// O(n²) per frame across a library's worth of rows.
-    requested: HashSet<SymbolId>,
+    requested: HashSet<Key>,
     /// egui texture ids of dropped pictures, freed in [`Self::fulfil`] where the
     /// renderer is reachable.
     retired: Vec<egui::TextureId>,
@@ -116,7 +128,7 @@ impl Thumbnails {
     /// compile.
     pub fn invalidate_stale(&mut self, scene: &Scene) {
         let retired = &mut self.retired;
-        self.entries.retain(|id, entry| {
+        self.entries.retain(|(id, _, _), entry| {
             let fresh = scene
                 .library()
                 .get(*id)
@@ -135,15 +147,33 @@ impl Thumbnails {
     ///
     /// Called from panel code, which has no GPU: asking is all it can do.
     pub fn get(&mut self, symbol: SymbolId) -> Option<egui::TextureId> {
+        self.get_frame(symbol, 0)
+    }
+
+    /// The picture of one frame of a symbol — what the Frame Picker shows.
+    /// Every frame is framed on the symbol's whole extent, so a row of them
+    /// lines up and only what moves changes from one to the next.
+    pub fn get_frame(&mut self, symbol: SymbolId, frame: u32) -> Option<egui::TextureId> {
+        self.get_sized(symbol, frame, SIZE)
+    }
+
+    /// The big picture of a symbol, for the Library's hover preview. Kept
+    /// apart from the small one, so hovering does not redraw the row's.
+    pub fn get_preview(&mut self, symbol: SymbolId) -> Option<egui::TextureId> {
+        self.get_sized(symbol, 0, PREVIEW_SIZE)
+    }
+
+    fn get_sized(&mut self, symbol: SymbolId, frame: u32, px: u32) -> Option<egui::TextureId> {
+        let key = (symbol, frame, px);
         let tick = self.tick;
-        if let Some(entry) = self.entries.get_mut(&symbol) {
+        if let Some(entry) = self.entries.get_mut(&key) {
             entry.used = tick;
             return Some(entry.id);
         }
         // `insert` returns false when already queued, so a symbol asked for by a
         // dozen rows this frame is enqueued once — O(1), not a queue scan.
-        if self.requested.insert(symbol) {
-            self.wanted.push(symbol);
+        if self.requested.insert(key) {
+            self.wanted.push(key);
         }
         None
     }
@@ -177,21 +207,22 @@ impl Thumbnails {
         // Take the front of the queue only; the rest stay queued for the next
         // frame rather than being dropped and re-asked.
         let count = PER_FRAME.min(self.wanted.len());
-        let batch: Vec<SymbolId> = self.wanted.drain(..count).collect();
-        for symbol in &batch {
-            self.requested.remove(symbol);
+        let batch: Vec<Key> = self.wanted.drain(..count).collect();
+        for key in &batch {
+            self.requested.remove(key);
         }
-        for symbol in batch {
+        for key in batch {
+            let (symbol, frame, px) = key;
             // Gone since it was asked for — a symbol deleted while the panel
             // was being drawn is not an error, it is just nothing to draw.
             let Some(arc) = scene.library().get(symbol).cloned() else {
-                if let Some(entry) = self.entries.remove(&symbol) {
+                if let Some(entry) = self.entries.remove(&key) {
                     egui_renderer.free_texture(&entry.id);
                 }
                 continue;
             };
-            if let Some(entry) = self.draw(gpu, egui_renderer, vello, scene, symbol, arc, cache) {
-                self.entries.insert(symbol, entry);
+            if let Some(entry) = self.draw(gpu, egui_renderer, vello, scene, symbol, frame, px, arc, cache) {
+                self.entries.insert(key, entry);
             }
         }
 
@@ -206,7 +237,7 @@ impl Thumbnails {
         if self.entries.len() <= MAX_ENTRIES {
             return;
         }
-        let mut by_use: Vec<(SymbolId, u64)> =
+        let mut by_use: Vec<(Key, u64)> =
             self.entries.iter().map(|(id, e)| (*id, e.used)).collect();
         // Oldest first.
         by_use.sort_by_key(|(_, used)| *used);
@@ -243,6 +274,8 @@ impl Thumbnails {
         vello: &mut vello::Scene,
         scene: &Scene,
         symbol: SymbolId,
+        frame: u32,
+        px: u32,
         arc: std::sync::Arc<buzz_scene::Symbol>,
         cache: &mut buzz_render::document::DrawCache,
     ) -> Option<Entry> {
@@ -253,14 +286,14 @@ impl Thumbnails {
             return None;
         }
 
-        let camera = fit(bounds, SIZE);
+        let camera = fit(bounds, px);
         vello.reset();
         let mut builder = buzz_render::SceneBuilder::new(vello, &camera);
         buzz_render::document::draw_symbol(
             &mut builder,
             scene,
             symbol,
-            0,
+            frame,
             buzz_geom::Affine::IDENTITY,
             &buzz_render::document::FrameOptions::default(),
             cache,
@@ -271,8 +304,8 @@ impl Thumbnails {
             .create_texture(&buzz_render::wgpu::TextureDescriptor {
                 label: Some("thumbnail"),
                 size: buzz_render::wgpu::Extent3d {
-                    width: SIZE,
-                    height: SIZE,
+                    width: px,
+                    height: px,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -288,7 +321,7 @@ impl Thumbnails {
 
         // Transparent, so a thumbnail sits on the panel's own colour and works
         // in both themes without being told which one is on.
-        gpu.render(vello, &view, SIZE, SIZE, peniko::Color::TRANSPARENT)
+        gpu.render(vello, &view, px, px, peniko::Color::TRANSPARENT)
             .ok()?;
 
         let id = egui_renderer.register_native_texture(
@@ -330,11 +363,21 @@ struct AssetEntry {
 /// watch: it changes when somebody writes the file, which is what
 /// [`Self::forget`] is for — the panel's Rescan already knows when that has
 /// happened.
+///
+/// **Files are read off the main thread.** Parsing an asset (often most of a
+/// megabyte) took tens of milliseconds, four a frame, on the thread that draws
+/// the window — and with a library larger than the cache, pictures evicted
+/// and asked for again kept it at that forever, so the playhead stuttered
+/// whenever the panel was open. A reader thread parses; [`Self::fulfil`]
+/// only draws what has arrived.
 #[derive(Default)]
 pub struct AssetThumbnails {
     entries: HashMap<std::path::PathBuf, AssetEntry>,
     wanted: Vec<std::path::PathBuf>,
+    /// Asked for and not yet drawn (or failed): waiting in `wanted`, or with
+    /// the reader.
     requested: HashSet<std::path::PathBuf>,
+    reader: Option<AssetReader>,
     /// Files that could not be read or drawn. Held so a broken asset costs one
     /// attempt rather than one per frame forever.
     failed: HashSet<std::path::PathBuf>,
@@ -363,7 +406,7 @@ impl AssetThumbnails {
     /// Is anything waiting to be drawn? The caller repaints while there is, so
     /// the panel fills in without the pointer having to move.
     pub fn pending(&self) -> bool {
-        !self.wanted.is_empty()
+        !self.requested.is_empty()
     }
 
     /// Throw everything away — after a rescan, when the files on disk may no
@@ -398,19 +441,24 @@ impl AssetThumbnails {
             egui_renderer.free_texture(&id);
         }
 
-        let count = PER_FRAME.min(self.wanted.len());
-        let batch: Vec<std::path::PathBuf> = self.wanted.drain(..count).collect();
-        for path in &batch {
-            self.requested.remove(path);
-        }
-
-        for path in batch {
-            let Some(asset) = library.assets().iter().find(|a| a.path == path).cloned() else {
+        // Hand what was asked for to the reader...
+        let reader = self.reader.get_or_insert_with(AssetReader::start);
+        for path in self.wanted.drain(..) {
+            if !library.assets().iter().any(|a| a.path == path) {
                 // Gone since it was asked for: deleted while the panel was
                 // being drawn is not an error, it is just nothing to draw.
+                self.requested.remove(&path);
                 continue;
-            };
-            match library.load(&asset) {
+            }
+            if reader.ask.send(path.clone()).is_err() {
+                self.requested.remove(&path);
+            }
+        }
+        // ...and draw what it has read, a few a frame.
+        let read: Vec<_> = reader.answers.try_iter().take(PER_FRAME).collect();
+        for (path, loaded) in read {
+            self.requested.remove(&path);
+            match loaded {
                 Ok(scene) => match self.draw(gpu, egui_renderer, vello, &scene, cache) {
                     Some(entry) => {
                         self.entries.insert(path, entry);
@@ -462,7 +510,7 @@ impl AssetThumbnails {
             return None;
         }
 
-        let camera = fit(bounds, SIZE);
+        let camera = fit(bounds, ASSET_SIZE);
         vello.reset();
         let mut builder = buzz_render::SceneBuilder::new(vello, &camera);
         // **Not through the asset's own camera.** An asset is a fragment — a
@@ -483,8 +531,8 @@ impl AssetThumbnails {
             .create_texture(&buzz_render::wgpu::TextureDescriptor {
                 label: Some("asset thumbnail"),
                 size: buzz_render::wgpu::Extent3d {
-                    width: SIZE,
-                    height: SIZE,
+                    width: ASSET_SIZE,
+                    height: ASSET_SIZE,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -498,7 +546,7 @@ impl AssetThumbnails {
             });
         let view = texture.create_view(&buzz_render::wgpu::TextureViewDescriptor::default());
 
-        gpu.render(vello, &view, SIZE, SIZE, peniko::Color::TRANSPARENT)
+        gpu.render(vello, &view, ASSET_SIZE, ASSET_SIZE, peniko::Color::TRANSPARENT)
             .ok()?;
 
         let id = egui_renderer.register_native_texture(
@@ -512,6 +560,32 @@ impl AssetThumbnails {
             id,
             used: self.tick,
         })
+    }
+}
+
+/// The thread that reads asset files for [`AssetThumbnails`]: paths in, parsed
+/// scenes out, one at a time. It ends when the thumbnails are dropped.
+struct AssetReader {
+    ask: std::sync::mpsc::Sender<std::path::PathBuf>,
+    answers: std::sync::mpsc::Receiver<(std::path::PathBuf, Result<Scene, buzz_doc::DocError>)>,
+}
+
+impl AssetReader {
+    fn start() -> Self {
+        let (ask, asked) = std::sync::mpsc::channel::<std::path::PathBuf>();
+        let (answer, answers) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("asset-thumbnails".into()).spawn(move || {
+            for path in asked {
+                let loaded = buzz_doc::format::load(&path);
+                if answer.send((path, loaded)).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "could not start the asset thumbnail reader");
+        }
+        Self { ask, answers }
     }
 }
 
@@ -573,11 +647,35 @@ mod tests {
         assert!(thumbs.get(SymbolId(1)).is_none());
         assert!(thumbs.get(SymbolId(1)).is_none());
         assert!(thumbs.get(SymbolId(1)).is_none());
-        assert_eq!(thumbs.wanted, vec![SymbolId(1)], "queued once, not thrice");
+        assert_eq!(thumbs.wanted, vec![(SymbolId(1), 0, SIZE)], "queued once, not thrice");
 
         assert!(thumbs.get(SymbolId(2)).is_none());
-        assert_eq!(thumbs.wanted, vec![SymbolId(1), SymbolId(2)]);
+        assert_eq!(thumbs.wanted, vec![(SymbolId(1), 0, SIZE), (SymbolId(2), 0, SIZE)]);
         assert!(thumbs.pending());
+    }
+
+    /// The Frame Picker's pictures are one per frame: frame 3 is its own
+    /// request, and frame 0 is the Library's picture, asked for once.
+    #[test]
+    fn each_frame_of_a_symbol_is_its_own_picture() {
+        let mut thumbs = Thumbnails::default();
+        assert!(thumbs.get(SymbolId(1)).is_none());
+        assert!(thumbs.get_frame(SymbolId(1), 0).is_none());
+        assert!(thumbs.get_frame(SymbolId(1), 3).is_none());
+        assert_eq!(thumbs.wanted, vec![(SymbolId(1), 0, SIZE), (SymbolId(1), 3, SIZE)]);
+    }
+
+    /// The hover preview is its own, bigger picture: asking for it leaves the
+    /// row's small one alone.
+    #[test]
+    fn the_preview_is_a_separate_bigger_picture() {
+        let mut thumbs = Thumbnails::default();
+        assert!(thumbs.get(SymbolId(1)).is_none());
+        assert!(thumbs.get_preview(SymbolId(1)).is_none());
+        assert_eq!(
+            thumbs.wanted,
+            vec![(SymbolId(1), 0, SIZE), (SymbolId(1), 0, PREVIEW_SIZE)]
+        );
     }
 
     /// Clearing queues every live picture's texture to be freed, and empties the

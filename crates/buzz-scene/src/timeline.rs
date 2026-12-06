@@ -44,6 +44,13 @@ pub struct Keyframe {
     /// A sound starting here — Animate attaches sound to a keyframe rather
     /// than to a layer, so one layer can carry a whole scene's effects.
     pub sound: Option<crate::sound::SoundRef>,
+    /// **This keyframe's colour effect** — alpha, brightness, tint or an
+    /// advanced mix — over everything on it, on the stage and in the film. Its
+    /// own, so dimming the fog on one keyframe leaves the keyframes before it
+    /// as they were; with a tween to the next keyframe it blends across the
+    /// span (see [`LayerTimeline::color_at`]). Identity for nearly every
+    /// keyframe. Unlike the layer's alpha, which the export ignores.
+    pub color: crate::ColorTransform,
 }
 
 impl Keyframe {
@@ -55,6 +62,7 @@ impl Keyframe {
             tween: crate::tween::Tween::default(),
             ease_curve: None,
             sound: None,
+            color: crate::ColorTransform::default(),
         }
     }
 
@@ -421,24 +429,141 @@ impl LayerTimeline {
         if self.is_keyframe(frame) {
             return false;
         }
-        let objects = self
-            .keyframe_at(frame)
-            .map(|k| Arc::clone(&k.objects))
-            .unwrap_or_default();
+        // **Inside a tween, the tween is split, not lost** (user 2026-11-21:
+        // "if I have a classic tween between two positions and in that I put
+        // keyframes, the classic tween is getting removed; it shall use those
+        // as keyframes and do the tween between them"). As Animate's F6
+        // does: the new keyframe holds the tweened state at `frame` and
+        // carries the tween on to the next keyframe, so both halves still
+        // tween and nothing moves until it is changed.
+        let split = self.index_at(frame).and_then(|i| {
+            let k = &self.keyframes[i];
+            (k.tween.is_active() && self.keyframes.get(i + 1).is_some()).then(|| (k.tween, k.ease_curve.clone()))
+        });
+        let objects = match (&split, self.resolved_at(frame)) {
+            (Some(_), ResolvedFrame::Tweened(tweened)) => Arc::new(tweened.into_iter().map(Arc::new).collect()),
+            _ => self.keyframe_at(frame).map(|k| Arc::clone(&k.objects)).unwrap_or_default(),
+        };
+        let (tween, ease_curve) = split.unwrap_or_default();
+        // F6 keeps the look of the frame it was pressed on, colour effect
+        // included.
+        let color = self.color_at(frame);
 
         self.length = self.length.max(frame + 1);
         self.push_keyframe(Keyframe {
             start: frame,
             objects,
             label: None,
-            tween: crate::tween::Tween::default(),
-            ease_curve: None,
+            tween,
+            ease_curve,
             // A duplicated keyframe does *not* duplicate its sound: F6 on a
             // dialogue layer would otherwise start the whole take again from
             // the new frame, on top of the one already playing.
             sound: None,
+            color,
         });
         true
+    }
+
+    /// **F6 with the graphics carrying on**: [`Self::insert_keyframe`], and
+    /// then each graphic instance on the new keyframe starts on the frame it
+    /// was showing there, so it goes on playing rather than jumping back to
+    /// where the keyframe it was copied from started (user 2026-11-20: "on
+    /// each frame unless I change it, the frame number of the object shall be
+    /// matched to the current frame number"). An instance matched to the
+    /// frame number keeps matching; one set to another frame on purpose keeps
+    /// its offset. As Animate's F6 does.
+    ///
+    /// `graphics` is each graphic symbol's length — a movie clip, which shows
+    /// its first frame whatever the timeline does, is left alone, as is a
+    /// Single Frame instance (it already shows the same frame) and one locked
+    /// to the root timeline.
+    pub fn insert_keyframe_carrying_on(&mut self, frame: u32, graphics: &std::collections::HashMap<crate::SymbolId, u32>) -> bool {
+        let start = self.keyframe_start(frame).filter(|s| *s < frame);
+        if !self.insert_keyframe(frame) {
+            return false;
+        }
+        let Some(start) = start else {
+            return true;
+        };
+        let elapsed = frame - start;
+        let carried = |object: &Object| -> Option<u32> {
+            let instance = object.instance()?;
+            let length = *graphics.get(&instance.symbol)?;
+            if instance.sync_to_root {
+                return None;
+            }
+            let shown = instance.resolve_frame(crate::SymbolKind::Graphic, elapsed, length);
+            (shown != instance.first_frame).then_some(shown)
+        };
+        if let Some(key) = self.keyframes.iter_mut().find(|k| k.start == frame)
+            && key.objects.iter().any(|o| carried(o).is_some())
+        {
+            for object in Arc::make_mut(&mut key.objects).iter_mut() {
+                if let Some(shown) = carried(object)
+                    && let crate::ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind
+                {
+                    instance.first_frame = shown;
+                }
+            }
+        }
+        true
+    }
+
+    /// The keyframe colour effect in force at `frame`: the owning keyframe's
+    /// own, or — when that keyframe tweens into the next — the way between the
+    /// two, so a tweened fade or brighten is gradual and not a jump at the next
+    /// keyframe. Identity where there is no keyframe.
+    pub fn color_at(&self, frame: u32) -> crate::ColorTransform {
+        let keys = self.keyframes();
+        let Some(index) = keys.iter().rposition(|k| k.start <= frame) else {
+            return crate::ColorTransform::default();
+        };
+        let key = &keys[index];
+        if key.tween.kind != crate::tween::TweenKind::None
+            && let Some(next) = keys.get(index + 1)
+            && next.start > key.start
+        {
+            let t = (frame - key.start) as f32 / (next.start - key.start) as f32;
+            return key.color.lerp(&next.color, t.clamp(0.0, 1.0));
+        }
+        key.color
+    }
+
+    /// The alpha part of [`Self::color_at`].
+    pub fn alpha_at(&self, frame: u32) -> f32 {
+        self.color_at(frame).multiply[3].clamp(0.0, 1.0)
+    }
+
+    /// Set the colour effect of the keyframe owning `frame` — making `frame`
+    /// a keyframe first when `own` is set and it is not one, so the change
+    /// starts there and the frames before keep theirs. False when nothing
+    /// changed.
+    pub fn set_color(&mut self, frame: u32, color: crate::ColorTransform, own: bool) -> bool {
+        if own && !self.is_keyframe(frame) && frame < self.length {
+            self.insert_keyframe(frame);
+        }
+        match self.keyframe_at_mut(frame) {
+            Some(key) if key.color != color => {
+                key.color = color;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Set only the alpha of that keyframe's colour effect, keeping the rest.
+    pub fn set_alpha(&mut self, frame: u32, alpha: f32, own: bool) -> bool {
+        let mut color = self.color_at(frame);
+        color.multiply[3] = alpha.clamp(0.0, 1.0);
+        self.set_color(frame, color, own)
+    }
+
+    /// Set only the brightness of that keyframe's colour effect, keeping its
+    /// alpha.
+    pub fn set_brightness(&mut self, frame: u32, amount: f32, own: bool) -> bool {
+        let color = self.color_at(frame).with_brightness(amount);
+        self.set_color(frame, color, own)
     }
 
     /// **F7** — insert an empty keyframe at `frame`.
@@ -610,6 +735,19 @@ impl LayerTimeline {
         }
     }
 
+    /// Add an object to the keyframe governing `frame` at `index` in its
+    /// stacking order (0 is the back); past the end it goes on top.
+    pub fn insert_object_at_index(&mut self, frame: u32, index: usize, object: Arc<Object>) -> bool {
+        match self.keyframe_at_mut(frame) {
+            Some(k) => {
+                let objects = Arc::make_mut(&mut k.objects);
+                objects.insert(index.min(objects.len()), object);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Remove an object from wherever it appears.
     pub fn remove_object(&mut self, id: ObjectId) -> Option<Arc<Object>> {
         for keyframe in &mut self.keyframes {
@@ -658,7 +796,10 @@ impl LayerTimeline {
     /// artwork, label, tween, ease curves and sound — overwriting whatever was
     /// there; the place they left becomes **one blank keyframe** (unless
     /// `copy`, which leaves the source alone); and the frames after both the
-    /// source and the destination keep showing what they showed before.
+    /// source and the destination keep showing the drawing they showed
+    /// before. Frames after the destination that showed nothing become
+    /// **ordinary frames of the moved drawing** rather than a blank keyframe —
+    /// see [`Self::overwrite`].
     ///
     /// `last` is clamped to the layer's last frame. Returns `false`, changing
     /// nothing, when `to == first` or `first` is past the end of the layer.
@@ -724,15 +865,16 @@ impl LayerTimeline {
     }
 
     /// Make frames `first..=last` **one blank keyframe** — what a move leaves
-    /// behind. The frame after the range keeps showing what it showed, by
-    /// being given a keyframe of its own first. `last` is clamped to the
-    /// layer; nothing happens when `first` is past the end.
+    /// behind. The frame after the range keeps showing the drawing it showed,
+    /// by being given a keyframe of its own first; one that showed nothing
+    /// needs none, the blank keyframe already reaching it. `last` is clamped
+    /// to the layer; nothing happens when `first` is past the end.
     pub fn blank_range(&mut self, first: u32, last: u32) {
         if first >= self.length || last < first {
             return;
         }
         let last = last.min(self.length - 1);
-        if last + 1 < self.length {
+        if last + 1 < self.length && !self.shows_nothing(last + 1) {
             self.insert_keyframe(last + 1);
         }
         self.keyframes.retain(|k| k.start <= first || k.start > last);
@@ -744,12 +886,19 @@ impl LayerTimeline {
 
     /// Write `segment` so it starts at `to`, replacing whatever was there.
     ///
-    /// What followed the destination keeps showing what it showed (it is
-    /// given a keyframe of its own first), frames before `to` are only cut at
-    /// `to`, and the layer grows when the segment runs past its end.
+    /// What followed the destination keeps showing the drawing it showed (it
+    /// is given a keyframe of its own first), frames before `to` are only cut
+    /// at `to`, and the layer grows when the segment runs past its end.
+    ///
+    /// **Frames after it that showed nothing are not given a blank keyframe**
+    /// (user 2026-11-17: "after movement the next frame becomes blank
+    /// keyframe … let it be normal frame after the moved frames"): they
+    /// become ordinary frames of the last moved keyframe, up to the layer's
+    /// next keyframe, as frames dragged onto an empty stretch read. A blank
+    /// keyframe the layer already had there stays.
     pub fn overwrite(&mut self, to: u32, segment: &FrameSegment) {
         let end = to.saturating_add(segment.length);
-        if end < self.length {
+        if end < self.length && !self.shows_nothing(end) {
             self.insert_keyframe(end);
         }
         self.keyframes.retain(|k| k.start < to || k.start >= end);
@@ -760,6 +909,55 @@ impl LayerTimeline {
         }
         let length = self.length.max(end);
         *self = Self::from_parts(std::mem::take(&mut self.keyframes), length);
+    }
+
+    /// **Start everything `frames` later**, with a blank span before it.
+    ///
+    /// How a placed asset lands on the frame the playhead is on rather than on
+    /// frame 1: its keyframes, tweens, labels and sounds all move together, so
+    /// it plays exactly as it did, just from here.
+    pub fn delay(&mut self, frames: u32) {
+        if frames == 0 {
+            return;
+        }
+        for keyframe in &mut self.keyframes {
+            keyframe.start += frames;
+        }
+        let length = self.length + frames;
+        *self = Self::from_parts(std::mem::take(&mut self.keyframes), length);
+    }
+
+    /// **Start everything `frames` earlier** — [`Self::delay`] undone: what
+    /// showed at `frames` shows at frame 0, and what came before it is gone.
+    pub fn advance(&mut self, frames: u32) {
+        if frames == 0 {
+            return;
+        }
+        let mut kept: Vec<Keyframe> = Vec::new();
+        let mut covering: Option<Keyframe> = None;
+        for keyframe in &self.keyframes {
+            if keyframe.start >= frames {
+                let mut keyframe = keyframe.clone();
+                keyframe.start -= frames;
+                kept.push(keyframe);
+            } else {
+                covering = Some(keyframe.clone());
+            }
+        }
+        if kept.first().map(|k| k.start) != Some(0)
+            && let Some(mut first) = covering
+        {
+            first.start = 0;
+            kept.insert(0, first);
+        }
+        let length = self.length.saturating_sub(frames).max(1);
+        *self = Self::from_parts(kept, length);
+    }
+
+    /// Is `frame` an ordinary frame of a blank keyframe — nothing on it, and
+    /// no keyframe of its own that a move should keep?
+    fn shows_nothing(&self, frame: u32) -> bool {
+        !self.is_keyframe(frame) && self.keyframe_at(frame).is_none_or(Keyframe::is_blank)
     }
 
     /// Rebuild from parts, for the importer and the loader.
@@ -799,6 +997,59 @@ impl LayerTimeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Frame ▸ Alpha changes only its keyframe.** Set on a frame inside a
+    /// span with `own` on, it makes that frame a keyframe and leaves the
+    /// frames before at full strength; with a tween into the next keyframe
+    /// it fades across the span instead of jumping.
+    #[test]
+    fn a_keyframes_alpha_is_its_own_and_tweens_to_the_next() {
+        let mut timeline = LayerTimeline::default();
+        timeline.insert_frame(29);
+        assert_eq!(timeline.alpha_at(0), 1.0);
+
+        assert!(timeline.set_alpha(10, 0.2, true));
+        assert!(timeline.is_keyframe(10), "frame 10 became a keyframe of its own");
+        assert_eq!(timeline.alpha_at(9), 1.0, "the frames before keep their alpha");
+        assert!((timeline.alpha_at(10) - 0.2).abs() < 1e-6);
+        assert!((timeline.alpha_at(29) - 0.2).abs() < 1e-6);
+
+        // Without `own`, inside a span, it is that span's keyframe that changes.
+        assert!(timeline.set_alpha(15, 0.5, false));
+        assert!(!timeline.is_keyframe(15));
+        assert!((timeline.alpha_at(10) - 0.5).abs() < 1e-6);
+
+        // F6 keeps the alpha of the frame it is pressed on.
+        timeline.insert_keyframe(20);
+        assert!((timeline.alpha_at(20) - 0.5).abs() < 1e-6);
+        assert!(timeline.set_alpha(20, 1.0, false));
+
+        // A tween from 10 to 20 fades 0.5 → 1.0 across the span.
+        timeline.keyframe_at_mut(10).unwrap().tween.kind = crate::tween::TweenKind::Classic;
+        assert!((timeline.alpha_at(15) - 0.75).abs() < 1e-6, "half way through the fade");
+        assert!((timeline.alpha_at(20) - 1.0).abs() < 1e-6);
+    }
+
+    /// **Brightness or tint on one keyframe** stays on that keyframe, and
+    /// setting it keeps nothing of an alpha the keyframe had before — it is one
+    /// colour effect, chosen by style.
+    #[test]
+    fn a_keyframes_colour_effect_is_its_own() {
+        let mut timeline = LayerTimeline::default();
+        timeline.insert_frame(29);
+        let darker = crate::ColorTransform::brightness(-0.4);
+        assert!(timeline.set_color(12, darker, true));
+        assert!(timeline.color_at(11).is_identity(), "frames before are untouched");
+        assert_eq!(timeline.color_at(12), darker);
+        assert_eq!(timeline.color_at(29), darker);
+
+        // Tweened into a plain keyframe at 22, it lightens back across the span.
+        timeline.insert_keyframe(22);
+        assert!(timeline.set_color(22, crate::ColorTransform::default(), false));
+        timeline.keyframe_at_mut(12).unwrap().tween.kind = crate::tween::TweenKind::Classic;
+        let half = timeline.color_at(17);
+        assert!((half.add[0] - darker.add[0] / 2.0).abs() < 1e-6 || (half.multiply[0] - (1.0 + darker.multiply[0]) / 2.0).abs() < 1e-6);
+    }
     use crate::object::ShapeData;
     use buzz_geom::Shape as _;
     use kurbo::Rect;
@@ -1146,6 +1397,39 @@ mod tests {
         );
     }
 
+    /// **A keyframe put inside a classic tween splits it** (user 2026-11-21):
+    /// the new keyframe stands where the tween had it on that frame, and the
+    /// tween goes on from it to the next keyframe, so both halves still tween
+    /// and nothing jumps. Outside a tween F6 still copies the keyframe.
+    #[test]
+    fn a_keyframe_inside_a_classic_tween_splits_it() {
+        let mut t = LayerTimeline::new();
+        t.push_object(0, object(1));
+        t.insert_frame(19);
+        t.insert_keyframe(10);
+        let moved = t.objects_at_mut(10).expect("the end keyframe");
+        Arc::make_mut(&mut moved[0]).transform = buzz_geom::Affine::translate((100.0, 0.0));
+        assert!(t.set_tween(0, crate::tween::Tween::classic()));
+        let x_at = |t: &LayerTimeline, frame: u32| t.resolved_at(frame).iter().next().map(|o| o.transform.translation().x).unwrap();
+        let before: Vec<f64> = (0..=10).map(|f| x_at(&t, f)).collect();
+
+        assert!(t.insert_keyframe(5));
+        assert!(t.tween_span_at(5).is_some_and(|s| s.start == 5 && s.end == Some(10)), "the new keyframe tweens on");
+        assert!(t.tween_span_at(2).is_some_and(|s| s.end == Some(5)), "and the first half still tweens");
+        assert!((t.objects_at(5)[0].transform.translation().x - 50.0).abs() < 1e-6, "it holds the tweened place");
+        let after: Vec<f64> = (0..=10).map(|f| x_at(&t, f)).collect();
+        for (f, (a, b)) in before.iter().zip(&after).enumerate() {
+            assert!((a - b).abs() < 1e-6, "frame {f} moved: {a} then {b}");
+        }
+
+        // Untweened: a plain copy, no tween.
+        let mut plain = LayerTimeline::new();
+        plain.push_object(0, object(1));
+        plain.insert_frame(9);
+        assert!(plain.insert_keyframe(4));
+        assert!(plain.tween_span_at(4).is_none());
+    }
+
     /// A tween with no following keyframe interpolates towards nothing. The
     /// model has to say so, because that is the difference between a dashed
     /// line and a working animation.
@@ -1276,6 +1560,44 @@ mod move_frames_tests {
     use kurbo::Rect;
     use peniko::Color;
 
+    /// **F6 carries a graphic on** from the frame it was showing: one matched
+    /// to the frame number keeps matching, one offset on purpose keeps its
+    /// offset; a Single Frame instance, a movie clip (not in the map) and one
+    /// locked to the root are left as they were.
+    #[test]
+    fn a_new_keyframe_carries_its_graphics_on() {
+        use crate::symbol::{LoopMode, SymbolId};
+        let instance = |id: u64, symbol: u64, first: u32, mode: LoopMode, root: bool| {
+            let mut o = Object::instance_of(ObjectId(id), SymbolId(symbol));
+            if let crate::ObjectKind::Instance(i) = &mut o.kind {
+                i.first_frame = first;
+                i.loop_mode = mode;
+                i.sync_to_root = root;
+            }
+            Arc::new(o)
+        };
+        let mut t = LayerTimeline::new();
+        t.insert_frame(99);
+        t.insert_blank_keyframe(10);
+        t.set_objects(
+            10,
+            vec![
+                instance(1, 7, 10, LoopMode::Loop, false),       // matched to the frame number
+                instance(2, 7, 50, LoopMode::Loop, false),       // offset on purpose
+                instance(3, 7, 3, LoopMode::SingleFrame, false), // a held pose
+                instance(4, 8, 10, LoopMode::Loop, false),       // a movie clip
+                instance(5, 7, 10, LoopMode::Loop, true),        // locked to the root
+            ],
+        );
+        let graphics: std::collections::HashMap<SymbolId, u32> = [(SymbolId(7), 400)].into_iter().collect();
+        assert!(t.insert_keyframe_carrying_on(25, &graphics));
+        let firsts: Vec<u32> = t.objects_at(25).iter().map(|o| o.instance().unwrap().first_frame).collect();
+        assert_eq!(firsts, vec![25, 65, 3, 10, 10]);
+        let before: Vec<u32> = t.objects_at(10).iter().map(|o| o.instance().unwrap().first_frame).collect();
+        assert_eq!(before, vec![10, 50, 3, 10, 10], "the keyframe it came from is as it was");
+        assert!(!t.insert_keyframe_carrying_on(25, &graphics), "already a keyframe");
+    }
+
     fn object(id: u64) -> Arc<Object> {
         Arc::new(Object::shape(
             ObjectId(id),
@@ -1360,9 +1682,44 @@ mod move_frames_tests {
         assert_eq!(shown(&left, 0), vec![1]);
         assert_eq!(shown(&left, 1), vec![3]);
         assert_eq!(shown(&left, 2), vec![4]);
-        assert!(shown(&left, 3).is_empty(), "the vacated frame is blank");
+        // The vacated frame after the moved ones is an ordinary frame of the
+        // last moved drawing, not a blank keyframe flashing between them.
+        assert_eq!(left.frame_kind(3), FrameKind::Span);
+        assert_eq!(shown(&left, 3), vec![4]);
         assert_eq!(shown(&left, 4), vec![4], "frame 4 still shows what it showed");
         assert_eq!(shown(&left, 5), vec![6]);
+    }
+
+    /// **Frames dropped onto an empty stretch carry on** (user 2026-11-17):
+    /// the frame after them is an ordinary frame of the moved drawing, not a
+    /// blank keyframe — on the same layer and between layers. Frames after
+    /// them that showed a drawing still keep it.
+    #[test]
+    fn frames_dropped_on_an_empty_stretch_carry_on_as_ordinary_frames() {
+        // Drawing 1 on frames 0–1, then a blank keyframe to frame 11.
+        let mut t = drawn(12, &[0]);
+        t.insert_blank_keyframe(2);
+        assert!(t.move_frames(0, 1, 5, false));
+        assert_eq!(t.frame_kind(5), FrameKind::Keyframe);
+        assert_eq!(t.frame_kind(7), FrameKind::Span, "an ordinary frame, not a blank keyframe");
+        assert_eq!(shown(&t, 7), vec![1]);
+        assert_eq!(shown(&t, 11), vec![1]);
+        assert_eq!(starts(&t), vec![0, 2, 5], "no keyframe but the moved one, and the blank one already there");
+
+        // Between layers: lifted off one, written onto another.
+        let source = drawn(12, &[0, 4]);
+        let mut target = drawn(12, &[0]);
+        target.insert_blank_keyframe(1);
+        let segment = source.segment(4, 5).unwrap();
+        target.overwrite(6, &segment);
+        assert_eq!(target.frame_kind(8), FrameKind::Span);
+        assert_eq!(shown(&target, 8), vec![5]);
+
+        // Dropped into the middle of a drawing, what follows keeps it.
+        let mut held = drawn(12, &[0]);
+        held.overwrite(3, &segment);
+        assert_eq!(held.frame_kind(5), FrameKind::Keyframe);
+        assert_eq!(shown(&held, 5), vec![1]);
     }
 
     /// A range starting part-way through a span gets a keyframe of its own

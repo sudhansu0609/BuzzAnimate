@@ -670,3 +670,110 @@ impl CutStyle {
         self.slots.iter().find(|s| s.part == part)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Default` is the measured convention.
+    #[test]
+    fn default_is_the_convention() {
+        assert_eq!(CutStyle::default(), CutStyle::animate_convention());
+        assert_eq!(GarmentRules::default().shoe_with, "Ankle");
+        assert_eq!(SlotCut::default().stacking, Stacking::UnderParent);
+    }
+
+    /// Slot part keys are unique and cover the naming profile's parts plus
+    /// Scarf, LowTorso and Pallu; `slot()` finds each and rejects unknowns
+    /// (case-sensitive).
+    #[test]
+    fn slots_are_unique_and_lookup_works() {
+        let s = CutStyle::animate_convention();
+        let mut seen = std::collections::HashSet::new();
+        for slot in &s.slots {
+            assert!(seen.insert(slot.part.clone()), "duplicate {}", slot.part);
+            assert_eq!(s.slot(&slot.part).unwrap().part, slot.part);
+        }
+        for part in [
+            "Head", "Chest", "Scarf", "Shoulder", "Elbow", "Wrist", "Hips", "Thigh", "Knee", "Ankle", "LowTorso", "Pallu",
+        ] {
+            assert!(s.slot(part).is_some(), "missing {part}");
+        }
+        assert!(s.slot("elbow").is_none());
+        assert!(s.slot("").is_none());
+    }
+
+    /// Every number in a slot is physically sensible: fractions in 0..=1,
+    /// positive proportions, a roundness that agrees with the end shape's
+    /// documented band, and everything it hides under is a real slot.
+    #[test]
+    fn slot_values_are_sensible() {
+        let s = CutStyle::animate_convention();
+        for slot in &s.slots {
+            let p = &slot.part;
+            assert!((0.0..=1.0).contains(&slot.hidden_frac), "{p} hidden_frac");
+            assert!((0.0..=1.0).contains(&slot.hidden_outline), "{p} hidden_outline");
+            assert!(slot.length_over_width > 0.0, "{p}");
+            assert!(slot.overlap_px >= 0.0 && slot.overlap_width >= 0.0, "{p}");
+            assert!(slot.cut_angle_deg.abs() <= 90.0, "{p}");
+            match &slot.pivot {
+                PivotPlace::AlongBone(f) => assert!((0.0..=1.0).contains(f), "{p} pivot"),
+                PivotPlace::FromTip(w) => assert!(*w >= 0.0, "{p} pivot"),
+                PivotPlace::OverlapCentre => {}
+            }
+            for under in &slot.hidden_under {
+                assert!(s.slot(under).is_some(), "{p} hides under unknown part {under}");
+            }
+        }
+    }
+
+    /// The four measured views are present once each with sample counts, and
+    /// `view()` looks them up by name; the flags on the style agree with them
+    /// (arms over in front, under in back).
+    #[test]
+    fn measured_views_and_flags() {
+        let s = CutStyle::animate_convention();
+        assert_eq!(s.views.len(), 4);
+        for name in ["front", "side", "back", "back34"] {
+            let v = s.view(name).unwrap_or_else(|| panic!("no {name}"));
+            assert!(v.samples > 0);
+        }
+        assert!(s.view("top").is_none());
+        assert!(s.arms_over_body_front && s.arms_under_body_back);
+        assert_eq!(s.view("front").unwrap().arms, ArmsVsBody::Over);
+        assert_eq!(s.view("side").unwrap().arms, ArmsVsBody::NearOverFarUnder);
+        assert_eq!(s.view("back").unwrap().arms, ArmsVsBody::Under);
+        assert_eq!(s.view("back34").unwrap().arms, ArmsVsBody::Under);
+        assert_eq!(CutStyle::measured_views(), s.views);
+    }
+
+    /// Garment rules and the style's with-fields only name parts that exist,
+    /// so a garment can never be assigned to a slot with no cut.
+    #[test]
+    fn garment_targets_exist() {
+        let s = CutStyle::animate_convention();
+        let g = &s.garments;
+        for part in [
+            &g.saree_skirt_with,
+            &g.saree_chest_drape_with,
+            &g.saree_feet_follow,
+            &g.shoe_with,
+            &g.hair_with,
+            &g.full_sleeve_cuff_with,
+        ] {
+            assert!(s.slot(part).is_some(), "garment targets unknown part {part}");
+        }
+        assert!(matches!(s.sleeve_with.as_str(), "arm" | "body"));
+        assert!(matches!(s.collar_with.as_str(), "body" | "head"));
+        assert!(matches!(s.cuff_with.as_str(), "forearm" | "upper_arm"));
+    }
+
+    /// An empty style (a hand-written file with no slots) answers lookups with
+    /// `None` rather than panicking.
+    #[test]
+    fn empty_style_lookups() {
+        let s = CutStyle { slots: vec![], views: vec![], ..CutStyle::default() };
+        assert!(s.slot("Head").is_none());
+        assert!(s.view("front").is_none());
+    }
+}

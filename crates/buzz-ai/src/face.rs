@@ -1059,3 +1059,280 @@ pub fn drive_mouth_track(
 ) -> LipSyncReport {
     write_track(scene, track, sound_start, layer_id, mouth_symbol, placement)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
+        Rect::new(x0, y0, x1, y1).to_path(1e-9)
+    }
+
+    fn filled(path: BezPath, rgb: (u8, u8, u8)) -> ShapeData {
+        ShapeData::filled(path, Color::from_rgba8(rgb.0, rgb.1, rgb.2, 255))
+    }
+
+    fn empty_traced() -> TracedCharacter {
+        TracedCharacter { parts: vec![], palette: vec![], uniform_width: 2.0 }
+    }
+
+    fn skeleton(height: f32) -> Skeleton {
+        Skeleton { joints: vec![], bones: vec![], face: Default::default(), character_height: height }
+    }
+
+    /// Pins CIE L* at its anchors: black is 0, white 100, and mid-grey is about 53.
+    #[test]
+    fn lightness_runs_from_black_to_white() {
+        assert!(lightness(Color::BLACK).abs() < 0.01);
+        assert!((lightness(Color::WHITE) - 100.0).abs() < 0.01);
+        let grey = lightness(Color::from_rgba8(128, 128, 128, 255));
+        assert!((grey - 53.6).abs() < 1.0, "{grey}");
+    }
+
+    /// Pins chroma: a grey has none, a saturated colour has a lot. The eye-white
+    /// test depends on this to tell white from skin.
+    #[test]
+    fn chroma_separates_grey_from_colour() {
+        assert!(chroma(Color::from_rgba8(200, 200, 200, 255)) < 1.0);
+        assert!(chroma(Color::from_rgba8(255, 0, 0, 255)) > 60.0);
+    }
+
+    /// Pins the eye-white test: light and near-neutral only. Skin (light but
+    /// coloured) and a dark pupil are not whites; an outline stroke with no
+    /// fill is judged by its stroke colour.
+    #[test]
+    fn eye_whites_are_light_and_neutral() {
+        let p = rect_path(0.0, 0.0, 10.0, 10.0);
+        assert!(is_eye_white(&filled(p.clone(), (250, 250, 250))));
+        assert!(!is_eye_white(&filled(p.clone(), (230, 170, 140))), "skin is light but coloured");
+        assert!(!is_eye_white(&filled(p.clone(), (20, 20, 20))), "a pupil is dark");
+        assert!(is_eye_white(&ShapeData::stroked(p, Color::WHITE, 1.0)));
+        assert_eq!(shape_lightness(&ShapeData { fill: None, stroke: None, ..filled(rect_path(0.0, 0.0, 1.0, 1.0), (0, 0, 0)) }), 100.0);
+    }
+
+    /// Pins mean width (2 * area / perimeter): a long thin rectangle is a line
+    /// not an eye white, a square is its half-side, and a degenerate path is 0.
+    #[test]
+    fn mean_width_tells_a_line_from_a_blob() {
+        assert!((mean_width(&rect_path(0.0, 0.0, 10.0, 10.0)) - 5.0).abs() < 1e-6);
+        assert!(mean_width(&rect_path(0.0, 0.0, 100.0, 1.0)) < EYE_WHITE_MIN_MEAN_WIDTH_PX);
+        assert_eq!(mean_width(&BezPath::new()), 0.0);
+    }
+
+    /// Pins hole removal: the pupil's hole inside an eye white is dropped so
+    /// the lid covers the pupil; a path with no holes is unchanged in area.
+    #[test]
+    fn outer_contours_drops_holes_but_keeps_the_outside() {
+        let mut ring = rect_path(0.0, 0.0, 20.0, 20.0);
+        // Opposite winding for the hole.
+        let mut hole = BezPath::new();
+        hole.move_to((5.0, 5.0));
+        hole.line_to((5.0, 15.0));
+        hole.line_to((15.0, 15.0));
+        hole.line_to((15.0, 5.0));
+        hole.close_path();
+        for el in hole.elements() {
+            ring.push(*el);
+        }
+        assert!((ring.area().abs() - 300.0).abs() < 1e-6, "ring area {}", ring.area());
+        let outer = outer_contours(&ring);
+        assert!((outer.area().abs() - 400.0).abs() < 1e-6, "{}", outer.area());
+        let plain = rect_path(0.0, 0.0, 4.0, 4.0);
+        assert!((outer_contours(&plain).area().abs() - 16.0).abs() < 1e-9);
+        assert!(outer_contours(&BezPath::new()).elements().is_empty());
+    }
+
+    /// Pins the drawn-eye split: whites (and ink) go to the white layer, a
+    /// dark fill to the pupil, a light coloured fill to the socket, all moved
+    /// so the white's centre is the origin; the lid is cut from the whites.
+    #[test]
+    fn split_drawn_eye_sorts_shapes_into_layers_around_the_centre() {
+        let white = filled(rect_path(100.0, 50.0, 120.0, 60.0), (255, 255, 255));
+        let pupil = filled(rect_path(108.0, 52.0, 112.0, 58.0), (10, 10, 10));
+        let socket = filled(rect_path(95.0, 45.0, 125.0, 65.0), (240, 190, 160));
+        let ink = ShapeData::stroked(rect_path(100.0, 50.0, 120.0, 60.0), Color::BLACK, 1.0);
+        let art = split_drawn_eye(&[white, pupil, socket], &[ink], Point::new(0.0, 0.0), (1.0, 1.0));
+        assert!((art.centre.x - 110.0).abs() < 1e-6 && (art.centre.y - 55.0).abs() < 1e-6, "{:?}", art.centre);
+        assert!((art.half_size.0 - 10.0).abs() < 1e-6 && (art.half_size.1 - 5.0).abs() < 1e-6);
+        assert_eq!(art.white.len(), 2, "the white fill and the ink on top");
+        assert_eq!(art.pupil.len(), 1);
+        assert_eq!(art.socket.len(), 1);
+        assert!(art.backing.is_none(), "no hole, no backing");
+        let lid = art.lid.expect("a lid is cut from the white");
+        let b = lid.bounding_box();
+        assert!((b.center().x).abs() < 1e-6 && (b.center().y).abs() < 1e-6, "{b:?}");
+        let moved = art.pupil[0].path.bounding_box();
+        assert!((moved.center().x - (110.0 - 110.0)).abs() < 1e-6);
+    }
+
+    /// Pins the fallback: with no drawn white, the landmark centre and size
+    /// are used and there is no lid to cut.
+    #[test]
+    fn a_drawn_eye_without_a_white_falls_back_to_the_landmarks() {
+        let pupil = filled(rect_path(0.0, 0.0, 4.0, 4.0), (0, 0, 0));
+        let art = split_drawn_eye(&[pupil], &[], Point::new(7.0, 9.0), (3.0, 2.0));
+        assert_eq!(art.centre, Point::new(7.0, 9.0));
+        assert_eq!(art.half_size, (3.0, 2.0));
+        assert!(art.lid.is_none() && art.backing.is_none());
+        assert_eq!(art.pupil.len(), 1);
+    }
+
+    /// Pins the removal box from landmarks: it is the landmark box (low
+    /// confidence points ignored) for each eye.
+    #[test]
+    fn eye_removal_boxes_follow_confident_landmarks() {
+        let mut skel = skeleton(300.0);
+        skel.face.left_eye = vec![(100.0, 50.0, 0.9), (120.0, 56.0, 0.9), (110.0, 53.0, 0.05), (900.0, 900.0, 0.01)];
+        skel.face.right_eye = vec![(200.0, 50.0, 0.9), (220.0, 56.0, 0.9)];
+        let (l, r) = eye_removal_boxes(&skel, &empty_traced());
+        assert_eq!((l.x0, l.y0, l.x1, l.y1), (100.0, 50.0, 120.0, 56.0));
+        assert_eq!((r.x0, r.x1), (200.0, 220.0));
+    }
+
+    /// Pins the fallback when landmarks are missing: a box centred near the
+    /// head, left eye on the left of the right eye, both of size within the
+    /// documented clamps.
+    #[test]
+    fn eye_removal_boxes_fall_back_to_the_head_when_no_landmarks() {
+        let skel = skeleton(400.0);
+        let (l, r) = eye_removal_boxes(&skel, &empty_traced());
+        assert!(l.center().x < r.center().x);
+        assert!((l.center().x + r.center().x) / 2.0 > 249.0 && (l.center().x + r.center().x) / 2.0 < 251.0, "symmetric about the default head x=250");
+        assert!(l.width() >= 12.0 && l.width() <= 60.0 && l.height() >= 8.0 && l.height() <= 40.0, "{l:?}");
+    }
+
+    /// Pins that a traced eye part widens the removal box so its shapes fall
+    /// inside whatever the keypoints said.
+    #[test]
+    fn a_traced_eye_part_widens_the_removal_box() {
+        let mut skel = skeleton(300.0);
+        skel.face.left_eye = vec![(100.0, 50.0, 0.9), (120.0, 56.0, 0.9)];
+        let part = TracedPart {
+            name: "Left Eye".into(),
+            depth: 0,
+            shapes: vec![filled(rect_path(90.0, 40.0, 130.0, 70.0), (255, 255, 255))],
+            ink: vec![],
+            caps: vec![],
+        };
+        let traced = TracedCharacter { parts: vec![part], ..empty_traced() };
+        let (l, _) = eye_removal_boxes(&skel, &traced);
+        assert_eq!((l.x0, l.y0, l.x1, l.y1), (90.0, 40.0, 130.0, 70.0));
+    }
+
+    /// Pins the mouth landmark boxes: under three confident points there is no
+    /// box; the feature box is the lip box padded; a shape is a feature only
+    /// when its centre is in the box and 60% of it lies there.
+    #[test]
+    fn mouth_boxes_and_features() {
+        assert!(mouth_landmark_box(&[(0.0, 0.0, 0.9), (1.0, 1.0, 0.9)]).is_none());
+        assert!(mouth_landmark_box(&[(0.0, 0.0, 0.1), (1.0, 1.0, 0.1), (2.0, 2.0, 0.1)]).is_none());
+        let lips = [(100.0, 100.0, 0.9), (140.0, 100.0, 0.9), (120.0, 110.0, 0.9)];
+        let lb = mouth_landmark_box(&lips).unwrap();
+        assert_eq!((lb.x0, lb.y0, lb.x1, lb.y1), (100.0, 100.0, 140.0, 110.0));
+        let fb = mouth_feature_box(&lips).unwrap();
+        assert!(fb.x0 < lb.x0 && fb.y0 < lb.y0 && fb.x1 > lb.x1 && fb.y1 > lb.y1);
+        let lip = filled(rect_path(105.0, 101.0, 135.0, 109.0), (200, 50, 50));
+        let skin_patch = filled(rect_path(60.0, 60.0, 180.0, 160.0), (240, 190, 160));
+        assert!(is_mouth_feature(&lip, fb));
+        assert!(!is_mouth_feature(&skin_patch, fb), "a patch far larger than the lips is underlay");
+    }
+
+    /// Pins the mouth split: lip shapes become the mouth part and the skin
+    /// patch goes to the underlay; with no landmarks the part stays whole.
+    #[test]
+    fn split_mouth_shapes_separates_lips_from_the_skin_underlay() {
+        let lips = [(100.0, 100.0, 0.9), (140.0, 100.0, 0.9), (120.0, 110.0, 0.9)];
+        let part = TracedPart {
+            name: "Mouth".into(),
+            depth: 0,
+            shapes: vec![
+                filled(rect_path(105.0, 101.0, 135.0, 109.0), (200, 50, 50)),
+                filled(rect_path(60.0, 60.0, 180.0, 160.0), (240, 190, 160)),
+            ],
+            ink: vec![],
+            caps: vec![],
+        };
+        let (mouth, under) = split_mouth_shapes(Some(&part), &lips);
+        assert_eq!(mouth.unwrap().shapes.len(), 1);
+        assert_eq!(under.len(), 1);
+        let (whole, none) = split_mouth_shapes(Some(&part), &[]);
+        assert_eq!(whole.unwrap().shapes.len(), 2);
+        assert!(none.is_empty());
+        assert!(split_mouth_shapes(None, &lips).0.is_none());
+    }
+
+    /// Pins the lid symbol's three frames: open (empty), half-blink and closed
+    /// (each a fill and an outline), as the blink control selects them.
+    #[test]
+    fn the_eyelid_symbol_has_open_half_and_closed_frames() {
+        for sym in [
+            build_eyelid_symbol(SymbolId(5), "Lid", (10.0, 6.0), Color::from_rgba8(240, 190, 160, 255), Color::BLACK, 1.0),
+            build_eyelid_symbol_from_shape(SymbolId(5), "Lid", &Ellipse::new(Point::ORIGIN, (10.0, 6.0), 0.0).to_path(0.05), Color::WHITE, Color::BLACK, 1.0),
+        ] {
+            assert_eq!(sym.layers.iter().count(), 1);
+            let layer = sym.layers.iter().next().unwrap();
+            assert_eq!(layer.frames.objects_at(0).len(), 0, "open is empty");
+            assert_eq!(layer.frames.objects_at(1).len(), 2, "half: fill + outline");
+            assert_eq!(layer.frames.objects_at(2).len(), 2, "closed: fill + outline");
+            assert_eq!(sym.registration, Point::ORIGIN);
+        }
+    }
+
+    fn composite() -> Symbol {
+        let pupil = Arc::new(Object::shape(ObjectId(9), filled(rect_path(-2.0, -2.0, 2.0, 2.0), (0, 0, 0))));
+        let eyelid = SymbolId(2);
+        build_composite_eye_symbol(SymbolId(1), "Eye", vec![], pupil, eyelid, Point::new(50.0, 40.0))
+    }
+
+    /// Pins the composite eye's structure: three named layers (Eyelid on top,
+    /// then Pupil, then White), the lid an open single-frame instance, and
+    /// the registration at the eye centre.
+    #[test]
+    fn the_composite_eye_stacks_lid_over_pupil_over_white() {
+        let eye = composite();
+        let names: Vec<&str> = eye.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Eyelid", "Pupil", "White"]);
+        assert_eq!(eye.registration, Point::new(50.0, 40.0));
+        let lid = eye.layers.iter().find(|l| l.name == "Eyelid").unwrap();
+        let inst = lid.frames.objects_at(0)[0].instance().unwrap().clone();
+        assert_eq!((inst.loop_mode, inst.first_frame, inst.symbol), (LoopMode::SingleFrame, 0, SymbolId(2)));
+    }
+
+    /// Pins gaze control: the pupil moves by the gaze fraction times its
+    /// travel, gaze is clamped to +-1, and a symbol with no Pupil layer is
+    /// left alone.
+    #[test]
+    fn look_at_translates_the_pupil_within_its_travel() {
+        let mut eye = composite();
+        let pupil_t = |eye: &Symbol| {
+            let l = eye.layers.iter().find(|l| l.name == "Pupil").unwrap();
+            l.frames.objects_at(0)[0].transform.translation()
+        };
+        set_eye_look_at(&mut eye, 0.5, -1.0, (8.0, 4.0));
+        let t = pupil_t(&eye);
+        assert!((t.x - 4.0).abs() < 1e-9 && (t.y + 4.0).abs() < 1e-9, "{t:?}");
+        set_eye_look_at(&mut eye, 9.0, 9.0, (8.0, 4.0));
+        let t = pupil_t(&eye);
+        assert!((t.x - 8.0).abs() < 1e-9 && (t.y - 4.0).abs() < 1e-9, "clamped to the travel: {t:?}");
+        let mut bare = Symbol::new(SymbolId(3), "x", buzz_scene::SymbolKind::Graphic);
+        let before = bare.clone();
+        set_eye_look_at(&mut bare, 1.0, 1.0, (1.0, 1.0));
+        assert_eq!(bare, before);
+    }
+
+    /// Pins blink control: t maps to lid frame 0 (<0.33), 1 (<0.67), 2.
+    #[test]
+    fn blink_selects_the_lid_frame_by_amount() {
+        let frame_after = |t: f64| {
+            let mut eye = composite();
+            set_eye_blink(&mut eye, t);
+            let l = eye.layers.iter().find(|l| l.name == "Eyelid").unwrap();
+            l.frames.objects_at(0)[0].instance().unwrap().first_frame
+        };
+        assert_eq!(frame_after(0.0), 0);
+        assert_eq!(frame_after(0.32), 0);
+        assert_eq!(frame_after(0.5), 1);
+        assert_eq!(frame_after(0.67), 2);
+        assert_eq!(frame_after(1.0), 2);
+    }
+}

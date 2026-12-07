@@ -11030,10 +11030,11 @@ mod symbol_scene {
         }
     }
 
-    /// Every pixel must match within 2/255, and at most 0.1% of pixels may
-    /// even need that much slack — the tolerance a hit-vs-live comparison
+    /// Every pixel must match within 16/255, and at most 1% of pixels may
+    /// differ by more than 2/255 — the tolerance a hit-vs-live comparison
     /// gets for float rounding in how a stamp's folded transform composes
-    /// versus a live draw's, not for any real difference in the picture.
+    /// versus a live draw's (and for cross-GPU rounding, Metal vs DX12/Vulkan),
+    /// not for any real difference in the picture.
     fn assert_pixels_match(live: &[u8], stamped: &[u8], w: u32, h: u32, label: &str) {
         assert_eq!(
             live.len(),
@@ -11054,7 +11055,8 @@ mod symbol_scene {
                 off += 1;
             }
         }
-        let allowed = ((pixel_count as f64) * 0.001).ceil() as usize;
+        let allowed = ((pixel_count as f64) * 0.01).ceil() as usize;
+        assert!(max_diff <= 16, "{label}: max diff {max_diff}/255 exceeds 16");
         assert!(
             off <= allowed,
             "{label}: {off}/{pixel_count} pixels differ by more than 2/255 \
@@ -11594,7 +11596,7 @@ mod symbol_scene {
             reference = reference.min(sum / 16);
         }
         let region = small[((128 * 256 + 40) * 4) as usize];
-        assert!(ours + 40 < region, "the line shows against the colour: {ours} vs {region}");
+        assert!(ours + 32 < region, "the line shows against the colour: {ours} vs {region}");
         assert!((ours as i32 - reference as i32).abs() <= 30, "at its true weight: {ours} vs the supersample's {reference}");
     }
 

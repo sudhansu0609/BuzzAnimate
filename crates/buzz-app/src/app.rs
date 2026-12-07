@@ -1987,10 +1987,14 @@ pub struct App {
     #[cfg(target_os = "macos")]
     native_jsfl_scan: f64,
     /// The document tabs and the scene/symbol path were drawn in the title
-    /// row this frame (the menus being in the macOS menu bar), so the strip
-    /// above the stage is not drawn — and what was clicked in them, handled
-    /// where that strip's clicks are.
+    /// row this frame (beside the window's own menus, or with the menus in the
+    /// macOS menu bar), so the strip above the stage is not drawn — and what
+    /// was clicked in them, handled where that strip's clicks are.
     tabs_in_title: Option<Option<TabAction>>,
+    /// How wide the window's own menus drew last frame, so the title row can
+    /// give them exactly that and the rest of the line to the scene path and
+    /// the document tabs. `None` until they have been drawn once.
+    menu_natural_width: Option<f32>,
     /// Every section on screen this frame, for a dragged panel to be dropped
     /// on. Filled as the sections are drawn, like `dock_rects`.
     drop_zones: Vec<DropZone>,
@@ -2280,6 +2284,7 @@ impl App {
             #[cfg(target_os = "macos")]
             native_jsfl_scan: f64::NEG_INFINITY,
             tabs_in_title: None,
+            menu_natural_width: None,
             drop_zones: Vec::new(),
             edge_zones: Vec::new(),
             window_carry: None,
@@ -7050,13 +7055,49 @@ impl App {
             return;
         }
 
-        let menu_width = (ui.available_width() - DRAG_ZONE_MIN).max(0.0);
+        // **The same one line as the Mac's title row** (user 2026-12-07:
+        // "i want exact same layout, no deviation at all"). The menus have to
+        // be in the window here, so they take exactly their own width and the
+        // scene path and the document tabs follow them on this line — the
+        // strip they had above the stage is not drawn, and the stage has the
+        // same height as on the Mac. The very first frame measures the menus
+        // unseen, so the row is laid out the same from the first frame on
+        // rather than jumping once their width is known.
+        let room = ui.available_width();
+        let state = self.menu_state(template_names, sequence_menu, can_undo, can_redo);
+        let first = if self.menu_natural_width.is_none() {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("menu-measure")
+                    .max_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(room.max(1.0), ui.available_height().max(1.0))))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .sizing_pass()
+                    .invisible(),
+            );
+            Some(panels::menu_bar_sized(&mut child, &state).1)
+        } else {
+            None
+        };
+        let natural = self.menu_natural_width.or(first).filter(|w| *w > 0.0 && *w + DRAG_ZONE_MIN <= room);
+        let menu_width = natural.unwrap_or((room - DRAG_ZONE_MIN).max(0.0));
         let menu_rect =
             egui::Rect::from_min_size(ui.cursor().min, egui::vec2(menu_width, ui.available_height()));
-        let state = self.menu_state(template_names, sequence_menu, can_undo, can_redo);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
-            commands.extend(panels::menu_bar(ui, &state));
-        });
+        let measured = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
+                let (raised, width) = panels::menu_bar_sized(ui, &state);
+                commands.extend(raised);
+                width
+            })
+            .inner;
+        if self.menu_natural_width != Some(measured) {
+            self.menu_natural_width = Some(measured);
+            ui.ctx().request_repaint();
+        }
+        if natural.is_some() {
+            ui.add_space(ui.spacing().item_spacing.x);
+            let tabs = self.breadcrumb_then_tabs(ui, commands, true);
+            self.tabs_in_title = Some(tabs);
+        }
     }
 
     /// The menus in the macOS menu bar: built (or built again, when anything
@@ -7236,7 +7277,12 @@ impl App {
         });
         // Less the spacing egui puts between the gap and the tabs after it.
         let gap = (ui.available_width() - tabs_max - spacing - 2.0).max(spacing);
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(gap, height), egui::Sense::click_and_drag());
+        // A fixed id rather than an automatic one: a press is matched to the
+        // widget under it on the frame before, and the menus' unseen measuring
+        // pass on the very first frame shifts every automatic id after it, so
+        // a drag begun on that frame would otherwise belong to no widget.
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(gap, height), egui::Sense::hover());
+        let response = ui.interact(rect, egui::Id::new(("breadcrumb-tabs-gap", title)), egui::Sense::click_and_drag());
         if title {
             self.title_rects.drag = Some(rect);
             self.queue_title_drag(&response);
@@ -7408,6 +7454,7 @@ impl App {
         let mut close = false;
         let mut dock = false;
         let mut float = false;
+        let mut remove = false;
         let window = egui::Window::new(id.title())
             .id(egui::Id::new(("icon-strip-flyout", id)))
             .anchor(egui::Align2::RIGHT_TOP, offset)
@@ -7420,10 +7467,37 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(id.title());
+                    // **Everything in the three dots** (user 2026-12-07): Dock,
+                    // Float and Close were three buttons written out on this
+                    // header; they are one "..." menu now, as on every panel.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close |= ui.small_button("Close").clicked();
-                        float |= ui.small_button("Float").on_hover_text("A window of its own, anywhere").clicked();
-                        dock |= ui.small_button("Dock").on_hover_text("Into the right column, beside Properties").clicked();
+                        ui.spacing_mut().button_padding = egui::vec2(3.0, 1.0);
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                        egui::containers::menu::MenuButton::from_button(egui::Button::new(
+                            egui::RichText::new(PANEL_MENU).small(),
+                        ))
+                        .ui(ui, |ui| {
+                            if ui.button("Dock in the Right Column").on_hover_text("Into the right column, beside Properties").clicked() {
+                                dock = true;
+                                ui.close();
+                            }
+                            if ui.button("Float").on_hover_text("A window of its own, anywhere").clicked() {
+                                float = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Close").on_hover_text("Close this pop-out; its icon stays in the strip").clicked() {
+                                close = true;
+                                ui.close();
+                            }
+                            if ui.button("Close Panel").on_hover_text("Take this panel off the strip; Window opens it again").clicked() {
+                                remove = true;
+                                ui.close();
+                            }
+                        })
+                        .0
+                        .on_hover_text("Dock, float or close this panel");
                     });
                 });
                 ui.separator();
@@ -7445,6 +7519,9 @@ impl App {
             close = true;
         } else if float {
             self.editor.workspace.float_at(id, (rect.left(), rect.top()));
+            close = true;
+        } else if remove {
+            self.editor.workspace.move_to(id, buzz_ui::Dock::Hidden);
             close = true;
         }
         // **Every pop-out stays open until it is closed** — its Close
@@ -23620,7 +23697,7 @@ fn section_header(
         ui.horizontal(|ui| {
             ui.set_width(ui.available_width());
             // Every plain button in this strip — the grip, the roll-up
-            // chevron, the "..." menu, "Dock"/"Float" — is a ghost button:
+            // chevron, the "..." menu — is a ghost button:
             // no fill at rest, `Palette::hover()` on hover (already the
             // theme's own `widgets.hovered.bg_fill`, untouched here), the
             // one thing this scope changes. Stage 2, item 3: "Rest: no
@@ -23651,6 +23728,29 @@ fn section_header(
                 .ui(ui, |ui| {
                     if locked {
                         ui.label(egui::RichText::new("The layout is locked").small().weak());
+                        ui.separator();
+                    }
+
+                    // **Dock Back**, for a floating window: to wherever it was
+                    // docked before it floated, not always Right. It was a
+                    // "Dock" button on the header itself, as docked panels had
+                    // "Float"; both live in this menu now (user 2026-12-07:
+                    // "it shall all be inside the three dots"), so the header
+                    // is as plain as the Mac's.
+                    if !collapsible {
+                        if ui
+                            .add_enabled(!locked, egui::Button::new("Dock Back"))
+                            .on_hover_text("Dock this panel back where it was before it floated")
+                            .clicked()
+                        {
+                            let home = workspace
+                                .slot(section.front)
+                                .map(|s| s.home)
+                                .filter(|d| d.is_docked())
+                                .unwrap_or(buzz_ui::Dock::Right);
+                            out.section_moves.push((section.front, home));
+                            ui.close();
+                        }
                         ui.separator();
                     }
 
@@ -23747,44 +23847,7 @@ fn section_header(
                     }
                 });
                 let _ = panel_menu_inner;
-                panel_menu.on_hover_text("Move, group, float or close this panel");
-
-                // Quick Float or Dock button when room allows (leaves narrow columns untouched).
-                let can_quick_toggle = ui.available_width() >= 140.0;
-                if can_quick_toggle {
-                    if !collapsible {
-                        // In a floating window: offer 1-click Dock back to
-                        // sidebar — to wherever it was docked before it
-                        // floated, not always Right.
-                        if ui
-                            .add_enabled(
-                                !locked,
-                                egui::Button::new(egui::RichText::new("Dock").small()),
-                            )
-                            .on_hover_text("Dock this panel back into the sidebar")
-                            .clicked()
-                        {
-                            let home = workspace
-                                .slot(section.front)
-                                .map(|s| s.home)
-                                .filter(|d| d.is_docked())
-                                .unwrap_or(buzz_ui::Dock::Right);
-                            out.section_moves.push((section.front, home));
-                        }
-                    } else if section.front != buzz_ui::PanelId::Tools {
-                        // In a docked panel: offer 1-click Float into a window
-                        if ui
-                            .add_enabled(
-                                !locked,
-                                egui::Button::new(egui::RichText::new("Float").small()),
-                            )
-                            .on_hover_text("Float this panel into a window over the stage")
-                            .clicked()
-                        {
-                            out.section_floats.push((section.front, (340.0, 180.0)));
-                        }
-                    }
-                }
+                panel_menu.on_hover_text("Dock, float, move, group or close this panel");
 
                 // Whatever the menu left over holds the roll-up triangle and
                 // the tabs.
@@ -32654,7 +32717,16 @@ mod layer_rig_ui_tests {
         let shown = texts(&out);
         let find = |v: &[(String, egui::Rect)], label: &str| v.iter().rev().find(|(t, _)| t == label).map(|(_, r)| *r);
         let tab = find(&shown, "Timeline").expect("the Timeline tab");
-        let dock = find(&shown, "Dock").expect("Dock");
+        // The header's right end is its "..." menu (Dock and Float are inside
+        // it since 2026-12-07): the rightmost "..." on the Timeline tab's row.
+        let dock = shown
+            .iter()
+            .filter(|(t, r)| t == PANEL_MENU && r.center().y > tab.min.y - 4.0 && r.center().y < tab.max.y + 4.0)
+            .map(|(_, r)| *r)
+            .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .expect("the Timeline header's ... menu");
+        assert!(find(&shown, "Dock").is_none(), "no Dock button written out on the header");
+        assert!(find(&shown, "Float").is_none(), "no Float button written out on any header");
         assert!(find(&shown, "Folder").is_some(), "the layer tools are shown");
         for always in ["Talk Range", "Copy Stage", "Bring Character"] {
             assert!(find(&shown, always).is_some(), "{always} is on the row");

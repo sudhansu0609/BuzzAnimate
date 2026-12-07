@@ -702,7 +702,7 @@ fn flfile_is_confined_to_the_asset_root() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("assets");
     std::fs::create_dir_all(&root).unwrap();
-    let uri = root.display().to_string();
+    let uri = root.display().to_string().replace('\\', "/");
     let mut scene = Scene::default();
     let ctx = ScriptContext { asset_root: Some(root.clone()), ..Default::default() };
     let src = format!("var u = '{uri}/note.txt';

@@ -1445,20 +1445,28 @@ fn a_brow_bar_in_the_head_is_a_fill_and_an_eye_ring_is_ink() {
 
 /// (p) T9e: the under-paint leaves the brow untouched. The fills are traced from the
 /// under-painted picture, so a brow the under-paint had repainted with skin would be
-/// covered by skin-coloured fills: no fill lighter than L* 45 covers over 15 % of the
-/// brow's pixels (the arm-coloured region has a hole where the brow is).
+/// covered by skin-coloured fills. Fills may run under the brow (trace's `grow_under`),
+/// so only the top fill at each pixel is what shows: the visible fill is lighter than
+/// L* 45 on no more than 15 % of the brow's pixels.
 #[test]
 fn the_under_paint_leaves_a_brow_mass_untouched() {
     let (f, _, brow) = brow_fixture();
     // I5: T9e — `paint_under_ink` is the T9e under-paint (Ink + colour fills run under every ink shape).
     let t = trace_t9e(&f);
-    let light: Vec<&BezPath> = traced_fills(&t)
-        .into_iter()
-        .filter(|(_, s)| lightness_of(fill_rgb(s)) > 45.0)
-        .map(|(_, s)| &s.path)
-        .collect();
-    let covered = covered_share(light.iter().copied(), &brow);
-    assert!(covered <= 0.15, "light fills cover {:.0} % of the brow: the under-paint changed it", covered * 100.0);
+    // Only the topmost fill at each brow pixel is what shows (later = on top).
+    let mut top_light: Vec<Option<bool>> = vec![None; brow.len()];
+    for (_, s) in traced_fills(&t) {
+        let cov = coverage([&s.path]);
+        let light = lightness_of(fill_rgb(s)) > 45.0;
+        for (slot, &i) in top_light.iter_mut().zip(brow.iter()) {
+            if cov[i] {
+                *slot = Some(light);
+            }
+        }
+    }
+    let n = top_light.iter().filter(|v| **v == Some(true)).count();
+    let covered = n as f64 / brow.len() as f64;
+    assert!(covered <= 0.15, "visible light fills cover {:.0} % of the brow: the under-paint changed it", covered * 100.0);
 }
 
 /// (n) A region straddling three parts with shares 80 / 15 / 5 % comes out as THREE

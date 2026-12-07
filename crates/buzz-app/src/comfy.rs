@@ -932,9 +932,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("buzz-comfy-desktop-{}", std::process::id()));
         let install = root.join("ComfyUI-Installs/ComfyUI");
         let checkout = install.join("ComfyUI");
-        std::fs::create_dir_all(checkout.join(".venv/bin")).unwrap();
+        let venv_python = if cfg!(windows) { ".venv/Scripts/python.exe" } else { ".venv/bin/python" };
+        std::fs::create_dir_all(checkout.join(venv_python).parent().unwrap()).unwrap();
         std::fs::write(checkout.join("main.py"), "").unwrap();
-        std::fs::write(checkout.join(".venv/bin/python"), "").unwrap();
+        std::fs::write(checkout.join(venv_python), "").unwrap();
         let support = root.join("support");
         std::fs::create_dir_all(support.join("instance-model-paths")).unwrap();
         std::fs::write(support.join("instance-model-paths/inst-1.yaml"), "").unwrap();
@@ -948,8 +949,8 @@ mod tests {
         let settings = json!({"outputDir": output, "inputDir": "/no/such/folder"});
         let found = Install::from_desktop_json(&installs, &settings, &support).expect("the installed instance");
         assert_eq!(found.dir, checkout);
-        assert_eq!(found.python, checkout.join(".venv/bin/python"));
-        let model_paths = support.join("instance-model-paths/inst-1.yaml").display().to_string();
+        assert_eq!(found.python, checkout.join(venv_python));
+        let model_paths = support.join("instance-model-paths").join("inst-1.yaml").display().to_string();
         assert_eq!(
             found.args,
             vec![

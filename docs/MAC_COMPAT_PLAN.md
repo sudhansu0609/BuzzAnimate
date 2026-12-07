@@ -14,7 +14,7 @@ it does on Windows, without changing anything on Windows.
 | M4 | Logs, script data, Animate folders on macOS | done-verified on Windows, Mac run pending | 2026-11-05 | Diffs reviewed: Windows lookups unchanged; `buzz-script --lib` 43 passed, `jsfl` 2 passed; mac-check ok |
 | M5 | ComfyUI on macOS: find Desktop (port 8000), start `main.py` | done-verified on Windows, Mac run pending | 2026-11-05 | Diff reviewed: Windows `.bat` path unchanged; `comfy` 5 passed; mac-check ok |
 | M6 | `BuzzAnimate.app` bundle (Dock icon, mic permission), Intel-Mac message | revised in review, Mac run pending | 2026-11-05 | Review: a wrapper script that execs the binary loses the bundle identity (name, icon, mic text), so the binary is now copied into the bundle, `LSEnvironment BUZZ_HOME` points at the repo, and `main.rs` changes to `buzz_home()` on macOS when started outside it. README uses `bash tools/make-macos-app.sh` (exec bit not in git). `bash -n` ok; not run (needs a Mac) |
-| M7 | macOS CI workflow file (not pushed until the user says so) | written, not pushed | 2026-11-05 | `.github/workflows/macos.yml` reviewed (workflow_dispatch, macos-14) |
+| M7 | macOS CI workflow file | pushed on split-sky-menus-library (09a6d75), not run | 2026-11-05 | `.github/workflows/macos.yml` reviewed (workflow_dispatch, macos-14) |
 | M8 | Checks only a real Mac can do | waiting for a Mac / CI | | |
 
 ## What was found (2026-11-05)

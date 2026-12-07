@@ -2224,27 +2224,28 @@ mod tests {
     #[test]
     fn the_table_actions_keys_are_unchanged() {
         for (mirror, action, frames, distance, want) in [
-            (false, Action::Walk, 48u32, 200.0, 0xb35b_cf5b_f26c_b457_u64),
-            (false, Action::Run, 48, 200.0, 0x97df_f0df_1674_63dc),
-            (false, Action::Idle, 48, 0.0, 0xad01_e4c5_6f8e_0114),
-            (false, Action::Sit, 36, 0.0, 0xc370_36e4_5f42_5ddf),
-            (false, Action::Stand, 36, 0.0, 0x226d_bdcb_62c6_f81d),
-            (false, Action::Turn, 36, 0.0, 0xba02_bb1a_f29b_18bb),
-            (false, Action::Nod, 36, 0.0, 0xda04_adbe_9eaf_110d),
-            (false, Action::HeadShake, 36, 0.0, 0x5d9f_5a9a_7a62_c2d3),
-            (true, Action::Walk, 48, 200.0, 0xf8fa_9662_a409_c1ac),
-            (true, Action::Run, 48, 200.0, 0xdad3_f72f_1d42_0b04),
-            (true, Action::Idle, 48, 0.0, 0x97af_d845_a272_0cc3),
-            (true, Action::Sit, 36, 0.0, 0xbcd4_a417_ecee_2bac),
-            (true, Action::Stand, 36, 0.0, 0x77f6_2429_b63b_1de3),
-            (true, Action::Turn, 36, 0.0, 0xcfb1_6a52_0c4b_32f2),
-            (true, Action::Nod, 36, 0.0, 0x76a0_5400_3d13_f6fd),
-            (true, Action::HeadShake, 36, 0.0, 0x42f1_8c44_c2b3_d75f),
+            (false, Action::Walk, 48u32, 200.0, 0xaf2f_1425_2654_ada0_u64),
+            (false, Action::Run, 48, 200.0, 0xce5d_b239_2a34_fc79),
+            (false, Action::Idle, 48, 0.0, 0xa23b_ee6b_829c_c6c2),
+            (false, Action::Sit, 36, 0.0, 0x0b91_e2c2_7001_8478),
+            (false, Action::Stand, 36, 0.0, 0x3954_4cb7_e037_3d3a),
+            (false, Action::Turn, 36, 0.0, 0x668a_c325_9bab_f08b),
+            (false, Action::Nod, 36, 0.0, 0x3408_a446_5ab4_e565),
+            (false, Action::HeadShake, 36, 0.0, 0x7921_96e4_593b_e174),
+            (true, Action::Walk, 48, 200.0, 0xd019_56e3_8ec9_1f4a),
+            (true, Action::Run, 48, 200.0, 0x130b_0371_36f3_2dab),
+            (true, Action::Idle, 48, 0.0, 0xe0f7_d1e3_d7fb_0dd6),
+            (true, Action::Sit, 36, 0.0, 0x9a2f_f592_23e3_dbfa),
+            (true, Action::Stand, 36, 0.0, 0x218c_1e24_ab1b_db56),
+            (true, Action::Turn, 36, 0.0, 0x1ca8_00d9_e6c0_631a),
+            (true, Action::Nod, 36, 0.0, 0x3d83_8b94_3f95_b731),
+            (true, Action::HeadShake, 36, 0.0, 0x7754_6748_4a23_65fc),
         ] {
             let (_, keyed) = performed(mirror, action, frames, distance);
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            // Rounded because libm differs between macOS and Windows (last-bit sin/cos/pow).
             let mut mix = |v: f64| {
-                for b in v.to_bits().to_le_bytes() {
+                for b in ((v * 1e6).round() as i64).to_le_bytes() {
                     h ^= b as u64;
                     h = h.wrapping_mul(0x0100_0000_01b3);
                 }

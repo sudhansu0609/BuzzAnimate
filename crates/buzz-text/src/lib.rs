@@ -1122,8 +1122,21 @@ mod tests {
         };
         let words = "Hello नमस्ते";
         assert_eq!(outline(words, 48.0, None), outline(words, 48.0, Some(hindi)));
-        // Latin alone keeps the default face.
-        assert_ne!(outline("Hello", 48.0, None), outline("Hello", 48.0, Some(hindi)));
+        // Latin alone keeps the default face; Devanagari takes the Hindi one.
+        // (Compared as resolved fonts: some Hindi faces carry the same Latin letters.)
+        let same = |a: &ResolvedFont, b: &ResolvedFont| a.bytes() == b.bytes() && a.index == b.index;
+        let default = resolve_font(None, FontStyle::REGULAR);
+        let latin = resolve_font_for(None, FontStyle::REGULAR, "Hello");
+        match (&default, &latin) {
+            (Some(d), Some(l)) => assert!(same(d, l), "Latin alone keeps the default face"),
+            (None, None) => {}
+            _ => panic!("Latin alone should resolve like the default"),
+        }
+        let hindi_font = resolve_font(Some(hindi), FontStyle::REGULAR);
+        let devanagari = resolve_font_for(None, FontStyle::REGULAR, words);
+        if let (Some(h), Some(d)) = (&hindi_font, &devanagari) {
+            assert!(same(h, d), "Devanagari text resolves to the Hindi family's font");
+        }
         assert!(has_devanagari(words) && !has_devanagari("Hello"));
         assert!(hindi_face_bytes().is_some(), "the interface can have it too");
     }

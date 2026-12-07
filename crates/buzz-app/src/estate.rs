@@ -1770,7 +1770,8 @@ mod tests {
         let failure = reach(&rooted, &rooted.buzzedit, true, None).unwrap_err();
         assert!(!failure.not_running && failure.message.contains("START_APP.vbs"), "{failure:?}");
 
-        assert_eq!(root_above(&dir.join("BuzzAnimate").join("target")), None);
+        // Not `None`: a real BuzzcafStudio folder above the temp dir (e.g. %LOCALAPPDATA%) may exist.
+        assert_ne!(root_above(&dir.join("BuzzAnimate").join("target")), Some(dir.clone()));
         std::fs::create_dir_all(dir.join("BuzzEdit")).unwrap();
         assert_eq!(root_above(&dir.join("BuzzAnimate").join("target")), Some(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);

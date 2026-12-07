@@ -106,15 +106,27 @@ pub struct SequenceMenuInfo {
 
 /// Draw the menu bar. Returns whatever the user chose.
 pub fn menu_bar(ui: &mut Ui, state: &MenuState<'_>) -> Vec<Command> {
+    menu_bar_sized(ui, state).0
+}
+
+/// [`menu_bar`], also giving the width the menus themselves took.
+///
+/// `egui::MenuBar` claims the whole width it is handed, so its response says
+/// nothing about how wide the menus are. The cursor after the last menu does:
+/// that is what lets the window's title row hand the rest of the line to the
+/// scene path and the document tabs, as the Mac's title row does.
+pub fn menu_bar_sized(ui: &mut Ui, state: &MenuState<'_>) -> (Vec<Command>, f32) {
     let mut raised = Vec::new();
+    let mut width = 0.0;
     egui::MenuBar::new().ui(ui, |ui| {
         raised = build_menus(&mut MenuUi::Egui(ui), state);
+        width = ui.cursor().min.x - ui.max_rect().min.x;
 
         // Reset Layout lives in Window ▸ Workspace only (user 2026-11-28):
         // a button at the end of the menu bar was one stray click from
         // throwing the whole layout away.
     });
-    raised
+    (raised, width)
 }
 
 /// **The menus**, written once against [`MenuUi`]: drawn into the window's
@@ -5300,10 +5312,23 @@ fn color_swatch_picker(ui: &mut Ui, target: egui::Id, color: &mut Color32) -> (b
                 if crate::screen_color::available()
                     && ui
                         .button("Colours\u{2026}")
-                        .on_hover_text("Open the macOS Colors window, linked to this swatch (its own sampler takes a colour from another program)")
+                        .on_hover_text(if cfg!(target_os = "macos") {
+                            "Open the macOS Colors window, linked to this swatch (its own sampler takes a colour from another program)"
+                        } else {
+                            "Open the Windows colour window, linked to this swatch"
+                        })
                         .clicked()
                 {
                     crate::screen_color::open_panel(target, from_egui(*color));
+                    ui.close();
+                }
+                if crate::screen_color::screen_pick_available()
+                    && ui
+                        .button("Pick from Screen")
+                        .on_hover_text("Click anywhere on the screen, in any program, to take that colour (Esc to stop)")
+                        .clicked()
+                {
+                    crate::screen_color::pick_from_screen(ui.ctx(), target);
                     ui.close();
                 }
             });

@@ -12,6 +12,11 @@
 //! its own loupe) linked to one swatch; [`poll_panel`] reads it back each
 //! frame while it is up.
 //!
+//! On Windows [`open_panel`] shows the system Choose Colour dialog
+//! (`ChooseColorW`, on a thread of its own, with custom colours kept between
+//! opens) and [`pick_from_screen`] samples a colour from any program: click it,
+//! Esc to cancel. Both arrive through [`poll_panel`].
+//!
 //! On other platforms neither exists and [`available`] says so, so the
 //! buttons are simply not drawn.
 
@@ -20,7 +25,25 @@ use peniko::Color;
 
 /// Whether this platform has a screen sampler and a colour panel.
 pub fn available() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", windows))
+}
+
+/// Whether [`pick_from_screen`] works here (Windows; the Mac's Colors window has its own sampler).
+pub fn screen_pick_available() -> bool {
+    cfg!(windows)
+}
+
+/// Sample a colour from anywhere on the screen for the swatch `target`: the
+/// next left click takes the colour under the pointer, Esc cancels. The pick
+/// arrives through [`poll_panel`].
+pub fn pick_from_screen(ctx: &egui::Context, target: Id) {
+    #[cfg(windows)]
+    {
+        win::pick_from_screen(target);
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    #[cfg(not(windows))]
+    let _ = (ctx, target);
 }
 
 /// Start the stage eyedropper for the swatch `target`. The pick, if one is
@@ -84,7 +107,9 @@ pub fn take(target: Id) -> Option<Color> {
 pub fn open_panel(target: Id, color: Color) {
     #[cfg(target_os = "macos")]
     mac::open_panel(target, color);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    win::open_panel(target, color);
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (target, color);
 }
 
@@ -93,7 +118,9 @@ pub fn open_panel(target: Id, color: Color) {
 pub fn poll_panel(ctx: &egui::Context, target: Id) -> Option<Color> {
     #[cfg(target_os = "macos")]
     return mac::poll_panel(ctx, target);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return win::poll_panel(ctx, target);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (ctx, target);
         None
@@ -185,6 +212,130 @@ mod mac {
         }
         *linked = Some((id, now));
         Some(to_color(now))
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use egui::Id;
+    use peniko::Color;
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        ChooseColorW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    /// A finished pick or dialog result, waiting for its swatch to poll it.
+    static RESULT: Mutex<Option<(Id, [u8; 4])>> = Mutex::new(None);
+    /// Custom colours of the dialog, kept for the whole run like the Mac panel's palette.
+    static CUSTOM: Mutex<[u32; 16]> = Mutex::new([0x00FF_FFFF; 16]);
+    /// How many dialog or sampler threads are running.
+    static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+    struct Busy;
+    impl Busy {
+        fn new() -> Self {
+            BUSY.fetch_add(1, Ordering::SeqCst);
+            Busy
+        }
+    }
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            BUSY.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn store(target: Id, rgba: [u8; 4]) {
+        if let Ok(mut r) = RESULT.lock() {
+            *r = Some((target, rgba));
+        }
+    }
+
+    pub fn open_panel(target: Id, color: Color) {
+        let [r, g, b, a] = color.to_rgba8().to_u8_array();
+        let busy = Busy::new();
+        let spawned = std::thread::Builder::new().name("choose-colour".into()).spawn(move || {
+            let _busy = busy;
+            let mut custom = CUSTOM.lock().map(|c| *c).unwrap_or([0x00FF_FFFF; 16]);
+            // SAFETY: an all-zero CHOOSECOLORW is valid (null pointers, no flags); the
+            // fields the call reads are filled in below and `custom` outlives the call.
+            let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+            cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+            cc.rgbResult = u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16);
+            cc.lpCustColors = custom.as_mut_ptr();
+            cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
+            // SAFETY: `cc` is a fully initialised CHOOSECOLORW.
+            let ok = unsafe { ChooseColorW(&mut cc) } != 0;
+            if let Ok(mut c) = CUSTOM.lock() {
+                *c = custom;
+            }
+            if ok {
+                let c = cc.rgbResult;
+                store(target, [(c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8, a]);
+            }
+        });
+        // `busy` moved into the closure; if the spawn failed it was dropped with it.
+        let _ = spawned;
+    }
+
+    pub fn pick_from_screen(target: Id) {
+        let busy = Busy::new();
+        let spawned = std::thread::Builder::new().name("screen-sampler".into()).spawn(move || {
+            let _busy = busy;
+            let down = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000 != 0;
+            let start = Instant::now();
+            // Let the click that pressed the button end first.
+            while down(VK_LBUTTON) && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            while start.elapsed() < Duration::from_secs(30) {
+                if down(VK_ESCAPE) {
+                    return;
+                }
+                if down(VK_LBUTTON) {
+                    let mut p = POINT { x: 0, y: 0 };
+                    // SAFETY: `p` is a valid POINT; the screen DC is released below.
+                    unsafe {
+                        if GetCursorPos(&mut p) != 0 {
+                            let dc = GetDC(std::ptr::null_mut());
+                            if !dc.is_null() {
+                                let c = GetPixel(dc, p.x, p.y);
+                                ReleaseDC(std::ptr::null_mut(), dc);
+                                if c != 0xFFFF_FFFF {
+                                    store(
+                                        target,
+                                        [(c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8, 255],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        });
+        let _ = spawned;
+    }
+
+    pub fn poll_panel(ctx: &egui::Context, target: Id) -> Option<Color> {
+        if BUSY.load(Ordering::SeqCst) > 0 {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let mut r = RESULT.lock().ok()?;
+        match *r {
+            Some((id, [red, g, b, a])) if id == target => {
+                *r = None;
+                Some(Color::from_rgba8(red, g, b, a))
+            }
+            _ => None,
+        }
     }
 }
 

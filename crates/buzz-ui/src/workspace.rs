@@ -814,7 +814,19 @@ pub const COLUMN_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 216.0..=900.0;
 /// so the floor is one button and those 32 and a little over: dragged to
 /// it, every tool is whole. It was the button and the margins without the
 /// scroll bar, which cut each button down to three quarters of itself.
-pub const LEFT_WIDTH_RANGE: std::ops::RangeInclusive<f32> = (crate::theme::Metrics::TOOL_BUTTON + 34.0)..=400.0;
+///
+/// **Narrower when the column is the tool strip alone** (user 2026-12-07:
+/// "it shall be only wide enough that the icon is still seen if I drag it to
+/// the very left"): its header is only the "..." menu and its frames drop to
+/// a couple of points a side, so one button and [`TOOLS_ONLY_LEFT_MIN`] is
+/// all it needs — see [`Workspace::left_floor`]. This range starts there; a
+/// left column holding anything else keeps [`LEFT_WIDTH_FLOOR`].
+pub const LEFT_WIDTH_RANGE: std::ops::RangeInclusive<f32> = TOOLS_ONLY_LEFT_MIN..=400.0;
+/// The narrowest a left column holding more than the tool strip is drawn.
+pub const LEFT_WIDTH_FLOOR: f32 = crate::theme::Metrics::TOOL_BUTTON + 34.0;
+/// The narrowest the tool strip alone is drawn: one 28 px button, two points
+/// of panel margin and two of body margin a side, and four of slack.
+pub const TOOLS_ONLY_LEFT_MIN: f32 = crate::theme::Metrics::TOOL_BUTTON + 12.0;
 /// The tool strip's own width: **three** 28 px buttons side by side — the
 /// longest line of related tools (`tools::TOOL_ROWS`) — the gaps between
 /// them, the margins and the scroll bar.
@@ -1677,12 +1689,26 @@ impl Workspace {
         self.slots.iter().any(|slot| slot.dock == dock)
     }
 
+    /// **The left column holds the tool strip and nothing else**, open, in a
+    /// section of its own: drawn with slim frames and a header that is only
+    /// its "..." menu, so it may be as narrow as [`TOOLS_ONLY_LEFT_MIN`].
+    pub fn left_is_tools_only(&self) -> bool {
+        let sections = self.sections(Dock::Left);
+        sections.len() == 1 && sections[0].panels == [PanelId::Tools] && !sections[0].collapsed
+    }
+
+    /// The narrowest the left column may be drawn: one tool button and slim
+    /// frames when it is the tool strip alone, [`LEFT_WIDTH_FLOOR`] otherwise.
+    pub fn left_floor(&self) -> f32 {
+        if self.left_is_tools_only() { TOOLS_ONLY_LEFT_MIN } else { LEFT_WIDTH_FLOOR }
+    }
+
     /// What each column asks for, before the window has had its say. A side
     /// with nothing docked on it asks for nothing.
     fn wanted_widths(&self) -> ColumnWidths {
         ColumnWidths {
             left: if self.occupied(Dock::Left) {
-                self.left_width.max(*LEFT_WIDTH_RANGE.start())
+                self.left_width.max(self.left_floor())
             } else {
                 0.0
             },
@@ -1704,7 +1730,7 @@ impl Workspace {
     /// The narrowest each column may be drawn.
     fn floor_widths(&self) -> ColumnWidths {
         ColumnWidths {
-            left: *LEFT_WIDTH_RANGE.start(),
+            left: self.left_floor(),
             right: *COLUMN_WIDTH_RANGE.start(),
             right_outer: if self.icon_strip { ICON_STRIP_WIDTH } else { *COLUMN_WIDTH_RANGE.start() },
         }

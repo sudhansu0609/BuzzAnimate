@@ -78,7 +78,13 @@ pub fn depth_panel(ui: &mut Ui, scene: &Scene, active: Option<LayerId>) -> Depth
         // points.** A label, a 100-point slider and its number box come to
         // more than a dock column at its narrowest, and the number box — the
         // half you can type into — was the part that ended up off the panel.
-        ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(40.0);
+        //
+        // **Room for the number box, with margin to spare.** 66 points was a
+        // hair under what "1000 px" and the gap before it take, so the row
+        // ran a point or two past its `Ui`; in the icon strip's pop-out that
+        // grew the window, the next frame's slider grew with it, and the panel
+        // widened itself without end (user 2026-12-07).
+        ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(40.0);
         if ui
             .add(
                 egui::Slider::new(&mut value, 200.0..=6000.0)
@@ -154,7 +160,9 @@ pub fn depth_panel(ui: &mut Ui, scene: &Scene, active: Option<LayerId>) -> Depth
                 .add(
                     egui::Button::selectable(active == Some(id), &name)
                         .truncate()
-                        .min_size(egui::vec2((ui.available_width() - 64.0).max(1.0), 0.0)),
+                        // Leaves the depth box its room with some to spare:
+                        // see the camera row's slider above.
+                        .min_size(egui::vec2((ui.available_width() - 90.0).max(1.0), 0.0)),
                 )
                 .clicked()
             {

@@ -689,6 +689,25 @@ fn pasteboard(workspace: &buzz_ui::Workspace) -> Color {
 /// One wheel notch.
 const WHEEL_ZOOM_STEP: f64 = 1.18;
 
+/// What the zoom field's + and − buttons step by, in percentage points.
+const BUTTON_ZOOM_STEP: f64 = 5.0;
+
+/// **The zoom the + or − button goes to** (user 2026-12-07: "from 55 to 91,
+/// let it increase in increments of 5"): the next multiple of 5 above or
+/// below, so 55.6 % goes to 60 % or 55 %, then on in fives. Never below 5 %;
+/// a zoom already under that is left as it is by −.
+fn button_zoom_target(percent: f64, up: bool) -> f64 {
+    const EPS: f64 = 1e-6;
+    let steps = percent / BUTTON_ZOOM_STEP;
+    if up {
+        ((steps + EPS).floor() + 1.0) * BUTTON_ZOOM_STEP
+    } else if percent <= BUTTON_ZOOM_STEP + EPS {
+        percent
+    } else {
+        (((steps - EPS).ceil() - 1.0) * BUTTON_ZOOM_STEP).max(BUTTON_ZOOM_STEP)
+    }
+}
+
 /// The zoom field's number, never wider than "999999": whole percents from
 /// 100, one decimal below, and a power of ten past a million, so the field's
 /// fixed slot in the title bar always holds it (see `status_strip`).
@@ -4812,9 +4831,14 @@ impl App {
                 if sections.is_empty() {
                     continue;
                 }
-                let response = egui::Panel::left(id_name)
-                    .resizable(false)
-                    .exact_size(width)
+                // **The tool strip alone gets slim frames**: two points a side
+                // instead of egui's eight, so a column dragged to its floor is
+                // one button wide and not a button and a margin of nothing.
+                let mut panel = egui::Panel::left(id_name).resizable(false).exact_size(width);
+                if workspace.left_is_tools_only() {
+                    panel = panel.frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(2, 2)));
+                }
+                let response = panel
                     .show(ui, |ui| {
                         self.draw_column(
                             ui,
@@ -7501,7 +7525,12 @@ impl App {
                     });
                 });
                 ui.separator();
-                egui::ScrollArea::vertical()
+                // **Both ways**, so a row wider than the pop-out scrolls
+                // instead of widening it. Vertical only, a row a point too
+                // wide grew the window, the next frame's row grew with it,
+                // and Layer Depth widened itself without end (user
+                // 2026-12-07). The size is the one it was given or dragged to.
+                egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.draw_panel(ui, id, commands));
             });
@@ -7571,8 +7600,13 @@ impl App {
         // panel, so a panel floating or docked elsewhere leaves it standing for
         // the frame it is docked on.
         let wanted = self.editor.workspace.scroll_to;
+        // The tool strip alone: no 64-point minimum for the scrolled width
+        // (egui's default), which is wider than the slim strip and pushed its
+        // buttons off-centre, and slim body margins to match its slim frame.
+        let tools_only = dock == buzz_ui::Dock::Left && workspace.left_is_tools_only();
         egui::ScrollArea::both()
             .id_salt(("column", sections.first().map(|s| s.front)))
+            .min_scrolled_width(if tools_only { 0.0 } else { 64.0 })
             .show(ui, |ui| {
                 for (index, section) in sections.iter().enumerate() {
                     if index > 0 {
@@ -7597,8 +7631,13 @@ impl App {
                         requests,
                     );
                     if !section.collapsed {
+                        let margin = if tools_only {
+                            egui::Margin::symmetric(2, buzz_ui::theme::Tokens::SPACE_2 as i8)
+                        } else {
+                            egui::Margin::same(buzz_ui::theme::Tokens::SPACE_2 as i8)
+                        };
                         egui::Frame::new()
-                            .inner_margin(buzz_ui::theme::Tokens::SPACE_2 as i8)
+                            .inner_margin(margin)
                             .show(ui, |ui| self.draw_panel(ui, section.front, commands));
                     }
                     // The section's top to the top of the view: what a scroll
@@ -11638,8 +11677,9 @@ impl App {
                 match name {
                     "split-left" => {
                         let cap = workspace.column_cap(buzz_ui::Dock::Left, room);
+                        let floor = workspace.left_floor();
                         workspace.left_width =
-                            clamp_to(workspace.left_width + moved, LEFT_WIDTH_RANGE).min(cap);
+                            clamp_to(workspace.left_width + moved, LEFT_WIDTH_RANGE).max(floor).min(cap);
                     }
                     "split-right" => {
                         let cap = workspace.column_cap(buzz_ui::Dock::Right, room);
@@ -12313,10 +12353,11 @@ impl App {
             chevron.on_hover_text("Zoom presets: 25% to 2000%, Fit in Window, Show All, Show Frame");
             if ui
                 .add(egui::Button::new("+").min_size(egui::vec2(24.0, 0.0)))
-                .on_hover_text("Zoom in (Ctrl+= or Ctrl+wheel)")
+                .on_hover_text("Zoom in by 5% (Ctrl+= or Ctrl+wheel for bigger steps)")
                 .clicked()
             {
-                self.editor.zoom_by(WHEEL_ZOOM_STEP.powi(3));
+                let to = button_zoom_target(self.editor.camera.zoom_percent(), true);
+                self.editor.set_zoom_centred(to);
             }
 
             let mut percent = self.editor.camera.zoom_percent();
@@ -12352,10 +12393,11 @@ impl App {
             }
             if ui
                 .add(egui::Button::new("\u{2212}").min_size(egui::vec2(24.0, 0.0)))
-                .on_hover_text("Zoom out (Ctrl+- or Ctrl+wheel)")
+                .on_hover_text("Zoom out by 5% (Ctrl+- or Ctrl+wheel for bigger steps)")
                 .clicked()
             {
-                self.editor.zoom_by(1.0 / WHEEL_ZOOM_STEP.powi(3));
+                let to = button_zoom_target(self.editor.camera.zoom_percent(), false);
+                self.editor.set_zoom_centred(to);
             }
             ui.label("Zoom");
         });
@@ -23667,6 +23709,14 @@ fn section_header(
     // header knows how much of its line the tabs left; drawn into by the
     // panel's body, which owns the buttons' state.
     let mut tools_slot = None;
+    // **The tool strip's header is only its "..." menu** (user 2026-12-07:
+    // "remove the text and the dropdown and let just the tools be there, so
+    // that section can be made slimmer"): no name, no roll-up triangle, no
+    // grip, when Tools is docked in a section of its own and open. The bare
+    // strip left of the menu still drags it, as every header's empty space
+    // does. Rolled up it keeps its triangle, the only way to open it again.
+    let bare = section.front == buzz_ui::PanelId::Tools && !section.is_tabbed() && collapsible && !section.collapsed;
+    let named = named && !bare;
     // **A tab strip, not a header bar.** Stage 2 of
     // `docs/WORKSPACE_DESIGN_PLAN.md`: flat, no fill of its own — the panel
     // background shows straight through — with the front tab's own 2 px
@@ -23722,6 +23772,20 @@ fn section_header(
                 // caught. This stays text-tight; exempted by name in
                 // `hit_target_tests`, whose own comment carries the rest of
                 // this reasoning.
+                //
+                // **Centred on the bare tool strip** (user 2026-12-07: "the
+                // three dots shall come in the middle"): the row is laid out
+                // right to left, so half of what the menu leaves is spent
+                // before it.
+                if bare {
+                    let text = ui.painter().layout_no_wrap(
+                        PANEL_MENU.to_owned(),
+                        egui::TextStyle::Small.resolve(ui.style()),
+                        Palette::text(),
+                    );
+                    let menu_width = text.size().x + 2.0 * ui.spacing().button_padding.x;
+                    ui.add_space(((ui.available_width() - menu_width) / 2.0).max(0.0));
+                }
                 let (panel_menu, panel_menu_inner) = egui::containers::menu::MenuButton::from_button(
                     egui::Button::new(egui::RichText::new(PANEL_MENU).small()),
                 )
@@ -23870,7 +23934,7 @@ fn section_header(
                     // window has no triangle and plenty of width, so it always
                     // gets the grip.
                     let roomy = ui.available_width() >= 120.0;
-                    if !collapsible || roomy {
+                    if !bare && (!collapsible || roomy) {
                         let grip = ui
                             .scope(|ui| {
                                 ui.spacing_mut().button_padding = egui::vec2(1.0, 1.0);
@@ -23904,7 +23968,7 @@ fn section_header(
                     // one. Only docked sections get it: a floating window
                     // already has a close button, and rolling one up would
                     // leave a title bar adrift over the stage.
-                    if collapsible {
+                    if collapsible && !bare {
                         // Clicked, it rolls the section up or opens it.
                         // Dragged, it carries the section, which is the whole
                         // of the drag handle a column too narrow for the grip
@@ -24518,7 +24582,10 @@ mod dock_geometry_tests {
         for width in [
             *buzz_ui::workspace::COLUMN_WIDTH_RANGE.start(),
             300.0,
-            *buzz_ui::workspace::LEFT_WIDTH_RANGE.start(),
+            // The narrowest a column of panels is drawn. The tool strip alone
+            // goes narrower (`TOOLS_ONLY_LEFT_MIN`), with frames of its own:
+            // see `slim_tools_and_flyout_tests`.
+            buzz_ui::workspace::LEFT_WIDTH_FLOOR,
         ] {
             let ctx = egui::Context::default();
             buzz_ui::theme::apply(&ctx);
@@ -36472,5 +36539,186 @@ mod one_file_tests {
         app.editor.set_frame(0);
         app.editor.run(Command::CopyPasteStage);
         assert!(app.editor.stage_clip.is_none(), "on its own frame in its own file it lets go");
+    }
+}
+
+#[cfg(test)]
+mod button_zoom_tests {
+    use super::button_zoom_target;
+
+    /// **The zoom field's + and − step in fives** (user 2026-12-07): 55.6 %
+    /// goes to 60 % and then 65 %, or to 55 % and then 50 %, never to 91 %.
+    #[test]
+    fn plus_and_minus_step_in_fives() {
+        assert_eq!(button_zoom_target(55.6, true), 60.0);
+        assert_eq!(button_zoom_target(60.0, true), 65.0);
+        assert_eq!(button_zoom_target(55.6, false), 55.0);
+        assert_eq!(button_zoom_target(55.0, false), 50.0);
+        assert_eq!(button_zoom_target(100.0, true), 105.0);
+        assert_eq!(button_zoom_target(100.0, false), 95.0);
+        // A value a hair off a step, as a zoom computed by division lands.
+        assert_eq!(button_zoom_target(64.999_999_9, true), 70.0);
+        assert_eq!(button_zoom_target(65.000_000_1, false), 60.0);
+    }
+
+    /// Never below 5 %, and a zoom already under it is left alone by −.
+    #[test]
+    fn minus_stops_at_five_percent() {
+        assert_eq!(button_zoom_target(7.0, false), 5.0);
+        assert_eq!(button_zoom_target(5.0, false), 5.0);
+        assert_eq!(button_zoom_target(2.0, false), 2.0);
+        assert_eq!(button_zoom_target(2.0, true), 5.0);
+    }
+}
+
+#[cfg(test)]
+mod tools_header_tests {
+    use super::*;
+
+    /// **The tool strip's header is only its "..." menu** (user 2026-12-07):
+    /// no "Tools" name, no roll-up triangle and no grip over the tools, so the
+    /// column can be dragged as slim as one tool.
+    #[test]
+    fn the_tools_header_is_only_its_menu() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut out = None;
+        for _ in 0..4 {
+            out = Some(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.build_ui(ui);
+                },
+            ));
+        }
+        assert_eq!(app.editor.workspace.dock_of(buzz_ui::PanelId::Tools), buzz_ui::Dock::Left);
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let mut shown = Vec::new();
+        out.unwrap().shapes.iter().for_each(|c| collect(&c.shape, &mut shown));
+        let left = app.editor.workspace.left_width + 8.0;
+        // The Tools header row: under the title row, above the tools.
+        let in_column = |r: &egui::Rect| r.max.x < left && r.min.y > 32.0 && r.max.y < 80.0;
+        for text in ["Tools", OPEN, ROLLED_UP, GRIP] {
+            assert!(
+                !shown.iter().any(|(t, r)| t.as_str() == text && in_column(r)),
+                "{text:?} is drawn on the Tools header"
+            );
+        }
+        assert!(
+            shown.iter().any(|(t, r)| t.as_str() == PANEL_MENU && in_column(r)),
+            "the Tools header keeps its ... menu"
+        );
+    }
+}
+
+#[cfg(test)]
+mod slim_tools_and_flyout_tests {
+    use super::*;
+
+    fn frames(app: &mut App, ctx: &egui::Context, n: usize) -> egui::FullOutput {
+        let mut out = None;
+        for _ in 0..n {
+            out = Some(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.build_ui(ui);
+                },
+            ));
+        }
+        out.unwrap()
+    }
+
+    fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|c| collect(&c.shape, &mut v));
+        v
+    }
+
+    fn app() -> (App, egui::Context) {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        (app, ctx)
+    }
+
+    /// **The tool strip alone drags down to one button** (user 2026-12-07):
+    /// at its floor the column is drawn that wide, the stage starts right
+    /// after it, and the header's "..." sits in the middle.
+    #[test]
+    fn the_tool_strip_is_one_button_wide_at_its_floor_with_the_menu_centred() {
+        let (mut app, ctx) = app();
+        assert!(app.editor.workspace.left_is_tools_only(), "the default left column is the tool strip alone");
+        let floor = buzz_ui::workspace::TOOLS_ONLY_LEFT_MIN;
+        assert!(floor <= buzz_ui::theme::Metrics::TOOL_BUTTON + 12.0);
+        app.editor.workspace.left_width = floor;
+        let out = frames(&mut app, &ctx, 4);
+        let left = app.dock_rects.iter().find(|(d, _)| *d == buzz_ui::Dock::Left).map(|(_, r)| *r).expect("a left column");
+        assert!((left.width() - floor).abs() < 0.5, "the column is {} wide, not {floor}", left.width());
+        let menu = texts(&out)
+            .into_iter()
+            .filter(|(t, r)| t == PANEL_MENU && r.max.x <= left.max.x + 0.5 && r.min.y > 32.0 && r.max.y < 80.0)
+            .map(|(_, r)| r)
+            .next()
+            .expect("the tool strip's ... menu, whole, inside its column");
+        assert!(
+            (menu.center().x - left.center().x).abs() < 3.0,
+            "the ... at {} is not in the middle of the column ({})",
+            menu.center().x,
+            left.center().x
+        );
+    }
+
+    /// Another panel in the left column keeps the old floor: rows of text
+    /// are no use one button wide.
+    #[test]
+    fn a_left_column_holding_more_keeps_the_wider_floor() {
+        let (mut app, _) = app();
+        app.editor.workspace.move_to(buzz_ui::PanelId::Library, buzz_ui::Dock::Left);
+        assert!(!app.editor.workspace.left_is_tools_only());
+        assert_eq!(app.editor.workspace.left_floor(), buzz_ui::workspace::LEFT_WIDTH_FLOOR);
+    }
+
+    /// **Layer Depth's pop-out does not widen itself** (user 2026-12-07:
+    /// "when opened keeps on expanding itself"): its size after a second of
+    /// frames is its size after the first few.
+    #[test]
+    fn the_layer_depth_pop_out_keeps_its_size() {
+        let (mut app, ctx) = app();
+        assert_eq!(app.editor.workspace.dock_of(buzz_ui::PanelId::Depth), buzz_ui::Dock::RightOuter);
+        let icon = egui::Rect::from_min_size(egui::pos2(1568.0, 300.0), egui::vec2(32.0, 32.0));
+        app.strip_flyout = Some((buzz_ui::PanelId::Depth, icon));
+        let id = egui::Id::new(("icon-strip-flyout", buzz_ui::PanelId::Depth));
+        let _ = frames(&mut app, &ctx, 5);
+        let early = ctx.memory(|m| m.area_rect(id)).expect("the pop-out is open");
+        let _ = frames(&mut app, &ctx, 60);
+        let late = ctx.memory(|m| m.area_rect(id)).expect("still open");
+        assert!(
+            (late.width() - early.width()).abs() < 0.5 && (late.height() - early.height()).abs() < 0.5,
+            "the pop-out went from {early:?} to {late:?}"
+        );
     }
 }

@@ -10,6 +10,7 @@
 //! through the line tracer's own centreline pipeline ([`crate::trace_lines`]),
 //! and every stroke gets one width.
 
+use rayon::prelude::*;
 use crate::object::{Paint, ShapeData};
 use crate::trace::{LineStyle, TraceMode, TraceOptions, TraceReport, delta_e, srgb_to_lab};
 use crate::trace_lines::{Straighten, trace_core_with};
@@ -65,6 +66,11 @@ fn morph(src: &[f32], w: usize, h: usize, r: usize, max: bool) -> Vec<f32> {
 /// The thin dark ridges of the picture: `true` is ink; and the faint ones found only
 /// in dark places (a window divider), drawn in their own colour.
 fn ink_ridges(w: usize, h: usize, pixels: &[u8]) -> (Vec<bool>, Vec<bool>) {
+    ink_ridges_with(w, h, pixels, true)
+}
+
+/// [`ink_ridges`], with or without the bright-detail zone (see [`solid_ink`]).
+fn ink_ridges_with(w: usize, h: usize, pixels: &[u8], detail_zone: bool) -> (Vec<bool>, Vec<bool>) {
     let luma: Vec<f32> = (0..w * h)
         .map(|i| {
             let p = &pixels[i * 4..i * 4 + 4];
@@ -86,7 +92,7 @@ fn ink_ridges(w: usize, h: usize, pixels: &[u8]) -> (Vec<bool>, Vec<bool>) {
         })
         .collect();
     let zr = ((DETAIL_ZONE_PX * scale).round() as usize).clamp(2, 12);
-    let zone = morph(&morph(&bright, w, h, zr, true), w, h, 1, true);
+    let zone = if detail_zone { morph(&morph(&bright, w, h, zr, true), w, h, 1, true) } else { vec![0.0; w * h] };
 
     // The luma's brightest in `r` pixels each side, across the line: a line is a
     // ridge when it is darker than **both** sides, in either direction.
@@ -240,6 +246,200 @@ fn median(v: &mut [u8]) -> u8 {
     }
     v.sort_unstable();
     v[v.len() / 2]
+}
+
+/// **Each ink line one solid colour**, for an exact trace (user 2026-12-09:
+/// "the black outlines are not solid and are zig zag and broken ... they shall
+/// be uniform and solid"). Traced as it is, a drawn line is a core and its
+/// anti-aliased rim in several dark shades, and the tracer cut it into ragged
+/// patches of each. Here every ink pixel of a line (the ridge mask, without
+/// the bright-detail zone, which on a light-skinned character held 94 % of
+/// the outline) takes its line's own core colour: the 25th-percentile pixel by
+/// luma, so the rim does not lighten it. The line then traces as one shape
+/// with the drawing's own width and path. `None` when there is no ink.
+pub(crate) fn solid_ink(w: usize, h: usize, pixels: &[u8]) -> Option<Vec<u8>> {
+    if w < 8 || h < 8 || pixels.len() < w * h * 4 {
+        return None;
+    }
+    let (ink, faint) = ink_ridges_with(w, h, pixels, false);
+    let mask: Vec<bool> = ink.iter().zip(&faint).map(|(&a, &b)| a || b).collect();
+    if !mask.iter().any(|&v| v) {
+        return None;
+    }
+    let luma = |i: usize| 299 * pixels[i * 4] as u32 + 587 * pixels[i * 4 + 1] as u32 + 114 * pixels[i * 4 + 2] as u32;
+    let mut out = pixels.to_vec();
+    let mut seen = vec![false; w * h];
+    let mut stack: Vec<usize> = Vec::new();
+    // Each ink pixel's line colour, for the rim pass below.
+    let mut line_of: Vec<Option<[u8; 3]>> = vec![None; w * h];
+    for start in 0..w * h {
+        if !mask[start] || seen[start] {
+            continue;
+        }
+        let mut comp: Vec<usize> = Vec::new();
+        seen[start] = true;
+        stack.push(start);
+        while let Some(at) = stack.pop() {
+            comp.push(at);
+            let (x, y) = ((at % w) as i64, (at / w) as i64);
+            for dy in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                        continue;
+                    }
+                    let n = ny as usize * w + nx as usize;
+                    if mask[n] && !seen[n] {
+                        seen[n] = true;
+                        stack.push(n);
+                    }
+                }
+            }
+        }
+        let mut by_luma = comp.clone();
+        by_luma.sort_by_key(|&i| (luma(i), i));
+        let core = by_luma[by_luma.len() / 4];
+        let colour = [pixels[core * 4], pixels[core * 4 + 1], pixels[core * 4 + 2]];
+        for &i in &comp {
+            out[i * 4..i * 4 + 3].copy_from_slice(&colour);
+            line_of[i] = Some(colour);
+        }
+    }
+    // **The halo, joined to what it borders.** Drawn art often has a thin
+    // ring a little off the paper's colour just outside its lines (grey round
+    // a cream page, from the artist's or a resampler's edge). Read as its own
+    // colour it traced as a broken row of pale slivers along every outline.
+    // Within `HALO` pixels of a line, a pixel that is already most of the way
+    // from the ink to a neighbour further from it, and within `NEAR` of that
+    // neighbour, takes its colour; twice, so a two-pixel ring reaches the
+    // paper. Darker detail beside a line (`own` under `HALF_WAY` of the way)
+    // is left alone, and the rim pass below then splits the blends between
+    // the line and the colour now beside it.
+    const HALO: i64 = 3;
+    const NEAR: f64 = 60.0;
+    const HALF_WAY: f64 = 0.7;
+    let mut base = pixels.to_vec();
+    for _ in 0..2 {
+        let snaps: Vec<(usize, [u8; 3])> = (0..w * h)
+            .into_par_iter()
+            .filter_map(|i| {
+                if mask[i] || base[i * 4 + 3] < 128 {
+                    return None;
+                }
+                let (x, y) = ((i % w) as i64, (i / w) as i64);
+                let at = |dx: i64, dy: i64| {
+                    let (nx, ny) = (x + dx, y + dy);
+                    (nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64).then(|| ny as usize * w + nx as usize)
+                };
+                let line = (-HALO..=HALO).flat_map(|dy| (-HALO..=HALO).map(move |dx| (dx, dy))).find_map(|(dx, dy)| at(dx, dy).and_then(|n| line_of[n]))?;
+                let rgb = |n: usize| [base[n * 4] as f64, base[n * 4 + 1] as f64, base[n * 4 + 2] as f64];
+                let gap = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>();
+                let (p, ink) = (rgb(i), [line[0] as f64, line[1] as f64, line[2] as f64]);
+                let own = gap(p, ink);
+                let mut pick: Option<(f64, usize)> = None;
+                for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
+                    let Some(n) = at(dx, dy) else { continue };
+                    if line_of[n].is_some() || base[n * 4 + 3] < 128 {
+                        continue;
+                    }
+                    let c = rgb(n);
+                    let far = gap(c, ink);
+                    if far > own && own >= HALF_WAY * HALF_WAY * far && gap(p, c) <= NEAR * NEAR && pick.is_none_or(|(f, _)| far > f) {
+                        pick = Some((far, n));
+                    }
+                }
+                pick.map(|(_, n)| (i, [base[n * 4], base[n * 4 + 1], base[n * 4 + 2]]))
+            })
+            .collect();
+        for (i, c) in snaps {
+            base[i * 4..i * 4 + 3].copy_from_slice(&c);
+            out[i * 4..i * 4 + 3].copy_from_slice(&c);
+        }
+    }
+    // **The rim, resolved.** Within two pixels of a line, a pixel the ink only
+    // partly covers is a blend of the line and what is beside it; left as it
+    // is, the blends were cut into a fuzz of small patches along every line.
+    // Each is read as `t` of the line over a neighbour's colour: of the
+    // neighbours that explain it (within `FIT` of the mix), the one furthest
+    // from the ink, the pure colour it was drawn over and not another blend
+    // (a gold pendant's pixel is explained by gold, not by the brightest
+    // highlight near it). Over half becomes the line, the rest that colour,
+    // so the line's edge is its half-coverage contour.
+    // Outside in: the pixels two from a line first, and only into a colour
+    // they are already close to (`FAR_T`; never into the line), so a ramp
+    // wider than a pixel does not leave a ring of grey; then the pixels on the
+    // line, reading their neighbours as they are now.
+    const FAR_T: f64 = 0.4;
+    let mut base = base;
+    for reach in [2i64, 1] {
+        let rim: Vec<(usize, [u8; 3])> = (0..w * h)
+            .into_par_iter()
+            .filter_map(|i| {
+                if mask[i] || base[i * 4 + 3] < 128 {
+                    return None;
+                }
+                let (x, y) = ((i % w) as i64, (i / w) as i64);
+                let at = |dx: i64, dy: i64| {
+                    let (nx, ny) = (x + dx, y + dy);
+                    (nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64).then(|| ny as usize * w + nx as usize)
+                };
+                // The nearest line, by rings: this pass takes the pixels `reach` from one.
+                let ring = |r: i64| (-r..=r).flat_map(move |dy| (-r..=r).map(move |dx| (dx, dy))).filter(move |&(dx, dy)| dx.abs().max(dy.abs()) == r);
+                let mut line: Option<[u8; 3]> = None;
+                for r in 1..=reach {
+                    line = ring(r).find_map(|(dx, dy)| at(dx, dy).and_then(|n| line_of[n]));
+                    if line.is_some() {
+                        if r != reach {
+                            return None;
+                        }
+                        break;
+                    }
+                }
+                let line = line?;
+                let mut beside: Vec<[u8; 3]> = Vec::new();
+                for (dx, dy) in ring(1) {
+                    let Some(n) = at(dx, dy) else { continue };
+                    if line_of[n].is_none() && base[n * 4 + 3] >= 128 {
+                        beside.push([base[n * 4], base[n * 4 + 1], base[n * 4 + 2]]);
+                    }
+                }
+                let p = [base[i * 4] as f64, base[i * 4 + 1] as f64, base[i * 4 + 2] as f64];
+                let ink = [line[0] as f64, line[1] as f64, line[2] as f64];
+                // The neighbour c and coverage t with p close to c + t (ink - c).
+                const FIT: f64 = 20.0;
+                let mut purest: Option<(f64, f64, [u8; 3])> = None; // (|c - ink|², t, c)
+                for c in &beside {
+                    let cf = [c[0] as f64, c[1] as f64, c[2] as f64];
+                    let d: [f64; 3] = std::array::from_fn(|k| ink[k] - cf[k]);
+                    let len2 = d.iter().map(|v| v * v).sum::<f64>();
+                    if len2 < 60.0 * 60.0 {
+                        continue; // too close to the ink to be what it was drawn over
+                    }
+                    let t = ((0..3).map(|k| (p[k] - cf[k]) * d[k]).sum::<f64>() / len2).clamp(0.0, 1.0);
+                    let miss = (0..3).map(|k| (p[k] - cf[k] - t * d[k]).powi(2)).sum::<f64>();
+                    if miss <= FIT * FIT && purest.is_none_or(|(far, _, _)| len2 > far) {
+                        purest = Some((len2, t, *c));
+                    }
+                }
+                let (far, t, c) = purest?;
+                // A pixel nearly as far from the ink as that colour is a colour of
+                // its own (the gold of a pendant beside its skin), not a blend.
+                let own = (0..3).map(|k| (p[k] - ink[k]).powi(2)).sum::<f64>();
+                if t <= 0.02 || own >= 0.85 * 0.85 * far {
+                    return None;
+                }
+                if reach > 1 {
+                    return (t <= FAR_T).then_some((i, c));
+                }
+                Some((i, if t >= 0.5 { line } else { c }))
+            })
+            .collect();
+        for (i, c) in rim {
+            base[i * 4..i * 4 + 3].copy_from_slice(&c);
+            out[i * 4..i * 4 + 3].copy_from_slice(&c);
+        }
+    }
+    Some(out)
 }
 
 /// The colour trace of `pixels` with the ink drawn over it as even strokes.
@@ -621,3 +821,4 @@ mod tests {
         assert!(s.iter().filter_map(|x| x.stroke.as_ref()).all(|k| k.width == 2.5));
     }
 }
+

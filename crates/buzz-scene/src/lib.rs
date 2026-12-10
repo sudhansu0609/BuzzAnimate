@@ -115,7 +115,7 @@ pub use post::{
     PosteriseSettings, VignetteSettings,
 };
 pub use stamp::{BrushStamp, StampedArt};
-pub use texture::{TextureKind, TextureRecipe};
+pub use texture::{SEAMLESS_SHARE, TextureKind, TextureRecipe, seamless_tile};
 pub use time::AtTime;
 // A text object records which cut of a family it is set in and how its lines
 // line up. The types belong to `buzz-text`, which is what honours them; they are

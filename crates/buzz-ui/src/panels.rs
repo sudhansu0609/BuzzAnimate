@@ -1488,7 +1488,8 @@ fn tool_button(ui: &mut Ui, tool: ToolId, active: bool, keys: &dyn Fn(ToolId) ->
 fn color_wells(ui: &mut Ui, style: &mut DrawStyle, narrow: bool) {
     if narrow {
         well_narrow(ui, "Stroke", &mut style.stroke_color, &mut style.stroke_enabled);
-        well_narrow(ui, "Fill", &mut style.fill_color, &mut style.fill_enabled);
+        let fill = well_narrow(ui, "Fill", &mut style.fill_color, &mut style.fill_enabled);
+        texture_over_well(ui, style, fill);
         if crate::widgets::icon_button(ui, "X", "Swap stroke and fill", Some("X")).clicked() {
             style.swap_colors();
         }
@@ -1507,7 +1508,8 @@ fn color_wells(ui: &mut Ui, style: &mut DrawStyle, narrow: bool) {
                 &mut style.stroke_enabled,
             );
             ui.add_space(2.0);
-            well(ui, "Fill", &mut style.fill_color, &mut style.fill_enabled);
+            let fill = well(ui, "Fill", &mut style.fill_color, &mut style.fill_enabled);
+            texture_over_well(ui, style, fill);
         });
     });
 
@@ -1524,8 +1526,21 @@ fn color_wells(ui: &mut Ui, style: &mut DrawStyle, narrow: bool) {
     });
 }
 
-/// A well on its own line, its on/off switch on the right-click.
-fn well_narrow(ui: &mut Ui, label: &str, color: &mut Color, enabled: &mut bool) {
+/// The Fill well shows the texture, not the colour, while the fill is a
+/// texture: the colour is not what a click of the bucket lays.
+fn texture_over_well(ui: &Ui, style: &DrawStyle, well: egui::Rect) {
+    if !style.fill_enabled {
+        return;
+    }
+    if let Some(handle) = fill_texture_handle(ui.ctx(), style) {
+        let inner = well.shrink(1.0);
+        paint_fill_texture(ui.painter(), inner, &handle);
+    }
+}
+
+/// A well on its own line, its on/off switch on the right-click; returns
+/// the swatch's rect.
+fn well_narrow(ui: &mut Ui, label: &str, color: &mut Color, enabled: &mut bool) -> egui::Rect {
     let mut rgba = to_egui(*color);
     // As wide as a tool button, so a one-button column holds it whole.
     let response = ui
@@ -1551,12 +1566,14 @@ fn well_narrow(ui: &mut Ui, label: &str, color: &mut Color, enabled: &mut bool) 
     if response.secondary_clicked() {
         *enabled = !*enabled;
     }
+    response.rect
 }
 
-fn well(ui: &mut Ui, label: &str, color: &mut Color, enabled: &mut bool) {
+fn well(ui: &mut Ui, label: &str, color: &mut Color, enabled: &mut bool) -> egui::Rect {
     ui.horizontal(|ui| {
         let mut rgba = to_egui(*color);
-        if crate::widgets::color_button(ui, &mut rgba).changed() {
+        let button = crate::widgets::color_button(ui, &mut rgba);
+        if button.changed() {
             *color = from_egui(rgba);
             *enabled = true;
         }
@@ -1568,7 +1585,9 @@ fn well(ui: &mut Ui, label: &str, color: &mut Color, enabled: &mut bool) {
         {
             *enabled = !*enabled;
         }
-    });
+        button.rect
+    })
+    .inner
 }
 
 /// The selected object, if exactly one is selected and it is an instance.
@@ -2920,6 +2939,22 @@ fn bucket_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
                  fills. A closed area always fills exactly; larger settings fill sketchier \
                  line art but can spill through wider openings.",
             );
+    });
+    ui.horizontal(|ui| {
+        let armed = style.bucket_clear_once;
+        if ui
+            .selectable_label(armed, "\u{232B} Clear fill")
+            .on_hover_text(
+                "Then click inside a shape to take its fill out, leaving its lines. Gaps in the outline \
+                 are closed for you, as wide as they need to be (up to Large). The click after fills again.",
+            )
+            .clicked()
+        {
+            style.bucket_clear_once = !armed;
+        }
+        if armed {
+            ui.label(RichText::new("Click the area to clear").small().color(Palette::accent()));
+        }
     });
     ui.checkbox(&mut style.bucket_colour_in, "Colour in")
         .on_hover_text(
@@ -4804,6 +4839,9 @@ fn fill_paint_properties_with(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle,
         {
             style.fill_color.components[3] = (alpha / 100.0) as f32;
         }
+    } else if style.fill_kind == FillKind::Texture {
+        texture_fill_rows(ui, style);
+        ui.horizontal(|ui| beside(ui, style));
     } else {
         gradient_editor(ui, &mut style.fill_gradient);
         ui.horizontal(|ui| beside(ui, style));
@@ -4870,6 +4908,155 @@ fn swatch_strips(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
     }
 }
 
+/// **The texture the fill will lay, as a picture** (user 2026-12-10: "when
+/// the texture is selected the paint bucket tool paint preview shall show the
+/// copied texture"): the tile in [`DrawStyle::fill_texture_asset`] — a patch
+/// copied with the Eyedropper, or the pattern — repeated across a strip, so
+/// what the bucket is about to pour is seen before it is poured. `None` when
+/// no tile has been baked yet.
+pub fn fill_texture_swatch(ui: &mut Ui, style: &DrawStyle, size: egui::Vec2) -> Option<egui::Response> {
+    let handle = fill_texture_handle(ui.ctx(), style)?;
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    paint_fill_texture_turned(ui.painter(), rect, &handle, style.fill_texture_scale, style.fill_texture_rotation);
+    ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, Palette::hairline()), egui::StrokeKind::Inside);
+    Some(response)
+}
+
+/// The fill's texture tile, uploaded once per tile: keyed by the tile's
+/// pixels, so a rebake (Seamless turned off, a new copy) shows at once.
+fn fill_texture_handle(ctx: &egui::Context, style: &DrawStyle) -> Option<egui::TextureHandle> {
+    if style.fill_kind != FillKind::Texture {
+        return None;
+    }
+    let asset = style.fill_texture_asset.as_ref()?;
+    let (w, h) = (asset.width as usize, asset.height as usize);
+    if w == 0 || h == 0 || asset.pixels.len() < w * h * 4 {
+        return None;
+    }
+    let key = egui::Id::new(("fill-texture-swatch", std::sync::Arc::as_ptr(&asset.pixels) as usize, w, h));
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return Some(handle);
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &asset.pixels[..w * h * 4]);
+    let options = egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::LINEAR };
+    let handle = ctx.load_texture("fill-texture-swatch", image, options);
+    ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
+    Some(handle)
+}
+
+/// [`paint_fill_texture`], the tile `scale` times its size and turned
+/// `degrees` clockwise about the strip's centre, as the fill will be laid.
+fn paint_fill_texture_turned(painter: &egui::Painter, rect: egui::Rect, handle: &egui::TextureHandle, scale: f64, degrees: f64) {
+    let [w, h] = handle.size();
+    let k = if scale.is_finite() && scale > 1e-3 { scale as f32 } else { 1.0 };
+    let tile_h = (rect.height().clamp(8.0, 48.0) * k).clamp(2.0, 400.0);
+    let tile_w = (tile_h * w as f32 / h.max(1) as f32).max(1.0);
+    let (sin, cos) = (-(degrees as f32).to_radians()).sin_cos();
+    let centre = rect.center();
+    let mut mesh = egui::Mesh::with_texture(handle.id());
+    for corner in [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()] {
+        // The strip's corner, turned back into the tile's own frame.
+        let d = corner - centre;
+        let (x, y) = (d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+        mesh.vertices.push(egui::epaint::Vertex { pos: corner, uv: egui::pos2(x / tile_w, y / tile_h), color: Color32::WHITE });
+    }
+    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The tile repeated across `rect`, a tile as tall as the rect (at most 48
+/// points), so the joins a seamless tile hides are on show.
+fn paint_fill_texture(painter: &egui::Painter, rect: egui::Rect, handle: &egui::TextureHandle) {
+    let [w, h] = handle.size();
+    let tile_h = rect.height().clamp(8.0, 48.0);
+    let tile_w = tile_h * w as f32 / h.max(1) as f32;
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(rect.width() / tile_w.max(1.0), rect.height() / tile_h));
+    painter.image(handle.id(), rect, uv, Color32::WHITE);
+}
+
+/// The Texture fill's rows: what is being painted with, and for a texture
+/// copied off the stage, whether its edges are blended to repeat.
+fn texture_fill_rows(ui: &mut Ui, style: &mut DrawStyle) {
+    let mut put_away = false;
+    ui.horizontal(|ui| {
+        ui.add_space(38.0);
+        let width = (ui.available_width() - 4.0).clamp(60.0, 200.0);
+        if let Some(r) = fill_texture_swatch(ui, style, egui::vec2(width, 40.0)) {
+            r.on_hover_text("What the fill lays: this tile, repeated");
+        }
+    });
+    match &mut style.fill_texture_copy {
+        Some(copy) => {
+            ui.horizontal(|ui| {
+                ui.add_space(38.0);
+                ui.label(format!("Copied texture, {:.0} \u{d7} {:.0}", copy.size.width, copy.size.height));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(38.0);
+                ui.checkbox(&mut copy.seamless, "Seamless").on_hover_text(
+                    "Blend the copied patch's edges into each other so it repeats without a visible join. \
+                     Off: the patch exactly as copied, repeated edge to edge",
+                );
+                if ui.small_button("Use a pattern").on_hover_text("Put the copied texture away and paint with the pattern again").clicked() {
+                    put_away = true;
+                }
+            });
+        }
+        None => {
+            ui.horizontal(|ui| {
+                ui.add_space(38.0);
+                ui.label(format!("Pattern: {}", style.fill_texture.kind.label()));
+            });
+        }
+    }
+    if put_away {
+        style.fill_texture_copy = None;
+    }
+    texture_turn_rows(ui, style);
+    ui.label(
+        RichText::new("Drag the Eyedropper over any artwork (a shirt, a wall) to copy its texture, then paint with it using the Brush, the Paint Bucket or a shape tool.")
+            .small()
+            .weak(),
+    );
+}
+
+/// **Size and Rotate for the texture** (user 2026-12-10: "rotate the
+/// texture and increase and decrease size of the texture"). They set what
+/// the next fill lays, and the editor carries a change onto the selected
+/// shapes' texture, or the last fill the bucket poured.
+fn texture_turn_rows(ui: &mut Ui, style: &mut DrawStyle) {
+    ui.horizontal(|ui| {
+        ui.add_space(38.0);
+        let mut percent = style.fill_texture_scale * 100.0;
+        if ui
+            .add(egui::Slider::new(&mut percent, 10.0..=800.0).logarithmic(true).text("Size").suffix(" %").fixed_decimals(0))
+            .on_hover_text("How large the texture is laid: 100 % is the size it was copied at")
+            .changed()
+        {
+            style.fill_texture_scale = (percent / 100.0).clamp(0.1, 8.0);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(38.0);
+        let mut degrees = style.fill_texture_rotation;
+        if ui
+            .add(egui::Slider::new(&mut degrees, -180.0..=180.0).text("Rotate").suffix("\u{b0}").fixed_decimals(0))
+            .on_hover_text("Turn the texture, clockwise")
+            .changed()
+        {
+            style.fill_texture_rotation = degrees;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(38.0);
+        let turned = style.fill_texture_scale != 1.0 || style.fill_texture_rotation != 0.0;
+        if ui.add_enabled(turned, egui::Button::new("Reset size and turn").small()).clicked() {
+            style.fill_texture_scale = 1.0;
+            style.fill_texture_rotation = 0.0;
+        }
+    });
+}
+
 pub fn color_panel(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
     ui.heading("Color");
     ui.separator();
@@ -4907,6 +5094,8 @@ pub fn color_panel(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
                 style.fill_enabled = true;
             }
         }
+    } else if style.fill_kind == FillKind::Texture {
+        ui.label(RichText::new("The fill is a texture \u{2014} see below.").small().weak());
     } else {
         ui.label(RichText::new("The fill is a gradient \u{2014} set its stops below.").small().weak());
     }
@@ -4955,6 +5144,9 @@ pub fn color_panel(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
         if alpha_slider(ui, &mut style.fill_color, "How much of what is underneath shows through the fill") {
             style.fill_enabled = true;
         }
+    } else if style.fill_kind == FillKind::Texture {
+        texture_fill_rows(ui, style);
+        style.fill_enabled = true;
     } else {
         gradient_editor(ui, &mut style.fill_gradient);
         style.fill_enabled = true;
@@ -6673,6 +6865,49 @@ mod tests {
         run(vec![press(false)], &mut colour);
         run(vec![], &mut colour);
         assert!(egui::Popup::is_any_open(&ctx), "the picker is open");
+    }
+
+    /// **The bucket shows the texture it pours** (user 2026-12-10): with a
+    /// copied texture the Paint Bucket's options draw that tile, not the
+    /// gradient editor, and so does the Tools panel's Fill well.
+    #[test]
+    fn the_bucket_options_show_the_copied_texture() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let scene = Scene::default();
+        let mut style = DrawStyle::default();
+        let pixels = std::sync::Arc::new([200u8, 40, 30, 255].repeat(16 * 16));
+        let asset = buzz_scene::ImageAsset::from_pixels(buzz_scene::ImageId(7), "Copied texture", 16, 16, std::sync::Arc::clone(&pixels));
+        style.fill_texture_asset = Some(std::sync::Arc::new(asset));
+        style.fill_kind = FillKind::Texture;
+        style.fill_enabled = true;
+        style.fill_texture_copy = Some(crate::CopiedTexture {
+            pixels,
+            width: 16,
+            height: 16,
+            size: buzz_geom::Size::new(16.0, 16.0),
+            seamless: true,
+            baked: Some(true),
+            recipe_then: style.fill_texture.clone(),
+        });
+        let textured = |out: &egui::FullOutput| {
+            out.shapes.iter().filter(|s| matches!(&s.shape, egui::epaint::Shape::Mesh(m) if m.texture_id != egui::TextureId::default())).count()
+        };
+        let texts = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            }).collect()
+        };
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| bucket_properties(ui, &scene, &mut style));
+        assert!(textured(&out) >= 1, "the bucket's options draw the texture");
+        assert!(texts(&out).iter().any(|t| t.starts_with("Copied texture")), "{:?}", texts(&out));
+        assert!(!texts(&out).iter().any(|t| t == "\u{1F5D1}"), "no gradient editor: {:?}", texts(&out));
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| color_wells(ui, &mut style, false));
+        assert!(textured(&out) >= 1, "the Fill well shows the texture");
+        style.fill_kind = FillKind::Solid;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| color_wells(ui, &mut style, false));
+        assert_eq!(textured(&out), 0, "a solid fill shows its colour");
     }
 
     #[test]

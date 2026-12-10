@@ -9,6 +9,7 @@
 //! extremum, whichever fits better. The group is only kept when the gradient
 //! cuts its mean error by a quarter; otherwise the bands stay as they were.
 
+use rayon::prelude::*;
 use crate::gradient::{Gradient, GradientKind, GradientStop};
 use buzz_geom::Affine;
 use peniko::Color;
@@ -139,25 +140,42 @@ pub(crate) fn plan(
         .collect();
 
     // The source's own step across every boundary between two regions.
+    // In bands of rows across the cores, merged in band order: the same sums
+    // on any machine (an exact trace has 6.3 M pixels to visit).
+    const BAND_ROWS: usize = 64;
+    let bands: Vec<HashMap<u64, (u32, f64)>> = (0..h.div_ceil(BAND_ROWS))
+        .into_par_iter()
+        .map(|band| {
+            let mut edges: HashMap<u64, (u32, f64)> = HashMap::new();
+            let mut note = |a: u32, b: u32, i: usize, j: usize| {
+                if a == b || a == u32::MAX || b == u32::MAX {
+                    return;
+                }
+                let key = ((a.min(b) as u64) << 32) | a.max(b) as u64;
+                let e = edges.entry(key).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += step(&pixels[i * 4..i * 4 + 4], &pixels[j * 4..j * 4 + 4]);
+            };
+            for y in band * BAND_ROWS..((band + 1) * BAND_ROWS).min(h) {
+                for x in 0..w {
+                    let i = y * w + x;
+                    if x + 1 < w {
+                        note(region_of[i], region_of[i + 1], i, i + 1);
+                    }
+                    if y + 1 < h {
+                        note(region_of[i], region_of[i + w], i, i + w);
+                    }
+                }
+            }
+            edges
+        })
+        .collect();
     let mut edges: HashMap<u64, (u32, f64)> = HashMap::new();
-    let mut note = |a: u32, b: u32, i: usize, j: usize| {
-        if a == b || a == u32::MAX || b == u32::MAX {
-            return;
-        }
-        let key = ((a.min(b) as u64) << 32) | a.max(b) as u64;
-        let e = edges.entry(key).or_insert((0, 0.0));
-        e.0 += 1;
-        e.1 += step(&pixels[i * 4..i * 4 + 4], &pixels[j * 4..j * 4 + 4]);
-    };
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if x + 1 < w {
-                note(region_of[i], region_of[i + 1], i, i + 1);
-            }
-            if y + 1 < h {
-                note(region_of[i], region_of[i + w], i, i + w);
-            }
+    for band in bands {
+        for (key, (count, sum)) in band {
+            let e = edges.entry(key).or_insert((0, 0.0));
+            e.0 += count;
+            e.1 += sum;
         }
     }
 
@@ -177,18 +195,35 @@ pub(crate) fn plan(
         }
         soft.push((a, b, mean_step));
     }
+    // Per region, its boundaries: a group then looks at its own edges only, not
+    // at every boundary in the picture (an exact trace has ~66 000 regions; the
+    // whole-list scans per group were 4.5 s of a 9 s trace, 2026-12-08). The
+    // components and the per-neighbour totals do not depend on the order edges
+    // are visited in, so the result is the same.
+    let mut soft_of: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for &(a, b, st) in &soft {
+        soft_of[a].push((b, st));
+        soft_of[b].push((a, st));
+    }
+    let mut adjacent_of: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
+    for &(a, b, c) in &adjacent {
+        adjacent_of[a].push((b, c));
+        adjacent_of[b].push((a, c));
+    }
     // The pieces `members` falls into when only boundaries softer than `limit` join.
     let pieces_of = |members: &[usize], limit: f64| -> Vec<Vec<usize>> {
         let local: HashMap<usize, usize> = members.iter().enumerate().map(|(i, &m)| (m, i)).collect();
         let mut lp: Vec<usize> = (0..members.len()).collect();
-        for &(a, b, st) in &soft {
-            if st > limit {
-                continue;
-            }
-            if let (Some(&la), Some(&lb)) = (local.get(&a), local.get(&b)) {
-                let (ra, rb) = (find(&mut lp, la), find(&mut lp, lb));
-                if ra != rb {
-                    lp[ra.max(rb)] = ra.min(rb);
+        for (la, &a) in members.iter().enumerate() {
+            for &(b, st) in &soft_of[a] {
+                if st > limit {
+                    continue;
+                }
+                if let Some(&lb) = local.get(&b) {
+                    let (ra, rb) = (find(&mut lp, la), find(&mut lp, lb));
+                    if ra != rb {
+                        lp[ra.max(rb)] = ra.min(rb);
+                    }
                 }
             }
         }
@@ -199,19 +234,21 @@ pub(crate) fn plan(
         by_root.into_values().filter(|p| p.len() >= 2).collect()
     };
 
-    let all: Vec<usize> = (0..n).collect();
-    let mut out = Vec::new();
-    // A group no gradient fits is cut at the next softer level and its pieces
-    // tried again, so a haze falls out of the chain of soft edges round it.
-    let mut work: Vec<(Vec<usize>, usize)> = pieces_of(&all, STEP_LEVELS[0]).into_iter().map(|p| (p, 0)).collect();
-    while let Some((members, level)) = work.pop() {
+    // One candidate group judged: a soft group, its pieces at the next softer
+    // level to try in turn, or nothing.
+    enum Verdict {
+        Group(SoftGroup),
+        Split(Vec<Vec<usize>>, usize),
+        Skip,
+    }
+    let judge = |members: Vec<usize>, level: usize| -> Verdict {
         let total: usize = members.iter().map(|&m| regions[m].1.len()).sum();
         if (total as f64) < MIN_GROUP_PX * factor * factor {
-            continue;
+            return Verdict::Skip;
         }
         let samples = gather(&members, regions, pixels, w);
         if samples.len() < 8 {
-            continue;
+            return Verdict::Skip;
         }
         let banded = mean_error(&samples, |s| {
             let m = &means[members[s.m]];
@@ -228,11 +265,11 @@ pub(crate) fn plan(
         // The region it sits on: the one it shares the most boundary with.
         let in_group: std::collections::HashSet<usize> = members.iter().copied().collect();
         let mut touch: HashMap<usize, u32> = HashMap::new();
-        for &(a, b, c) in &adjacent {
-            match (in_group.contains(&a), in_group.contains(&b)) {
-                (true, false) => *touch.entry(b).or_insert(0) += c,
-                (false, true) => *touch.entry(a).or_insert(0) += c,
-                _ => {}
+        for &m in &members {
+            for &(b, c) in &adjacent_of[m] {
+                if !in_group.contains(&b) {
+                    *touch.entry(b).or_insert(0) += c;
+                }
             }
         }
         let bg_region = touch.iter().max_by_key(|&(&r, &c)| (c, usize::MAX - r)).map(|(&r, _)| r);
@@ -250,21 +287,41 @@ pub(crate) fn plan(
         match chosen {
             Some(((gradient, err, bad), under)) if err <= banded * (1.0 - MIN_GAIN) => {
                 let textured = big && under.is_none() && is_textured(err, bad);
-                out.push(SoftGroup { members, gradient: (!textured).then_some(gradient), under, textured })
+                Verdict::Group(SoftGroup { members, gradient: (!textured).then_some(gradient), under, textured })
             }
             _ if big && is_textured(banded, banded_bad) => {
-                out.push(SoftGroup { members, gradient: None, under: None, textured: true })
+                Verdict::Group(SoftGroup { members, gradient: None, under: None, textured: true })
             }
             _ if level + 1 < STEP_LEVELS.len() => {
-                for piece in pieces_of(&members, STEP_LEVELS[level + 1]) {
-                    if piece.len() < members.len() {
-                        work.push((piece, level + 1));
-                    }
-                }
+                let pieces = pieces_of(&members, STEP_LEVELS[level + 1])
+                    .into_iter()
+                    .filter(|piece| piece.len() < members.len())
+                    .collect();
+                Verdict::Split(pieces, level + 1)
             }
-            _ => {}
+            _ => Verdict::Skip,
         }
+    };
+    // A group no gradient fits is cut at the next softer level and its pieces
+    // tried again, so a haze falls out of the chain of soft edges round it.
+    // The groups are independent, so judged in parallel (an exact trace has
+    // ~66 000 regions: 1.4 s on one core, 2026-12-08); `walk` keeps the order
+    // the old last-in-first-out stack found them in (each list from its last
+    // item, an item's pieces before its earlier siblings).
+    fn walk<J: Fn(Vec<usize>, usize) -> Verdict + Sync>(items: Vec<Vec<usize>>, level: usize, judge: &J) -> Vec<SoftGroup> {
+        items
+            .into_par_iter()
+            .rev()
+            .map(|members| match judge(members, level) {
+                Verdict::Group(g) => vec![g],
+                Verdict::Split(pieces, next) => walk(pieces, next, judge),
+                Verdict::Skip => Vec::new(),
+            })
+            .flatten()
+            .collect()
     }
+    let all: Vec<usize> = (0..n).collect();
+    let mut out = walk(pieces_of(&all, STEP_LEVELS[0]), 0, &judge);
     // A group painted over a region that is itself part of a group has nothing
     // to reach under: leave it as bands.
     let grouped: std::collections::HashSet<usize> = out.iter().flat_map(|g: &SoftGroup| g.members.iter().copied()).collect();

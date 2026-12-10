@@ -246,6 +246,14 @@ pub struct TraceOptions {
     /// ([`TEXTURE_PLACEHOLDER`]); the caller puts them in the scene's library with
     /// [`adopt_texture_images`]. Off by default; the Bold preset turns it on.
     pub keep_textures: bool,
+    /// **Exact: the trace looks like the picture** (user 2026-12-07: "i want
+    /// the tracing to be exact same as the image"). The colour regions traced
+    /// at twice the picture's resolution (at most [`EXACT_MAX_SIDE`] on the long
+    /// side) with a speck size of [`EXACT_SPECK_CELLS`] traced pixels, so fine
+    /// texture (a plaid, stubble, a one-pixel highlight) keeps its own shapes
+    /// instead of being merged away, and each ink line one solid colour.
+    /// See [`TraceOptions::for_exact`]. Several times the shapes and the time.
+    pub exact: bool,
     /// **The tracer's look knobs** (ink and colour stages). See
     /// [`crate::trace_tuning`]; the default is the tracer as it always was.
     pub tuning: crate::trace_tuning::TraceTuning,
@@ -278,6 +286,7 @@ impl Default for TraceOptions {
             even_lines: None,
             bold_outlines: false,
             keep_textures: false,
+            exact: false,
             tuning: crate::trace_tuning::TraceTuning::default(),
         }
     }
@@ -345,6 +354,25 @@ impl TraceOptions {
         }
     }
 
+    /// These options as an [`TraceOptions::exact`] trace runs them: its own
+    /// edge settings in place of the dialog's, all real vectors.
+    ///
+    /// Measured 2026-12-07 at 8x zoom on a parts sheet's shirt: `detail` 4
+    /// simplified edges by more than the 1 px seam overlap, so the stage showed
+    /// through between colours and thin needle slivers stuck out; 0.7 kept the
+    /// pixel staircase; [`EXACT_DETAIL`] with full corner smoothing gave smooth
+    /// edges and no gaps. Kept textures are bitmap fills (the whole paper of
+    /// that sheet, with the off-white vest in it, was one), which blur when
+    /// zoomed, so they are off; soft tones keep their gradients but no blur.
+    ///
+    /// Even lines and bold outlines are not used: they redraw the ink as
+    /// centrelines, which on detailed art (measured 2026-12-09 on a character
+    /// sheet) came out thick, crude and off the drawing. The ink is made solid
+    /// instead ([`crate::trace_even::solid_ink`]).
+    pub fn for_exact(self) -> Self {
+        Self { detail: EXACT_DETAIL, smooth: 1.0, keep_textures: false, ..self }
+    }
+
     /// These options with the user's saved tuning
     /// ([`crate::trace_tuning::TraceTuning::load_or_default`]: the app's
     /// `trace_tuning.json`, or `BUZZ_TRACE_TUNING`) in place of
@@ -406,6 +434,13 @@ impl TraceReport {
 /// [`crate::trace_lines`]); `Both` runs the regions first and the lines over
 /// them, in the order that would have been painted.
 pub fn trace(width: u32, height: u32, pixels: &[u8], options: &TraceOptions) -> TraceReport {
+    let exact;
+    let options = if options.exact {
+        exact = options.for_exact();
+        &exact
+    } else {
+        options
+    };
     match options.mode {
         TraceMode::Auto => {
             let is_ink = crate::trace_lines::is_ink_drawing(
@@ -429,7 +464,7 @@ pub fn trace(width: u32, height: u32, pixels: &[u8], options: &TraceOptions) -> 
             }
         }
         TraceMode::Outline | TraceMode::ColourLines => {
-            if options.even_lines.is_some() || options.bold_outlines {
+            if !options.exact && (options.even_lines.is_some() || options.bold_outlines) {
                 crate::trace_even::trace(width, height, pixels, options)
             } else {
                 trace_regions_upsampled(width, height, pixels, options)
@@ -573,6 +608,18 @@ pub fn thin_ink_mask(width: u32, height: u32, pixels: &[u8], options: &TraceOpti
     crate::trace_lines::traced_ink(w, h, pixels, options)
 }
 
+/// An [`TraceOptions::exact`] trace's simplify tolerance (see [`TraceOptions::for_exact`]).
+pub const EXACT_DETAIL: f64 = 0.75;
+
+/// The longest side an [`TraceOptions::exact`] trace upscales to.
+pub const EXACT_MAX_SIDE: u32 = 4096;
+
+/// An [`TraceOptions::exact`] trace's speck size, in traced (upscaled) pixels:
+/// three keeps one-pixel texture at 2x (the default auto size merged a
+/// 1536 x 1024 sheet's plaid lines and stubble into their neighbours; 6 left
+/// dotted rings round the eyes, 1 made 3x the shapes for no visible gain).
+pub const EXACT_SPECK_CELLS: usize = 3;
+
 /// **Small pictures are upscaled before tracing.**
 ///
 /// A character export at a few hundred pixels does not have enough
@@ -588,14 +635,28 @@ fn trace_regions_upsampled(
     pixels: &[u8],
     options: &TraceOptions,
 ) -> TraceReport {
+    // An exact trace draws each ink line in one solid colour, found on the
+    // pixels it traces: after the upscale, the line's edge falls between the
+    // source's pixels and traces smooth, where on the source it was a staircase.
+    let solid = |w: u32, h: u32, px: &[u8]| -> Option<Vec<u8>> {
+        options.exact.then(|| crate::trace_even::solid_ink(w as usize, h as usize, px)).flatten()
+    };
     const TARGET_LONG_EDGE: u32 = 1024;
     let long_edge = width.max(height);
-    if long_edge == 0 || long_edge >= TARGET_LONG_EDGE {
+    if long_edge == 0 {
         return trace_regions(width, height, pixels, options, 1.0);
     }
-    let factor = (TARGET_LONG_EDGE + long_edge - 1) / long_edge;
+    let at_own_size = || match solid(width, height, pixels) {
+        Some(p) => trace_regions(width, height, &p, options, 1.0),
+        None => trace_regions(width, height, pixels, options, 1.0),
+    };
+    let small = if long_edge < TARGET_LONG_EDGE { (TARGET_LONG_EDGE + long_edge - 1) / long_edge } else { 1 };
+    // Exact traces at 2x as well (measured 2026-12-07 on a 1536 x 1024 parts
+    // sheet: mean ΔE 0.77 -> 0.65 against the source, plaid and stubble kept).
+    let exact = if options.exact { (EXACT_MAX_SIDE / long_edge).clamp(1, 2) } else { 1 };
+    let factor = small.max(exact);
     if factor <= 1 {
-        return trace_regions(width, height, pixels, options, 1.0);
+        return at_own_size();
     }
 
     // **Premultiplied, so the transparent surround does not bleed a dark
@@ -635,6 +696,9 @@ fn trace_regions_upsampled(
         px[2] = ((px[2] as u32 * 255) / a as u32).min(255) as u8;
     }
 
+    if let Some(p) = solid(up_w, up_h, &upscaled) {
+        upscaled = p;
+    }
     let mut report = trace_regions(up_w, up_h, &upscaled, options, factor as f64);
 
     let down = Affine::scale(1.0 / factor as f64);
@@ -707,19 +771,18 @@ fn trace_regions(
 
     // Every pixel's own CIELAB colour, and its nearest palette entry — or
     // `None` where it is transparent.
-    let mut lab: Vec<[f64; 3]> = Vec::with_capacity(w * h);
-    let mut index: Vec<Option<u8>> = Vec::with_capacity(w * h);
-    for i in 0..w * h {
-        let px = &pixels[i * 4..i * 4 + 4];
-        if px[3] < min_alpha {
-            lab.push([0.0; 3]);
-            index.push(None);
-            continue;
-        }
-        let c = srgb_to_lab([px[0], px[1], px[2]]);
-        lab.push(c);
-        index.push(Some(nearest_lab(&palette_lab, c) as u8));
-    }
+    // Per pixel and independent, so in parallel (an exact trace of a
+    // 1536 x 1024 sheet is 6.3 M pixels at 2x: 3.4 s on one core).
+    let (lab, mut index): (Vec<[f64; 3]>, Vec<Option<u8>>) = pixels[..w * h * 4]
+        .par_chunks_exact(4)
+        .map(|px| {
+            if px[3] < min_alpha {
+                return ([0.0; 3], None);
+            }
+            let c = srgb_to_lab([px[0], px[1], px[2]]);
+            (c, Some(nearest_lab(&palette_lab, c) as u8))
+        })
+        .unzip();
 
     // **Alpha bands.** Each (colour, alpha band) pair that occurs becomes one
     // palette entry (at most 255, most frequent kept; the rest follow the
@@ -765,7 +828,6 @@ fn trace_regions(
         palette = kept.iter().map(|&k| rgb_palette[k / ALPHA_BANDS]).collect();
         palette_lab = palette.iter().map(|&c| srgb_to_lab(c)).collect();
     }
-
     // **Anti-aliased pixels join a neighbour, not a speck.** A pixel whose
     // colour sits near the blend line between two palette colours present
     // right around it is an edge's antialiasing, not a colour of its own;
@@ -791,12 +853,13 @@ fn trace_regions(
             .map(|(i, _)| i as u8)
             .unwrap_or(0)
     });
-
     // **The default speck size scales with the picture.** A fixed pixel count
     // is the right size for nothing: sixteen pixels is a fleck on a large
     // photograph and half an eye on a small character sheet. An explicit
     // request overrides it, the same as it always could.
-    let speckle = if options.speckle == TraceOptions::default().speckle {
+    let speckle = if options.exact {
+        EXACT_SPECK_CELLS
+    } else if options.speckle == TraceOptions::default().speckle {
         // The formula is in the picture's own pixels; `factor²` converts
         // that back up into traced-grid pixels, the units `cells.len()`
         // below is actually counted in.
@@ -1006,10 +1069,13 @@ fn trace_regions(
             sum / own.len() as u64 >= 240
         })
         .collect();
-    let grow_steps = ((SEAM_OVERLAP_PX * factor).ceil() as usize).max(1);
+    // An exact trace rounds every turn, which can pull a tip back further than
+    // one pixel, so the region beneath reaches twice as far under it.
+    let seam_px = if options.exact { 2.0 * SEAM_OVERLAP_PX } else { SEAM_OVERLAP_PX };
+    let grow_steps = ((seam_px * factor).ceil() as usize).max(1);
     // **Soft edges**: a region whose boundary is soft in the source gets a Blur
     // (radius in grid pixels), and reaches that far under what is over it.
-    let blur_px: Vec<f64> = if options.soft_tones && !alpha_mode {
+    let blur_px: Vec<f64> = if options.soft_tones && !alpha_mode && !options.exact {
         let skip: Vec<bool> = gradients.iter().map(|g| g.is_some()).collect();
         crate::trace_soft::blur_radii(&region_list, &region_of, pixels, w, h, factor, &skip)
     } else {
@@ -1747,7 +1813,7 @@ fn outline_colour(grid: &Grid, options: &TraceOptions, factor: f64) -> Option<Be
         let loop_path = if smooth <= 0.0 {
             polygon_path(&simplify(&points, tol))
         } else {
-            smoothed_loop(&points, tol, smooth, factor)
+            smoothed_loop(&points, tol, smooth, factor, !options.exact)
         };
         if let Some(loop_path) = loop_path {
             for el in loop_path.elements() {
@@ -1774,17 +1840,22 @@ fn polygon_path(points: &[(usize, usize)]) -> Option<BezPath> {
 
 /// One closed loop of raw traced points, smoothed between its corners and
 /// left sharp at them.
+///
+/// `keep_corners` off rounds every turn: an exact trace of painted art, where
+/// a small region's pixel steps read as corners and turned a 5 px pupil into
+/// a hexagon and a plaid into shards (2026-12-07).
 fn smoothed_loop(
     points: &[(usize, usize)],
     tol: f64,
     smooth: f64,
     factor: f64,
+    keep_corners: bool,
 ) -> Option<BezPath> {
     let pf: Vec<Point> = points
         .iter()
         .map(|&(x, y)| Point::new(x as f64, y as f64))
         .collect();
-    let corners = detect_corners(&pf, factor);
+    let corners = if keep_corners { detect_corners(&pf, factor) } else { vec![false; pf.len()] };
     let n = pf.len();
     let corner_idx: Vec<usize> = (0..n).filter(|&i| corners[i]).collect();
 
@@ -1795,7 +1866,11 @@ fn smoothed_loop(
         // loop without the seam an open Catmull-Rom would leave at an
         // arbitrary start point.
         let even = smooth_run(&pf, true, staircase_passes(factor));
-        let kept = simplify_points(&even, tol);
+        // In pieces when every turn is rounded (`keep_corners` off): a whole
+        // loop goes through Douglas-Peucker at once there, and a character's
+        // connected outline (one loop of ~10^5 points) took it quadratic; the
+        // joins disappear in the smoothing of the whole loop below.
+        let kept = if keep_corners { simplify_points(&even, tol) } else { simplify_points_in_pieces(&even, tol) };
         if kept.len() < 3 {
             let poly = polygon_path(&simplify(points, tol))?;
             return Some(buzz_geom::smooth(&poly, smooth));
@@ -2373,7 +2448,7 @@ pub(crate) fn build_outline_strokes(
                 .iter()
                 .map(|p| (p.x.round() as usize, p.y.round() as usize))
                 .collect();
-            let path = smoothed_loop(&loop_pts, tol, options.smooth, factor)
+            let path = smoothed_loop(&loop_pts, tol, options.smooth, factor, true)
                 .or_else(|| polygon_path(&loop_pts));
             if let Some(p) = path {
                 shapes.push(ShapeData::stroked(p, stroke_color, stroke_width));
@@ -2456,6 +2531,42 @@ fn simplify_points(points: &[Point], tol: f64) -> Vec<Point> {
     recurse(points, tol, &mut out);
     out
 }
+
+/// [`simplify_points`] over runs of at most [`SIMPLIFY_PIECE`] points, each
+/// run's last point the next one's first: linear in the length however the
+/// points lie, where one long run can be quadratic.
+fn simplify_points_in_pieces(points: &[Point], tol: f64) -> Vec<Point> {
+    if points.len() <= SIMPLIFY_PIECE {
+        return simplify_points(points, tol);
+    }
+    let mut out: Vec<Point> = Vec::new();
+    let mut joins: Vec<usize> = Vec::new();
+    let mut start = 0;
+    while start + 1 < points.len() {
+        let end = (start + SIMPLIFY_PIECE).min(points.len() - 1);
+        let piece = simplify_points(&points[start..=end], tol);
+        if !out.is_empty() {
+            joins.push(out.len() - 1);
+        }
+        out.extend(piece.into_iter().skip(usize::from(!out.is_empty())));
+        start = end;
+    }
+    // A join is kept by both of its pieces whatever lies round it; one the
+    // whole run would have dropped (on the line between its neighbours) goes,
+    // or it sat as an extra point by a corner and the rounding bulged there.
+    let mut drop = vec![false; out.len()];
+    for &j in &joins {
+        let (a, p, b) = (out[j - 1], out[j], out[j + 1]);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = dx.hypot(dy);
+        let off = if len < 1e-9 { (p - a).hypot() } else { ((p.x - a.x) * dy - (p.y - a.y) * dx).abs() / len };
+        drop[j] = off <= tol;
+    }
+    out.into_iter().zip(drop).filter(|&(_, d)| !d).map(|(p, _)| p).collect()
+}
+
+/// See [`simplify_points_in_pieces`].
+const SIMPLIFY_PIECE: usize = 1024;
 
 fn detect_open_corners(pf: &[Point], factor: f64) -> Vec<bool> {
     let n = pf.len();
@@ -2606,15 +2717,11 @@ fn quantise_min_alpha(
 
     // Every opaque pixel's CIELAB colour, kept around for the sampling, the
     // clustering and the salient-colour pass below.
-    let mut lab = vec![[0.0f64; 3]; count];
-    let mut opaque = vec![false; count];
-    for i in 0..count {
-        let px = &pixels[i * 4..i * 4 + 4];
-        if px[3] >= min_alpha {
-            lab[i] = srgb_to_lab([px[0], px[1], px[2]]);
-            opaque[i] = true;
-        }
-    }
+    // Per pixel, in parallel (6.3 M pixels in an exact trace of a 1536 px sheet).
+    let (lab, opaque): (Vec<[f64; 3]>, Vec<bool>) = pixels[..count * 4]
+        .par_chunks_exact(4)
+        .map(|px| if px[3] >= min_alpha { (srgb_to_lab([px[0], px[1], px[2]]), true) } else { ([0.0; 3], false) })
+        .unzip();
     if !opaque.iter().any(|&o| o) {
         return Vec::new();
     }
@@ -2643,7 +2750,7 @@ fn quantise_min_alpha(
     let k = want.min(samples.len());
     let mut centres = kmeans_plus_plus_seed(&samples, &weights, k);
     for _ in 0..8 {
-        let assignments: Vec<usize> = samples.iter().map(|s| nearest_lab(&centres, *s)).collect();
+        let assignments: Vec<usize> = samples.par_iter().map(|s| nearest_lab(&centres, *s)).collect();
         let mut sums = vec![[0.0f64; 3]; centres.len()];
         let mut totals = vec![0.0f64; centres.len()];
         for i in 0..samples.len() {
@@ -4042,7 +4149,7 @@ mod tests {
     }
 
     /// A 200x200 picture: a noisy, graded sky over a flat dark ground.
-    fn sky_and_ground() -> Vec<u8> {
+    pub(super) fn sky_and_ground() -> Vec<u8> {
         picture(200, 200, |x, y| {
             if y >= 120 {
                 return [40, 30, 20, 255];
@@ -4088,5 +4195,162 @@ mod tests {
                 assert!(scene.images().get(i.asset.id).is_some());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    /// A 1200 x 300 beige picture dotted with dark 2 x 1 px flecks every 6 px:
+    /// texture the size of a stubble hair, below the default speck size.
+    fn flecked() -> (u32, u32, Vec<u8>) {
+        let (w, h) = (1200u32, 300u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let fleck = y % 6 == 3 && (x % 6 == 2 || x % 6 == 3);
+                px.extend_from_slice(if fleck { &[40, 30, 20, 255] } else { &[230, 210, 180, 255] });
+            }
+        }
+        (w, h, px)
+    }
+
+    fn dark_shapes(report: &TraceReport) -> usize {
+        report
+            .shapes
+            .iter()
+            .filter(|s| s.fill.as_ref().is_some_and(|f| {
+                let c = f.paint.color().to_rgba8();
+                (c.r as u32 + c.g as u32 + c.b as u32) < 300
+            }))
+            .count()
+    }
+
+    #[test]
+    fn exact_keeps_texture_the_default_trace_merges_away() {
+        let (w, h, px) = flecked();
+        let base = TraceOptions { mode: TraceMode::Outline, colours: 8, ..TraceOptions::default() };
+        let default = trace(w, h, &px, &base);
+        let exact = trace(w, h, &px, &TraceOptions { exact: true, ..base });
+        let flecks = (w as usize / 6) * (h as usize / 6);
+        assert!(dark_shapes(&default) < flecks / 10, "default kept {} of {flecks} flecks", dark_shapes(&default));
+        assert!(dark_shapes(&exact) > flecks * 9 / 10, "exact kept only {} of {flecks} flecks", dark_shapes(&exact));
+        // Traced at 2x inside, handed back in the picture's own pixels.
+        for shape in &exact.shapes {
+            let b = buzz_geom::Shape::bounding_box(&shape.path);
+            assert!(b.x0 >= -1.0 && b.y0 >= -1.0 && b.x1 <= w as f64 + 1.0 && b.y1 <= h as f64 + 1.0, "{b:?}");
+        }
+    }
+
+    /// User 2026-12-09: "the black outlines are not solid and are zig zag and
+    /// broken ... they shall be uniform and solid". Three anti-aliased dark
+    /// rings on beige: an exact trace makes each ring one solid shape of one
+    /// ink colour (the rim's lighter shades are not cut into patches of their
+    /// own), and draws no strokes (its ink keeps the drawing's own outline).
+    #[test]
+    fn exact_traces_each_ink_line_as_one_solid_colour() {
+        let (w, h) = (1200usize, 400usize);
+        let mut px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let mut ink: f64 = 0.0;
+                for cx in [200.0, 600.0, 1000.0] {
+                    let d = ((x as f64 + 0.5 - cx).hypot(y as f64 + 0.5 - 200.0) - 120.0).abs();
+                    ink = ink.max((2.0 - d).clamp(0.0, 1.0));
+                }
+                let mix = |a: f64, b: f64| (a * (1.0 - ink) + b * ink).round() as u8;
+                let i = (y * w + x) * 4;
+                px[i..i + 4].copy_from_slice(&[mix(230.0, 25.0), mix(205.0, 20.0), mix(170.0, 15.0), 255]);
+            }
+        }
+        let dark_colours = |report: &TraceReport| -> (usize, std::collections::BTreeSet<[u8; 3]>) {
+            let mut colours = std::collections::BTreeSet::new();
+            let mut n = 0;
+            for s in &report.shapes {
+                if let Some(f) = &s.fill {
+                    let c = f.paint.color().to_rgba8();
+                    if (c.r as u32 * 299 + c.g as u32 * 587 + c.b as u32 * 114) / 1000 < 140 {
+                        colours.insert([c.r, c.g, c.b]);
+                        n += 1;
+                    }
+                }
+            }
+            (n, colours)
+        };
+        let asked = TraceOptions { mode: TraceMode::Outline, colours: 16, ..TraceOptions::default() };
+        let exact = trace(w as u32, h as u32, &px, &TraceOptions { exact: true, ..asked });
+        let (n, colours) = dark_colours(&exact);
+        assert_eq!(n, 3, "one solid shape per ring: {colours:?}");
+        assert_eq!(colours.len(), 1, "one ink colour: {colours:?}");
+        assert!(exact.shapes.iter().all(|s| s.stroke.is_none()), "no strokes: the drawing's own outline");
+        // The same picture without exact: each ring in patches of several shades.
+        let plain = trace(w as u32, h as u32, &px, &asked);
+        let (pn, pc) = dark_colours(&plain);
+        assert!(pn > 3 && pc.len() > 1, "without exact the ring is ragged: {pn} shapes, {} shades", pc.len());
+    }
+
+    /// User 2026-12-09: "see the left arm and wrist, the outline is not
+    /// smooth". The T-pose picture has a thin grey ring (about 222 on a 249
+    /// page) just outside its black lines; an exact trace made it a broken row
+    /// of pale slivers along every outline. It joins the paper now.
+    #[test]
+    fn exact_joins_a_grey_halo_round_the_lines_to_the_paper() {
+        let (w, h) = (1200usize, 400usize);
+        let (paper, halo, ink_rgb) = ([250.0, 248.0, 238.0], [222.0, 224.0, 222.0], [20.0, 19.0, 21.0]);
+        let mut px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let (mut ink, mut out): (f64, f64) = (0.0, 9.0);
+                for cx in [200.0, 600.0, 1000.0] {
+                    let s = (x as f64 + 0.5 - cx).hypot(y as f64 + 0.5 - 200.0) - 120.0;
+                    ink = ink.max((2.0 - s.abs()).clamp(0.0, 1.0));
+                    out = out.min(if s > 0.0 { s } else { 9.0 });
+                }
+                let under = if (1.5..=2.5).contains(&out) { halo } else { paper };
+                let i = (y * w + x) * 4;
+                for k in 0..3 {
+                    px[i + k] = (under[k] * (1.0 - ink) + ink_rgb[k] * ink).round() as u8;
+                }
+                px[i + 3] = 255;
+            }
+        }
+        let options = TraceOptions { mode: TraceMode::Outline, colours: 16, exact: true, ..TraceOptions::default() };
+        let report = trace(w as u32, h as u32, &px, &options);
+        let near = |c: [u8; 3], to: [f64; 3], by: f64| (0..3).map(|k| (c[k] as f64 - to[k]).powi(2)).sum::<f64>() < by * by;
+        let fills: Vec<[u8; 3]> = report
+            .shapes
+            .iter()
+            .filter_map(|s| s.fill.as_ref().map(|f| f.paint.color().to_rgba8()))
+            .map(|c| [c.r, c.g, c.b])
+            .collect();
+        let pale: Vec<&[u8; 3]> = fills.iter().filter(|&&c| !near(c, paper, 12.0) && !near(c, ink_rgb, 40.0)).collect();
+        assert!(pale.is_empty(), "no halo or blend shapes along the rings: {pale:?}");
+        assert_eq!(fills.iter().filter(|&&c| near(c, ink_rgb, 40.0)).count(), 3, "one solid line per ring: {fills:?}");
+    }
+
+    /// User 2026-12-07: "the shirt and innerwear is still not vector and gets blur
+    /// when zoomed in": kept textures (bitmap fills) and soft-edge blurs are off
+    /// in an exact trace, whatever the dialog says; soft-tone gradients stay.
+    #[test]
+    fn exact_is_all_vector_even_with_textures_and_soft_tones_asked_for() {
+        let pixels = super::tests::sky_and_ground();
+        let asked = TraceOptions { mode: TraceMode::Outline, colours: 8, soft_tones: true, keep_textures: true, detail: 4.0, ..TraceOptions::default() };
+        let normal = trace(200, 200, &pixels, &asked);
+        assert!(normal.shapes.iter().any(|s| matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Image(_)))), "the picture has a texture to keep");
+        let exact = trace(200, 200, &pixels, &TraceOptions { exact: true, ..asked });
+        assert!(!exact.shapes.is_empty());
+        assert!(exact.shapes.iter().all(|s| !matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Image(_)))), "no bitmap fill");
+        assert!(exact.blurs.is_empty(), "no blurred shape");
+        let applied = asked.for_exact();
+        assert_eq!((applied.detail, applied.smooth, applied.keep_textures), (EXACT_DETAIL, 1.0, false));
+    }
+
+    #[test]
+    fn an_old_saved_trace_setting_reads_as_not_exact() {
+        let mut value = serde_json::to_value(TraceOptions::default()).unwrap();
+        value.as_object_mut().unwrap().remove("exact");
+        let options: TraceOptions = serde_json::from_value(value).unwrap();
+        assert!(!options.exact);
     }
 }

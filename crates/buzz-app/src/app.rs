@@ -1792,6 +1792,9 @@ pub struct App {
     /// eyedropper's next click goes to, and the tool in hand when it was
     /// asked for. See `handle_stage_input`.
     dropper_pick: Option<(egui::Id, buzz_ui::ToolId)>,
+    /// Where a drag with [`Self::dropper_pick`]'s eyedropper began: a box
+    /// dragged with it copies a texture.
+    dropper_drag_from: Option<egui::Pos2>,
     /// The Rig panel's body slots of each timeline worked on, by edit path
     /// (`rig_slots_path` is the one showing).
     rig_slots_kept: std::collections::HashMap<Vec<u64>, (usize, Vec<Option<buzz_scene::ObjectId>>)>,
@@ -2242,6 +2245,7 @@ impl App {
             cast_looks: None,
             eyedropper_peek: std::cell::RefCell::new(None),
             dropper_pick: None,
+            dropper_drag_from: None,
             rig_slots_kept: std::collections::HashMap::new(),
             rig_slots_path: None,
             rig_slots_doc: None,
@@ -4612,6 +4616,8 @@ impl App {
         let mut commands: Vec<Command> = Vec::new();
         self.editor.forget_bone_if_deselected();
         self.follow_selection_with_panels();
+        // A texture Size or Rotate moved last frame, carried onto the stage.
+        self.editor.sync_texture_turn();
         // L3: Focus selection, when the active layer has changed.
         self.editor.focus_folders_if_changed();
         // K2: Protect Other Keyframes status lines and held Auto Keyframe.
@@ -12275,10 +12281,21 @@ impl App {
             // "text_dim", set once so every label in the strip inherits it.
             ui.visuals_mut().override_text_color = Some(Palette::text_dim());
 
-            // **No frame-time readout** (user 2026-11-28, the space and
-            // accessibility pass): a number changing every frame in the
-            // title bar is a developer's gauge, not the animator's. The
-            // profiler's numbers are in the local API's `perf`.
+            // **The frame-time readout, top right** (user 2026-12-09: "i dont
+            // see the latency indicator anymore anywhere. bring it back, i
+            // shall see it on top right or left corner"; it was taken out in
+            // the 2026-11-28 space pass). A fixed-width slot, as wide as
+            // "999.9 ms": the text changes every frame and the menu is sized
+            // to what this strip leaves over (`bounded_menu`), so a label
+            // sized to its own text would shake the menu's right edge.
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            let slot = ui.painter().layout_no_wrap("999.9 ms".to_owned(), font, Palette::text_dim()).size().x;
+            ui.add_sized(
+                [slot, ui.available_height()],
+                egui::Label::new(egui::RichText::new(format!("{:.1} ms", self.frame_ms_display())).small().weak()).extend(),
+            )
+            // The per-section breakdown on hover: the frame watchdog's numbers.
+            .on_hover_text(self.profiler.summary());
             // BM: the Bone tool's mode, named while the tool is held.
             if self.editor.tool() == buzz_ui::ToolId::Bone {
                 ui.separator();
@@ -12980,6 +12997,33 @@ impl App {
                 self.dropper_pick = None;
                 self.editor.status = Some("Eyedropper put away".into());
             } else {
+                // **A box dragged with this eyedropper copies a texture**,
+                // as the Eyedropper tool's does (user 2026-12-09: "not able
+                // to pick texture with eyedropper" — the colour field's
+                // eyedropper took the drag as one more colour pick). The
+                // box is drawn while dragging so it is aimed.
+                if response.drag_started() {
+                    self.dropper_drag_from = ctx.input(|i| i.pointer.press_origin());
+                }
+                if response.dragged()
+                    && let (Some(from), Some(now)) = (self.dropper_drag_from, ctx.input(|i| i.pointer.interact_pos()))
+                {
+                    let r = egui::Rect::from_two_pos(from, now);
+                    ui.painter().rect_stroke(r, 0.0, egui::Stroke::new(1.0, Palette::accent()), egui::StrokeKind::Middle);
+                }
+                if response.drag_stopped()
+                    && let (Some(from), Some(to)) = (self.dropper_drag_from.take(), ctx.input(|i| i.pointer.interact_pos()))
+                    && (to.x - from.x).abs() as f64 >= crate::tools::COPY_TEXTURE_MIN_PX
+                    && (to.y - from.y).abs() as f64 >= crate::tools::COPY_TEXTURE_MIN_PX
+                {
+                    let a = self.editor.screen_to_edit(local(from));
+                    let b = self.editor.screen_to_edit(local(to));
+                    if self.editor.copy_texture(buzz_geom::Rect::from_points(a, b)) {
+                        self.dropper_pick = None;
+                        self.editor.status = Some(crate::editor::COPIED_TEXTURE_STATUS.into());
+                        return;
+                    }
+                }
                 if (response.clicked() || response.drag_stopped())
                     && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
                 {
@@ -30888,6 +30932,36 @@ mod title_bar_tests {
     /// redrawn every frame, and its width used to set where the menu ended,
     /// so Reset Layout (pinned to the menu's right edge) and the name's zone
     /// shook whenever the pointer over the bar kept frames coming.
+    /// User 2026-12-09: "i dont see the latency indicator anymore anywhere.
+    /// bring it back, i shall see it on top right or left corner": the frame's
+    /// cost in ms, in the title row's right half.
+    #[test]
+    fn the_frame_time_shows_at_the_top_right() {
+        let mut app = custom_app();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        app.profiler.begin_frame();
+        app.profiler.enter(crate::profile::Section::Ui);
+        std::thread::sleep(Duration::from_millis(2));
+        app.profiler.end_frame();
+        let mut found = None;
+        for _ in 0..2 {
+            let out = ctx.run_ui(input(vec![]), |ui| {
+                app.build_ui(ui);
+            });
+            found = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text().ends_with(" ms") && t.galley.text().chars().next().is_some_and(|c| c.is_ascii_digit()) => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            });
+        }
+        let rect = found.expect("a frame-time readout like \"2.0 ms\" is drawn");
+        let screen = input(vec![]).screen_rect.unwrap();
+        assert!(rect.max.y <= 40.0, "in the title row, not below it: {rect:?}");
+        assert!(rect.center().x > screen.center().x, "at the right: {rect:?}");
+    }
+
     #[test]
     fn frame_time_changes_do_not_shift_the_bar() {
         let mut app = custom_app();
@@ -36720,5 +36794,90 @@ mod slim_tools_and_flyout_tests {
             (late.width() - early.width()).abs() < 0.5 && (late.height() - early.height()).abs() < 0.5,
             "the pop-out went from {early:?} to {late:?}"
         );
+    }
+}
+
+/// User 2026-12-09: "not able to pick texture with eyedropper". The
+/// Eyedropper dragged over artwork on the stage, through the whole window:
+/// egui's own press, moves past its drag threshold, and release.
+#[cfg(test)]
+mod copy_texture_drag_tests {
+    use super::*;
+
+    #[test]
+    fn dragging_the_eyedropper_over_artwork_copies_its_texture() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let frame = |app: &mut App, events: Vec<egui::Event>| -> egui::Rect {
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                ..Default::default()
+            };
+            let mut area = egui::Rect::NOTHING;
+            let _ = ctx.run_ui(input, |ui| {
+                area = app.build_ui(ui);
+            });
+            area
+        };
+        frame(&mut app, vec![]);
+        app.editor.doc.edit("Stripes", |s| {
+            let layer = s.add_layer("Shirt", buzz_scene::LayerKind::Normal);
+            for i in 0..40 {
+                let x = f64::from(i) * 20.0;
+                let c = if i % 2 == 0 { peniko::Color::from_rgba8(220, 30, 30, 255) } else { peniko::Color::WHITE };
+                s.add_shape(layer, buzz_scene::ShapeData::filled(kurbo::Shape::to_path(&kurbo::Rect::new(x, 0.0, x + 20.0, 1080.0), 0.1), c));
+            }
+        });
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::Eyedropper));
+        frame(&mut app, vec![]);
+        let area = frame(&mut app, vec![]);
+        assert!(area.width() > 100.0, "the stage was laid out: {area:?}");
+        if app.editor.seen_color_at(buzz_geom::Point::new(10.0, 10.0)).is_none() {
+            eprintln!("no GPU here");
+            return;
+        }
+        let on = |app: &App, x: f64, y: f64| {
+            let p = app.editor.camera.doc_to_screen(buzz_geom::Point::new(x, y));
+            egui::pos2(area.min.x + p.x as f32, area.min.y + p.y as f32)
+        };
+        let (from, to) = (on(&app, 300.0, 300.0), on(&app, 500.0, 500.0));
+        eprintln!("area {area:?} from {from:?} to {to:?} zoom {}", app.editor.camera.zoom);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        frame(&mut app, vec![egui::Event::PointerMoved(from), button(from, true)]);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            frame(&mut app, vec![egui::Event::PointerMoved(from + (to - from) * t)]);
+        }
+        frame(&mut app, vec![button(to, false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.editor.style.fill_kind, buzz_ui::FillKind::Texture, "status {:?}", app.editor.status);
+        assert!(app.editor.style.fill_texture_copy.is_some());
+        assert!(app.editor.status.as_deref().is_some_and(|s| s.starts_with("Texture copied")), "{:?}", app.editor.status);
+
+        // **The colour field's own eyedropper** (a swatch's Pick, or a colour
+        // picker opened with the Bucket in hand) copies a dragged box too,
+        // and is put away after.
+        app.editor.style.fill_texture_copy = None;
+        app.editor.style.fill_kind = buzz_ui::FillKind::Solid;
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::PaintBucket));
+        frame(&mut app, vec![]);
+        app.dropper_pick = Some((egui::Id::new("a fill swatch"), buzz_ui::ToolId::PaintBucket));
+        frame(&mut app, vec![egui::Event::PointerMoved(from), button(from, true)]);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            frame(&mut app, vec![egui::Event::PointerMoved(from + (to - from) * t)]);
+        }
+        frame(&mut app, vec![button(to, false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.editor.style.fill_kind, buzz_ui::FillKind::Texture, "status {:?}", app.editor.status);
+        assert!(app.editor.style.fill_texture_copy.is_some());
+        assert!(app.dropper_pick.is_none(), "the eyedropper is put away");
+        assert!(app.editor.doc.scene().layers().iter().all(|l| l.objects_at(0).iter().all(|o| match &o.kind {
+            buzz_scene::ObjectKind::Shape(s) => !matches!(s.fill.as_ref().map(|f| &f.paint), Some(buzz_scene::Paint::Image(_))),
+            _ => true,
+        })), "the drag painted nothing: it only copied");
     }
 }

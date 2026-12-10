@@ -135,6 +135,9 @@ pub enum ToolAction {
     ApplyStroke { point: Point },
     /// Adopt the colour under the point.
     SampleColor { point: Point },
+    /// **Copy what is seen in a box as a texture to paint with**: the
+    /// Eyedropper dragged rather than clicked. In edit space, like the rest.
+    CopyTexture { area: Rect },
     /// Pan the view.
     PanView { delta_screen: Vec2 },
     /// Move the document camera. Unlike `PanView` this changes the animation.
@@ -1585,6 +1588,9 @@ impl ToolMachine {
                     None => Preview::None,
                 },
                 ToolId::Zoom => Preview::Marquee(Rect::from_points(*origin, *current)),
+                ToolId::Eyedropper if copies_texture(*origin, *current, ctx.zoom) => {
+                    Preview::Marquee(Rect::from_points(*origin, *current))
+                }
 
                 // What the drag *began* on decides what it previews, exactly
                 // as it decides what the release commits — the pointer's shape
@@ -1992,6 +1998,11 @@ impl ToolMachine {
 
             ToolId::PaintBucket => ToolAction::BucketFill { point: end },
             ToolId::InkBottle => ToolAction::ApplyStroke { point: end },
+            // A drag copies the box as a texture (user 2026-12-09); one
+            // under `COPY_TEXTURE_MIN_PX` on a side was a click that slipped.
+            ToolId::Eyedropper if copies_texture(origin, end, ctx.zoom) => ToolAction::CopyTexture {
+                area: Rect::from_points(origin, end),
+            },
             ToolId::Eyedropper => ToolAction::SampleColor { point: end },
 
             ToolId::Zoom => {
@@ -2343,6 +2354,17 @@ pub(crate) fn brush_profile_for(
 /// stroke's own bounds as they are *right now*, so the ramp settles into
 /// place while the stroke is still being drawn instead of appearing on
 /// release.
+/// The smallest box, in screen pixels a side, an Eyedropper drag copies as a
+/// texture; anything smaller samples a colour, as a click does.
+pub const COPY_TEXTURE_MIN_PX: f64 = 8.0;
+
+/// Whether an Eyedropper drag from `origin` to `end` (edit space, at `zoom`)
+/// copies a texture.
+fn copies_texture(origin: Point, end: Point, zoom: f64) -> bool {
+    let z = zoom.max(f64::MIN_POSITIVE);
+    (end.x - origin.x).abs() * z >= COPY_TEXTURE_MIN_PX && (end.y - origin.y).abs() * z >= COPY_TEXTURE_MIN_PX
+}
+
 fn vector_brush_shape(
     samples: &[buzz_geom::StrokeSample],
     style: &DrawStyle,
@@ -4857,6 +4879,64 @@ mod tests {
 
         m.pointer_up(Point::new(40.0, 30.0), Point::ORIGIN, &c);
         assert_eq!(m.preview(&c), Preview::None);
+    }
+
+    /// The Eyedropper dragged copies the box as a texture, with a marquee
+    /// while dragging; a click, or a drag under `COPY_TEXTURE_MIN_PX` a side
+    /// (a slipped click), still samples a colour.
+    #[test]
+    fn an_eyedropper_drag_copies_a_texture_and_a_click_samples_a_colour() {
+        let style = DrawStyle::default();
+        let c = ctx(&style);
+        let mut m = ToolMachine::new(ToolId::Eyedropper);
+        m.pointer_down(Point::new(10.0, 20.0), Point::ORIGIN, Mods::default(), &c);
+        m.pointer_move(Point::new(90.0, 70.0), Point::ORIGIN, Mods::default());
+        assert_eq!(m.preview(&c), Preview::Marquee(Rect::new(10.0, 20.0, 90.0, 70.0)));
+        match m.pointer_up(Point::new(90.0, 70.0), Point::ORIGIN, &c) {
+            ToolAction::CopyTexture { area } => assert_eq!(area, Rect::new(10.0, 20.0, 90.0, 70.0)),
+            other => panic!("{other:?}"),
+        }
+        for end in [Point::new(10.0, 20.0), Point::new(40.0, 25.0)] {
+            let mut m = ToolMachine::new(ToolId::Eyedropper);
+            m.pointer_down(Point::new(10.0, 20.0), Point::ORIGIN, Mods::default(), &c);
+            m.pointer_move(end, Point::ORIGIN, Mods::default());
+            assert_eq!(m.preview(&c), Preview::None, "a thin box is no texture");
+            assert!(matches!(m.pointer_up(end, Point::ORIGIN, &c), ToolAction::SampleColor { .. }), "{end:?}");
+        }
+    }
+
+    /// A brush stroke with a copied texture chosen is painted with it, one
+    /// tile the size the patch was copied at.
+    #[test]
+    fn the_brush_paints_with_a_copied_texture() {
+        let mut style = DrawStyle::default();
+        let asset = std::sync::Arc::new(buzz_scene::ImageAsset::from_pixels(buzz_scene::ImageId(7), "Copied texture", 30, 30, std::sync::Arc::new(vec![200; 30 * 30 * 4])));
+        style.fill_kind = buzz_ui::FillKind::Texture;
+        style.fill_texture_copy = Some(buzz_ui::CopiedTexture {
+            pixels: std::sync::Arc::new(vec![200; 40 * 40 * 4]),
+            width: 40,
+            height: 40,
+            size: buzz_geom::Size::new(80.0, 80.0),
+            seamless: true,
+            baked: Some(true),
+            recipe_then: style.fill_texture,
+        });
+        style.fill_texture_asset = Some(asset);
+        let c = ctx(&style);
+        let mut m = ToolMachine::new(ToolId::Brush);
+        m.pointer_down(Point::new(0.0, 0.0), Point::ORIGIN, Mods::default(), &c);
+        for i in 1..=20 {
+            m.pointer_move(Point::new(f64::from(i) * 5.0, f64::from(i)), Point::ORIGIN, Mods::default());
+        }
+        let ToolAction::PaintStroke { shape, .. } = m.pointer_up(Point::new(100.0, 20.0), Point::ORIGIN, &c) else {
+            panic!("the brush painted no stroke");
+        };
+        let buzz_scene::Paint::Image(f) = &shape.fill.as_ref().expect("filled").paint else {
+            panic!("not painted with the texture");
+        };
+        assert_eq!(f.asset.id, buzz_scene::ImageId(7));
+        assert!(f.tile);
+        assert!((f.cell() - 60.0).abs() < 1e-9, "30 of the patch's 40 pixels at 2 units each: {}", f.cell());
     }
 
     #[test]

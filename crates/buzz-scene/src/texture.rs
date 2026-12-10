@@ -753,6 +753,111 @@ fn lerp8(a: u8, b: u8, t: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
+/// The share of a copied texture's width and height cross-faded into its
+/// other side by [`seamless_tile`].
+pub const SEAMLESS_SHARE: f64 = 0.25;
+
+/// **A patch cut from a picture, made to repeat without a seam.**
+///
+/// A rectangle copied off the stage (the Eyedropper's Copy Texture: a
+/// patch of a plaid shirt) ends wherever it was cut, so tiled as it is every
+/// copy meets the next along a hard line. Here the last `share` of each side
+/// is cross-faded into the first, a band at a time: the tile loses that band
+/// (it is `width - band` wide), and its first column starts as the column that
+/// followed its last one in the picture, fading over the band to its own. So
+/// its right edge runs on into its left, and its bottom into its top, as the
+/// picture itself ran on. Straight RGBA in, straight RGBA out, with the new
+/// size. A side under 4 pixels is left as it is.
+pub fn seamless_tile(width: u32, height: u32, pixels: &[u8], share: f64) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (width as usize, height as usize);
+    if pixels.len() < w * h * 4 {
+        return (width, height, pixels.to_vec());
+    }
+    let band = |n: usize| if n < 4 { 0 } else { ((n as f64 * share).round() as usize).clamp(1, n / 2) };
+    // Across: `w - bx` wide, each row's first `bx` faded in from beyond its end.
+    let bx = band(w);
+    let nw = w - bx;
+    let mut across = vec![0u8; nw * h * 4];
+    for y in 0..h {
+        for x in 0..nw {
+            let own = (y * w + x) * 4;
+            let to = (y * nw + x) * 4;
+            if x < bx {
+                let on = (y * w + nw + x) * 4;
+                let t = (x as f64 + 0.5) / bx as f64;
+                for k in 0..4 {
+                    across[to + k] = (pixels[on + k] as f64 * (1.0 - t) + pixels[own + k] as f64 * t).round() as u8;
+                }
+            } else {
+                across[to..to + 4].copy_from_slice(&pixels[own..own + 4]);
+            }
+        }
+    }
+    // Down, the same on the rows.
+    let by = band(h);
+    let nh = h - by;
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..nh {
+        for x in 0..nw {
+            let own = (y * nw + x) * 4;
+            let to = own;
+            if y < by {
+                let on = ((nh + y) * nw + x) * 4;
+                let t = (y as f64 + 0.5) / by as f64;
+                for k in 0..4 {
+                    out[to + k] = (across[on + k] as f64 * (1.0 - t) + across[own + k] as f64 * t).round() as u8;
+                }
+            } else {
+                out[to..to + 4].copy_from_slice(&across[own..own + 4]);
+            }
+        }
+    }
+    (nw as u32, nh as u32, out)
+}
+
+#[cfg(test)]
+mod seamless_tests {
+    use super::*;
+
+    /// A smooth ramp across the picture: cut out, its two ends differ by the
+    /// whole ramp; made seamless, its last column runs into its first as
+    /// smoothly as any two neighbours inside it.
+    #[test]
+    fn a_seamless_tile_runs_on_from_its_right_edge_into_its_left() {
+        let (w, h) = (80u32, 60u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                px[i..i + 4].copy_from_slice(&[(x * 3) as u8, (y * 4) as u8, 100, 255]);
+            }
+        }
+        let (nw, nh, tile) = seamless_tile(w, h, &px, SEAMLESS_SHARE);
+        assert_eq!((nw, nh), (60, 45), "a quarter of each side is folded in");
+        let at = |x: u32, y: u32| -> [i32; 4] {
+            let i = ((y * nw + x) * 4) as usize;
+            std::array::from_fn(|k| tile[i + k] as i32)
+        };
+        let step = |a: [i32; 4], b: [i32; 4]| (0..4).map(|k| (a[k] - b[k]).abs()).max().unwrap();
+        // Inside: neighbours differ by at most a step or two of the ramp.
+        let inner = (1..nw).map(|x| step(at(x - 1, 20), at(x, 20))).max().unwrap();
+        let wrap_x = step(at(nw - 1, 20), at(0, 20));
+        let wrap_y = step(at(20, nh - 1), at(20, 0));
+        assert!(wrap_x <= inner + 2, "across the seam {wrap_x}, inside {inner}");
+        assert!(wrap_y <= 6, "down the seam {wrap_y}");
+        // Cut as it was, the seam jumped by most of the ramp.
+        let raw = |x: u32| px[((20 * w + x) * 4) as usize] as i32;
+        assert!((raw(w - 1) - raw(0)).abs() > 200);
+        assert!(tile.chunks(4).all(|p| p[3] == 255), "opaque stays opaque");
+    }
+
+    #[test]
+    fn a_tiny_patch_is_left_as_it_is() {
+        let px = vec![7u8; 3 * 3 * 4];
+        assert_eq!(seamless_tile(3, 3, &px, SEAMLESS_SHARE), (3, 3, px.clone()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

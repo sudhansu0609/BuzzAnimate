@@ -264,6 +264,56 @@ impl FillKind {
     }
 }
 
+/// **A patch of the stage to paint with** (user 2026-12-09: "copy texture of
+/// shirt and then use paint bucket tool or brush tool to paint in that
+/// texture and design").
+///
+/// The Eyedropper, dragged over any artwork, renders what is seen in that box;
+/// the patch is kept here as it was cut, so turning [`Self::seamless`] off or
+/// on again rebuilds the tile from it rather than from a tile already blended.
+/// The editor bakes the tile into the document (an image has to live there to
+/// be saved) and keeps [`DrawStyle::fill_texture_asset`] in step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopiedTexture {
+    /// The patch as rendered, straight RGBA, `width * height * 4` long.
+    pub pixels: std::sync::Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    /// How large the patch was on the stage, in document units: painted
+    /// with, the texture keeps the size it had there.
+    pub size: buzz_geom::Size,
+    /// Cross-fade the edges so the tile repeats without a seam
+    /// ([`buzz_scene::seamless_tile`]). On by default.
+    pub seamless: bool,
+    /// What the tile in the style was baked with: `Some(seamless)`, `None`
+    /// until it is baked. The editor rebakes when it differs.
+    pub baked: Option<bool>,
+    /// The pattern recipe the style held when this was copied: a different
+    /// one chosen in the panel since means a pattern is wanted again.
+    pub recipe_then: buzz_scene::TextureRecipe,
+}
+
+impl CopiedTexture {
+    /// The copied tile's pixels, made seamless if asked: `(width, height, rgba)`.
+    pub fn tile(&self) -> (u32, u32, Vec<u8>) {
+        if self.seamless {
+            buzz_scene::seamless_tile(self.width, self.height, &self.pixels, buzz_scene::SEAMLESS_SHARE)
+        } else {
+            (self.width, self.height, self.pixels.as_ref().clone())
+        }
+    }
+
+    /// One tile's size on a shape, in document units, for a tile `tile_w` by
+    /// `tile_h` pixels baked from this patch: the patch's own scale, so the
+    /// shirt's checks come out the size they were on the shirt.
+    pub fn cell(&self, tile_w: u32, tile_h: u32) -> buzz_geom::Size {
+        buzz_geom::Size::new(
+            self.size.width * f64::from(tile_w) / f64::from(self.width.max(1)),
+            self.size.height * f64::from(tile_h) / f64::from(self.height.max(1)),
+        )
+    }
+}
+
 /// The stroke and fill new shapes are drawn with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DrawStyle {
@@ -291,6 +341,20 @@ pub struct DrawStyle {
     /// result back. `None` until then, and a shape drawn in that gap simply
     /// takes the texture's average colour rather than refusing to be drawn.
     pub fill_texture_asset: Option<std::sync::Arc<buzz_scene::ImageAsset>>,
+    /// **A texture copied off the stage** (the Eyedropper dragged over a
+    /// shirt), painted in place of [`Self::fill_texture`] while it is set.
+    /// Choosing a pattern in the panel puts it away.
+    pub fill_texture_copy: Option<CopiedTexture>,
+    /// **How large the texture is laid**, a multiple of its own size (user
+    /// 2026-12-10: "increase and decrease size of the texture"): 1 is the
+    /// size it was copied at, or the pattern's own. Changing it also resizes
+    /// the texture on the selected shapes, or on the last ones the bucket
+    /// filled ([`texture_turn`](Self::texture_turn)).
+    pub fill_texture_scale: f64,
+    /// **Which way the texture is turned**, in degrees clockwise on the
+    /// stage, as Animate's rotation turns (user 2026-12-10: "rotate the
+    /// texture").
+    pub fill_texture_rotation: f64,
     /// `None` means the "no stroke" swatch.
     pub stroke_enabled: bool,
     /// `None` means the "no fill" swatch.
@@ -343,6 +407,11 @@ pub struct DrawStyle {
     /// does. Off, the bucket fills between whatever shapes are there, as
     /// Animate's does. On by default.
     pub bucket_colour_in: bool,
+    /// **The next bucket click clears instead of filling** (user 2026-12-10:
+    /// "clear the fill of any shape even if there is a small opening in it by
+    /// the click of a button"): set by the Clear Fill button, spent by the
+    /// click, so the click after pours again.
+    pub bucket_clear_once: bool,
     /// Symmetry drawing — every stroke mirrored across the stage centre.
     pub symmetry: SymmetrySettings,
     /// Recently used colours, most recent first.
@@ -518,6 +587,9 @@ impl Default for DrawStyle {
                 Color::WHITE,
             ),
             fill_texture_asset: None,
+            fill_texture_copy: None,
+            fill_texture_scale: 1.0,
+            fill_texture_rotation: 0.0,
             // The fill colour fading to nothing: switching to a gradient then
             // shows the colour that was already chosen, rather than replacing
             // it with two arbitrary ones.
@@ -544,6 +616,7 @@ impl Default for DrawStyle {
             wand: buzz_scene::WandOptions::default(),
             gap_size: buzz_scene::GapSize::default(),
             bucket_colour_in: true,
+            bucket_clear_once: false,
             symmetry: SymmetrySettings::default(),
             swatches: default_swatches(),
         }
@@ -599,8 +672,32 @@ impl DrawStyle {
     /// sensible thing. Animate does the same — draw a rectangle with a gradient
     /// selected and the ramp spans the rectangle.
     pub fn fill_for_new_shape(&self, bounds: Rect) -> Option<Paint> {
+        self.fill_for_new_shape_at(bounds, 1.0)
+    }
+
+    /// [`Self::fill_for_new_shape`] for a shape whose own units are `scale`
+    /// document units each (a traced picture placed at half size: 0.5), so a
+    /// copied texture still comes out the size it was copied at.
+    pub fn fill_for_new_shape_at(&self, bounds: Rect, scale: f64) -> Option<Paint> {
         if !self.fill_enabled {
             return None;
+        }
+        if self.fill_kind == FillKind::Texture
+            && let (Some(copy), Some(asset)) = (&self.fill_texture_copy, &self.fill_texture_asset)
+            && asset.recipe.is_none()
+        {
+            let cell = copy.cell(asset.width, asset.height);
+            let k = if scale.is_finite() && scale > 1e-9 { scale } else { 1.0 };
+            return Some(Paint::Image(Box::new(buzz_scene::ImageFill {
+                asset: std::sync::Arc::clone(asset),
+                transform: self.texture_turn()
+                    * buzz_geom::Affine::scale_non_uniform(
+                        (cell.width / k).max(f64::MIN_POSITIVE),
+                        (cell.height / k).max(f64::MIN_POSITIVE),
+                    ),
+                smooth: true,
+                tile: true,
+            })));
         }
         if self.fill_kind == FillKind::Texture {
             return Some(match &self.fill_texture_asset {
@@ -608,10 +705,9 @@ impl DrawStyle {
                     // A few repeats across the shape, the same rule applying a
                     // texture to an existing shape uses.
                     let cell = (bounds.width().min(bounds.height()) / 5.0).max(16.0);
-                    Paint::Image(Box::new(buzz_scene::ImageFill::tiled(
-                        std::sync::Arc::clone(asset),
-                        cell,
-                    )))
+                    let mut fill = buzz_scene::ImageFill::tiled(std::sync::Arc::clone(asset), cell);
+                    fill.transform = self.texture_turn() * fill.transform;
+                    Paint::Image(Box::new(fill))
                 }
                 None => Paint::Solid(self.fill_texture.fg),
             });
@@ -625,6 +721,15 @@ impl DrawStyle {
                 Paint::Gradient(std::sync::Arc::new(g))
             }
         })
+    }
+
+    /// **The texture's size and turn** as one transform about the tile's
+    /// origin: [`Self::fill_texture_scale`] and
+    /// [`Self::fill_texture_rotation`], laid onto a tile's own placement.
+    pub fn texture_turn(&self) -> buzz_geom::Affine {
+        let k = if self.fill_texture_scale.is_finite() && self.fill_texture_scale > 1e-3 { self.fill_texture_scale } else { 1.0 };
+        let turn = if self.fill_texture_rotation.is_finite() { self.fill_texture_rotation.to_radians() } else { 0.0 };
+        buzz_geom::Affine::rotate(turn) * buzz_geom::Affine::scale(k)
     }
 
     /// The colour a new fill would use, ignoring gradients.
@@ -693,6 +798,37 @@ impl DrawStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texture's Size and Rotate are laid onto a copied texture's tile:
+    /// twice the size, a quarter turn clockwise.
+    #[test]
+    fn a_copied_texture_is_laid_at_the_size_and_turn_set() {
+        let pixels = std::sync::Arc::new([90u8, 60, 30, 255].repeat(20 * 10));
+        let asset = buzz_scene::ImageAsset::from_pixels(buzz_scene::ImageId(3), "Copied texture", 20, 10, std::sync::Arc::clone(&pixels));
+        let mut s = DrawStyle { fill_kind: FillKind::Texture, fill_enabled: true, ..Default::default() };
+        s.fill_texture_asset = Some(std::sync::Arc::new(asset));
+        s.fill_texture_copy = Some(CopiedTexture {
+            pixels,
+            width: 20,
+            height: 10,
+            size: buzz_geom::Size::new(40.0, 20.0),
+            seamless: false,
+            baked: Some(false),
+            recipe_then: s.fill_texture,
+        });
+        let laid = |s: &DrawStyle| match s.fill_for_new_shape(buzz_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) {
+            Some(Paint::Image(img)) => img.transform.as_coeffs(),
+            other => panic!("not a texture: {other:?}"),
+        };
+        let plain = laid(&s);
+        assert!((plain[0] - 40.0).abs() < 1e-9 && (plain[3] - 20.0).abs() < 1e-9, "{plain:?}");
+        s.fill_texture_scale = 2.0;
+        s.fill_texture_rotation = 90.0;
+        let turned = laid(&s);
+        // The tile's x axis, 80 long, now points down the stage (y down).
+        assert!(turned[0].abs() < 1e-9 && (turned[1] - 80.0).abs() < 1e-9, "{turned:?}");
+        assert!((turned[2] + 40.0).abs() < 1e-9 && turned[3].abs() < 1e-9, "{turned:?}");
+    }
 
     #[test]
     fn defaults_match_animates_starting_state() {

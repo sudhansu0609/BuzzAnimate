@@ -242,6 +242,13 @@ fn body(ui: &mut Ui, options: &mut TraceOptions, split: &mut SplitChoice, action
                 ui.end_row();
             }
 
+            if matches!(options.mode, TraceMode::Outline | TraceMode::ColourLines) {
+                ui.label("Exact");
+                ui.checkbox(&mut options.exact, "Match the picture")
+                    .on_hover_text("Trace at twice the picture's resolution and keep every small detail (texture, stubble, thin stripes) so the vectors look the same as the picture. All real vectors with smooth edges and no gaps, and each dark outline traced as one solid shape in its own colour, with the faint grey edge round it joined to the paper. Detail, Corner smoothing, kept textures and soft-edge blur are overridden. Several times more shapes, and slower");
+                ui.end_row();
+            }
+
             if options.mode != TraceMode::LineArt && !ink_mode {
                 ui.label("Colours");
                 ui.add(egui::Slider::new(&mut options.colours, 2..=64));

@@ -599,6 +599,12 @@ pub struct Editor {
     pub should_quit: bool,
     /// Transient message for the status bar.
     pub status: Option<String>,
+    /// The shapes the last bucket click filled: a texture Size or Rotate
+    /// changed with nothing selected resizes or turns the texture on these.
+    pub last_bucket_fills: Vec<ObjectId>,
+    /// The texture size and turn already carried onto shapes
+    /// ([`Editor::sync_texture_turn`]).
+    texture_turn_then: (f64, f64),
     /// Memoised timeline waveforms, so the panel does not re-derive an envelope
     /// from raw PCM every frame. See [`Editor::waveforms`].
     waveform_cache: WaveformCache,
@@ -1021,6 +1027,8 @@ impl Editor {
             even_lines_rev: 0,
             should_quit: false,
             status: None,
+            last_bucket_fills: Vec::new(),
+            texture_turn_then: (1.0, 0.0),
             waveform_cache: WaveformCache::default(),
             master_waveform_cache: None,
             sequence_scrub: None,
@@ -3763,6 +3771,12 @@ impl Editor {
             ToolAction::Erase { path, width } => self.erase(path, width),
 
             ToolAction::BucketFill { point } => {
+                // **Clear Fill**, armed by its button for one click.
+                if self.style.bucket_clear_once {
+                    self.style.bucket_clear_once = false;
+                    self.bucket_clear(point);
+                    return;
+                }
                 let style = self.style.clone();
                 // Clicking a shape that already has a fill recolours it — the
                 // gradient is refitted to that shape's bounds. Clicking anywhere
@@ -3788,14 +3802,26 @@ impl Editor {
                 }
                 if let Some(id) = recolour {
                     let at = self.edit_at();
+                    self.last_bucket_fills = vec![id];
                     self.doc.edit("Paint Bucket", |scene| {
-                        update_shape(scene, at, id, |s| {
-                            let bounds = buzz_geom::Shape::bounding_box(&s.path);
-                            // Its own fill rule kept: an even-odd fill's
-                            // holes stay holes.
-                            let rule = s.fill.as_ref().map_or(buzz_geom::FillMode::NonZero, |f| f.rule);
-                            if let Some(paint) = style.fill_for_new_shape(bounds) {
-                                s.fill = Some(FillSpec { paint, rule, swatch: None });
+                        update_object(scene, at, id, |o| {
+                            // The object's own scale: a traced picture placed
+                            // at half size still takes a copied texture at the
+                            // size it was copied.
+                            let scale = o.transform.determinant().abs().sqrt();
+                            if let ObjectKind::Shape(s) = &mut o.kind {
+                                let bounds = buzz_geom::Shape::bounding_box(&s.path);
+                                // Its own fill rule kept: an even-odd fill's
+                                // holes stay holes.
+                                let rule = s.fill.as_ref().map_or(buzz_geom::FillMode::NonZero, |f| f.rule);
+                                if let Some(paint) = style.fill_for_new_shape_at(bounds, scale) {
+                                    s.fill = Some(FillSpec { paint, rule, swatch: None });
+                                }
+                            }
+                            // As `update_shape`: an outline edited any other way
+                            // is no longer what its spine builds.
+                            if o.brush.is_some() && o.brush_spine().is_none() {
+                                o.brush = None;
                             }
                         });
                     });
@@ -3843,12 +3869,22 @@ impl Editor {
                     if is_fill {
                         self.style.fill_color = color;
                         self.style.fill_enabled = true;
+                        // A colour clicked up is the fill now: a texture
+                        // (copied or a pattern) would hide it. The copy is
+                        // kept, so choosing Texture again brings it back.
+                        if self.style.fill_kind == buzz_ui::FillKind::Texture {
+                            self.style.fill_kind = buzz_ui::FillKind::Solid;
+                        }
                     } else {
                         self.style.stroke_color = color;
                         self.style.stroke_enabled = true;
                     }
                     self.style.remember(color);
                 }
+            }
+
+            ToolAction::CopyTexture { area } => {
+                self.copy_texture(area);
             }
 
             ToolAction::PanView { delta_screen } => self.camera.pan_screen(delta_screen),
@@ -3909,20 +3945,12 @@ impl Editor {
         is_line_art(shape, ink)
     }
 
-    /// **The Paint Bucket's Colour In** ([`DrawStyle::bucket_colour_in`]).
-    ///
-    /// On the layer whose lines close the click — the active one first, then
-    /// the others top first, as [`Self::bucket_flood`] looks — the area the
-    /// lines alone close is found, the Gap Size closing gaps in them: strokes
-    /// and fills in the ink colour ([`is_line_art`]) are walls, the colour
-    /// already there is not. That area is then laid as [`colour_in`] lays a
-    /// brush stroke — the colour inside replaced, the gaps beside the lines
-    /// filled, under the lines — as one undo step. `false` when no lines
-    /// close the click, so the plain bucket can have it.
-    fn bucket_colour_in(&mut self, point: Point, style: &DrawStyle) -> bool {
-        if !style.fill_enabled {
-            return false;
-        }
+    /// **The area the lines close round `point`**, the gaps in them up to
+    /// `gap` closed: on the active layer first, then the others top first.
+    /// Strokes and fills in the ink colour ([`is_line_art`]) are walls, the
+    /// colour already there is not. What Colour In fills and Clear Fill
+    /// empties.
+    fn line_region(&mut self, point: Point, gap: buzz_scene::GapSize) -> Option<(LayerId, BezPath)> {
         let active = self.artwork_layer().ok();
         let frame = self.current_frame;
         let scene = self.doc.scene();
@@ -3971,12 +3999,31 @@ impl Editor {
             // **The lines alone close it** (user 2026-11-22: the drawing's own
             // edge as a wall "overfills — in the torso the cloth colours the
             // skin as well"; an open area is closed by hand, then filled).
-            if let Some(path) = buzz_scene::fill_region(&lines, seed, style.gap_size) {
+            if let Some(path) = buzz_scene::fill_region(&lines, seed, gap) {
                 found = Some((layer, path));
                 break;
             }
         }
-        let Some((layer, path)) = found else {
+        found
+    }
+
+    /// **The Paint Bucket's Colour In** ([`DrawStyle::bucket_colour_in`]).
+    ///
+    /// On the layer whose lines close the click — the active one first, then
+    /// the others top first, as [`Self::bucket_flood`] looks — the area the
+    /// lines alone close is found, the Gap Size closing gaps in them: strokes
+    /// and fills in the ink colour ([`is_line_art`]) are walls, the colour
+    /// already there is not. That area is then laid as [`colour_in`] lays a
+    /// brush stroke — the colour inside replaced, the gaps beside the lines
+    /// filled, under the lines — as one undo step. `false` when no lines
+    /// close the click, so the plain bucket can have it.
+    fn bucket_colour_in(&mut self, point: Point, style: &DrawStyle) -> bool {
+        if !style.fill_enabled {
+            return false;
+        }
+        let active = self.artwork_layer().ok();
+        let frame = self.current_frame;
+        let Some((layer, path)) = self.line_region(point, style.gap_size) else {
             return false;
         };
         let Some(paint) = style.fill_for_new_shape(buzz_geom::Shape::bounding_box(&path)) else {
@@ -3995,12 +4042,141 @@ impl Editor {
         let mut painted = None;
         self.doc.edit("Paint Bucket", |scene| {
             ensure_keyframe_for_drawing(scene, layer, frame, auto);
-            painted = colour_in(scene, layer, frame, true, shape, Some(width));
+            painted = colour_in_with_edge(scene, layer, frame, true, shape, Some(width));
         });
         if Some(layer) != active {
             self.selection.set_active_layer(Some(layer));
         }
+        self.last_bucket_fills = painted.map(|p| std::iter::once(p.paint).chain(p.edge).collect()).unwrap_or_default();
         painted.is_some()
+    }
+
+    /// **Clear Fill** (user 2026-12-10: "clear the fill of any shape even if
+    /// there is a small opening in it by the click of a button and then I can
+    /// fill the copied texture in it").
+    ///
+    /// A shape with an outline of its own loses its fill and keeps the
+    /// outline. Otherwise the area the lines close round the click is found
+    /// ([`Self::line_region`]) — at the Gap Size, then each larger one up to
+    /// Large, so a small opening in the outline does not stop it — and the
+    /// colour in it is taken out as Colour In would replace it, the lines
+    /// left as they are. The Gap Size is raised to the one that closed it, so
+    /// the bucket's next click fills the same area. Failing both, a piece of
+    /// colour clicked is taken away. One undo step.
+    pub fn bucket_clear(&mut self, point: Point) -> bool {
+        let at = self.edit_at();
+        let frame = self.current_frame;
+        let hit = self.object_at(point, 0.0).filter(|id| self.shape_has_fill(*id));
+        let outlined = hit.filter(|id| {
+            matches!(self.doc.scene().find_object(*id), Some((_, o)) if matches!(&o.kind, ObjectKind::Shape(s) if s.stroke.is_some()))
+        });
+        if let Some(id) = outlined {
+            self.doc.edit("Clear Fill", |scene| {
+                update_shape(scene, at, id, |s| s.fill = None);
+            });
+            self.doc.end_gesture();
+            self.status = Some("Fill cleared \u{2014} click with the Paint Bucket to fill it again".into());
+            return true;
+        }
+        let from = self.style.gap_size;
+        let gaps: Vec<buzz_scene::GapSize> = buzz_scene::GapSize::ALL
+            .into_iter()
+            .filter(|g| *g >= from && (*g <= buzz_scene::GapSize::Large || *g == from))
+            .collect();
+        for gap in gaps {
+            let Some((layer, path)) = self.line_region(point, gap) else { continue };
+            let shape = ShapeData {
+                path,
+                fill: Some(FillSpec { paint: Paint::Solid(Color::TRANSPARENT), rule: buzz_scene::bucket::FILL_RULE, swatch: None }),
+                stroke: None,
+                blend: buzz_scene::PaintBlend::default(),
+            };
+            let width = gap.document_units().max(2.0) * 2.0;
+            let auto = self.auto_keyframe;
+            self.doc.edit("Clear Fill", |scene| {
+                ensure_keyframe_for_drawing(scene, layer, frame, auto);
+                // Laid as Colour In lays paint, which cuts the colour it
+                // covers away, then the paint itself taken up again. Over the
+                // lines' edges, where the colour had hidden them, the paper
+                // stays, so the lines show no wider than they did.
+                if let Some(laid) = colour_in_with_edge(scene, layer, frame, true, shape, Some(width)) {
+                    scene.remove_object_where(EditAt::exact(frame), laid.paint);
+                    if let Some(edge) = laid.edge {
+                        let paper = scene.stage().background;
+                        update_shape(scene, EditAt::exact(frame), edge, |s| {
+                            if let Some(fill) = s.fill.as_mut() {
+                                fill.paint = Paint::Solid(paper);
+                            }
+                        });
+                    }
+                }
+            });
+            self.doc.end_gesture();
+            self.last_bucket_fills.clear();
+            if gap > from {
+                self.style.gap_size = gap;
+            }
+            self.status = Some(if gap > from {
+                format!("Fill cleared, closing a gap in the outline (Gap Size now {}) \u{2014} click with the Paint Bucket to fill it", gap.label())
+            } else {
+                "Fill cleared \u{2014} click with the Paint Bucket to fill it again".into()
+            });
+            return true;
+        }
+        let piece = hit.filter(|id| !self.is_line_art_object(*id));
+        if let Some(id) = piece {
+            self.doc.edit("Clear Fill", |scene| {
+                scene.remove_object_where(at, id);
+            });
+            self.doc.end_gesture();
+            self.status = Some("Fill cleared".into());
+            return true;
+        }
+        self.status = Some("Nothing to clear here \u{2014} click inside a filled shape".into());
+        false
+    }
+
+    /// **A texture Size or Rotate change carried onto the stage** (user
+    /// 2026-12-10). The style's [`DrawStyle::fill_texture_scale`] and
+    /// [`DrawStyle::fill_texture_rotation`] set what the next fill lays; a
+    /// change to them also resizes and turns the texture already laid on the
+    /// selected shapes — or, with none of those selected, on what the last
+    /// bucket click filled — by the same step, about each tile's own origin.
+    /// Called once a frame; a drag of the slider is one undo step.
+    pub fn sync_texture_turn(&mut self) {
+        let now = (self.style.fill_texture_scale, self.style.fill_texture_rotation);
+        let then = self.texture_turn_then;
+        if now == then {
+            return;
+        }
+        self.texture_turn_then = now;
+        if !(now.0.is_finite() && now.0 > 1e-6 && then.0.is_finite() && then.0 > 1e-6) {
+            return;
+        }
+        let change = Affine::rotate((now.1 - then.1).to_radians()) * Affine::scale(now.0 / then.0);
+        let textured = |e: &Self, id: &ObjectId| {
+            matches!(e.doc.scene().find_object(*id), Some((_, o)) if matches!(&o.kind, ObjectKind::Shape(s) if matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Image(_)))))
+        };
+        let selected: Vec<ObjectId> = self.selection.ids().into_iter().filter(|id| textured(self, id)).collect();
+        let targets: Vec<ObjectId> = if selected.is_empty() {
+            self.last_bucket_fills.iter().copied().filter(|id| textured(self, id)).collect()
+        } else {
+            selected
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let at = self.edit_at();
+        self.doc.edit("Texture Size and Turn", |scene| {
+            for id in &targets {
+                update_shape(scene, at, *id, |s| {
+                    if let Some(FillSpec { paint: Paint::Image(image), .. }) = s.fill.as_mut() {
+                        let origin = image.transform.translation();
+                        image.transform = Affine::translate(origin) * change * Affine::translate(-origin) * image.transform;
+                    }
+                });
+            }
+        });
     }
 
     /// Flood-fill the enclosed region under `point`.
@@ -4086,10 +4262,12 @@ impl Editor {
         };
 
         let auto = self.auto_keyframe;
+        let mut added = None;
         self.doc.edit("Paint Bucket", |scene| {
             ensure_keyframe_for_drawing(scene, layer, frame, auto);
-            scene.add_shape_behind_at(layer, frame, shape);
+            added = scene.add_shape_behind_at(layer, frame, shape);
         });
+        self.last_bucket_fills = added.into_iter().collect();
         if Some(layer) != active {
             self.selection.set_active_layer(Some(layer));
         }
@@ -4957,8 +5135,35 @@ impl Editor {
         const PATCH: u32 = 17;
         let doc = self.camera.screen_to_doc(screen);
         let view = self.camera;
-        let side = f64::from(PATCH);
-        self.camera = Camera { center: doc, viewport: Size::new(side, side), ..view };
+        let frame = self.seen_frame_with(&mut sampler, Camera { center: doc, ..view }, PATCH, PATCH);
+        let picked = frame.map(|f| {
+            let [r, g, b, _] = f.pixel(PATCH / 2, PATCH / 2);
+            Color::from_rgba8(r, g, b, 0xFF)
+        });
+        self.seen = Some(Ok(sampler));
+        picked
+    }
+
+    /// **The stage as seen through `camera`**, `width` by `height` pixels:
+    /// drawn once more through its own encode, as [`Self::seen_color_at`]
+    /// does for one pixel. `None` when no GPU renderer could be made here.
+    pub fn seen_frame(&mut self, camera: Camera, width: u32, height: u32) -> Option<buzz_export::Frame> {
+        if self.seen.is_none() {
+            self.seen = Some(SeenSampler::new().map_err(|e| tracing::warn!("the stage cannot be read back ({e:#})")));
+        }
+        let Some(Ok(mut sampler)) = self.seen.take() else {
+            self.seen = Some(Err(()));
+            return None;
+        };
+        let frame = self.seen_frame_with(&mut sampler, camera, width, height);
+        self.seen = Some(Ok(sampler));
+        frame
+    }
+
+    fn seen_frame_with(&mut self, sampler: &mut SeenSampler, camera: Camera, width: u32, height: u32) -> Option<buzz_export::Frame> {
+        let view = self.camera;
+        let (w, h) = (f64::from(width), f64::from(height));
+        self.camera = Camera { viewport: Size::new(w, h), ..camera };
         let mut vello = buzz_render::vello::Scene::new();
         buzz_render::vello_encoding::set_scale_for_this_thread(sampler.exporter.buffer_scale());
         // The stage's own level of detail, held: a 17-pixel patch would
@@ -4968,17 +5173,82 @@ impl Editor {
         // weighs its artwork against the pixels it covers, and against a
         // 17-pixel patch a busy frame reads as far over budget and is drawn
         // at a lower level of detail than the stage shows.
-        let judged = buzz_geom::Rect::new(0.0, 0.0, view.viewport.width.max(side), view.viewport.height.max(side));
+        let judged = buzz_geom::Rect::new(0.0, 0.0, view.viewport.width.max(w), view.viewport.height.max(h));
         crate::stage::build_scene(&mut vello, self, judged, 1.0, &mut sampler.cache);
         self.camera = view;
         // Off the stage is the pasteboard, which the window paints grey.
         let pasteboard = Color::from_rgba8(0x80, 0x80, 0x80, 0xFF);
-        let picked = sampler.exporter.render_scene(&vello, PATCH, PATCH, pasteboard).ok().map(|f| {
-            let [r, g, b, _] = f.pixel(PATCH / 2, PATCH / 2);
-            Color::from_rgba8(r, g, b, 0xFF)
+        sampler.exporter.render_scene(&vello, width, height, pasteboard).ok()
+    }
+
+    /// **Copy what is seen in `area` (edit space) as the texture to paint
+    /// with** — the Eyedropper dragged over a shirt (user 2026-12-09: "copy
+    /// texture of shirt and then use paint bucket tool or brush tool to paint
+    /// in that texture"). The box is rendered as the stage shows it (any
+    /// artwork: a picture, a trace, a pattern), at the view's zoom or more,
+    /// up to [`COPY_TEXTURE_MAX_PX`] a side; the fill becomes that texture,
+    /// seamless, at the size it had there. Returns whether it copied.
+    pub fn copy_texture(&mut self, area: buzz_geom::Rect) -> bool {
+        if !(area.width() > 0.0 && area.height() > 0.0) {
+            return false;
+        }
+        let to_stage = self.edit_to_stage();
+        let mut seen: Option<buzz_geom::Rect> = None;
+        for corner in [Point::new(area.x0, area.y0), Point::new(area.x1, area.y0), Point::new(area.x0, area.y1), Point::new(area.x1, area.y1)] {
+            let Some(p) = to_stage.map_point(corner) else {
+                return false;
+            };
+            seen = Some(seen.map_or(buzz_geom::Rect::from_points(p, p), |r| r.union_pt(p)));
+        }
+        let Some(seen) = seen.filter(|r| r.width() > 0.0 && r.height() > 0.0) else {
+            return false;
+        };
+        let scale = self.camera.zoom.max(1.0).min(COPY_TEXTURE_MAX_PX / seen.width().max(seen.height()));
+        let width = (seen.width() * scale).round().max(4.0) as u32;
+        let height = (seen.height() * scale).round().max(4.0) as u32;
+        let camera = Camera { center: seen.center(), zoom: f64::from(width) / seen.width(), rotation: 0.0, ..self.camera };
+        let Some(frame) = self.seen_frame(camera, width, height) else {
+            tracing::warn!("Copy Texture: the stage could not be read back");
+            self.status = Some("Could not copy the texture: the stage could not be read back".into());
+            return false;
+        };
+        let mut pixels = frame.pixels;
+        for p in pixels.chunks_exact_mut(4) {
+            p[3] = 0xFF;
+        }
+        self.style.fill_texture_copy = Some(buzz_ui::CopiedTexture {
+            pixels: Arc::new(pixels),
+            width,
+            height,
+            size: area.size(),
+            seamless: true,
+            baked: None,
+            recipe_then: self.style.fill_texture,
         });
-        self.seen = Some(Ok(sampler));
-        picked
+        self.style.fill_kind = buzz_ui::FillKind::Texture;
+        self.style.fill_enabled = true;
+        self.bake_copied_texture();
+        self.show_panel(buzz_ui::PanelId::Color);
+        self.status = Some(COPIED_TEXTURE_STATUS.into());
+        true
+    }
+
+    /// Put the copied texture's tile (seamless or not, as it says) in the
+    /// document's library and paint with it.
+    fn bake_copied_texture(&mut self) {
+        let Some(copy) = self.style.fill_texture_copy.as_mut() else {
+            return;
+        };
+        let (w, h, px) = copy.tile();
+        copy.baked = Some(copy.seamless);
+        let mut made = None;
+        self.doc.edit("Copy Texture", |scene| {
+            let name = scene.images().unique_name("Copied texture");
+            let id = scene.next_image_id();
+            made = Some(scene.images_mut().insert(buzz_scene::ImageAsset::from_pixels(id, name, w, h, Arc::new(px))));
+        });
+        self.doc.end_gesture();
+        self.style.fill_texture_asset = made;
     }
 
     /// **What a click of the colour picker at `screen` takes**: the colour
@@ -12815,6 +13085,19 @@ impl Editor {
         if self.style.fill_kind != buzz_ui::FillKind::Texture {
             return;
         }
+        // **A copied texture is painted until a pattern is chosen.** Its
+        // tile has no recipe, so the check below would bake over it every
+        // frame; it is rebaked only when Seamless is turned.
+        if let Some(copy) = &self.style.fill_texture_copy {
+            if copy.recipe_then == self.style.fill_texture {
+                let stale = copy.baked != Some(copy.seamless) || self.style.fill_texture_asset.as_ref().is_none_or(|a| a.recipe.is_some());
+                if stale {
+                    self.bake_copied_texture();
+                }
+                return;
+            }
+            self.style.fill_texture_copy = None;
+        }
         let recipe = self.style.fill_texture;
         let current = self
             .style
@@ -19131,6 +19414,12 @@ fn sampled_paint(
 
 /// The colour picker's own view of the stage: a GPU renderer and the draw
 /// cache its encodes keep (see [`Editor::seen_color_at`]).
+/// What the status bar says once a texture is copied off the stage.
+pub const COPIED_TEXTURE_STATUS: &str = "Texture copied \u{2014} paint with it using the Brush, the Paint Bucket or a shape tool";
+
+/// The most pixels a side a texture copied off the stage is rendered at.
+pub const COPY_TEXTURE_MAX_PX: f64 = 1024.0;
+
 struct SeenSampler {
     exporter: buzz_export::Exporter,
     cache: buzz_render::document::DrawCache,
@@ -21004,10 +21293,34 @@ const INK_SHADES: f64 = 0.1;
 ///    brush across closed, so the lines need not close;
 /// 3. the paint is laid **under the lowest line it meets**, so no line is
 ///    painted over or cut, and in Merge Shape it replaces the colour it
-///    covers (cut away, or fused when it is the same colour), as paint does.
+///    covers (cut away, or fused when it is the same colour), as paint does;
+/// 4. **the lines keep the width they showed** (user 2026-12-10: "the
+///    outlines become thicker"). A traced drawing lays its colour *over*
+///    one wide ink shape, the colour's edges hiding the ink's own. Paint laid
+///    under the lines would bare all of that ink, so where colour taken away
+///    covered a line beneath it the paint is laid again over the line, as a
+///    [`LINE_EDGE`] piece, and the line shows exactly as wide as before. The
+///    next paint takes those pieces with the colour.
 ///
 /// Returns the new shape, `None` when nothing was painted.
 fn colour_in(scene: &mut Scene, layer: LayerId, frame: u32, merge: bool, shape: ShapeData, brush_width: Option<f64>) -> Option<ObjectId> {
+    colour_in_with_edge(scene, layer, frame, merge, shape, brush_width).map(|p| p.paint)
+}
+
+/// The name of a piece of paint laid over the edge of a line, where the
+/// colour it replaced had hidden it ([`colour_in`] step 4).
+const LINE_EDGE: &str = "Line edge";
+
+/// What [`colour_in_with_edge`] laid: the paint, and the piece over the
+/// lines' edges when there was one.
+#[derive(Debug, Clone, Copy)]
+struct ColouredIn {
+    paint: ObjectId,
+    edge: Option<ObjectId>,
+}
+
+/// [`colour_in`], also saying which piece covers the lines' edges.
+fn colour_in_with_edge(scene: &mut Scene, layer: LayerId, frame: u32, merge: bool, shape: ShapeData, brush_width: Option<f64>) -> Option<ColouredIn> {
     use buzz_geom::{BoolOp, boolean, Shape as _};
     let stroke = shape.path.clone();
     let bb = stroke.bounding_box();
@@ -21024,30 +21337,37 @@ fn colour_in(scene: &mut Scene, layer: LayerId, frame: u32, merge: bool, shape: 
 
     struct Colour {
         id: ObjectId,
+        /// Where it stood in the stacking.
+        index: usize,
         placed: BezPath,
         transform: Affine,
         paint: Paint,
         movable: bool,
+        /// A [`LINE_EDGE`] piece an earlier paint laid.
+        edge: bool,
     }
     let mut lines: Vec<buzz_scene::Boundary> = Vec::new();
     let mut line_ids: Vec<ObjectId> = Vec::new();
+    // Each line's place in the stacking, beside `line_ids`.
+    let mut line_index: Vec<usize> = Vec::new();
     let mut colours: Vec<Colour> = Vec::new();
     if let Some(l) = scene.layers().get(layer) {
-        let near: Vec<(&Object, &ShapeData, BezPath)> = l
+        let near: Vec<(usize, &Object, &ShapeData, BezPath)> = l
             .objects_at(frame)
             .iter()
-            .filter(|o| o.visible)
-            .filter_map(|o| match &o.kind {
+            .enumerate()
+            .filter(|(_, o)| o.visible)
+            .filter_map(|(i, o)| match &o.kind {
                 ObjectKind::Shape(s) => {
                     let placed = o.transform * s.path.clone();
                     let half = s.stroke.as_ref().map_or(0.0, |k| k.width);
-                    placed.bounding_box().inflate(half, half).overlaps(reach).then_some((&**o, s, placed))
+                    placed.bounding_box().inflate(half, half).overlaps(reach).then_some((i, &**o, s, placed))
                 }
                 _ => None,
             })
             .collect();
-        let ink = near.iter().filter_map(|(_, s, _)| solid_luminance(s)).fold(f64::INFINITY, f64::min);
-        for (o, s, placed) in near {
+        let ink = near.iter().filter_map(|(_, _, s, _)| solid_luminance(s)).fold(f64::INFINITY, f64::min);
+        for (index, o, s, placed) in near {
             let scale = o.transform.determinant().abs().sqrt();
             let line_fill = is_line_art(s, ink);
             if s.stroke.is_some() || line_fill {
@@ -21058,34 +21378,128 @@ fn colour_in(scene: &mut Scene, layer: LayerId, frame: u32, merge: bool, shape: 
                     even_odd: s.fill.as_ref().is_some_and(|f| f.rule == buzz_geom::FillMode::EvenOdd),
                 });
                 line_ids.push(o.id);
+                line_index.push(index);
             }
             if let Some(fill) = s.fill.as_ref().filter(|_| !line_fill) {
                 colours.push(Colour {
                     id: o.id,
+                    index,
                     placed,
                     transform: o.transform,
                     paint: fill.paint.clone(),
                     movable: !o.locked && !o.drawing_object && s.blend == buzz_scene::PaintBlend::Normal,
+                    edge: o.name.as_deref() == Some(LINE_EDGE),
                 });
             }
         }
     }
 
     // 1. Colour taken whole.
+    //
+    // **Fast on a traced drawing** (user 2026-12-10: the app hung for
+    // seconds on a fill): a shirt is thousands of pieces, and measuring each
+    // with two booleans, then joining each to the paint one after another,
+    // took six seconds. A piece every corner of which lies in the stroke is
+    // inside it and taken without measuring; the others are measured in
+    // parallel; and the taken pieces are joined to the paint all at once.
+    use rayon::prelude::*;
     let dab = width * width * 2.0;
-    let mut paint = stroke.clone();
+    let rule = shape.fill.as_ref().map_or(buzz_geom::FillMode::NonZero, |f| f.rule);
+    let corners = |path: &BezPath| -> Vec<Point> {
+        path.elements()
+            .iter()
+            .filter_map(|el| match *el {
+                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) | kurbo::PathEl::QuadTo(_, p) | kurbo::PathEl::CurveTo(_, _, p) => Some(p),
+                kurbo::PathEl::ClosePath => None,
+            })
+            .collect()
+    };
+    // How near the stroke an edge piece's corner must come to be part of
+    // this area's edge: it lies along the line the area meets.
+    let touch = (width * 0.25).clamp(1.0, 4.0);
+    let verdicts: Vec<bool> = colours
+        .par_iter()
+        .map(|c| {
+            let cb = c.placed.bounding_box();
+            if !c.movable || !cb.overlaps(bb) {
+                return false;
+            }
+            let points = corners(&c.placed);
+            if c.edge {
+                return points.iter().any(|p| buzz_geom::hit::fill_contains_near(&stroke, *p, rule, touch));
+            }
+            if !points.is_empty() && points.iter().all(|p| buzz_geom::fill_contains(&stroke, *p, rule)) {
+                return true;
+            }
+            let under = boolean(&stroke, &c.placed, BoolOp::Intersect, opts.fast()).area().abs();
+            if under <= 1e-9 {
+                return false;
+            }
+            let whole = buzz_geom::Shape::area(&boolean(&c.placed, &c.placed, BoolOp::Union, opts.fast())).abs();
+            whole > 0.0 && (under / whole >= TAKE_WHOLE || whole <= dab)
+        })
+        .collect();
     let mut taken: Vec<ObjectId> = Vec::new();
-    for c in colours.iter().filter(|c| c.movable && c.placed.bounding_box().overlaps(bb)) {
-        let under = boolean(&stroke, &c.placed, BoolOp::Intersect, opts.fast()).area().abs();
-        if under <= 1e-9 {
+    let mut joined: Vec<BezPath> = vec![stroke.clone()];
+    // The colour taken that lay over a line, hiding some of it: what was
+    // under every line (an earlier paint) hid nothing.
+    let mut hiders: Vec<BezPath> = Vec::new();
+    let mut edges_taken: Vec<BezPath> = Vec::new();
+    let lowest_line_index = line_index.iter().copied().min().unwrap_or(usize::MAX);
+    // Below this place in the stacking a line was under the colour taken.
+    let mut ceiling = usize::MAX;
+    for (c, take) in colours.iter().zip(&verdicts) {
+        if !*take {
             continue;
         }
-        let whole = buzz_geom::Shape::area(&boolean(&c.placed, &c.placed, BoolOp::Union, opts.fast())).abs();
-        if whole > 0.0 && (under / whole >= TAKE_WHOLE || whole <= dab) {
-            paint = boolean(&paint, &c.placed, BoolOp::Union, opts);
-            taken.push(c.id);
+        taken.push(c.id);
+        let hides = c.index > lowest_line_index;
+        if hides {
+            ceiling = ceiling.min(c.index);
+        }
+        if c.edge {
+            edges_taken.push(c.placed.clone());
+        } else if hides {
+            hiders.push(c.placed.clone());
+        } else {
+            joined.push(c.placed.clone());
         }
     }
+    let taken: std::collections::HashSet<ObjectId> = taken.into_iter().collect();
+    let hiders = match hiders.len() {
+        0 => BezPath::new(),
+        1 => hiders.remove(0),
+        _ => buzz_geom::union_all(&hiders, opts),
+    };
+    if !hiders.elements().is_empty() {
+        joined.push(hiders.clone());
+    }
+    let mut paint = if joined.len() > 1 { buzz_geom::union_all(&joined, opts) } else { stroke.clone() };
+
+    // 4, worked out here, before the gaps are added: the lines under the
+    // colour taken, where that colour hid them.
+    let edge_cover: Option<BezPath> = {
+        let beyond = if hiders.elements().is_empty() { BezPath::new() } else { boolean(&hiders, &stroke, BoolOp::Difference, opts) };
+        let beyond_bb = beyond.bounding_box();
+        let mut parts: Vec<BezPath> = edges_taken;
+        if !beyond.elements().is_empty() {
+            let hidden: Vec<BezPath> = lines
+                .par_iter()
+                .zip(line_index.par_iter())
+                .filter(|(line, index)| line.filled && **index < ceiling && line.path.bounding_box().overlaps(beyond_bb))
+                .map(|(line, _)| boolean(&beyond, &line.path, BoolOp::Intersect, opts))
+                .filter(|p| !p.elements().is_empty())
+                .collect();
+            parts.extend(hidden);
+        }
+        let speck = opts.tolerance * opts.tolerance * 100.0;
+        let cover = match parts.len() {
+            0 => BezPath::new(),
+            1 => parts.remove(0),
+            _ => buzz_geom::union_all(&parts, opts),
+        };
+        (cover.area().abs() > speck).then_some(cover)
+    };
     // 2. The empty gaps it walls in, a gap in the lines a quarter of the
     // brush across closed.
     let others: Vec<BezPath> = colours.iter().filter(|c| !taken.contains(&c.id)).map(|c| c.placed.clone()).collect();
@@ -21164,12 +21578,35 @@ fn colour_in(scene: &mut Scene, layer: LayerId, frame: u32, merge: bool, shape: 
         })
         .filter_map(|id| object_index(scene, layer, frame, *id))
         .min();
+    let edge_template = ShapeData { path: BezPath::new(), ..shape.clone() };
     let shape = ShapeData { path: paint, ..shape };
     let id = scene.add_shape_at_index(layer, frame, lowest_line.unwrap_or(usize::MAX), shape)?;
     if !merge {
         scene.update_object_at(frame, id, |o| o.drawing_object = true);
     }
-    Some(id)
+    // 4. Over the lines it covers, under whatever else was over them.
+    let edge = edge_cover.and_then(|cover| {
+        let cover_bb = cover.bounding_box();
+        let over = line_ids
+            .iter()
+            .zip(&line_index)
+            .filter(|(_, index)| **index < ceiling)
+            .filter(|(id, _)| {
+                scene.find_object(**id).is_some_and(|(_, o)| match &o.kind {
+                    ObjectKind::Shape(s) => (o.transform * s.path.clone()).bounding_box().overlaps(cover_bb),
+                    _ => false,
+                })
+            })
+            .filter_map(|(id, _)| object_index(scene, layer, frame, *id))
+            .max()?;
+        let edge = scene.add_shape_at_index(layer, frame, over + 1, ShapeData { path: cover, ..edge_template })?;
+        scene.update_object_at(frame, edge, |o| {
+            o.name = Some(LINE_EDGE.to_string());
+            o.drawing_object = !merge;
+        });
+        Some(edge)
+    });
+    Some(ColouredIn { paint: id, edge })
 }
 
 /// How much of a piece of colour a Colour In stroke must cover to take it
@@ -21877,7 +22314,7 @@ pub fn run_trace_job(job: &TraceJob, cancelled: &dyn Fn() -> bool) -> Result<Tra
             * item.fill_transform
             * Affine::scale_non_uniform(1.0 / w as f64, 1.0 / h as f64);
         if options.optimize_after && !cancelled() {
-            optimize_trace_report(&mut report, place);
+            optimize_trace_report(&mut report, place, options.exact);
         }
         items.push((place, report));
     }
@@ -21950,8 +22387,14 @@ pub fn trace_pictures_in_scene(
 /// tolerance and the tiny-shape area are measured in). Soft-edged shapes
 /// (`blurs`) are indexed by position, so with any of them the shapes keep
 /// their places: curves are refitted and nothing merged or dropped.
-fn optimize_trace_report(report: &mut buzz_scene::TraceReport, place: Affine) {
+///
+/// An exact trace (`exact`) keeps its tiny shapes: they are the texture it was
+/// asked to keep.
+fn optimize_trace_report(report: &mut buzz_scene::TraceReport, place: Affine, exact: bool) {
     let mut settings = crate::rigging::OptimizeSettings::default();
+    if exact {
+        settings.remove_tiny = 0.0;
+    }
     if !report.blurs.is_empty() {
         settings.merge_same_colour = false;
         settings.remove_tiny = 0.0;
@@ -33858,6 +34301,112 @@ mod tests {
         let _ = symbol;
     }
 
+    /// User 2026-12-09: "not able to pick texture with eyedropper". The
+    /// whole way a drag on the stage goes: the Eyedropper chosen, pressed,
+    /// dragged and let go in screen pixels, as the window sends it.
+    #[test]
+    fn an_eyedropper_drag_on_the_stage_copies_a_texture() {
+        let mut e = Editor::default();
+        let stage = e.doc.scene().stage().stage_rect();
+        e.camera = Camera::new(stage.center(), 1.0, Size::new(stage.width(), stage.height()));
+        let layer = e.doc_add_layer("Art", LayerKind::Normal);
+        e.doc.edit("Draw", |scene| {
+            for i in 0..20 {
+                let x = f64::from(i) * 10.0;
+                let c = if i % 2 == 0 { Color::from_rgba8(220, 30, 30, 255) } else { Color::WHITE };
+                scene.add_shape(layer, ShapeData::filled(Rect::new(x, 0.0, x + 10.0, 200.0).to_path(1e-9), c));
+            }
+        });
+        if e.seen_color_at(e.camera.doc_to_screen(Point::new(5.0, 5.0))).is_none() {
+            eprintln!("no GPU here");
+            return;
+        }
+        e.run(Command::SelectTool(ToolId::Eyedropper));
+        let at = |e: &Editor, x: f64, y: f64| e.camera.doc_to_screen(Point::new(x, y));
+        e.pointer_down(at(&e, 20.0, 20.0), Mods::default());
+        for k in 1..=10 {
+            let t = f64::from(k) / 10.0;
+            e.pointer_move(at(&e, 20.0 + 100.0 * t, 20.0 + 100.0 * t), Mods::default());
+        }
+        e.pointer_up(at(&e, 120.0, 120.0));
+        assert_eq!(e.style.fill_kind, buzz_ui::FillKind::Texture, "status: {:?}", e.status);
+        assert!(e.style.fill_texture_copy.is_some());
+    }
+
+    /// User 2026-12-09: "copy texture of shirt and then use paint bucket tool
+    /// or brush tool to paint in that texture". A striped "shirt" is copied
+    /// with the Eyedropper dragged over it; the fill becomes that texture, a
+    /// seamless tile in the document at the size it was copied, and the
+    /// Paint Bucket paints a square with it. Seamless off rebakes the patch
+    /// as cut; a colour clicked up goes back to a solid fill, and a pattern
+    /// chosen puts the copy away.
+    #[test]
+    fn the_eyedropper_copies_a_texture_the_bucket_paints_with() {
+        let mut e = Editor::default();
+        let stage = e.doc.scene().stage().stage_rect();
+        e.camera = Camera::new(stage.center(), 1.0, Size::new(stage.width(), stage.height()));
+        let layer = e.doc_add_layer("Art", LayerKind::Normal);
+        let (red, white) = (Color::from_rgba8(220, 30, 30, 255), Color::from_rgba8(250, 250, 250, 255));
+        let mut target = None;
+        e.doc.edit("Draw", |scene| {
+            for i in 0..20 {
+                let x = f64::from(i) * 10.0;
+                scene.add_shape(layer, ShapeData::filled(Rect::new(x, 0.0, x + 10.0, 200.0).to_path(1e-9), if i % 2 == 0 { red } else { white }));
+            }
+            target = scene.add_shape(layer, ShapeData::filled(Rect::new(300.0, 300.0, 400.0, 400.0).to_path(1e-9), Color::from_rgba8(128, 128, 128, 255)));
+        });
+        let target = target.unwrap();
+        if e.seen_color_at(e.camera.doc_to_screen(Point::new(5.0, 5.0))).is_none() {
+            eprintln!("no GPU here: nothing to copy a texture from");
+            return;
+        }
+        e.apply(ToolAction::CopyTexture { area: Rect::new(20.0, 20.0, 120.0, 120.0) });
+        assert_eq!(e.style.fill_kind, buzz_ui::FillKind::Texture);
+        let copy = e.style.fill_texture_copy.clone().expect("copied");
+        assert_eq!((copy.width, copy.height, copy.size), (100, 100, Size::new(100.0, 100.0)), "the view's own pixels, the box's own size");
+        assert!(copy.seamless && copy.baked == Some(true));
+        let red_px = copy.pixels.chunks(4).filter(|p| p[0] > 180 && p[1] < 80).count();
+        let white_px = copy.pixels.chunks(4).filter(|p| p[0] > 230 && p[1] > 230).count();
+        assert!(red_px > 3000 && white_px > 3000, "the stripes, as seen: {red_px} red, {white_px} white");
+        let asset = e.style.fill_texture_asset.clone().expect("baked");
+        assert!(asset.recipe.is_none() && (asset.width, asset.height) == (75, 75), "seamless: a quarter folded in");
+        assert!(e.doc.scene().images().get(asset.id).is_some(), "the tile lives in the document, to be saved");
+
+        e.apply(ToolAction::BucketFill { point: Point::new(350.0, 350.0) });
+        let fill = |e: &Editor| {
+            let object = e.doc.scene().layers().get(layer).unwrap().find_object(target).unwrap().clone();
+            let ObjectKind::Shape(shape) = &object.kind else { panic!() };
+            match &shape.fill.as_ref().unwrap().paint {
+                Paint::Image(f) => (**f).clone(),
+                other => panic!("not a texture: {other:?}"),
+            }
+        };
+        let painted = fill(&e);
+        assert_eq!(painted.asset.id, asset.id);
+        assert!(painted.tile, "repeated across the square");
+        assert!((painted.cell() - 75.0).abs() < 1e-9, "the stripes' own size: {}", painted.cell());
+
+        // Seamless off: the patch as it was cut, rebaked once.
+        e.style.fill_texture_copy.as_mut().unwrap().seamless = false;
+        e.ensure_fill_texture();
+        let raw = e.style.fill_texture_asset.clone().unwrap();
+        assert_eq!((raw.width, raw.height), (100, 100));
+        e.ensure_fill_texture();
+        assert!(Arc::ptr_eq(&raw, e.style.fill_texture_asset.as_ref().unwrap()), "not rebaked every frame");
+
+        // A colour clicked up is a solid fill again; the copy waits.
+        e.apply(ToolAction::SampleColor { point: Point::new(5.0, 5.0) });
+        assert_eq!(e.style.fill_kind, buzz_ui::FillKind::Solid);
+        assert!(e.style.fill_texture_copy.is_some());
+
+        // A pattern chosen puts the copy away and is baked instead.
+        e.style.fill_kind = buzz_ui::FillKind::Texture;
+        e.style.fill_texture.kind = buzz_scene::TextureKind::Bricks;
+        e.ensure_fill_texture();
+        assert!(e.style.fill_texture_copy.is_none());
+        assert!(e.style.fill_texture_asset.as_ref().is_some_and(|a| a.recipe.is_some()));
+    }
+
     /// **Colour In colours between traced lines, open or closed** (user
     /// 2026-11-22). A traced-style drawing: a dark ink outline (filled
     /// shapes, as Trace makes them) with an opening in its right side and an
@@ -33971,6 +34520,250 @@ mod tests {
             assert!((c - anchor).hypot() < 1e-6, "{} centred at {c:?}", l.name);
         }
         assert_eq!(e.selection.len(), 3);
+    }
+
+    /// An ink square, 2 units thick, with a 6-unit opening in its right
+    /// wall, on a layer of its own; returns the layer and the ring's id.
+    fn open_ink_square(e: &mut Editor) -> (LayerId, ObjectId) {
+        let layer = e.doc_add_layer("Shirt", LayerKind::Normal);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0, y0, x1, y1).to_path(1e-9);
+        let mut ring = rect(0.0, 0.0, 100.0, 100.0);
+        ring.extend(rect(2.0, 2.0, 98.0, 98.0));
+        let opts = buzz_geom::BooleanOptions { fill: buzz_geom::FillMode::EvenOdd, ..Default::default() };
+        let ring = buzz_geom::boolean(&ring, &ring, buzz_geom::BoolOp::Union, opts);
+        let ring = buzz_geom::boolean(&ring, &rect(97.0, 47.0, 101.0, 53.0), buzz_geom::BoolOp::Difference, Default::default());
+        let mut id = None;
+        e.doc.edit("Trace", |scene| {
+            id = scene.add_shape(layer, ShapeData::filled(ring, Color::from_rgba8(20, 20, 20, 255)));
+        });
+        e.selection.set_active_layer(Some(layer));
+        (layer, id.unwrap())
+    }
+
+    fn solid_fills(e: &Editor, layer: LayerId, colour: Color) -> Vec<ShapeData> {
+        let want = colour.to_rgba8().to_u8_array();
+        e.doc.scene().layers().get(layer).unwrap().objects_at(0).iter().filter_map(|o| match &o.kind {
+            ObjectKind::Shape(s) if matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Solid(c)) if c.to_rgba8().to_u8_array() == want) => Some(s.clone()),
+            _ => None,
+        }).collect()
+    }
+
+    /// **Clear Fill through an opening** (user 2026-12-10: "clear the fill of
+    /// any shape even if there is a small opening in it by the click of a
+    /// button and then I can fill the copied texture in it"). A colour fill
+    /// inside an ink square with a gap, the Gap Size at Don't Close Gaps: the
+    /// button arms one click, the click takes the colour out and leaves the
+    /// lines, the Gap Size is raised to one that closes the opening, and the
+    /// next click fills the same area.
+    #[test]
+    fn clear_fill_empties_a_shape_with_an_opening_and_the_bucket_refills_it() {
+        let mut e = Editor::default();
+        let (layer, ring) = open_ink_square(&mut e);
+        let yellow = Color::from_rgba8(250, 220, 40, 255);
+        let mut piece = None;
+        e.doc.edit("Trace", |scene| {
+            piece = scene.add_shape_at_index(layer, 0, 0, ShapeData::filled(Rect::new(2.0, 2.0, 98.0, 98.0).to_path(1e-9), yellow));
+        });
+        let piece = piece.unwrap();
+        let ring_before = e.doc.scene().find_object(ring).unwrap().1.clone();
+        e.style.gap_size = buzz_scene::GapSize::None;
+        e.style.bucket_clear_once = true;
+        e.set_tool(ToolId::PaintBucket);
+
+        e.apply(ToolAction::BucketFill { point: Point::new(30.0, 30.0) });
+        assert!(!e.style.bucket_clear_once, "the button arms one click");
+        assert!(e.doc.scene().find_object(piece).is_none() && solid_fills(&e, layer, yellow).is_empty(), "the colour is gone: {:?}", e.status);
+        assert_eq!(**e.doc.scene().find_object(ring).unwrap().1, *ring_before, "the lines are left as they were");
+        assert!(e.style.gap_size > buzz_scene::GapSize::None && e.style.gap_size <= buzz_scene::GapSize::Large, "{:?}", e.style.gap_size);
+        assert!(e.status.as_deref().is_some_and(|s| s.starts_with("Fill cleared")), "{:?}", e.status);
+
+        // The next click fills it again.
+        let red = Color::from_rgba8(220, 30, 30, 255);
+        e.style.fill_color = red;
+        e.style.fill_kind = buzz_ui::FillKind::Solid;
+        e.style.fill_enabled = true;
+        e.apply(ToolAction::BucketFill { point: Point::new(30.0, 30.0) });
+        let reds = solid_fills(&e, layer, red);
+        assert_eq!(reds.len(), 1, "{:?}", e.status);
+        let rule = reds[0].fill.as_ref().unwrap().rule;
+        assert!(buzz_geom::fill_contains(&reds[0].path, Point::new(30.0, 30.0), rule));
+        assert!(!buzz_geom::fill_contains(&reds[0].path, Point::new(120.0, 50.0), rule), "nothing outside");
+
+        // Each is one undo step.
+        e.run(Command::Undo);
+        e.run(Command::Undo);
+        assert!(e.doc.scene().find_object(piece).is_some(), "undo puts the colour back");
+    }
+
+    /// Clear Fill on a shape with an outline of its own takes the fill and
+    /// keeps the outline; on bare stage it clears nothing and says so.
+    #[test]
+    fn clear_fill_keeps_a_shapes_own_outline() {
+        let mut e = Editor::default();
+        let layer = e.doc_add_layer("Shapes", LayerKind::Normal);
+        let mut shape = ShapeData::filled(Rect::new(0.0, 0.0, 50.0, 50.0).to_path(1e-9), Color::from_rgba8(0, 120, 200, 255));
+        shape.stroke = Some(StrokeSpec { paint: Paint::Solid(Color::BLACK), width: 2.0, hairline: false, swatch: None });
+        let mut id = None;
+        e.doc.edit("Draw", |scene| id = scene.add_shape(layer, shape));
+        let id = id.unwrap();
+        e.selection.set_active_layer(Some(layer));
+        e.style.bucket_clear_once = true;
+        e.apply(ToolAction::BucketFill { point: Point::new(25.0, 25.0) });
+        let ObjectKind::Shape(s) = &e.doc.scene().find_object(id).unwrap().1.kind else { unreachable!() };
+        assert!(s.fill.is_none(), "the fill is taken");
+        assert!(s.stroke.is_some(), "the outline stays");
+
+        e.style.bucket_clear_once = true;
+        assert!(!e.bucket_clear(Point::new(500.0, 500.0)));
+        assert!(e.status.as_deref().is_some_and(|s| s.starts_with("Nothing to clear")), "{:?}", e.status);
+    }
+
+    /// **The texture's Size and Rotate** (user 2026-12-10): moved after a
+    /// bucket fill, they resize and turn the texture just poured, and the
+    /// next fill is laid at them.
+    #[test]
+    fn texture_size_and_rotate_reach_the_fill_just_poured() {
+        let mut e = Editor::default();
+        let (layer, _) = open_ink_square(&mut e);
+        e.style.gap_size = buzz_scene::GapSize::Small;
+        e.style.fill_kind = buzz_ui::FillKind::Texture;
+        e.style.fill_enabled = true;
+        e.ensure_fill_texture();
+        e.apply(ToolAction::BucketFill { point: Point::new(30.0, 30.0) });
+        let image = |e: &Editor| -> buzz_scene::ImageFill {
+            let id = *e.last_bucket_fills.first().expect("the bucket remembers its fill");
+            match &e.doc.scene().find_object(id).unwrap().1.kind {
+                ObjectKind::Shape(s) => match s.fill.as_ref().map(|f| &f.paint) {
+                    Some(Paint::Image(img)) => (**img).clone(),
+                    other => panic!("not a texture: {other:?}"),
+                },
+                _ => unreachable!(),
+            }
+        };
+        let before = image(&e);
+        let undo_depth = e.doc.history().undo_depth();
+
+        // A slider dragged through several values: one undo step.
+        for (k, deg) in [(1.2, 10.0), (1.6, 45.0), (2.0, 90.0)] {
+            e.style.fill_texture_scale = k;
+            e.style.fill_texture_rotation = deg;
+            e.sync_texture_turn();
+        }
+        let after = image(&e);
+        assert!((after.cell() - 2.0 * before.cell()).abs() < 1e-6, "twice the size: {} then {}", before.cell(), after.cell());
+        let turned = (after.rotation() - before.rotation()).to_degrees();
+        assert!((turned - 90.0).abs() < 1e-6, "turned 90\u{b0}: {turned}");
+        assert_eq!(e.doc.history().undo_depth(), undo_depth + 1, "the drag is one undo step");
+
+        // Nothing changes when nothing moved.
+        e.sync_texture_turn();
+        assert_eq!(image(&e).transform, after.transform);
+
+        // The next fill is laid at the new size and turn.
+        let paint = e.style.fill_for_new_shape(Rect::new(0.0, 0.0, 100.0, 100.0)).unwrap();
+        let Paint::Image(next) = paint else { panic!("a texture") };
+        assert!((next.rotation().to_degrees() - 90.0).abs() < 1e-6);
+        let _ = layer;
+    }
+
+    /// **A fill keeps the lines as wide as they showed** (user 2026-12-10:
+    /// "the outlines become thicker"). A trace lays its colour over one wide
+    /// ink shape, the colour hiding the ink's inner edge. Filling the shape
+    /// takes that colour away and lays the paint under the ink, so the paint
+    /// is laid again over the ink where the colour hid it, as a Line Edge
+    /// piece; Clear Fill leaves paper there; the next fill takes the paper.
+    #[test]
+    fn a_fill_keeps_the_lines_as_wide_as_they_showed() {
+        let mut e = Editor::default();
+        let layer = e.doc_add_layer("Shirt", LayerKind::Normal);
+        let ink = Color::from_rgba8(20, 20, 20, 255);
+        let yellow = Color::from_rgba8(250, 220, 40, 255);
+        let red = Color::from_rgba8(220, 30, 30, 255);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0, y0, x1, y1).to_path(1e-9);
+        // An ink ring 10 wide at the bottom of the stacking ...
+        let mut ring = rect(0.0, 0.0, 100.0, 100.0);
+        ring.extend(rect(10.0, 10.0, 90.0, 90.0));
+        let opts = buzz_geom::BooleanOptions { fill: buzz_geom::FillMode::EvenOdd, ..Default::default() };
+        let ring = buzz_geom::boolean(&ring, &ring, buzz_geom::BoolOp::Union, opts);
+        // ... and the colour over it reaching 4 units onto the ink, so the
+        // line shows 6 wide.
+        let mut colour_id = None;
+        e.doc.edit("Trace", |scene| {
+            scene.add_shape(layer, ShapeData::filled(ring, ink));
+            colour_id = scene.add_shape(layer, ShapeData::filled(rect(6.0, 6.0, 94.0, 94.0), yellow));
+        });
+        e.selection.set_active_layer(Some(layer));
+        e.style.gap_size = buzz_scene::GapSize::Small;
+        // What is drawn on top at a point: the last shape containing it.
+        let top_at = |e: &Editor, x: f64, y: f64| -> Option<(Option<String>, [u8; 4])> {
+            e.doc.scene().layers().get(layer).unwrap().objects_at(0).iter().rev().find_map(|o| match &o.kind {
+                ObjectKind::Shape(s) => {
+                    let f = s.fill.as_ref()?;
+                    buzz_geom::fill_contains(&(o.transform * s.path.clone()), Point::new(x, y), f.rule).then(|| match &f.paint {
+                        Paint::Solid(c) => (o.name.clone(), c.to_rgba8().to_u8_array()),
+                        _ => (o.name.clone(), [0, 0, 0, 0]),
+                    })
+                }
+                _ => None,
+            })
+        };
+        let rgba = |c: Color| c.to_rgba8().to_u8_array();
+        assert_eq!(top_at(&e, 8.0, 50.0).map(|t| t.1), Some(rgba(yellow)), "the colour hides the ink's inner edge");
+        assert_eq!(top_at(&e, 3.0, 50.0).map(|t| t.1), Some(rgba(ink)), "the ink shows outside it");
+
+        e.style.fill_color = red;
+        e.style.fill_enabled = true;
+        e.apply(ToolAction::BucketFill { point: Point::new(50.0, 50.0) });
+        assert!(e.doc.scene().find_object(colour_id.unwrap()).is_none(), "the yellow is replaced: {:?}", e.status);
+        assert_eq!(top_at(&e, 50.0, 50.0).map(|t| t.1), Some(rgba(red)));
+        let edge = top_at(&e, 8.0, 50.0).expect("something over the ink's inner edge");
+        assert_eq!(edge, (Some(LINE_EDGE.to_string()), rgba(red)), "the red covers the ink the yellow covered");
+        assert_eq!(top_at(&e, 3.0, 50.0).map(|t| t.1), Some(rgba(ink)), "and the line still shows as wide");
+        assert_eq!(e.last_bucket_fills.len(), 2, "the fill and its edge, for Size and Rotate");
+
+        // Clear Fill leaves paper over the edge, not bare ink.
+        e.style.bucket_clear_once = true;
+        e.apply(ToolAction::BucketFill { point: Point::new(50.0, 50.0) });
+        let paper = rgba(e.doc.scene().stage().background);
+        assert_eq!(top_at(&e, 50.0, 50.0), None, "the middle is empty");
+        assert_eq!(top_at(&e, 8.0, 50.0), Some((Some(LINE_EDGE.to_string()), paper)), "paper over the edge");
+        assert_eq!(top_at(&e, 3.0, 50.0).map(|t| t.1), Some(rgba(ink)));
+
+        // The next fill takes the paper edge with it.
+        e.apply(ToolAction::BucketFill { point: Point::new(50.0, 50.0) });
+        assert_eq!(top_at(&e, 50.0, 50.0).map(|t| t.1), Some(rgba(red)), "{:?}", e.status);
+        assert_eq!(top_at(&e, 8.0, 50.0), Some((Some(LINE_EDGE.to_string()), rgba(red))), "the edge is red again");
+        let edges = e.doc.scene().layers().get(layer).unwrap().objects_at(0).iter().filter(|o| o.name.as_deref() == Some(LINE_EDGE)).count();
+        assert_eq!(edges, 1, "one edge piece, not a pile");
+    }
+
+    /// **A fill over many traced pieces is quick** (user 2026-12-10: "the app
+    /// seems to hang"): a shirt traced into thousands of pieces is taken in
+    /// one pass, not measured and joined piece by piece.
+    #[test]
+    fn colouring_in_thousands_of_pieces_is_quick() {
+        let mut e = Editor::default();
+        let (layer, _) = open_ink_square(&mut e);
+        let colours = [Color::from_rgba8(200, 160, 120, 255), Color::from_rgba8(180, 120, 90, 255)];
+        e.doc.edit("Trace", |scene| {
+            for i in 0..48 {
+                for j in 0..48 {
+                    let (x, y) = (2.0 + i as f64 * 2.0, 2.0 + j as f64 * 2.0);
+                    let piece = ShapeData::filled(Rect::new(x, y, x + 2.0, y + 2.0).to_path(1e-9), colours[(i + j) % 2]);
+                    scene.add_shape_at_index(layer, 0, 0, piece);
+                }
+            }
+        });
+        e.style.gap_size = buzz_scene::GapSize::Small;
+        e.style.fill_color = Color::from_rgba8(220, 30, 30, 255);
+        e.style.fill_enabled = true;
+        let t = std::time::Instant::now();
+        e.apply(ToolAction::BucketFill { point: Point::new(31.0, 31.0) });
+        let took = t.elapsed();
+        let left = e.doc.scene().layers().get(layer).unwrap().objects_at(0).len();
+        assert!(left <= 4, "the 2304 pieces are replaced, {left} objects left: {:?}", e.status);
+        // Six seconds for a shirt before; generous for a loaded machine.
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
     }
 
     /// **The Paint Bucket colours in a traced character** (user 2026-11-22:
@@ -36089,5 +36882,50 @@ mod tests {
                 .kind
                 .is_active()
         );
+    }
+}
+
+#[cfg(test)]
+mod exact_trace_tests {
+    use super::*;
+
+    /// Exact through the app's own trace job, Optimize after on (as Trace +
+    /// Split runs it): the stubble-sized flecks a picture carries survive as
+    /// shapes; the default trace merges them away.
+    #[test]
+    fn an_exact_trace_keeps_texture_through_optimize_after() {
+        let (w, h) = (1200u32, 300u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let fleck = y % 6 == 3 && (x % 6 == 2 || x % 6 == 3);
+                px.extend_from_slice(if fleck { &[40, 30, 20, 255] } else { &[230, 210, 180, 255] });
+            }
+        }
+        let asset = std::sync::Arc::new(buzz_scene::ImageAsset::from_pixels(buzz_scene::ImageId(7), "flecks", w, h, std::sync::Arc::new(px)));
+        let dark = |exact: bool| -> usize {
+            let mut scene = buzz_scene::Scene::default();
+            let layer = scene.add_layer("picture", buzz_scene::LayerKind::Normal);
+            let rect = buzz_geom::Rect::new(0.0, 0.0, w as f64, h as f64);
+            let mut shape = buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&rect, 0.1), peniko::Color::WHITE);
+            shape.fill.as_mut().unwrap().paint = buzz_scene::Paint::Image(Box::new(buzz_scene::ImageFill::new(asset.clone(), rect)));
+            let id = scene.add_object(layer, buzz_scene::Object::shape(ObjectId(1), shape)).unwrap();
+            let options = buzz_scene::TraceOptions { exact, keep_textures: true, ..quick_trace_options() };
+            let made = trace_pictures_in_scene(&mut scene, 0, &[id], options).unwrap();
+            made.iter()
+                .filter_map(|id| scene.find_object(*id))
+                .filter(|(_, o)| match &o.kind {
+                    ObjectKind::Shape(s) => s.fill.as_ref().is_some_and(|f| {
+                        let c = f.paint.color().to_rgba8();
+                        (c.r as u32 + c.g as u32 + c.b as u32) < 300
+                    }),
+                    _ => false,
+                })
+                .count()
+        };
+        let flecks = (w as usize / 6) * (h as usize / 6);
+        let (default, exact) = (dark(false), dark(true));
+        assert!(default < flecks / 10, "default kept {default} of {flecks} flecks");
+        assert!(exact > flecks * 9 / 10, "exact kept only {exact} of {flecks} flecks");
     }
 }

@@ -1193,6 +1193,13 @@ pub struct SymbolDto {
     /// set's owner). Absent for a symbol with no set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub set: Vec<u64>,
+    /// A pose's layers as it first came, kept when it is first saved over.
+    /// Absent until then, which is every older file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose_default: Option<Vec<LayerDto>>,
+    /// The pose's layers before each of its last few saves, most recent first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pose_history: Vec<Vec<LayerDto>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3042,6 +3049,15 @@ impl SymbolDto {
                 .collect(),
             tags: symbol.tags.clone(),
             set: symbol.set.iter().map(|id| id.0).collect(),
+            pose_default: symbol
+                .pose_default
+                .as_ref()
+                .map(|layers| layers.iter().map(|l| LayerDto::from_layer(l, max_id, pool)).collect()),
+            pose_history: symbol
+                .pose_history
+                .iter()
+                .map(|layers| layers.iter().map(|l| LayerDto::from_layer(l, max_id, pool)).collect())
+                .collect(),
         }
     }
 
@@ -3057,6 +3073,19 @@ impl SymbolDto {
         symbol.set = self.set.iter().map(|id| SymbolId(*id)).collect();
         for (index, dto) in self.layers.iter().enumerate() {
             symbol.layers.insert(index, dto.to_layer(images, pool)?);
+        }
+        let stack = |dtos: &[LayerDto]| -> Result<buzz_scene::LayerStack, SerialError> {
+            let mut layers = buzz_scene::LayerStack::new();
+            for (index, dto) in dtos.iter().enumerate() {
+                layers.insert(index, dto.to_layer(images, pool)?);
+            }
+            Ok(layers)
+        };
+        if let Some(dtos) = &self.pose_default {
+            symbol.pose_default = Some(stack(dtos)?);
+        }
+        for dtos in &self.pose_history {
+            symbol.pose_history.push(stack(dtos)?);
         }
         Ok(symbol)
     }
@@ -4194,6 +4223,37 @@ mod tests {
         let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
         assert_eq!(back.library().get(idle).unwrap().set, vec![wave, sit]);
         assert_eq!(back.library().symbol_set(sit), vec![idle, wave, sit]);
+    }
+
+    /// **A pose's memory round-trips**: the first drawing kept and the
+    /// earlier versions, in order, each with the place its part had; a symbol
+    /// never saved over writes neither key.
+    #[test]
+    fn a_poses_memory_round_trips() {
+        use buzz_geom::Shape as _;
+        let mut scene = Scene::empty();
+        let pose = scene.add_symbol("Raju Side", buzz_scene::SymbolKind::Graphic, None);
+        let plain_json = serde_json::to_string(&DocumentDto::from_scene(&scene)).unwrap();
+        assert!(!plain_json.contains("pose_default") && !plain_json.contains("pose_history"), "{plain_json}");
+        let layer = scene.library().get(pose).unwrap().layers.iter().next().unwrap().id;
+        let at = |x: f64| {
+            let mut layers = scene.library().get(pose).unwrap().layers.clone();
+            layers.update(layer, |l| {
+                let part = buzz_scene::Object::shape(buzz_scene::ObjectId(700), buzz_scene::ShapeData::filled(buzz_geom::Rect::new(0.0, 0.0, 4.0, 4.0).to_path(1e-9), peniko::Color::WHITE));
+                l.frames.set_objects(0, vec![std::sync::Arc::new(part.with_transform(buzz_geom::Affine::translate((x, 0.0))))]);
+            });
+            layers
+        };
+        let (first, earlier, later) = (at(1.0), at(2.0), at(3.0));
+        scene.library_mut().update(pose, |s| {
+            s.pose_default = Some(first);
+            s.pose_history = vec![later, earlier];
+        });
+        let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
+        let symbol = back.library().get(pose).unwrap();
+        let x = |layers: &buzz_scene::LayerStack| layers.iter().next().unwrap().frames.objects_at(0)[0].transform.translation().x;
+        assert_eq!(x(symbol.pose_default.as_ref().expect("the first drawing")), 1.0);
+        assert_eq!(symbol.pose_history.iter().map(x).collect::<Vec<_>>(), vec![3.0, 2.0]);
     }
 
     /// A symbol written before sets existed — no `set` key at all — loads

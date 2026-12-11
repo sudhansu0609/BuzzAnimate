@@ -3739,7 +3739,9 @@ fn draw_layers(
     // between them, under the bottom-most part, instead of each part throwing
     // its own onto the parts drawn before it. Worked out once for the pass; a
     // document with no layer parenting (or an unlit pass) gets nothing here.
-    let (follow_roots, rig_shadows) = if options.lit {
+    // **The Shadow layer needs them lit or not**: it gives a layer rig one
+    // shadow from its feet, with no light involved.
+    let (follow_roots, rig_shadows) = if options.lit || (scene.shadow_layer().draws() && options.ghost.is_none()) {
         rig_shadow_groups(layers, &ordered)
     } else {
         Default::default()
@@ -3852,9 +3854,18 @@ fn draw_layers(
             lights.clone()
         };
         let role = shadow_role(&follow_roots, &rig_shadows, layer);
-        if !try_stamp_layer(
-            builder, scene, layers, layer, frame, camera, follows, options, &lit_by, cache,
-        ) {
+        // A rig's part under the Shadow layer draws in its rig's role: the
+        // bottom-most throws the whole character's shadow, which depends on
+        // every other part, and a stamp is keyed on this layer alone (and is
+        // always drawn as `Own`). Drawn live instead.
+        let rig_object_shadow = !matches!(role, ShadowRole::Own)
+            && scene.shadow_layer().draws()
+            && scene.stage_layers().get(layer.id).is_some();
+        if rig_object_shadow
+            || !try_stamp_layer(
+                builder, scene, layers, layer, frame, camera, follows, options, &lit_by, cache,
+            )
+        {
             draw_layer(
                 builder, scene, layers, layer, frame, camera, follows, options, &lit_by, cache,
                 role,
@@ -4939,12 +4950,28 @@ fn draw_layer(
         {
             let state = scene.shadow_state_at(frame);
             if !state.is_empty() {
-                for (object, owner) in resolved.iter_owned() {
-                    let Some(settings) = state.get(&object.id).filter(|s| s.on && s.darkness > 0.0) else {
-                        continue;
-                    };
-                    let caster = caster_bounds(object, owner, &ctx, &mut cache.bounds);
-                    draw_object_shadow(builder, object, caster, settings, &ctx);
+                match role {
+                    // **A character's parts throw one shadow** (user
+                    // 2026-12-11: "the shadow shall match the character body
+                    // movements… if a character sits, the shadow shall also
+                    // sit… it shall touch the end of the character"). Each
+                    // part throwing its own from the bottom of its own box
+                    // left a head's shadow hanging off the chin and an arm's
+                    // off the elbow. The bottom-most part draws the whole
+                    // rig's, from the rig's feet; the others draw none.
+                    ShadowRole::Member => {}
+                    ShadowRole::Rig(group) => {
+                        draw_rig_object_shadow(builder, layers, group, &state, layer, follows, placed, time, frame, &ctx, &mut cache.bounds);
+                    }
+                    ShadowRole::Own => {
+                        for (object, owner) in resolved.iter_owned() {
+                            let Some(settings) = state.get(&object.id).filter(|s| s.on && s.darkness > 0.0) else {
+                                continue;
+                            };
+                            let caster = caster_bounds(object, owner, &ctx, &mut cache.bounds);
+                            draw_object_shadow(builder, &[(object, Affine::IDENTITY, &ctx)], caster, settings, &ctx);
+                        }
+                    }
                 }
             }
         }
@@ -9388,9 +9415,13 @@ fn cast_shadows(
 /// feet of `caster` (its resolved bounds), softened by the shadow's blur, and
 /// laid in its colour at its darkness. One group per object, so the parts of
 /// a figure overlapping make one silhouette rather than a darker patch.
+///
+/// `casters` are what throws it, each with what it inherits (a rig part's
+/// `follows`) and the context it is drawn in; `ctx` is the plane they share,
+/// where `caster` is measured.
 fn draw_object_shadow(
     builder: &mut SceneBuilder<'_>,
-    object: &Object,
+    casters: &[(&Object, Affine, &DrawCtx<'_>)],
     caster: buzz_geom::Rect,
     settings: &buzz_scene::ObjectShadow,
     ctx: &DrawCtx<'_>,
@@ -9398,7 +9429,9 @@ fn draw_object_shadow(
     use buzz_geom::Shape as _;
     let thrown = settings.throw().at(caster);
     let mut gathered = Caster::default();
-    cast_shadows_within(builder, &mut gathered, object, Affine::IDENTITY, thrown, ctx, 0);
+    for (object, doc, part_ctx) in casters {
+        cast_shadows_within(builder, &mut gathered, object, *doc, thrown, part_ctx, 0);
+    }
     // The lines, as filled outlines, so the whole silhouette softens as one.
     let mut silhouette = gathered.fills;
     for (path, width) in &gathered.strokes {
@@ -9434,6 +9467,89 @@ fn draw_object_shadow(
         builder.fill_shape(&silhouette, colour);
     }
     builder.pop_isolation();
+}
+
+/// The Cast character folder `layer` is filed in, if any: the folder whose
+/// `cast_source` names an asset (a pose's own layers name `asset|pose`).
+fn cast_character_folder(layers: &buzz_scene::LayerStack, layer: buzz_scene::LayerId) -> Option<buzz_scene::LayerId> {
+    let mut at = layers.get(layer)?;
+    for _ in 0..=layers.len() {
+        if at.kind == LayerKind::Folder && at.cast_source.as_deref().is_some_and(|s| !s.contains('|')) {
+            return Some(at.id);
+        }
+        at = layers.get(at.parent?)?;
+    }
+    None
+}
+
+/// **A layer rig's one shadow from the Shadow layer**: every part's silhouette
+/// as one caster, laid on the ground from the rig's own feet — the bottom of
+/// all its parts together — so it sits when the character sits and starts
+/// where the character stands.
+///
+/// The settings are the root part's, else any part's. A character switched to
+/// another pose stands on new parts with new ids, so when none of this pose's
+/// parts has a shadow set, one set on any part of the same Cast character is
+/// used: the shadow carries across the switch rather than vanishing with the
+/// old pose.
+#[allow(clippy::too_many_arguments)]
+fn draw_rig_object_shadow(
+    builder: &mut SceneBuilder<'_>,
+    layers: &buzz_scene::LayerStack,
+    group: &RigShadow<'_>,
+    state: &std::collections::BTreeMap<buzz_scene::ObjectId, buzz_scene::ObjectShadow>,
+    layer: &buzz_scene::Layer,
+    follows: Affine,
+    placed: Projection,
+    time: f64,
+    frame: u32,
+    ctx: &DrawCtx<'_>,
+    bounds: &mut BoundsCache,
+) {
+    let wanted = |id: &buzz_scene::ObjectId| state.get(id).filter(|s| s.on && s.darkness > 0.0).copied();
+    // Root first, so its settings win.
+    let mut members: Vec<&Arc<buzz_scene::Layer>> = group.members.clone();
+    members.sort_by_key(|m| m.id != group.root);
+    let parts: Vec<(Affine, buzz_scene::ResolvedFrame<'_>, DrawCtx<'_>)> = members
+        .iter()
+        .map(|member| {
+            let elapsed = frame - member.frames.keyframe_at(frame).map(|k| k.start).unwrap_or(0).min(frame);
+            (
+                if member.id == layer.id { follows } else { layers.inherited_transform(member.id, time) },
+                layers.resolved_at_rigged(member.id, time),
+                DrawCtx { elapsed, projection: placed, ..ctx.clone() },
+            )
+        })
+        .collect();
+    let mut settings = parts.iter().flat_map(|(_, resolved, _)| resolved.iter()).find_map(|o| wanted(&o.id));
+    if settings.is_none()
+        && let Some(folder) = cast_character_folder(layers, group.root)
+    {
+        settings = state.iter().find_map(|(id, s)| {
+            wanted(id)?;
+            let home = layers.iter().find(|l| l.find_object(*id).is_some())?;
+            (cast_character_folder(layers, home.id) == Some(folder)).then_some(*s)
+        });
+    }
+    let Some(settings) = settings else {
+        return;
+    };
+    let mut rig_box: Option<buzz_geom::Rect> = None;
+    let mut casters: Vec<(&Object, Affine, &DrawCtx<'_>)> = Vec::new();
+    for (part_follows, resolved, part_ctx) in &parts {
+        for (object, owner) in resolved.iter_owned() {
+            let b = caster_bounds(object, owner, part_ctx, bounds);
+            if b.width() > 0.0 || b.height() > 0.0 {
+                let b = part_follows.transform_rect_bbox(b);
+                rig_box = Some(rig_box.map_or(b, |r| r.union(b)));
+            }
+            casters.push((object, *part_follows, part_ctx));
+        }
+    }
+    let (Some(rig_box), Some((_, _, plane))) = (rig_box, parts.first()) else {
+        return;
+    };
+    draw_object_shadow(builder, &casters, rig_box, &settings, plane);
 }
 
 /// **Where a layer's shadows land**, as the group they are drawn inside.
@@ -11660,6 +11776,85 @@ mod symbol_scene {
 
         scene.shadow_layer_mut().set_shadow(0, ObjectId(900), buzz_scene::ObjectShadow { on: false, ..shadow }, true);
         assert_eq!(below(&draw(&scene, &mut cache)), [255, 255, 255], "turned off");
+    }
+
+    /// **A character's parts throw one shadow, from its feet** (user
+    /// 2026-12-11: "if a character sits, the shadow shall also sit… it shall
+    /// touch the end of the character, not far away from it"). A two-part
+    /// layer rig — a body, and a head that follows it — with a shadow set on
+    /// the head alone: the shadow is the whole figure's, laid down from the
+    /// bottom of the body, not the head's hanging off its chin behind the body.
+    /// Switched to another pose (new parts, new ids, filed in the same Cast
+    /// character folder) the shadow set on the old pose's part carries across.
+    #[test]
+    fn a_characters_parts_throw_one_shadow_from_its_feet_and_keep_it_across_poses() {
+        let Some(mut gpu) = GpuHarness::new() else {
+            return;
+        };
+        let camera = Camera::new(Point::new(128.0, 128.0), 1.0, Size::new(256.0, 256.0));
+        let mut draw = |scene: &Scene, frame: u32| {
+            let mut cache = DrawCache::new();
+            let mut vs = crate::vello::Scene::new();
+            let mut builder = SceneBuilder::new(&mut vs, &camera);
+            cache.begin();
+            draw_frame_within(&mut builder, scene, frame, Affine::IDENTITY, &FrameOptions::default(), &mut cache);
+            cache.end();
+            gpu.render_rgba(&vs, 256, 256)
+        };
+        let blue = Color::from_rgb8(0x30, 0x60, 0xC0);
+        let mut scene = Scene::default();
+        scene.set_frame_count(20);
+        scene.lights_mut().no_character_shadows = true;
+        let ground = scene.add_layer("Ground", buzz_scene::LayerKind::Normal);
+        scene.add_shape(ground, ShapeData::filled(Rect::new(0.0, 0.0, 256.0, 256.0).to_path(1e-9), Color::WHITE));
+        let folder = scene.add_layer("Ana", buzz_scene::LayerKind::Folder);
+        scene.update_layer(folder, |l| l.cast_source = Some("Cast/Show/Ana".into()));
+        // A rig of two parts: the body stands on y = 150, the head above it.
+        let rig = |scene: &mut Scene, pose: &str, body_id: u64, head_id: u64, at: u32| {
+            let body = scene.add_layer(format!("{pose} Body"), buzz_scene::LayerKind::Normal);
+            let head = scene.add_layer(format!("{pose} Head"), buzz_scene::LayerKind::Normal);
+            for (layer, id, rect) in [
+                (body, body_id, Rect::new(113.0, 90.0, 143.0, 150.0)),
+                (head, head_id, Rect::new(118.0, 60.0, 138.0, 88.0)),
+            ] {
+                scene.update_layer(layer, |l| {
+                    l.parent = Some(folder);
+                    l.cast_source = Some(format!("Cast/Show/Ana|{pose}"));
+                    if at > 0 {
+                        l.frames.insert_blank_keyframe(at);
+                    }
+                });
+                scene.add_object_at(layer, at, Object::shape(ObjectId(id), ShapeData::filled(rect.to_path(1e-9), blue))).expect("placed");
+                // Shown for ten frames, then blank: the other pose's turn.
+                scene.update_layer(layer, |l| {
+                    l.frames.insert_blank_keyframe(at + 10);
+                });
+            }
+            scene.update_layer(head, |l| l.follows = Some(body));
+        };
+        rig(&mut scene, "Ana Sit", 801, 802, 0);
+        rig(&mut scene, "Ana Stand", 811, 812, 10);
+        // Straight down, as long as the figure is tall, hard and solid; on the
+        // sitting pose's head only.
+        let shadow = buzz_scene::ObjectShadow { angle: 90.0, length: 1.0, softness: 0.0, darkness: 1.0, ..Default::default() };
+        {
+            let layer = scene.shadow_layer_mut();
+            layer.enabled = true;
+            layer.set_shadow(0, ObjectId(802), shadow, true);
+        }
+        // Well below the feet: inside the whole figure's shadow (90 tall, from
+        // y = 150), and nowhere near the head's own (28 tall, from its chin).
+        let below = |px: &[u8]| px[(200 * 256 + 128) * 4];
+        let sitting = draw(&scene, 0);
+        assert!(below(&sitting) < 60, "the figure's shadow lies below its feet: {}", below(&sitting));
+        // Off to the side of the feet it is ground, so it is the figure's
+        // silhouette and not a smear.
+        assert_eq!(sitting[(200 * 256 + 60) * 4], 255, "the shadow keeps to the figure's width");
+
+        // Frame 10 shows the standing pose only: new parts, no shadow of
+        // their own — the sitting pose's carries across.
+        let standing = draw(&scene, 10);
+        assert!(below(&standing) < 60, "the shadow follows the character to its new pose: {}", below(&standing));
     }
 
     /// **Characters throw their shadow with no light set up**: a character

@@ -125,3 +125,12 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Optimised like release (so the timing tests mean something) but built for
+# speed: no LTO, many codegen units and incremental rebuilds.
+# Run the suite with: cargo test --profile fasttest --workspace
+[profile.fasttest]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

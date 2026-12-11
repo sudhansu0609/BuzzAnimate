@@ -360,6 +360,8 @@ impl Scene {
                     .iter()
                     .filter_map(|member| remap.symbols.get(member).copied())
                     .collect(),
+                pose_default: symbol.pose_default.as_ref().map(|layers| remap.layer_stack(layers)),
+                pose_history: symbol.pose_history.iter().map(|layers| remap.layer_stack(layers)).collect(),
             });
         }
 

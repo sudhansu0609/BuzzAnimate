@@ -462,7 +462,19 @@ pub struct Symbol {
     /// timeline from frame 0; nothing is nested. Empty for a symbol with no
     /// set. See [`Library::symbol_set`].
     pub set: Vec<SymbolId>,
+    /// **A pose's own first drawing, kept when it is first changed** (user
+    /// 2026-12-11: "an option to reset it to default or make the changes new
+    /// normal with some memory of past 2-3 poses"). `None` until the pose is
+    /// saved over; then the layers as the pose first came, which Reset puts
+    /// back. Never dropped by later saves.
+    pub pose_default: Option<LayerStack>,
+    /// The pose's layers before each of its last few saves, the most recent
+    /// first, at most [`POSE_HISTORY`] of them.
+    pub pose_history: Vec<LayerStack>,
 }
+
+/// How many earlier versions of a pose are kept besides its default.
+pub const POSE_HISTORY: usize = 3;
 
 impl Symbol {
     pub fn new(id: SymbolId, name: impl Into<String>, kind: SymbolKind) -> Self {
@@ -475,6 +487,8 @@ impl Symbol {
             registration: buzz_geom::Point::ORIGIN,
             tags: Vec::new(),
             set: Vec::new(),
+            pose_default: None,
+            pose_history: Vec::new(),
         }
     }
 

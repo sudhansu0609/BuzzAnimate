@@ -143,6 +143,65 @@ pub fn remove_pose(library: &mut AssetLibrary, asset: &Asset, pose: &str, stamp:
     Ok(())
 }
 
+/// **Put a pose saved on the stage back into its Cast character** (right-click
+/// ▸ Pose ▸ Save Changes to Pose): each part of the Cast's pose `pose` takes
+/// the place `master` (the shot's pose symbol's layers) gives it, so every shot
+/// that casts the character has the pose as saved. Matched part for part, the
+/// master audio guide left out of both; a pose named with a copy number in the
+/// shot (`Raju Side 2`, renamed on the way in) is the Cast's `Raju Side`.
+/// Backed up first, like every change to a Cast asset. The parts changed: 0
+/// when the Cast already had the pose this way, and nothing is written.
+pub fn save_pose_to_cast(library: &mut AssetLibrary, asset: &Asset, pose: &str, master: &buzz_scene::LayerStack, stamp: &str) -> Result<usize, String> {
+    let mut scene = library.load(asset).map_err(|e| format!("could not read {}: {e}", asset.name))?;
+    let main = main_symbol(&scene).ok_or_else(|| format!("{} has no poses", asset.name))?;
+    let set = scene.library().symbol_set(main);
+    let base = crate::cast_combine::without_copy_number(pose).to_string();
+    let id = set
+        .iter()
+        .copied()
+        .find(|id| name_of(&scene, *id) == pose)
+        .or_else(|| set.iter().copied().find(|id| name_of(&scene, *id) == base))
+        .ok_or_else(|| format!("{} has no pose called {base}", asset.name))?;
+    let theirs: Vec<buzz_scene::LayerId> = scene
+        .library()
+        .get(id)
+        .map(|s| s.layers.iter().filter(|l| !l.audio_guide).map(|l| l.id).collect())
+        .unwrap_or_default();
+    let ours: Vec<Vec<buzz_geom::Affine>> = master
+        .iter()
+        .filter(|l| !l.audio_guide)
+        .map(|l| l.frames.objects_at(0).iter().map(|o| o.transform).collect())
+        .collect();
+    if theirs.len() != ours.len() {
+        return Err(format!("{base} in the Cast has different parts from the one here"));
+    }
+    let mut changed = 0;
+    if let Some(layers) = scene.library_mut().layers_mut(id) {
+        for (layer, to) in theirs.iter().zip(&ours) {
+            layers.update(*layer, |l| {
+                let objects = l.frames.objects_at(0);
+                if objects.len() == to.len() && objects.iter().zip(to).any(|(o, t)| o.transform != *t) {
+                    let moved = objects
+                        .iter()
+                        .zip(to)
+                        .map(|(o, t)| {
+                            let mut copy = (**o).clone();
+                            copy.transform = *t;
+                            std::sync::Arc::new(copy)
+                        })
+                        .collect();
+                    l.frames.set_objects(0, moved);
+                    changed += 1;
+                }
+            });
+        }
+    }
+    if changed > 0 {
+        write_back(library, asset, &scene, stamp, "save_pose")?;
+    }
+    Ok(changed)
+}
+
 /// **Rename a pose** (full name) to `<Character> <label>`.
 pub fn rename_pose(library: &mut AssetLibrary, asset: &Asset, pose: &str, label: &str, stamp: &str) -> Result<String, String> {
     let label = label.trim();
@@ -1231,6 +1290,54 @@ mod tests {
         assert_eq!(shapes_at_0, 2, "the redrawn part is in the cast, from frame 1");
         assert!(pose.layers.iter().all(|l| l.cast_source.is_none() && l.parent.is_none_or(|p| p != folder)));
         assert!(dir.path().join(crate::cast_fresh::BACKUP_FOLDER).exists(), "the old file was kept");
+    }
+
+    /// **A pose saved in a shot goes back into the Cast** (user 2026-12-11:
+    /// "the same change shall also reflect everywhere in the file and cast").
+    /// A two-part character (an arm following the body) is cast into a shot;
+    /// the arm is turned there and right-click ▸ Pose ▸ Save Changes to Pose
+    /// saves it; the Cast's pose then holds the arm turned, backup first, and
+    /// saving again with nothing new writes nothing.
+    #[test]
+    fn a_pose_saved_in_a_shot_goes_back_into_the_cast() {
+        let dir = tempfile::tempdir().expect("temp asset folder");
+        let mut library = AssetLibrary::at(dir.path());
+        let mut drawn = Scene::default();
+        let body = drawn.add_stage_layer("Body", LayerKind::Normal);
+        drawn.add_shape(body, buzz_scene::ShapeData::filled(kurbo::Rect::new(0.0, 0.0, 10.0, 30.0).to_path(1e-9), peniko::Color::WHITE));
+        let arm = drawn.add_stage_layer("Arm", LayerKind::Normal);
+        drawn.add_shape(arm, buzz_scene::ShapeData::filled(kurbo::Rect::new(8.0, 5.0, 20.0, 9.0).to_path(1e-9), peniko::Color::WHITE));
+        drawn.set_follows(arm, Some(body), 0);
+        let asset = library.save("Raju", "Cast/Series", &drawn).expect("saved");
+        let mut doc = Scene::default();
+        doc.add_symbol("Alt", SymbolKind::Graphic, None);
+        add_pose(&mut library, &asset, "Alt", PoseInput::LibrarySymbol(&doc, "Alt"), "2026-12-11_010101").expect("added");
+        let asset = library.assets().iter().find(|a| a.name == "Raju").cloned().unwrap();
+
+        let mut shot = Scene::default();
+        let (_, folder) = crate::episode::place_cast(&mut shot, &library, &asset).expect("cast");
+        let folder = folder.expect("lifted into a folder");
+        let arm = filed_under(&shot, folder)
+            .into_iter()
+            .find(|l| shot.layers().get(*l).is_some_and(|l| l.name == "Arm"))
+            .expect("the arm is on the stage");
+        let turned = buzz_geom::Affine::rotate(0.5);
+        shot.update_layer(arm, |l| {
+            let moved = l.frames.objects_at(0).iter().map(|o| { let mut c = (**o).clone(); c.transform = turned; std::sync::Arc::new(c) }).collect();
+            l.frames.set_objects(0, moved);
+        });
+        let saved = buzz_act::pose::save_pose(&mut shot, folder, 0).expect("saved in the shot");
+        assert_eq!(saved.parts, 1, "{saved:?}");
+        let master = shot.library().find_by_name(&saved.pose).expect("the pose").layers.clone();
+
+        assert_eq!(save_pose_to_cast(&mut library, &asset, &saved.pose, &master, "2026-12-11_010102"), Ok(1));
+        let asset = library.assets().iter().find(|a| a.name == "Raju").cloned().unwrap();
+        let back = library.load(&asset).expect("reads");
+        let main = main_symbol(&back).expect("still combined");
+        let cast_arm = back.library().get(main).unwrap().layers.iter().find(|l| l.name == "Arm").expect("an arm").frames.objects_at(0)[0].transform;
+        assert_eq!(cast_arm, turned, "the Cast's pose has the arm turned");
+        assert!(dir.path().join(crate::cast_fresh::BACKUP_FOLDER).exists(), "the old file was kept");
+        assert_eq!(save_pose_to_cast(&mut library, &asset, &saved.pose, &master, "2026-12-11_010103"), Ok(0), "nothing new: nothing written");
     }
 
     /// **A shot follows the Cast.** Poses added, renamed and removed in the

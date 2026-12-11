@@ -836,6 +836,272 @@ pub fn switch_lifted_pose(scene: &mut Scene, folder: LayerId, frame: u32, pose: 
     Ok(report)
 }
 
+// ------------------------------------------------------------- pose memory
+//
+// **A pose remembers the changes made to it** (user 2026-12-11: "if I selected
+// a pose at any frame and made changes, and at some other frame I selected the
+// same pose again, I shall not be required to make the same changes again…
+// the same change shall also reflect everywhere in the file… an option to
+// reset it to default or make the changes new normal with some memory of past
+// 2-3 poses").
+//
+// A switch lays down a fresh copy of the pose symbol (see
+// [`switch_lifted_pose`]), so the pose *is* its symbol: saving the parts as
+// they stand on the stage into the symbol makes every later switch to it come
+// up changed. What is saved is how each part sits on the one it follows — its
+// objects' transforms. The rig's root is where the character stands, which
+// every switch places afresh, so it is not part of the pose; nor is what a
+// part draws (a head's face is forked per pose for its lip sync).
+//
+// Saving also reaches **every other place in the file** the pose shows as it
+// was: a part on a keyframe still exactly at the old pose takes the new one,
+// as an instance follows its symbol. A part changed there on purpose — set
+// differently from the pose — keeps its own.
+//
+// The pose's first drawing is kept the first time it is saved over
+// ([`buzz_scene::Symbol::pose_default`]), and the last few versions before
+// each save ([`buzz_scene::Symbol::pose_history`]), for Reset and Earlier.
+
+/// What saving, resetting or restoring a pose did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PoseSave {
+    /// The pose, by its symbol name.
+    pub pose: String,
+    /// Parts whose place in the pose changed.
+    pub parts: usize,
+    /// Keyframes elsewhere in the file that were at the old pose and now show the new one.
+    pub keys_updated: usize,
+}
+
+/// A pose's stage layers paired with its symbol's layers, guides left out of
+/// both (as [`switch_lifted_pose`] lines them up), and whether each is the
+/// rig's root (a part following nothing else of the pose). `None` when the
+/// pose has not been shown on this character, or its layers no longer line up.
+fn pose_pairs(scene: &Scene, folder: LayerId, pose: SymbolId) -> Option<Vec<(LayerId, LayerId, bool)>> {
+    let symbol = scene.library().get(pose)?;
+    let ours: Vec<(LayerId, bool)> = symbol.layers.iter().map(|l| (l.id, l.audio_guide)).collect();
+    let group = groups_of(scene, folder).into_iter().find(|g| g.pose == symbol.name)?;
+    let stage: Vec<LayerId> = if group.layers.len() == ours.len() {
+        group.layers.iter().zip(&ours).filter(|(_, (_, guide))| !guide).map(|(l, _)| *l).collect()
+    } else {
+        group.layers.clone()
+    };
+    let ours: Vec<LayerId> = ours.into_iter().filter(|(_, guide)| !guide).map(|(l, _)| l).collect();
+    if stage.len() != ours.len() || stage.is_empty() {
+        return None;
+    }
+    let inside = stage.clone();
+    let is_root = |id: LayerId| scene.layers().get(id).is_some_and(|l| l.follows.is_none_or(|f| !inside.contains(&f)));
+    Some(stage.iter().zip(ours).map(|(s, o)| (*s, o, is_root(*s))).collect())
+}
+
+/// The transforms a list of objects holds, in order.
+fn transforms(objects: &[Arc<Object>]) -> Vec<Affine> {
+    objects.iter().map(|o| o.transform).collect()
+}
+
+fn same_transforms(a: &[Affine], b: &[Affine]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.as_coeffs().iter().zip(y.as_coeffs().iter()).all(|(p, q)| (p - q).abs() < 1e-6))
+}
+
+/// `objects` with their transforms replaced by `to`, in order (lengths match).
+fn with_transforms(objects: &[Arc<Object>], to: &[Affine]) -> Vec<Arc<Object>> {
+    objects
+        .iter()
+        .zip(to)
+        .map(|(o, t)| {
+            let mut copy = (**o).clone();
+            copy.transform = *t;
+            Arc::new(copy)
+        })
+        .collect()
+}
+
+/// The pose's symbol layers' first-frame transforms, per pair.
+fn master_transforms(scene: &Scene, pose: SymbolId, pairs: &[(LayerId, LayerId, bool)]) -> Vec<Vec<Affine>> {
+    let symbol = scene.library().get(pose);
+    pairs
+        .iter()
+        .map(|(_, ours, _)| {
+            symbol
+                .and_then(|s| s.layers.get(*ours))
+                .map(|l| transforms(l.frames.objects_at(0)))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// **Put `new` (per pair; `None` keeps a part as it is) into the pose symbol**
+/// and every keyframe in the file still at the old pose. `keep` puts the old
+/// layers in the pose's memory first. Roots are never touched.
+fn set_master(
+    scene: &mut Scene,
+    folder: LayerId,
+    pose: SymbolId,
+    pairs: &[(LayerId, LayerId, bool)],
+    new: &[Option<Vec<Affine>>],
+    keep: bool,
+) -> PoseSave {
+    let name = scene.library().get(pose).map(|s| s.name.clone()).unwrap_or_default();
+    let old = master_transforms(scene, pose, pairs);
+    let mut save = PoseSave { pose: name, ..PoseSave::default() };
+    let changes: Vec<(usize, Vec<Affine>)> = pairs
+        .iter()
+        .zip(new)
+        .enumerate()
+        .filter_map(|(i, ((_, _, root), to))| {
+            let to = to.as_ref()?;
+            (!root && to.len() == old[i].len() && !same_transforms(to, &old[i])).then(|| (i, to.clone()))
+        })
+        .collect();
+    if changes.is_empty() {
+        return save;
+    }
+    if keep {
+        scene.library_mut().update(pose, |s| {
+            if s.pose_default.is_none() {
+                s.pose_default = Some(s.layers.clone());
+            }
+            s.pose_history.insert(0, s.layers.clone());
+            s.pose_history.truncate(buzz_scene::POSE_HISTORY);
+        });
+    }
+    for (i, to) in &changes {
+        let (stage, ours, _) = pairs[*i];
+        if let Some(layers) = scene.library_mut().layers_mut(pose) {
+            layers.update(ours, |l| {
+                let objects = with_transforms(l.frames.objects_at(0), to);
+                l.frames.set_objects(0, objects);
+            });
+        }
+        save.parts += 1;
+        // Everywhere the part still sits as the old pose had it.
+        let starts: Vec<u32> = scene
+            .layers()
+            .get(stage)
+            .map(|l| {
+                l.frames
+                    .keyframes()
+                    .iter()
+                    .filter(|k| !k.objects.is_empty() && same_transforms(&transforms(&k.objects), &old[*i]))
+                    .map(|k| k.start)
+                    .collect()
+            })
+            .unwrap_or_default();
+        save.keys_updated += starts.len();
+        scene.update_layer(stage, |l| {
+            for s in &starts {
+                let objects = with_transforms(l.frames.objects_at(*s), to);
+                l.frames.set_objects(*s, objects);
+            }
+        });
+    }
+    let _ = folder;
+    save
+}
+
+/// The pose a character folder shows at `frame`, as its symbol.
+fn pose_shown_at(scene: &Scene, folder: LayerId, frame: u32) -> Result<SymbolId, String> {
+    let name = shown_pose(scene, folder, frame).ok_or("no pose of this character shows on that frame")?;
+    poses_of(scene, folder)
+        .into_iter()
+        .find(|(_, n)| *n == name)
+        .map(|(id, _)| id)
+        .ok_or_else(|| format!("{name} is not one of this character's poses"))
+}
+
+/// **Make the pose showing at `frame`, as its parts stand there, the pose's
+/// new normal**: every later switch to it comes up this way, and every other
+/// keyframe in the file still at the old pose takes it. The old pose goes into
+/// the pose's memory. One scene edit.
+pub fn save_pose(scene: &mut Scene, folder: LayerId, frame: u32) -> Result<PoseSave, String> {
+    let pose = pose_shown_at(scene, folder, frame)?;
+    save_pose_as_at(scene, folder, pose, frame)
+}
+
+fn save_pose_as_at(scene: &mut Scene, folder: LayerId, pose: SymbolId, frame: u32) -> Result<PoseSave, String> {
+    let pairs = pose_pairs(scene, folder, pose).ok_or("this pose's parts no longer match the pose")?;
+    let new: Vec<Option<Vec<Affine>>> = pairs
+        .iter()
+        .map(|(stage, _, _)| scene.layers().get(*stage).map(|l| transforms(l.frames.objects_at(frame))).filter(|t| !t.is_empty()))
+        .collect();
+    Ok(set_master(scene, folder, pose, &pairs, &new, true))
+}
+
+/// **Before switching to `pose` at `frame`: bring along the changes made to it
+/// where it last showed.** The nearest frame before `frame` showing it (else
+/// the nearest after), as its parts stand there, becomes the pose's normal if
+/// it differs — so choosing the pose again needs none of those changes made
+/// again. `None` when the pose has not been shown, or shows as it is.
+pub fn remember_pose(scene: &mut Scene, folder: LayerId, pose: SymbolId, frame: u32) -> Result<Option<PoseSave>, String> {
+    let Some(name) = scene.library().get(pose).map(|s| s.name.clone()) else {
+        return Ok(None);
+    };
+    let Some(group) = groups_of(scene, folder).into_iter().find(|g| g.pose == name) else {
+        return Ok(None);
+    };
+    let length = group.layers.iter().filter_map(|l| scene.layers().get(*l).map(|l| l.frames.length())).max().unwrap_or(0);
+    let shown = |f: u32| shows(scene, &group, f);
+    let Some(at) = (0..frame.min(length)).rev().find(|f| shown(*f)).or_else(|| (frame..length).find(|f| shown(*f))) else {
+        return Ok(None);
+    };
+    if pose_pairs(scene, folder, pose).is_none() {
+        return Ok(None);
+    }
+    let save = save_pose_as_at(scene, folder, pose, at)?;
+    Ok((save.parts > 0).then_some(save))
+}
+
+/// What a pose has in memory: `(has its first drawing kept, earlier versions)`.
+pub fn pose_memory(scene: &Scene, folder: LayerId, frame: u32) -> Option<(bool, usize)> {
+    let pose = pose_shown_at(scene, folder, frame).ok()?;
+    let symbol = scene.library().get(pose)?;
+    Some((symbol.pose_default.is_some(), symbol.pose_history.len()))
+}
+
+/// Put `from` (a kept copy of the pose's layers) back as the pose, here at
+/// `frame` and everywhere the current pose shows as it is; the current pose
+/// goes into memory.
+fn put_back(scene: &mut Scene, folder: LayerId, frame: u32, from: impl FnOnce(&buzz_scene::Symbol) -> Option<buzz_scene::LayerStack>) -> Result<PoseSave, String> {
+    let pose = pose_shown_at(scene, folder, frame)?;
+    let pairs = pose_pairs(scene, folder, pose).ok_or("this pose's parts no longer match the pose")?;
+    let kept = scene.library().get(pose).and_then(|s| from(s)).ok_or("there is no such version of this pose")?;
+    let new: Vec<Option<Vec<Affine>>> = pairs.iter().map(|(_, ours, _)| kept.get(*ours).map(|l| transforms(l.frames.objects_at(0)))).collect();
+    // Here, whatever the parts were set to: Reset means this pose, now.
+    for ((stage, _, root), to) in pairs.iter().zip(&new) {
+        if *root {
+            continue;
+        }
+        if let Some(to) = to {
+            scene.update_layer(*stage, |l| {
+                if l.frames.objects_at(frame).len() == to.len() {
+                    let start = l.frames.keyframe_at(frame).map(|k| k.start).unwrap_or(frame);
+                    let objects = with_transforms(l.frames.objects_at(frame), to);
+                    l.frames.set_objects(start, objects);
+                }
+            });
+        }
+    }
+    let mut save = set_master(scene, folder, pose, &pairs, &new, true);
+    if save.pose.is_empty() {
+        save.pose = scene.library().get(pose).map(|s| s.name.clone()).unwrap_or_default();
+    }
+    Ok(save)
+}
+
+/// **Reset the pose showing at `frame` to its first drawing** — the pose as it
+/// came, before any save — here and everywhere it shows as saved. A pose never
+/// saved over is reset to itself: the changes made here, unsaved, are undone.
+pub fn reset_pose(scene: &mut Scene, folder: LayerId, frame: u32) -> Result<PoseSave, String> {
+    put_back(scene, folder, frame, |s| s.pose_default.clone().or_else(|| Some(s.layers.clone())))
+}
+
+/// **Go back to an earlier version of the pose showing at `frame`**: `index`
+/// 0 is the version before the last save, 1 the one before that.
+pub fn restore_pose(scene: &mut Scene, folder: LayerId, frame: u32, index: usize) -> Result<PoseSave, String> {
+    put_back(scene, folder, frame, |s| s.pose_history.get(index).cloned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,6 +1136,124 @@ mod tests {
         let id = scene.add_symbol(name, SymbolKind::Graphic, None);
         *scene.library_mut().layers_mut(id).unwrap() = layers;
         id
+    }
+
+    /// Raju lifted onto a 40-frame stage showing his front pose, with a side
+    /// pose to switch to: `(scene, folder, front, side)`.
+    fn lifted_raju() -> (Scene, LayerId, SymbolId, SymbolId) {
+        let mut asset = Scene::default();
+        let mouth = asset.add_symbol("Raju mouth", SymbolKind::Graphic, None);
+        let front = pose_symbol(&mut asset, "Raju", mouth, 1.0);
+        let side = pose_symbol(&mut asset, "Raju Side", mouth, 1.5);
+        assert!(asset.library_mut().include_in_set(front, side));
+        let mut scene = Scene::default();
+        scene.set_frame_count(40);
+        let lifted = lift_character(&mut scene, &asset, front, front, "Cast/Series/Raju").expect("lifts");
+        for l in &lifted.layers {
+            scene.update_layer(*l, |layer| {
+                while layer.frames.length() < 40 {
+                    let n = layer.frames.length();
+                    layer.frames.insert_frame(n);
+                }
+            });
+        }
+        let side = pose_for_view(&scene, lifted.folder, "Side").expect("a side pose");
+        (scene, lifted.folder, lifted.main, side)
+    }
+
+    /// The side pose's head part on the stage: its layer.
+    fn side_head(scene: &Scene, folder: LayerId) -> LayerId {
+        let group = groups_of(scene, folder).into_iter().find(|g| g.pose == "Raju Side").expect("shown");
+        group.layers.into_iter().find(|l| scene.layers().get(*l).is_some_and(|l| l.name == "Head")).expect("a head")
+    }
+
+    fn head_turn(scene: &Scene, layer: LayerId, frame: u32) -> Affine {
+        scene.layers().get(layer).unwrap().frames.objects_at(frame)[0].transform
+    }
+
+    /// Tip the head on its keyframe at `frame`, as dragging the part does.
+    fn tip_head(scene: &mut Scene, layer: LayerId, frame: u32) -> Affine {
+        let turned = Affine::rotate(0.4) * head_turn(scene, layer, frame);
+        scene.update_layer(layer, |l| {
+            l.frames.insert_keyframe(frame);
+            let objects = with_transforms(l.frames.objects_at(frame), &[turned]);
+            l.frames.set_objects(frame, objects);
+        });
+        turned
+    }
+
+    fn close(a: Affine, b: Affine) -> bool {
+        same_transforms(&[a], &[b])
+    }
+
+    /// **A pose changed where it was chosen comes back changed when chosen
+    /// again** (user 2026-12-11): the side pose chosen at 10 has its head
+    /// tipped there; the front is chosen at 20; choosing the side again at 30
+    /// — remembering first, as right-click ▸ Pose does — brings the tipped
+    /// head, with nothing to redo. The root (where he stands) is placed afresh.
+    #[test]
+    fn a_pose_changed_where_it_was_chosen_comes_back_changed() {
+        let (mut scene, folder, front, side) = lifted_raju();
+        switch_lifted_pose(&mut scene, folder, 10, side).expect("to the side");
+        let head = side_head(&scene, folder);
+        let rest = head_turn(&scene, head, 10);
+        let tipped = tip_head(&mut scene, head, 10);
+        switch_lifted_pose(&mut scene, folder, 20, front).expect("to the front");
+
+        let saved = remember_pose(&mut scene, folder, side, 30).expect("remembers").expect("there was a change");
+        assert_eq!((saved.pose.as_str(), saved.parts), ("Raju Side", 1), "{saved:?}");
+        switch_lifted_pose(&mut scene, folder, 30, side).expect("to the side again");
+        assert!(close(head_turn(&scene, head, 30), tipped), "the head comes back tipped");
+        assert!(!close(tipped, rest));
+        // Nothing more to remember the second time.
+        assert_eq!(remember_pose(&mut scene, folder, side, 39).expect("fine"), None);
+        let (kept, earlier) = pose_memory(&scene, folder, 30).expect("a pose shows");
+        assert!(kept && earlier == 1, "the first drawing and one earlier version kept");
+    }
+
+    /// **Saving a pose reaches every frame it shows as it was, and Reset puts
+    /// the first drawing back.** The side pose is shown at 10 and again at 30;
+    /// at 30 its head is set differently on purpose. Tipped at 10 and saved:
+    /// frame 10's pose spreads nowhere it was set on purpose (30) but to every
+    /// frame still at the old pose — here, the next time it is chosen. Reset
+    /// brings the first drawing back at 10; Earlier brings the save back.
+    #[test]
+    fn saving_a_pose_reaches_every_frame_at_the_old_pose_and_reset_brings_it_back() {
+        let (mut scene, folder, front, side) = lifted_raju();
+        switch_lifted_pose(&mut scene, folder, 10, side).expect("to the side");
+        switch_lifted_pose(&mut scene, folder, 20, front).expect("to the front");
+        switch_lifted_pose(&mut scene, folder, 26, side).expect("to the side");
+        switch_lifted_pose(&mut scene, folder, 28, front).expect("to the front");
+        switch_lifted_pose(&mut scene, folder, 30, side).expect("to the side");
+        let head = side_head(&scene, folder);
+        let rest = head_turn(&scene, head, 10);
+        assert!(close(head_turn(&scene, head, 26), rest));
+        // Set differently at 30, on purpose.
+        let own = Affine::rotate(-0.3) * rest;
+        scene.update_layer(head, |l| {
+            let objects = with_transforms(l.frames.objects_at(30), &[own]);
+            l.frames.set_objects(30, objects);
+        });
+        let tipped = tip_head(&mut scene, head, 10);
+
+        let saved = save_pose(&mut scene, folder, 10).expect("saves");
+        assert_eq!(saved.parts, 1);
+        assert!(saved.keys_updated >= 1, "{saved:?}");
+        assert!(close(head_turn(&scene, head, 26), tipped), "frame 26 was at the old pose: it follows");
+        assert!(close(head_turn(&scene, head, 30), own), "frame 30 was set on purpose: it keeps its own");
+
+        let reset = reset_pose(&mut scene, folder, 10).expect("resets");
+        assert_eq!(reset.pose, "Raju Side");
+        assert!(close(head_turn(&scene, head, 10), rest), "the first drawing is back here");
+        assert!(close(head_turn(&scene, head, 26), rest), "and where the saved pose showed");
+        assert!(close(head_turn(&scene, head, 30), own), "frame 30 still keeps its own");
+
+        let (_, earlier) = pose_memory(&scene, folder, 10).expect("a pose shows");
+        assert_eq!(earlier, 2, "the save and the reset each kept the version before them");
+        restore_pose(&mut scene, folder, 10, 0).expect("restores");
+        assert!(close(head_turn(&scene, head, 10), tipped), "the saved pose is back");
+        assert!(close(head_turn(&scene, head, 26), tipped));
+        assert_eq!(scene.library().get(side).unwrap().pose_history.len(), buzz_scene::POSE_HISTORY, "memory is capped");
     }
 
     #[test]

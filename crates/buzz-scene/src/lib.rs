@@ -127,7 +127,7 @@ pub use rig::{ArmatureData, NamedPose, RigBinding, RigPart, WarpData};
 pub use sound::{SoundAsset, SoundCue, SoundId, SoundLibrary, SoundRef, SoundSync};
 pub use swatch::{Swatch, SwatchId, Swatches, default_palette, default_swatches};
 pub use symbol::{
-    ColorEffect, ColorTransform, Library, LoopMode, Symbol, SymbolId, SymbolInstance, SymbolKind,
+    ColorEffect, ColorTransform, Library, LoopMode, POSE_HISTORY, Symbol, SymbolId, SymbolInstance, SymbolKind,
 };
 pub use timeline::{FrameKind, FrameSegment, Keyframe, LayerTimeline, ResolvedFrame, TweenSpan};
 pub use trace::{LineStyle, TraceMode, TraceOptions, TraceReport, adopt_texture_images, is_trace_texture, quantise, trace};

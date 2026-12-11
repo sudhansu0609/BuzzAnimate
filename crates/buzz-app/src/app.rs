@@ -6311,6 +6311,58 @@ impl App {
     /// symbol `shown` takes that Cast character's poses, in place of any it
     /// had, as one undo step. The pose it is a copy of, if any, is not copied
     /// in again.
+    /// **Save, reset or go back a version of the pose a lifted character
+    /// shows at the playhead** (right-click ▸ Pose). A save also goes into the
+    /// character's Cast asset, so every shot that casts it gets the pose.
+    fn apply_pose_memory(&mut self, folder: buzz_scene::LayerId, action: PoseMemoryAction) {
+        let frame = self.editor.edit_at().frame;
+        let label = match action {
+            PoseMemoryAction::Save => "Save Changes to Pose",
+            PoseMemoryAction::Reset => "Reset Pose",
+            PoseMemoryAction::Earlier(_) => "Earlier Pose",
+        };
+        let mut result: Result<buzz_act::pose::PoseSave, String> = Err("nothing was done".into());
+        self.editor.doc.edit(label, |scene| {
+            result = match action {
+                PoseMemoryAction::Save => buzz_act::pose::save_pose(scene, folder, frame),
+                PoseMemoryAction::Reset => buzz_act::pose::reset_pose(scene, folder, frame),
+                PoseMemoryAction::Earlier(i) => buzz_act::pose::restore_pose(scene, folder, frame, i),
+            };
+        });
+        let saved = match result {
+            Ok(saved) => saved,
+            Err(e) => {
+                self.editor.status = Some(format!("Could not change the pose: {e}"));
+                return;
+            }
+        };
+        let elsewhere = match saved.keys_updated {
+            0 => String::new(),
+            1 => ", and on 1 other keyframe".to_string(),
+            n => format!(", and on {n} other keyframes"),
+        };
+        let mut status = match action {
+            PoseMemoryAction::Save if saved.parts == 0 => format!("{} already stands this way", saved.pose),
+            PoseMemoryAction::Save => format!("{}: changes saved to the pose ({} part{}){elsewhere}", saved.pose, saved.parts, if saved.parts == 1 { "" } else { "s" }),
+            PoseMemoryAction::Reset => format!("{}: back to how it first came{elsewhere}", saved.pose),
+            PoseMemoryAction::Earlier(_) => format!("{}: back to the earlier version{elsewhere}", saved.pose),
+        };
+        // Into the Cast too, so every shot that casts the character has it.
+        if saved.parts > 0
+            && let Some(link) = self.editor.doc.scene().layers().get(folder).and_then(|l| l.cast_source.clone())
+            && let Some(asset) = self.editor.assets.assets().iter().find(|a| format!("{}/{}", a.folder, a.name) == link).cloned()
+            && let Some(master) = self.editor.doc.scene().library().find_by_name(&saved.pose).map(|s| s.layers.clone())
+        {
+            let stamp = crate::cast_fresh::backup_stamp();
+            match crate::cast_pose_edit::save_pose_to_cast(&mut self.editor.assets, &asset, &saved.pose, &master, &stamp) {
+                Ok(0) => {}
+                Ok(_) => status.push_str(&format!(" \u{2014} and in the Cast ({})", asset.name)),
+                Err(e) => status.push_str(&format!(" (the Cast was not changed: {e})")),
+            }
+        }
+        self.editor.status = Some(status);
+    }
+
     fn link_poses_from_cast(&mut self, shown: buzz_scene::SymbolId, asset: &buzz_doc::Asset) {
         let Some(name) = self.editor.doc.scene().library().get(shown).map(|s| s.name.clone()) else {
             return;
@@ -12484,6 +12536,8 @@ impl App {
         };
         // Right-click ▸ Pose ▸ Edit Poses in Cast…: the character's Cast link.
         let mut pose_in_cast: Option<String> = None;
+        // Save / Reset / Earlier on the pose a lifted character shows.
+        let mut pose_memory_pick: Option<(buzz_scene::LayerId, PoseMemoryAction)> = None;
         // The keys Next / Previous Pose are on, the user's own if they rebound
         // them — "Option+]", not egui's spelled-out "Option+CloseBracket".
         let ctx = response.ctx.clone();
@@ -12632,6 +12686,40 @@ impl App {
                                 .weak(),
                             )
                             .on_hover_text("Next Pose / Previous Pose");
+                            // **The pose remembers your changes** (user
+                            // 2026-12-11): make them its normal, put its
+                            // first drawing back, or go back a change.
+                            if let crate::cast_combine::PoseTarget::Lifted(folder) = target {
+                                ui.separator();
+                                if ui
+                                    .button("Save Changes to Pose")
+                                    .on_hover_text("Make this pose, as its parts stand here, the pose itself: choosing it again brings these changes, every frame still at the old pose follows, and so does the Cast")
+                                    .clicked()
+                                {
+                                    pose_memory_pick = Some((*folder, PoseMemoryAction::Save));
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("Reset Pose to Default")
+                                    .on_hover_text("Put the pose back as it first came, here and wherever it shows as saved")
+                                    .clicked()
+                                {
+                                    pose_memory_pick = Some((*folder, PoseMemoryAction::Reset));
+                                    ui.close();
+                                }
+                                let earlier = buzz_act::pose::pose_memory(self.editor.doc.scene(), *folder, pose_frame).map_or(0, |(_, n)| n);
+                                if earlier > 0 {
+                                    ui.menu_button("Earlier Versions", |ui| {
+                                        for i in 0..earlier {
+                                            let label = if i == 0 { "Before the last change".to_string() } else { format!("{} changes ago", i + 1) };
+                                            if ui.button(label).clicked() {
+                                                pose_memory_pick = Some((*folder, PoseMemoryAction::Earlier(i)));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                             // A Cast character's poses are set in the Cast
                             // panel, and every shot follows it.
                             if let crate::cast_combine::PoseTarget::Lifted(folder) = target
@@ -12735,10 +12823,30 @@ impl App {
         {
             self.line_up_selected_cast_poses();
             let frame = self.editor.edit_at().frame;
+            // Changes made to this pose where it last showed come along, so
+            // choosing it again needs none of them made again (one undo step
+            // with the switch).
+            let mut remembered = None;
             self.editor.doc.edit("Pose", |scene| {
+                if let crate::cast_combine::PoseTarget::Lifted(folder) = target {
+                    remembered = buzz_act::pose::remember_pose(scene, folder, pose, frame).ok().flatten();
+                }
                 crate::cast_combine::pick_pose(scene, target, frame, pose);
             });
             self.editor.select_posed(target, frame);
+            if let Some(saved) = remembered {
+                self.editor.status = Some(format!(
+                    "{}: brought along the changes you made to it ({} part{}) \u{2014} right-click \u{25b8} Pose \u{25b8} Reset Pose to Default puts it back as it came",
+                    saved.pose,
+                    saved.parts,
+                    if saved.parts == 1 { "" } else { "s" }
+                ));
+            }
+        }
+        if let Some((folder, action)) = pose_memory_pick
+            && !self.agent_active()
+        {
+            self.apply_pose_memory(folder, action);
         }
         if save_asset && !self.agent_active() {
             let folder = self.editor.assets_panel.selected_folder.clone();
@@ -36880,4 +36988,15 @@ mod copy_texture_drag_tests {
             _ => true,
         })), "the drag painted nothing: it only copied");
     }
+}
+
+/// What right-click ▸ Pose does to the pose a lifted character shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoseMemoryAction {
+    /// Make the parts as they stand the pose itself.
+    Save,
+    /// Put the pose back as it first came.
+    Reset,
+    /// Go back to the version before the `n + 1`th last change.
+    Earlier(usize),
 }

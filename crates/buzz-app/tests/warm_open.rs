@@ -344,10 +344,16 @@ fn the_prebuild_keeps_going_on_a_full_window_cache_and_stops_on_a_full_plain_one
         pb.note_pass(true);
         pb.tick(&mut main, &inputs, play, 0);
         let started = pb.stats().dispatched;
+        // Room is made **before** building: what the jobs then bring back
+        // depends on which stamps were let go (a hash map's order, different
+        // every run), so measuring after them read a different number each
+        // time and failed some runs for nothing (2026-12-11).
+        let made_room = main.stamp_bytes();
         pb.wait_idle(&mut main, std::time::Duration::from_secs(30));
         if window {
             assert!(started > 0, "a window cache makes room and builds ahead");
-            assert!(main.stamp_bytes() <= held * 9 / 10 + 1, "room was made: {}", main.stamp_bytes());
+            assert!(made_room <= held * 9 / 10 + 1, "room was made: {made_room} of {held}");
+            assert!(main.stamp_bytes() <= held, "and it stays in its budget: {} of {held}", main.stamp_bytes());
         } else {
             assert_eq!(started, 0, "a full plain cache takes no more");
             assert_eq!(main.stamp_bytes(), held);

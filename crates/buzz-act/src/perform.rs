@@ -266,6 +266,11 @@ pub struct Performance {
     /// Frames between keys. Two is animating on twos, which is what hand-drawn
     /// animation does; one is on ones.
     pub step: u32,
+    /// **The head's lean to one side**, in radians, held through the whole
+    /// performance on top of the action's own head movement: a character's
+    /// trait, or its mood (Thinking cocks the head, Sad lets it hang). Zero
+    /// for the action as drawn.
+    pub head_tilt: f64,
 }
 
 impl Performance {
@@ -278,6 +283,7 @@ impl Performance {
             tempo: 1.0,
             distance: if action.travels() { 400.0 } else { 0.0 },
             step: 2,
+            head_tilt: 0.0,
         }
     }
 
@@ -366,6 +372,14 @@ pub fn pose_at(action: Action, phase: f64, amount: f64) -> Beat {
 /// ([`arms_mirrored`]) — and, for the gestures that put a hand somewhere,
 /// arms solved toward hand targets on this rig's own rest geometry
 /// ([`hand_targets`]).
+/// A beat with the head leaned `tilt` radians further: [`Performance::head_tilt`].
+fn tilted(mut beat: Beat, tilt: f64) -> Beat {
+    if tilt != 0.0 {
+        beat.set(Joint::Head, beat.joints[Joint::Head.index()] + tilt);
+    }
+    beat
+}
+
 pub fn pose_on(action: Action, phase: f64, amount: f64, rest: &buzz_rig::Armature) -> Beat {
     // **A front or back view walks on the spot under its own hips**
     // ([`front_walk`]): the side view's stride would swing its legs across
@@ -1622,11 +1636,14 @@ pub fn apply_from(
         } else {
             linear
         };
-        let beat = pose_on(
-            performance.action,
-            progress * cycles,
-            performance.amount,
-            &at_rest,
+        let beat = tilted(
+            pose_on(
+                performance.action,
+                progress * cycles,
+                performance.amount,
+                &at_rest,
+            ),
+            performance.head_tilt,
         );
         // A lift is a share of the rig's height; everything else is already
         // in units, and is left exactly as it was.
@@ -1736,11 +1753,14 @@ fn apply_layers(
         } else {
             linear
         };
-        let beat = pose_on(
-            performance.action,
-            progress * cycles,
-            performance.amount,
-            &at_rest,
+        let beat = tilted(
+            pose_on(
+                performance.action,
+                progress * cycles,
+                performance.amount,
+                &at_rest,
+            ),
+            performance.head_tilt,
         );
         let rise = if beat.lift == 0.0 {
             beat.offset.y

@@ -14,6 +14,7 @@ use std::collections::HashSet;
 
 use buzz_act::audio_align::{self, AudioLine, Heard};
 use buzz_act::layer_rig::{self, LayerRigView};
+use buzz_act::mood::{self, Mood};
 use buzz_act::perform::{self, Action, Performance};
 use buzz_act::screenplay::{Item, ScriptScene, Voice};
 use buzz_audio::{Clip, Viseme, VisemeTrack};
@@ -89,7 +90,7 @@ fn perform_on(scene: &mut Scene, body: ObjectId, placed: Affine, action: Action,
     if frames.end <= frames.start + 2 {
         return false;
     }
-    let performance = Performance { action, frames, amount: if action == Action::Idle { 0.9 } else { 1.0 }, tempo: 1.0, distance: 0.0, step };
+    let performance = Performance { action, frames, amount: if action == Action::Idle { 0.9 } else { 1.0 }, tempo: 1.0, distance: 0.0, step, head_tilt: 0.0 };
     perform::apply_from(scene, body, &performance, placed).is_ok()
 }
 
@@ -114,6 +115,243 @@ fn write_blinks(scene: &mut Scene, view: &LayerRigView, seed: &str, from: u32, t
     keys.len()
 }
 
+// -- moods (user 2026-12-11) -----------------------------------------------------------------------
+
+/// What [`apply_mood`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoodReport {
+    pub character: String,
+    pub mood: Mood,
+    /// Mouth keys written (0 when the character has no mouth chart).
+    pub mouth_keys: usize,
+    /// Blink keys written (0 when it has no eyelid chart).
+    pub blink_keys: usize,
+    /// The head and body were moved in the mood.
+    pub moved: bool,
+    /// The mouth chart has drawings of its own for this mood, and they were used.
+    pub mood_drawings: bool,
+}
+
+/// The Cast character on the stage that `layer` belongs to: its own folder,
+/// or the folder it sits in.
+pub fn character_of(scene: &Scene, layer: LayerId) -> Option<LayerId> {
+    let mut at = Some(layer);
+    let mut guard = 0;
+    while let Some(id) = at {
+        let l = scene.layers().get(id)?;
+        if l.kind == LayerKind::Folder && l.cast_source.as_deref().is_some_and(|s| !s.contains('|')) {
+            return Some(id);
+        }
+        at = l.parent;
+        guard += 1;
+        if guard > 64 {
+            return None;
+        }
+    }
+    None
+}
+
+/// **Set a character's mood over `from..to`**: its lip sync there reshaped in
+/// the mood (the chart's own drawings for the mood used where it has them),
+/// its blinks and its head and body movement made again in it, and the mood
+/// kept on its folder so it is remembered, and redone when Lip Sync All runs.
+/// [`Mood::Normal`] takes a mood off, bringing back the lip sync it reshaped.
+/// Everything is made from the character's own traits ([`buzz_scene::mood::CharacterTraits`]).
+pub fn apply_mood(scene: &mut Scene, folder: LayerId, from: u32, to: u32, mood: Mood) -> Result<MoodReport, String> {
+    let ch = stage_characters(scene).into_iter().find(|c| c.folder == folder).ok_or("Not a Cast character on the stage")?;
+    let to = to.max(from + 1);
+    let fps = scene.stage().frame_rate.max(1.0);
+    let (traits, spans) = scene.layers().get(folder).map(|l| (l.traits.unwrap_or_default(), l.moods.clone())).unwrap_or_default();
+    let style = mood::style(&traits, mood);
+    let plain = mood == Mood::Normal && traits == buzz_scene::mood::CharacterTraits::default();
+    let mut report = MoodReport { character: ch.name.clone(), mood, mouth_keys: 0, blink_keys: 0, moved: false, mood_drawings: false };
+    let view = rig_of(scene, &ch, from).ok_or_else(|| format!("{}: no rig showing", ch.name))?;
+    let face = buzz_act::face::face_of(scene, &view);
+
+    // The mouth as it was before any mood: the moods' own record where one is
+    // set, what the chart shows everywhere else.
+    let mut base: Vec<(u32, u32)> = Vec::new();
+    if let Some(spot) = face.as_ref().and_then(|f| f.mouth) {
+        let shown = buzz_act::face::chart_track(scene, spot, from, to);
+        let mut frames: Vec<u32> = Vec::with_capacity((to - from) as usize);
+        let mut current = shown.first().map_or(0, |k| k.1);
+        let mut keys = shown.iter().peekable();
+        for f in from..to {
+            while let Some(&&(at, v)) = keys.peek() {
+                if at > f {
+                    break;
+                }
+                current = v;
+                keys.next();
+            }
+            frames.push(current);
+        }
+        for span in &spans {
+            let mut v = None;
+            let mut keys = span.base_mouth.iter().peekable();
+            for f in span.from.max(from)..span.to.min(to) {
+                while let Some(&&(at, shape)) = keys.peek() {
+                    if at > f {
+                        break;
+                    }
+                    v = Some(shape);
+                    keys.next();
+                }
+                if v.is_none() {
+                    v = span.base_mouth.iter().rev().find(|k| k.0 <= f).map(|k| k.1);
+                }
+                if let Some(v) = v {
+                    frames[(f - from) as usize] = v;
+                }
+            }
+        }
+        for (i, v) in frames.iter().enumerate() {
+            if base.last().is_none_or(|k| k.1 != *v) {
+                base.push((from + i as u32, *v));
+            }
+        }
+    }
+
+    // Remember the mood, and the mouth it reshaped. Normal for a character
+    // with no traits of its own remembers nothing: it is the character as it
+    // is. Every frame whose mouth was reshaped is covered by a span holding
+    // the mouth it had before, so nothing is ever reshaped twice.
+    let kept = if plain { None } else { Some(mood.name()) };
+    let mut next = buzz_scene::mood::set_span(&spans, from, to, kept);
+    if let Some(span) = next.iter_mut().find(|s| s.from == from && s.to == to && kept.is_some_and(|k| s.mood == k)) {
+        span.base_mouth = base.clone();
+    }
+    scene.update_layer(folder, |l| l.moods = next);
+
+    // The mouth.
+    let mut visemes: Vec<(u32, Viseme)> = Vec::new();
+    if let (Some(face), Some(spot)) = (face.as_ref(), face.as_ref().and_then(|f| f.mouth)) {
+        let chart = buzz_act::face::mouth_chart(scene, face);
+        let map = chart.map(|c| buzz_act::face::viseme_map_of(scene, c)).unwrap_or(std::array::from_fn(|i| i as u32));
+        visemes = base.iter().map(|&(f, c)| (f, buzz_act::face::viseme_of_frame(&map, c))).collect();
+        let after = buzz_act::face::chart_track(scene, spot, to, to + 1).first().map(|k| k.1);
+        let mut keys: Vec<(u32, u32)> = if plain {
+            base.clone()
+        } else {
+            let mouths = chart.map(|c| mood::mood_mouths(scene, c, mood)).unwrap_or_default();
+            report.mood_drawings = !mouths.is_empty();
+            mood::reshape(&visemes, to, &style).into_iter().map(|(f, v)| (f, mood::chart_frame(&map, &mouths, v))).collect()
+        };
+        if let Some(after) = after {
+            keys.push((to, after));
+        }
+        if !keys.is_empty() {
+            buzz_act::face::clear_chart_keys(scene, spot, from, to);
+            buzz_act::face::put_chart_keys(scene, face, spot, &keys);
+            report.mouth_keys = keys.len();
+        }
+    }
+
+    // The eyes.
+    if let Some((spot, lids)) = face.as_ref().and_then(|f| f.lid) {
+        let after = buzz_act::face::chart_track(scene, spot, to, to + 1).first().map(|k| k.1);
+        let mut keys = mood::blink_keys(&ch.name, from, to, fps, &style, lids);
+        if let Some(after) = after {
+            keys.push((to, after));
+        }
+        buzz_act::face::clear_chart_keys(scene, spot, from, to);
+        if let Some(face) = face.as_ref() {
+            buzz_act::face::put_chart_keys(scene, face, spot, &keys);
+        }
+        report.blink_keys = keys.len();
+    }
+
+    // The head and body: talking where the mouth is, breathing between.
+    if let Some(placed) = layer_rig::placement(scene, view.body) {
+        let layers: Vec<LayerId> = view.layers().collect();
+        for layer in &layers {
+            if scene.layers().get(*layer).is_some_and(|l| to < l.frames.length()) {
+                scene.ensure_keyframe(*layer, to);
+            }
+        }
+        clear_keys(scene, &view, from, to);
+        let talking = if visemes.is_empty() { Vec::new() } else { mood::talking_spans(&visemes, from, to) };
+        let mut cursor = from;
+        let mut run = |scene: &mut Scene, talk: bool, frames: std::ops::Range<u32>| {
+            if frames.end > frames.start + 2 {
+                let p = mood::performance(&style, talk, frames);
+                report.moved |= perform::apply_from(scene, view.body, &p, placed).is_ok();
+            }
+        };
+        for t in &talking {
+            if t.start > cursor {
+                run(scene, false, cursor..t.start);
+            }
+            run(scene, true, t.clone());
+            cursor = t.end;
+        }
+        if cursor < to {
+            run(scene, false, cursor..to);
+        }
+    }
+    Ok(report)
+}
+
+/// Where a Cast character's traits are kept: beside its Cast file
+/// (`<name>.traits.json`), so every shot that casts it has them.
+pub fn traits_path(asset: &Asset) -> std::path::PathBuf {
+    let stem = asset.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| asset.name.clone());
+    asset.path.with_file_name(format!("{stem}.traits.json"))
+}
+
+/// The traits kept for a Cast character, if any were set.
+pub fn load_traits(asset: &Asset) -> Option<buzz_scene::mood::CharacterTraits> {
+    let text = std::fs::read_to_string(traits_path(asset)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Keep a Cast character's traits for every shot that casts it; ordinary
+/// traits remove the file.
+pub fn save_traits(asset: &Asset, traits: &buzz_scene::mood::CharacterTraits) -> std::io::Result<()> {
+    let path = traits_path(asset);
+    if *traits == buzz_scene::mood::CharacterTraits::default() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    std::fs::write(path, serde_json::to_string_pretty(traits).map_err(std::io::Error::other)?)
+}
+
+/// **Make a character's moods again** over `from..to`: each mood set on it
+/// there, and its own traits where no mood is set. `fresh_mouth` when Lip Sync
+/// All has just written its mouth anew: the moods then reshape the new lip
+/// sync. Otherwise (Add Life redoing breath and blinks) each mood reshapes the
+/// mouth it kept, so nothing is reshaped twice. Returns the stretches made.
+pub fn reapply_moods(scene: &mut Scene, folder: LayerId, from: u32, to: u32, fresh_mouth: bool) -> usize {
+    let (traits, spans) = scene.layers().get(folder).map(|l| (l.traits.unwrap_or_default(), l.moods.clone())).unwrap_or_default();
+    if fresh_mouth {
+        scene.update_layer(folder, |l| l.moods.clear());
+    }
+    let mut jobs: Vec<(u32, u32, Mood)> = spans
+        .iter()
+        .filter(|s| s.from < to && s.to > from)
+        .filter_map(|s| Mood::from_name(&s.mood).map(|m| (s.from, s.to, m)))
+        .collect();
+    if traits != buzz_scene::mood::CharacterTraits::default() {
+        let mut cursor = from;
+        let mut covered: Vec<(u32, u32)> = spans.iter().map(|s| (s.from, s.to)).collect();
+        covered.sort();
+        for (a, b) in covered {
+            if a > cursor {
+                jobs.push((cursor, a.min(to), Mood::Normal));
+            }
+            cursor = cursor.max(b);
+        }
+        if cursor < to {
+            jobs.push((cursor, to, Mood::Normal));
+        }
+    }
+    jobs.retain(|j| j.1 > j.0);
+    jobs.sort_by_key(|j| j.0);
+    jobs.into_iter().filter(|&(a, b, m)| apply_mood(scene, folder, a, b, m).is_ok()).count()
+}
+
 /// What [`add_life`] did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LifeReport {
@@ -132,6 +370,8 @@ pub fn add_life(scene: &mut Scene, from: u32, to: u32) -> LifeReport {
         if life_of(scene, &ch, from, to, fps, &mut report) {
             report.characters.push(ch.name.clone());
         }
+        // Breath and blinks in the character's moods and traits, where it has them.
+        reapply_moods(scene, ch.folder, from, to, false);
     }
     report
 }
@@ -193,6 +433,10 @@ pub fn cast_into_shot(scene: &mut Scene, assets: &AssetLibrary, asset: &Asset, l
             }
         });
     }
+    // The character's own traits, as kept in the Cast.
+    if let (Some(folder), Some(traits)) = (folder, load_traits(asset)) {
+        scene.update_layer(folder, |l| l.traits = Some(traits));
+    }
     let mut report = LifeReport::default();
     if life && let Some(folder) = folder {
         let ch = StageCharacter { folder, name: scene.layers().get(folder).map(|l| l.name.clone()).unwrap_or_default(), source: String::new() };
@@ -200,6 +444,7 @@ pub fn cast_into_shot(scene: &mut Scene, assets: &AssetLibrary, asset: &Asset, l
         if life_of(scene, &ch, from, to, fps, &mut report) {
             report.characters.push(ch.name);
         }
+        reapply_moods(scene, folder, from, to, false);
     }
     Ok(Cast { folder, layers: placed.all, life: report })
 }
@@ -425,7 +670,10 @@ pub fn lip_sync_all_except(scene: &mut Scene, track: &VisemeTrack, sound_start: 
             perform_on(scene, body, placed, Action::Idle, cursor..end, 4);
         }
         write_blinks(scene, &view, &ch.name, 0, end, fps);
-        if write_mouth(scene, &view, track, sound_start, &spans[i], end) {
+        let mouthed = write_mouth(scene, &view, track, sound_start, &spans[i], end);
+        // Its moods and traits, made again over the new lip sync.
+        reapply_moods(scene, ch.folder, 0, end, true);
+        if mouthed {
             report.mouths.push(ch.name.clone());
         } else if !spans[i].is_empty() {
             report.warnings.push(format!("{}: no mouth found on the rig, so its lines are not lip-synced", ch.name));
@@ -715,6 +963,185 @@ pub fn speaker_for(speaker: &str, talkers: &[Talker], cast: &std::collections::B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- moods ---------------------------------------------------------------------------------
+
+    use buzz_scene::{Layer, Object, ShapeData, SymbolId, SymbolKind};
+    use std::sync::Arc;
+
+    /// A chart symbol whose frame `f` draws a bar `heights[f]` tall.
+    fn chart(scene: &mut Scene, name: &str, heights: &[f64]) -> SymbolId {
+        use buzz_geom::Shape as _;
+        let id = scene.add_symbol(name, SymbolKind::Graphic, None);
+        let layer = scene.library().get(id).unwrap().layers.iter().next().unwrap().id;
+        let objects: Vec<_> = heights
+            .iter()
+            .map(|h| Arc::new(Object::shape(scene.next_object_id(), ShapeData::filled(buzz_geom::Rect::new(0.0, 0.0, 20.0, h.max(0.5)).to_path(1e-9), peniko::Color::WHITE))))
+            .collect();
+        scene.library_mut().update(id, |s| {
+            s.layers.update(layer, |l| {
+                for (f, o) in objects.into_iter().enumerate() {
+                    l.frames.insert_keyframe(f as u32);
+                    l.frames.set_objects(f as u32, vec![o]);
+                }
+            });
+        });
+        id
+    }
+
+    const HELLO: [(u32, Viseme); 7] = [(0, Viseme::Rest), (10, Viseme::Ai), (14, Viseme::E), (18, Viseme::O), (24, Viseme::MBP), (26, Viseme::Ai), (32, Viseme::Rest)];
+
+    /// Raju lifted onto a 60-frame stage: hips and a head whose `Mouth` chart
+    /// has the ten shapes on frames 0-9 (in that order) and a scared mouth on
+    /// frame 10 labelled `scared`, and whose `Eyelid` chart is open, half and
+    /// shut; lip-synced to say something over frames 10-32. `(scene, folder)`.
+    fn raju_talking() -> (Scene, LayerId) {
+        use buzz_geom::Shape as _;
+        let mut asset = Scene::default();
+        let mouth = chart(&mut asset, "mouths", &[1.0, 8.0, 6.0, 10.0, 7.0, 5.0, 4.0, 2.0, 3.0, 6.0, 9.5]);
+        asset.library_mut().update(mouth, |s| {
+            s.tags.push("visemes:0,1,2,3,4,5,6,7,8,9".into());
+            let first = s.layers.iter().next().unwrap().id;
+            s.layers.update(first, |l| l.frames.keyframe_at_mut(10).unwrap().label = Some("scared".into()));
+        });
+        let lid = chart(&mut asset, "lids", &[0.5, 5.0, 8.0]);
+        let head = asset.add_symbol("Raju head", SymbolKind::Graphic, None);
+        let (mo, lo) = (Object::instance_of(asset.next_object_id(), mouth), Object::instance_of(asset.next_object_id(), lid));
+        let (m_id, l_id) = (LayerId(asset.next_object_id().0), LayerId(asset.next_object_id().0));
+        asset.library_mut().update(head, |s| {
+            for (id, name, o) in [(m_id, "Mouth", mo), (l_id, "Eyelid", lo)] {
+                let mut layer = Layer::new(id, name, LayerKind::Normal);
+                layer.push_object_at(0, Arc::new(o));
+                s.layers.push_front(layer);
+            }
+        });
+        let mut staged = asset.clone();
+        for id in staged.stage_layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+            staged.remove_layer(id);
+        }
+        let hips = staged.add_layer("Hips", LayerKind::Normal);
+        staged.add_shape(hips, ShapeData::filled(buzz_geom::Rect::new(0.0, 100.0, 20.0, 140.0).to_path(1e-9), peniko::Color::WHITE));
+        let head_layer = staged.add_layer("Head", LayerKind::Normal);
+        staged.add_instance_at(head_layer, 0, head, Affine::translate((0.0, 40.0)));
+        staged.set_follows(head_layer, Some(hips), 0);
+        let layers = staged.stage_layers().clone();
+        let pose = asset.add_symbol("Raju", SymbolKind::Graphic, None);
+        *asset.library_mut().layers_mut(pose).unwrap() = layers;
+
+        let mut scene = Scene::default();
+        scene.set_frame_count(60);
+        let lifted = buzz_act::pose::lift_character(&mut scene, &asset, pose, pose, "Cast/Series/Raju").expect("lifts");
+        for l in &lifted.layers {
+            scene.update_layer(*l, |layer| {
+                while layer.frames.length() < 60 {
+                    let n = layer.frames.length();
+                    layer.frames.insert_frame(n);
+                }
+            });
+        }
+        let ch = stage_characters(&scene).into_iter().next().expect("on the stage");
+        let view = rig_of(&scene, &ch, 0).expect("a rig");
+        let face = buzz_act::face::face_of(&scene, &view).expect("a face");
+        buzz_act::face::put_chart_keys(&mut scene, &face, face.mouth.expect("a mouth"), &HELLO.map(|(f, v)| (f, v.frame())));
+        (scene, lifted.folder)
+    }
+
+    fn mouth(scene: &Scene, folder: LayerId) -> Vec<(u32, u32)> {
+        let ch = stage_characters(scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let face = buzz_act::face::face_of(scene, &rig_of(scene, &ch, 0).unwrap()).unwrap();
+        buzz_act::face::chart_track(scene, face.mouth.unwrap(), 0, 60)
+    }
+
+    fn lids(scene: &Scene, folder: LayerId) -> Vec<(u32, u32)> {
+        let ch = stage_characters(scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let face = buzz_act::face::face_of(scene, &rig_of(scene, &ch, 0).unwrap()).unwrap();
+        buzz_act::face::chart_track(scene, face.lid.unwrap().0, 0, 60)
+    }
+
+    /// **Moods** (user 2026-12-11): a stretch set to Sad gets a smaller, lazier
+    /// mouth (the wide Ai narrowed to E), droopy lids and its own movement, and
+    /// is remembered; set back to Normal, the lip sync it reshaped comes back
+    /// exactly. Selecting a layer of the character finds its folder.
+    #[test]
+    fn a_mood_reshapes_the_lip_sync_and_the_eyes_and_normal_brings_them_back() {
+        let (mut scene, folder) = raju_talking();
+        let before = mouth(&scene, folder);
+        assert_eq!(before, HELLO.map(|(f, v)| (f, v.frame())).to_vec());
+        let part = scene.layers().iter().find(|l| l.parent == Some(folder)).expect("a part").id;
+        assert_eq!(character_of(&scene, part), Some(folder), "a part's frames mean its character");
+
+        let report = apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+        assert!(report.mouth_keys > 0 && report.blink_keys > 0 && report.moved, "{report:?}");
+        let sad = mouth(&scene, folder);
+        let at = |track: &[(u32, u32)], f: u32| track.iter().rev().find(|k| k.0 <= f).unwrap().1;
+        assert_eq!(at(&sad, 11), Viseme::E.frame(), "the wide Ai narrowed: {sad:?}");
+        assert_eq!(at(&sad, 25), Viseme::MBP.frame(), "the lips still close on the b");
+        assert_eq!(lids(&scene, folder)[0].1, 1, "sad lids rest half shut");
+        let spans = scene.layers().get(folder).unwrap().moods.clone();
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].from, spans[0].to, spans[0].mood.as_str()), (0, 60, "Sad"));
+        assert_eq!(spans[0].base_mouth, before, "the lip sync it reshaped is kept");
+
+        // Made again (as Add Life does), nothing is reshaped twice.
+        reapply_moods(&mut scene, folder, 0, 60, false);
+        assert_eq!(mouth(&scene, folder), sad);
+
+        apply_mood(&mut scene, folder, 0, 60, Mood::Normal).expect("cleared");
+        assert_eq!(mouth(&scene, folder), before, "Normal brings the lip sync back");
+        assert!(scene.layers().get(folder).unwrap().moods.is_empty());
+        assert_eq!(lids(&scene, folder)[0].1, 0, "and the eyes open");
+    }
+
+    /// A mouth chart with a frame labelled for the mood (`scared`) shows it
+    /// where the character is silent in that mood, and only there: the rest of
+    /// the scene keeps its ordinary mouth.
+    #[test]
+    fn the_charts_own_drawing_for_a_mood_is_used_in_that_mood() {
+        let (mut scene, folder) = raju_talking();
+        let report = apply_mood(&mut scene, folder, 30, 60, Mood::Scared).expect("set");
+        assert!(report.mood_drawings);
+        let track = mouth(&scene, folder);
+        let at = |f: u32| track.iter().rev().find(|k| k.0 <= f).unwrap().1;
+        assert_eq!(at(40), 10, "the scared mouth while silent: {track:?}");
+        assert_eq!(at(5), Viseme::Rest.frame(), "before the mood, the ordinary rest");
+        assert_eq!(at(11), Viseme::Ai.frame(), "and the ordinary lip sync");
+    }
+
+    /// Traits set on a character are kept beside its Cast file, so every
+    /// shot that casts it has them; setting them back to ordinary removes it.
+    #[test]
+    fn a_characters_traits_are_kept_beside_its_cast_file() {
+        let dir = std::env::temp_dir().join(format!("buzz-traits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let asset = Asset { name: "Raju".into(), folder: "Cast/Series".into(), path: dir.join("Raju.buzz"), animated: false, rig_kind: None, tags: Vec::new() };
+        assert_eq!(load_traits(&asset), None);
+        let traits = buzz_scene::mood::CharacterTraits { blink_every: 2.0, droopy_lids: true, ..Default::default() };
+        save_traits(&asset, &traits).unwrap();
+        assert_eq!(traits_path(&asset), dir.join("Raju.traits.json"));
+        assert_eq!(load_traits(&asset), Some(traits));
+        save_traits(&asset, &buzz_scene::mood::CharacterTraits::default()).unwrap();
+        assert!(!traits_path(&asset).exists(), "ordinary traits keep no file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **A character's traits** are where its moods start: a small-mouthed
+    /// character's lip sync is narrowed with no mood at all, kept as Normal so
+    /// it can be made again without narrowing twice.
+    #[test]
+    fn a_characters_traits_shape_its_lip_sync_without_a_mood() {
+        let (mut scene, folder) = raju_talking();
+        scene.update_layer(folder, |l| l.traits = Some(buzz_scene::mood::CharacterTraits { mouth_size: 0.7, ..Default::default() }));
+        assert_eq!(reapply_moods(&mut scene, folder, 0, 60, true), 1);
+        let small = mouth(&scene, folder);
+        let at = |f: u32| small.iter().rev().find(|k| k.0 <= f).unwrap().1;
+        assert_eq!(at(11), Viseme::E.frame(), "{small:?}");
+        reapply_moods(&mut scene, folder, 0, 60, false);
+        assert_eq!(mouth(&scene, folder), small, "not narrowed twice");
+        // A Sad stretch inside narrows from the drawn lip sync, not the narrowed one.
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+        let sad = mouth(&scene, folder);
+        assert_eq!(sad.iter().rev().find(|k| k.0 <= 11).unwrap().1, Viseme::Etc.frame(), "0.7 × 0.7: two steps from Ai: {sad:?}");
+    }
 
     #[test]
     fn a_script_speaker_is_matched_to_a_character_by_name() {

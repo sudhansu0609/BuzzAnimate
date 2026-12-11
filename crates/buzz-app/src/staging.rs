@@ -278,6 +278,7 @@ impl Editor {
                 0.0
             },
             step: state.step,
+            head_tilt: 0.0,
         };
 
         let mut outcome = None;

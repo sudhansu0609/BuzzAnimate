@@ -209,6 +209,7 @@ impl PoseLibrary {
             tempo: 1.0,
             distance: if action.travels() { 120.0 } else { 0.0 },
             step: 2,
+            head_tilt: 0.0,
         };
         buzz_act::perform::apply(scene, object_id, &performance)
     }

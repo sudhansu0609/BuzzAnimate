@@ -2499,6 +2499,7 @@ fn instance_properties(
                                 LoopMode::SingleFrame => "Hold the first frame",
                                 LoopMode::PlayOnceReverse => "Play backwards from the first frame once, then hold frame 1",
                                 LoopMode::LoopReverse => "Play backwards from the first frame, and wrap round to the last",
+                                LoopMode::LoopWhileShown => "Keep looping for as long as this is shown, even inside a symbol held on one frame — a mouth shape that moves while the lip sync holds it",
                             };
                             if ui
                                 .selectable_value(&mut new_loop, mode, mode.label())

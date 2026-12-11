@@ -325,8 +325,10 @@ palette!(
     timeline_cell_blank,
     /// The hairline ruled along a frame cell's right and bottom edge when the
     /// cell sits on [`Colors::timeline_cell_filled`] or
-    /// [`Colors::timeline_cell_blank`] — Animate's grid, half the ink of a
-    /// boxed cell. See `draw_frame_cell`.
+    /// [`Colors::timeline_cell_blank`] — Animate's grid. Black (user
+    /// 2026-12-11: "the frame partition lines are too light, make them
+    /// darker, maybe black"); the mid grey it was all but vanished on the
+    /// light cells. See `draw_frame_cell`.
     timeline_rule_filled,
     /// The same hairline, on a cell with no layer reaching it — subtler,
     /// since the cell it rules is dark territory rather than paper.
@@ -605,7 +607,7 @@ const DARK_EXTRAS: Extras = Extras {
     snap: rgb(0xFF4080),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -628,7 +630,7 @@ const LIGHT_EXTRAS: Extras = Extras {
     snap: rgb(0xD00050),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -652,7 +654,7 @@ const MIDNIGHT_EXTRAS: Extras = Extras {
     snap: rgb(0xFB7185),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -675,7 +677,7 @@ const SLATE_EXTRAS: Extras = Extras {
     snap: rgb(0xFF6088),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -699,7 +701,7 @@ const SEPIA_EXTRAS: Extras = Extras {
     snap: rgb(0xC02050),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -724,7 +726,7 @@ const CONTRAST_EXTRAS: Extras = Extras {
     snap: rgb(0xFF2D95),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -749,7 +751,7 @@ const FOREST_EXTRAS: Extras = Extras {
     snap: rgb(0xFF7A59),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -778,7 +780,7 @@ const DRACULA_EXTRAS: Extras = Extras {
     snap: rgb(0xFF5555),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -813,7 +815,7 @@ const SOLARIZED_DARK_EXTRAS: Extras = Extras {
     snap: rgb(0xDC322F),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 
@@ -838,7 +840,7 @@ const NORD_EXTRAS: Extras = Extras {
     snap: rgb(0xBF616A),
     timeline_cell_filled: rgb(0xC8C8C8),
     timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x7C7C7C),
+    timeline_rule_filled: rgb(0x000000),
     timeline_rule_empty: rgb(0x333333),
 };
 

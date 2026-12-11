@@ -83,16 +83,23 @@ pub enum LoopMode {
     /// Play backwards from the first frame, wrapping round to the last.
     /// Animate's "Loop Reverse".
     LoopReverse,
+    /// **Keep looping while shown** (user 2026-12-11): plays round and round
+    /// from the moment the frame holding it is shown, even when what holds it
+    /// is frozen on that one frame. A shape of a mouth chart made of several
+    /// frames (a scared mouth growing and shrinking) loops for as long as the
+    /// lip sync holds that shape. Not one of Animate's: it saves as `loop`.
+    LoopWhileShown,
 }
 
 impl LoopMode {
     /// Every mode, in the order Animate's Looping section lists them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Loop,
         Self::PlayOnce,
         Self::SingleFrame,
         Self::PlayOnceReverse,
         Self::LoopReverse,
+        Self::LoopWhileShown,
     ];
 
     pub fn label(self) -> &'static str {
@@ -102,6 +109,7 @@ impl LoopMode {
             Self::SingleFrame => "Single Frame",
             Self::PlayOnceReverse => "Play Once Reverse",
             Self::LoopReverse => "Loop Reverse",
+            Self::LoopWhileShown => "Loop While Shown",
         }
     }
 
@@ -114,6 +122,7 @@ impl LoopMode {
             Self::SingleFrame => "single frame",
             Self::PlayOnceReverse => "play once reverse",
             Self::LoopReverse => "loop reverse",
+            Self::LoopWhileShown => "loop",
         }
     }
 
@@ -396,7 +405,7 @@ impl SymbolInstance {
 
         match self.loop_mode {
             LoopMode::SingleFrame => self.first_frame.min(length - 1),
-            LoopMode::Loop => (self.first_frame + elapsed) % length,
+            LoopMode::Loop | LoopMode::LoopWhileShown => (self.first_frame + elapsed) % length,
             LoopMode::PlayOnce => (self.first_frame + elapsed).min(length - 1),
             LoopMode::PlayOnceReverse => self.first_frame.min(length - 1).saturating_sub(elapsed),
             LoopMode::LoopReverse => (self.first_frame % length + length - elapsed % length) % length,
@@ -412,8 +421,8 @@ impl SymbolInstance {
         let target = target.min(length - 1);
         match self.loop_mode {
             LoopMode::SingleFrame => target,
-            LoopMode::Loop if elapsed <= target => target - elapsed,
-            LoopMode::Loop => (target + length - elapsed % length) % length,
+            LoopMode::Loop | LoopMode::LoopWhileShown if elapsed <= target => target - elapsed,
+            LoopMode::Loop | LoopMode::LoopWhileShown => (target + length - elapsed % length) % length,
             LoopMode::PlayOnce => target.saturating_sub(elapsed),
             LoopMode::PlayOnceReverse => (target + elapsed).min(length - 1),
             LoopMode::LoopReverse => (target + elapsed) % length,
@@ -430,7 +439,7 @@ impl SymbolInstance {
         let length = symbol_length.max(1);
         match self.loop_mode {
             LoopMode::SingleFrame => self.first_frame.min(length - 1),
-            LoopMode::Loop => root_frame % length,
+            LoopMode::Loop | LoopMode::LoopWhileShown => root_frame % length,
             LoopMode::PlayOnce => root_frame.min(length - 1),
             // Backwards from the symbol's last frame as the stage moves on.
             LoopMode::PlayOnceReverse => (length - 1).saturating_sub(root_frame),
@@ -1215,6 +1224,11 @@ mod tests {
         assert_eq!(shown, [3, 2, 1, 0, 4, 3, 2], "wraps from frame 1 to the last");
 
         for mode in LoopMode::ALL {
+            if mode == LoopMode::LoopWhileShown {
+                // Not one of Animate's: it goes to an XFL as a plain loop.
+                assert_eq!(LoopMode::from_animate_name(mode.animate_name()), Some(LoopMode::Loop));
+                continue;
+            }
             assert_eq!(LoopMode::from_animate_name(mode.animate_name()), Some(mode));
         }
         assert_eq!(LoopMode::LoopReverse.animate_name(), "loop reverse");

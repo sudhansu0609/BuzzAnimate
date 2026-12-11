@@ -1223,6 +1223,7 @@ pub fn direct_dressed(
                     // has just turned to face the way this goes.
                     distance: dx.abs(),
                     step: 2,
+                    head_tilt: 0.0,
                 };
                 if let Some((_, id)) = staged.cast.get(actor) {
                     let _ = perform::apply_from(scene, *id, &performance, actors[actor].placed);
@@ -1260,6 +1261,7 @@ pub fn direct_dressed(
                     tempo: 1.0,
                     distance: 0.0,
                     step: 2,
+                    head_tilt: 0.0,
                 };
                 if let Some((_, id)) = staged.cast.get(actor) {
                     let _ = perform::apply_from(scene, *id, &talk, actors[actor].placed);
@@ -1282,6 +1284,7 @@ pub fn direct_dressed(
                         tempo: 1.0,
                         distance: 0.0,
                         step: 2,
+                        head_tilt: 0.0,
                     };
                     if let Some((_, id)) = staged.cast.get(l) {
                         let _ = perform::apply_from(scene, *id, &listen, actors[l].placed);
@@ -1313,6 +1316,7 @@ pub fn direct_dressed(
                     tempo: 1.0,
                     distance: 0.0,
                     step: 2,
+                    head_tilt: 0.0,
                 };
                 if let Some((_, id)) = staged.cast.get(actor) {
                     let _ = perform::apply_from(scene, *id, &performance, actors[actor].placed);
@@ -1338,6 +1342,7 @@ pub fn direct_dressed(
                     tempo: 1.0,
                     distance: 0.0,
                     step: 2,
+                    head_tilt: 0.0,
                 };
                 if let Some((_, id)) = staged.cast.get(actor) {
                     let _ = perform::apply_from(scene, *id, &idle, actors[actor].placed);
@@ -1385,6 +1390,7 @@ pub fn direct_dressed(
             tempo: 1.0,
             distance: 0.0,
             step: 2,
+            head_tilt: 0.0,
         };
         if let Some((_, id)) = staged.cast.get(i) {
             let _ = perform::apply_from(scene, *id, &idle, state.placed);

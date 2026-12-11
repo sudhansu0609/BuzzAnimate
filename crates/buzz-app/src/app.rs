@@ -1621,6 +1621,8 @@ pub struct App {
     move_stage: Option<MoveStageFrames>,
     /// Mark Talk Range…, while it is open.
     talk_range_dialog: Option<TalkRangeDialog>,
+    /// Right-click ▸ Mood ▸ Character Traits…, while it is open.
+    traits_dialog: Option<TraitsDialog>,
     /// **Set Visemes' pictures**: each frame of a mouth chart drawn small —
     /// the chart (by id and the copy of it drawn), and a texture per frame.
     /// Redrawn only when another mouth is chosen or the chart is changed.
@@ -2183,6 +2185,7 @@ impl App {
             symbol_dialog: None,
             move_stage: None,
             talk_range_dialog: None,
+            traits_dialog: None,
             viseme_thumbs: None,
             talk_range_start: None,
             script_alert: None,
@@ -5247,6 +5250,7 @@ impl App {
         self.move_stage_frames_dialog(&ctx);
         self.bring_character_dialog(&ctx);
         self.talk_range_dialog_ui(&ctx);
+        self.traits_dialog_ui(&ctx);
         self.script_alert_ui(&ctx);
         self.cast_windows_ui(&ctx);
         self.who_is_who_dialog(&ctx);
@@ -9616,6 +9620,198 @@ impl App {
         }
     }
 
+    // -- moods and character traits (user 2026-12-11) -------------------------------------------
+
+    /// The Cast characters whose frames are selected on the timeline (a frame
+    /// of any of a character's layers means the character), and the frames.
+    fn selected_characters(&self) -> (Vec<buzz_scene::LayerId>, Option<(u32, u32)>) {
+        let scene = self.editor.doc.scene();
+        let Some(selection) = self.editor.selection.timeline() else {
+            return (Vec::new(), None);
+        };
+        let mut folders: Vec<buzz_scene::LayerId> = Vec::new();
+        for layer in &selection.layers {
+            if let Some(folder) = crate::scene_life::character_of(scene, *layer)
+                && !folders.contains(&folder)
+            {
+                folders.push(folder);
+            }
+        }
+        (folders, Some((selection.first_frame, selection.last_frame + 1)))
+    }
+
+    /// The Cast asset a character on the stage was cast from.
+    fn cast_asset_of(&self, folder: buzz_scene::LayerId) -> Option<buzz_doc::Asset> {
+        let link = self.editor.doc.scene().layers().get(folder)?.cast_source.clone()?;
+        self.editor.assets.assets().iter().find(|a| format!("{}/{}", a.folder, a.name) == link).cloned()
+    }
+
+    /// **Right-click ▸ Mood ▸ `<mood>`**: the selected frames of each selected
+    /// character get their lip sync, blinks and head movement made in the
+    /// mood, as one undo step.
+    fn set_mood_on_selection(&mut self, name: &str) {
+        let Some(mood) = buzz_act::mood::Mood::from_name(name) else {
+            return;
+        };
+        let (folders, range) = self.selected_characters();
+        let Some((from, to)) = range else {
+            self.editor.status = Some("Select a character's frames on the timeline, then right-click \u{25b8} Mood".into());
+            return;
+        };
+        if folders.is_empty() {
+            self.editor.status = Some("These frames are not a Cast character's \u{2014} select frames on a character's layers".into());
+            return;
+        }
+        let mut done: Vec<crate::scene_life::MoodReport> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        self.editor.doc.edit(format!("Mood: {}", mood.name()), |scene| {
+            for folder in &folders {
+                match crate::scene_life::apply_mood(scene, *folder, from, to, mood) {
+                    Ok(report) => done.push(report),
+                    Err(e) => failed.push(e),
+                }
+            }
+        });
+        let who: Vec<String> = done.iter().map(|r| r.character.clone()).collect();
+        let mut status = if who.is_empty() {
+            format!("No mood set: {}", failed.join("; "))
+        } else if mood == buzz_act::mood::Mood::Normal {
+            format!("{}: back to normal over frames {}\u{2013}{}", who.join(", "), from + 1, to)
+        } else {
+            format!("{}: {} over frames {}\u{2013}{} (mouth, blinks and head)", who.join(", "), mood.name(), from + 1, to)
+        };
+        if done.iter().any(|r| r.mood_drawings) {
+            status.push_str(&format!(" \u{b7} its own {} mouth drawings used", mood.name().to_lowercase()));
+        }
+        if done.iter().any(|r| r.mouth_keys == 0) && mood != buzz_act::mood::Mood::Normal {
+            status.push_str(" \u{b7} no mouth chart found, so the lip sync was left as it is");
+        }
+        if !failed.is_empty() && !who.is_empty() {
+            status.push_str(&format!(" ({})", failed.join("; ")));
+        }
+        self.editor.status = Some(status);
+    }
+
+    /// **Right-click ▸ Mood ▸ Character Traits…**: the traits of the first
+    /// selected character, as set in this shot, else as kept in the Cast.
+    fn open_traits_dialog(&mut self) {
+        let (folders, _) = self.selected_characters();
+        let Some(&folder) = folders.first() else {
+            self.editor.status = Some("Select a Cast character's frames on the timeline first".into());
+            return;
+        };
+        let Some(layer) = self.editor.doc.scene().layers().get(folder) else {
+            return;
+        };
+        let name = layer.name.clone();
+        let traits = layer
+            .traits
+            .or_else(|| self.cast_asset_of(folder).and_then(|a| crate::scene_life::load_traits(&a)))
+            .unwrap_or_default();
+        self.traits_dialog = Some(TraitsDialog { folder, name, traits });
+    }
+
+    /// Draw Character Traits…, and apply them when asked.
+    fn traits_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.traits_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let (mut apply, mut close) = (false, false);
+        egui::Window::new(format!("Character Traits \u{2014} {}", state.name))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("This character's own way of moving. Every mood starts from it: a character who blinks a lot blinks even more when scared.");
+                ui.add_space(4.0);
+                let t = &mut state.traits;
+                egui::Grid::new("traits-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Mouth size");
+                    ui.add(egui::Slider::new(&mut t.mouth_size, 0.3..=2.0).fixed_decimals(2))
+                        .on_hover_text("How wide the mouth opens when talking: below 1 smaller shapes, above 1 bigger ones");
+                    ui.end_row();
+                    ui.label("Mouth hold");
+                    ui.add(egui::Slider::new(&mut t.mouth_hold, 1..=6).suffix(" frames"))
+                        .on_hover_text("The fewest frames a mouth shape is held: 1 snappy, more for a lazy mouth");
+                    ui.end_row();
+                    ui.label("Blinks every");
+                    ui.add(egui::Slider::new(&mut t.blink_every, 0.8..=20.0).suffix(" s").fixed_decimals(1))
+                        .on_hover_text("Seconds between blinks, on average");
+                    ui.end_row();
+                    ui.label("Blink speed");
+                    ui.add(egui::Slider::new(&mut t.blink_speed, 1..=4).suffix(" frames a step"))
+                        .on_hover_text("1 a quick blink, 3 or 4 a slow, heavy one");
+                    ui.end_row();
+                    ui.label("Droopy lids");
+                    ui.checkbox(&mut t.droopy_lids, "Lids rest half shut");
+                    ui.end_row();
+                    ui.label("Head movement");
+                    ui.add(egui::Slider::new(&mut t.head_moves, 0.0..=3.0).fixed_decimals(2))
+                        .on_hover_text("How much the head and body move while talking: 0 still, 1 normal, 2 lively");
+                    ui.end_row();
+                    ui.label("Head tilt");
+                    ui.add(egui::Slider::new(&mut t.head_tilt, -30.0..=30.0).suffix("\u{b0}").fixed_decimals(0))
+                        .on_hover_text("The head's resting lean to one side");
+                    ui.end_row();
+                    ui.label("Breathing");
+                    ui.add(egui::Slider::new(&mut t.breath, 0.0..=3.0).fixed_decimals(2))
+                        .on_hover_text("How deep the breathing is between lines");
+                    ui.end_row();
+                    ui.label("Speed");
+                    ui.add(egui::Slider::new(&mut t.tempo, 0.3..=3.0).fixed_decimals(2))
+                        .on_hover_text("How fast the head and body move");
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Apply remakes this character's moods and lip sync shapes in this shot, and keeps the traits in the Cast for every shot that casts it.")
+                        .small()
+                        .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Ordinary").on_hover_text("Put every trait back to the ordinary character's").clicked() {
+                        *t = buzz_scene::mood::CharacterTraits::default();
+                    }
+                    if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+        if apply {
+            self.apply_traits(state.folder, state.traits);
+        }
+        if open && !close {
+            self.traits_dialog = Some(state);
+        }
+    }
+
+    /// Set a character's traits in this shot (remaking its moods and lip sync
+    /// shapes over the whole scene) and keep them in its Cast asset.
+    fn apply_traits(&mut self, folder: buzz_scene::LayerId, traits: buzz_scene::mood::CharacterTraits) {
+        let traits = traits.clamped();
+        let end = self.editor.doc.scene().frame_count().max(1);
+        let ordinary = traits == buzz_scene::mood::CharacterTraits::default();
+        let mut made = 0;
+        self.editor.doc.edit("Character Traits", |scene| {
+            scene.update_layer(folder, |l| l.traits = (!ordinary).then_some(traits));
+            made = crate::scene_life::reapply_moods(scene, folder, 0, end, false);
+        });
+        let name = self.editor.doc.scene().layers().get(folder).map(|l| l.name.clone()).unwrap_or_default();
+        let mut status = format!("{name}: traits set \u{b7} {made} stretch{} remade", if made == 1 { "" } else { "es" });
+        if let Some(asset) = self.cast_asset_of(folder) {
+            match crate::scene_life::save_traits(&asset, &traits) {
+                Ok(()) => status.push_str(&format!(" \u{b7} kept in the Cast ({})", asset.name)),
+                Err(e) => status.push_str(&format!(" (not kept in the Cast: {e})")),
+            }
+        }
+        self.editor.status = Some(status);
+    }
+
     /// A shelf command's `alert`, until OK.
     fn script_alert_ui(&mut self, ctx: &egui::Context) {
         let Some((name, text)) = self.script_alert.as_ref() else {
@@ -11509,6 +11705,12 @@ impl App {
                 buzz_ui::FrameAction::InsertBlankKeyframe => Command::InsertBlankKeyframe,
                 buzz_ui::FrameAction::ClearKeyframe => Command::ClearKeyframe,
             });
+        }
+        if let Some(mood) = response.set_mood.clone() {
+            self.set_mood_on_selection(&mood);
+        }
+        if response.edit_traits {
+            self.open_traits_dialog();
         }
         if let Some(tween) = response.tween {
             match tween {
@@ -36999,4 +37201,11 @@ enum PoseMemoryAction {
     Reset,
     /// Go back to the version before the `n + 1`th last change.
     Earlier(usize),
+}
+
+/// Right-click ▸ Mood ▸ Character Traits…: whose traits, and the values being set.
+struct TraitsDialog {
+    folder: buzz_scene::LayerId,
+    name: String,
+    traits: buzz_scene::mood::CharacterTraits,
 }

@@ -14,16 +14,18 @@
 //!   arriving within [`COALESCE_WINDOW`].
 //! * **Labelling.** Animate's History panel names each step ("Move", "Delete",
 //!   "Draw Rectangle"), so entries carry a label rather than a bare snapshot.
-//! * **Memory.** Snapshots share structure, so they are cheap — but not free,
-//!   and an unbounded stack in a long session is a leak. The depth limit
-//!   matches Animate's default of 100.
+//! * **Memory.** Snapshots share structure, so they are cheap: a step holds
+//!   only what its edit changed, the rest shared with its neighbours. Undo is
+//!   **unlimited** (user 2026-12-11: "make sure I have unlimited undo steps");
+//!   it was Animate's default of 100, and a long session lost its first steps.
+//!   [`History::with_depth`] still caps a stack that asks for one.
 
 use std::time::{Duration, Instant};
 
 use buzz_scene::Scene;
 
-/// Animate's default undo depth.
-pub const DEFAULT_DEPTH: usize = 100;
+/// The undo depth every document gets: no limit.
+pub const DEFAULT_DEPTH: usize = usize::MAX;
 
 /// Consecutive same-labelled edits merge while they arrive this quickly.
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(600);
@@ -157,8 +159,8 @@ impl History {
         self.redo.clear();
 
         if self.undo.len() > self.depth {
-            // Drop the oldest. `remove(0)` is O(n) but n is 100 and this
-            // happens once per edit past the limit.
+            // Drop the oldest (only a stack given a depth gets here). `remove(0)`
+            // is O(n), once per edit past the limit.
             self.undo.remove(0);
         }
     }
@@ -422,6 +424,26 @@ mod tests {
             Some(&"Edit 40"),
             "the oldest steps should have been dropped"
         );
+    }
+
+    /// **Undo is unlimited** (user 2026-12-11): a document's history keeps
+    /// every step — well past Animate's 100 — and undoes all the way back to
+    /// the first.
+    #[test]
+    fn a_documents_undo_keeps_every_step() {
+        let mut history = History::default();
+        let first = scene_with(1);
+        let mut scene = first.clone();
+        for i in 0..1000 {
+            history.record(scene.clone(), format!("Edit {i}"));
+            add_one(&mut scene);
+        }
+        assert_eq!(history.undo_depth(), 1000);
+        assert_eq!(history.labels().first(), Some(&"Edit 0"), "the very first step is still there");
+        while let Some(back) = history.undo(scene.clone()) {
+            scene = back;
+        }
+        assert_eq!(scene.revision(), first.revision(), "undone all the way to the start");
     }
 
     #[test]

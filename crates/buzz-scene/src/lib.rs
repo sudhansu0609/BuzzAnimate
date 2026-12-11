@@ -42,6 +42,7 @@ pub mod layer;
 pub mod looping;
 pub mod merge;
 pub mod modifier;
+pub mod mood;
 pub mod object;
 pub mod post;
 pub mod raster;

@@ -45,6 +45,7 @@ pub mod face;
 pub mod figure;
 pub mod layer_rig;
 pub mod lipsync;
+pub mod mood;
 pub mod motion_path;
 pub mod perform;
 pub mod physics;

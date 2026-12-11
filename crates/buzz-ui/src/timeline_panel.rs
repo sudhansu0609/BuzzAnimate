@@ -20,6 +20,12 @@ use crate::theme::{Metrics, Palette, Tokens};
 /// What the user did in the timeline.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TimelineResponse {
+    /// **Right-click ▸ Mood ▸ `<mood>`** on a character's frames: the mood's
+    /// name (`buzz_act::mood::Mood::name`), set over the selected frames.
+    pub set_mood: Option<String>,
+    /// Right-click ▸ Mood ▸ Character Traits…: open the traits of the
+    /// character whose frames are selected.
+    pub edit_traits: bool,
     /// The playhead was moved here.
     pub scrub_to: Option<u32>,
     /// The camera row was clicked: select the camera, as Animate does when you
@@ -5378,6 +5384,8 @@ fn frame_context_menu(ui: &mut Ui, scene: &Scene, out: &mut TimelineResponse) {
     ui.separator();
     frame_action_items(ui, out);
     ui.separator();
+    mood_menu(ui, out);
+    ui.separator();
 
     for tween in [
         TweenRequest::Motion,
@@ -5390,6 +5398,29 @@ fn frame_context_menu(ui: &mut Ui, scene: &Scene, out: &mut TimelineResponse) {
             ui.close();
         }
     }
+}
+
+/// **Mood ▸** (user 2026-12-11: "when I select the range I can select from a
+/// dropdown the mood, and that mood is done"): the selected frames of a
+/// character get its lip sync, blinks and head movement made in the mood.
+fn mood_menu(ui: &mut Ui, out: &mut TimelineResponse) {
+    ui.menu_button("Mood", |ui| {
+        for mood in buzz_act::mood::Mood::ALL {
+            if ui.button(mood.name()).on_hover_text(mood.hint()).clicked() {
+                out.set_mood = Some(mood.name().to_string());
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui
+            .button("Character Traits\u{2026}")
+            .on_hover_text("This character's own way of moving: mouth size, blinks, head, breathing. Every mood starts from it")
+            .clicked()
+        {
+            out.edit_traits = true;
+            ui.close();
+        }
+    });
 }
 
 /// Insert/Remove Frame, Insert Keyframe, Insert Blank Keyframe and Clear
@@ -7473,6 +7504,8 @@ mod tests {
         scene.add_layer("One", LayerKind::Normal);
         let texts = right_click_texts(&scene, &state(), false);
         assert!(texts.iter().any(|t| t == "Insert Keyframe"), "{texts:?}");
+        // Moods are set from the same menu (user 2026-12-11).
+        assert!(texts.iter().any(|t| t == "Mood"), "{texts:?}");
     }
 
     #[test]

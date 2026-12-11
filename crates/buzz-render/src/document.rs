@@ -2254,6 +2254,10 @@ fn scan_object(
             group.unwrap_or_else(|| object.bounds())
         }
         ObjectKind::Instance(instance) => {
+            // A shape that keeps looping while it is shown moves while the
+            // symbol holding it stands still on one frame: a stamp of that
+            // frame would freeze it.
+            flags.live |= instance.loop_mode == buzz_scene::LoopMode::LoopWhileShown;
             let child_fp = build_symbol(instance.symbol, scene, infos, visiting);
             child_fp.hash(hasher);
             match infos.get(&instance.symbol) {
@@ -4740,6 +4744,7 @@ fn draw_layer(
             blur: None,
             stage_frame: frame,
             synced: false,
+            held: 0,
             stage_size: scene.stage().size,
             depth: 0,
             lighting,
@@ -5482,6 +5487,14 @@ struct DrawCtx<'a> {
     /// where each instance was placed. This is what lines a character's lip
     /// sync up with the root dialogue at every level.
     synced: bool,
+    /// **How long the nearest frozen instance above has been showing its
+    /// frame**: set on entering a [`buzz_scene::LoopMode::SingleFrame`]
+    /// instance (a mouth chart holding one shape) to the frames its keyframe
+    /// has been on screen, and read by a
+    /// [`buzz_scene::LoopMode::LoopWhileShown`] instance inside it, which plays
+    /// from there, so a moving mouth shape loops for as long as it is held.
+    /// Zero inside anything that plays.
+    held: u32,
     /// The layer's own size, for the camera's arithmetic.
     stage_size: buzz_geom::Size,
     /// Whether this layer is lit, and what the lights need to know about it:
@@ -6766,8 +6779,20 @@ fn draw_object_inner(
             // subtree reads the stage's own frame. Otherwise a graphic follows
             // the parent playhead from where it was placed, and a movie clip
             // shows its first frame while authoring.
-            let synced = ctx.synced || instance.sync_to_root;
-            let inner = if synced {
+            //
+            // A shape that keeps looping while shown plays from the moment the
+            // frozen symbol holding it began to show it (`held`), on its own
+            // clock rather than the stage's.
+            let held_loop = instance.loop_mode == buzz_scene::LoopMode::LoopWhileShown
+                && symbol.kind.follows_parent_timeline();
+            let synced = !held_loop && (ctx.synced || instance.sync_to_root);
+            let inner = if held_loop {
+                instance
+                    .first_frame
+                    .wrapping_add(ctx.held)
+                    .wrapping_add(ctx.elapsed)
+                    % symbol.length().max(1)
+            } else if synced {
                 instance.resolve_to_root(ctx.stage_frame, symbol.length())
             } else {
                 instance.resolve_frame(symbol.kind, ctx.elapsed, symbol.length())
@@ -6777,6 +6802,11 @@ fn draw_object_inner(
             inner_ctx.frame = inner;
             inner_ctx.depth += 1;
             inner_ctx.synced = synced;
+            inner_ctx.held = if instance.loop_mode == buzz_scene::LoopMode::SingleFrame {
+                ctx.held.saturating_add(ctx.elapsed)
+            } else {
+                0
+            };
             // Compose rather than replace: a tinted symbol inside a faded one
             // must show both effects.
             inner_ctx.effect = instance.color.compose(&ctx.effect);
@@ -11786,6 +11816,97 @@ mod symbol_scene {
     /// bottom of the body, not the head's hanging off its chin behind the body.
     /// Switched to another pose (new parts, new ids, filed in the same Cast
     /// character folder) the shadow set on the old pose's part carries across.
+    /// **A mouth shape that moves while it is held** (user 2026-12-11: "one
+    /// of the frames in the main mouth shape… will have many frames, and when I
+    /// select that frame, all those internal frames will play in a loop. Like a
+    /// scared mouth shape that becomes large and small"). The chart is held on
+    /// one frame, as lip sync keys it; the shape on that frame, set to Loop
+    /// While Shown, cycles from the moment it is chosen and starts over when it
+    /// is chosen again. Set to plain Loop it stays frozen, as Animate's does.
+    #[test]
+    fn a_shape_that_loops_while_shown_plays_inside_a_held_mouth_chart() {
+        let Some(mut gpu) = GpuHarness::new() else {
+            return;
+        };
+        let camera = Camera::new(Point::new(128.0, 128.0), 1.0, Size::new(256.0, 256.0));
+        let mut draw = |scene: &Scene, frame: u32| {
+            let mut cache = DrawCache::new();
+            let mut vs = crate::vello::Scene::new();
+            let mut builder = SceneBuilder::new(&mut vs, &camera);
+            cache.begin();
+            draw_frame_within(&mut builder, scene, frame, Affine::IDENTITY, &FrameOptions::default(), &mut cache);
+            cache.end();
+            let rgba = gpu.render_rgba(&vs, 256, 256);
+            rgba.chunks_exact(4).filter(|p| p[2] > 150 && p[0] < 100).count()
+        };
+        let blue = Color::from_rgb8(0x30, 0x60, 0xC0);
+        let square = |id: u64, side: f64| {
+            Arc::new(Object::shape(ObjectId(id), ShapeData::filled(Rect::new(100.0, 100.0, 100.0 + side, 100.0 + side).to_path(1e-9), blue)))
+        };
+        let build = |mode: buzz_scene::LoopMode| {
+            let mut scene = Scene::default();
+            scene.set_frame_count(20);
+            // The moving shape: a square 10, 20, 30 and 40 across.
+            let pulse = scene.add_symbol("Scared Pulse", buzz_scene::SymbolKind::Graphic, None);
+            let layers = scene.library_mut().layers_mut(pulse).unwrap();
+            let first = layers.iter().next().unwrap().id;
+            layers.update(first, |l| {
+                for f in 0..4u32 {
+                    if f > 0 {
+                        l.frames.insert_blank_keyframe(f);
+                    }
+                    l.frames.set_objects(f, vec![square(900 + u64::from(f), 10.0 * f64::from(f + 1))]);
+                }
+            });
+            // The mouth chart: frame 0 a small closed mouth, frame 1 the scared shape.
+            let chart = scene.add_symbol("Mouth", buzz_scene::SymbolKind::Graphic, None);
+            let mut shape = Object::instance_of(ObjectId(950), pulse);
+            if let ObjectKind::Instance(i) = &mut shape.kind {
+                i.loop_mode = mode;
+            }
+            let layers = scene.library_mut().layers_mut(chart).unwrap();
+            let first = layers.iter().next().unwrap().id;
+            layers.update(first, |l| {
+                l.frames.set_objects(0, vec![square(940, 4.0)]);
+                l.frames.insert_blank_keyframe(1);
+                l.frames.set_objects(1, vec![Arc::new(shape.clone())]);
+            });
+            // The stage's mouth layer, keyed as lip sync keys it: closed, then
+            // the scared shape from frame 5, chosen again at frame 12.
+            let held = |id: u64, shown: u32| {
+                let mut o = Object::instance_of(ObjectId(id), chart);
+                if let ObjectKind::Instance(i) = &mut o.kind {
+                    i.loop_mode = buzz_scene::LoopMode::SingleFrame;
+                    i.first_frame = shown;
+                }
+                Arc::new(o)
+            };
+            let mouth = scene.add_layer("Mouth", buzz_scene::LayerKind::Normal);
+            scene.update_layer(mouth, |l| {
+                l.frames.set_objects(0, vec![held(960, 0)]);
+                for (at, id) in [(5u32, 961u64), (12, 962)] {
+                    l.frames.insert_blank_keyframe(at);
+                    l.frames.set_objects(at, vec![held(id, 1)]);
+                }
+                l.frames.insert_blank_keyframe(16);
+                l.frames.set_objects(16, vec![held(963, 1)]);
+            });
+            scene
+        };
+        let near = |got: usize, side: usize| (got as f64 - (side * side) as f64).abs() <= (side * side) as f64 * 0.2 + 8.0;
+
+        let looping = build(buzz_scene::LoopMode::LoopWhileShown);
+        let sizes: Vec<usize> = (5..=13).map(|f| draw(&looping, f)).collect();
+        for (i, side) in [10, 20, 30, 40, 10, 20, 30].into_iter().enumerate() {
+            assert!(near(sizes[i], side), "frame {}: {} pixels, wanted a square {side} across ({sizes:?})", 5 + i, sizes[i]);
+        }
+        assert!(near(sizes[7], 10) && near(sizes[8], 20), "chosen again at 12, it starts over: {sizes:?}");
+
+        let frozen = build(buzz_scene::LoopMode::Loop);
+        let sizes: Vec<usize> = (5..=8).map(|f| draw(&frozen, f)).collect();
+        assert!(sizes.iter().all(|s| near(*s, 10)), "plain Loop inside a held chart stays on its first frame: {sizes:?}");
+    }
+
     #[test]
     fn a_characters_parts_throw_one_shadow_from_its_feet_and_keep_it_across_poses() {
         let Some(mut gpu) = GpuHarness::new() else {

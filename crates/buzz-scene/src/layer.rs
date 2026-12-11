@@ -291,6 +291,16 @@ pub struct Layer {
     /// `<asset>|<pose symbol name>`. `None` for every other layer.
     pub cast_source: Option<String>,
 
+    /// **The moods set on a character** (user 2026-12-11), on its layer
+    /// folder: which stretches of its frames are Sad, Angry, Scared… Its lip
+    /// sync, blinks and head movement there were made in that mood, and are
+    /// made again in it when Lip Sync All runs over them. Empty everywhere else.
+    pub moods: Vec<crate::mood::MoodSpan>,
+
+    /// **A character's own traits**, on its layer folder: the way it moves
+    /// that every mood works from. `None` is the ordinary character.
+    pub traits: Option<crate::mood::CharacterTraits>,
+
     /// Filters applied to everything on this layer, as one subject.
     ///
     /// **Animate has no layer filters** — there, filters belong to a movie clip
@@ -381,6 +391,8 @@ impl Layer {
             puppet_instance: None,
             main_sound: false,
             cast_source: None,
+            moods: Vec::new(),
+            traits: None,
             filters: Vec::new(),
             frames: LayerTimeline::new(),
         }

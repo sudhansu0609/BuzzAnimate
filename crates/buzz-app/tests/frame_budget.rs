@@ -11,7 +11,7 @@
 //! behaviour belongs with the rest.
 
 use buzz_app::editor::Editor;
-use buzz_geom::{Point, Shape as _, Size};
+use buzz_geom::{Affine, Point, Shape as _, Size};
 use buzz_scene::{Object, ShapeData};
 use buzz_ui::DrawingMode;
 use peniko::Color;
@@ -170,5 +170,127 @@ fn dragging_a_lamp_over_a_scene_stays_interactive() {
         !cache.lights.take_misses().is_empty(),
         "what it could not build must still be queued, or the shading \
          never becomes exact"
+    );
+}
+
+/// **Dragging a selection on a real document has to stay interactive.**
+///
+/// The artwork travels with the pointer, which means an edit per pointer
+/// move — and everything keyed on the document's revision is thrown away by
+/// each one. On a character built the way an imported one is (symbols
+/// inside symbols, a library of parts) that adds up to a re-measure of the
+/// whole library on every mouse move, which is what a drag that judders
+/// feels like.
+///
+/// Here, in its own test program, so the suite running beside it cannot
+/// make it miss (it did, 6.4 ms against 5, with the library tests loading
+/// every core). A budget rather than a stopwatch: this is measuring that the work per
+/// move is *bounded*, not how fast any particular machine is.
+#[test]
+fn dragging_a_selection_on_a_heavy_document_stays_interactive() {
+    let mut e = editor();
+    e.style.drawing_mode = DrawingMode::ObjectDrawing;
+
+    // A library of parts, each a symbol with artwork of its own, and
+    // instances of them on the stage — the shape of an imported character.
+    const PARTS: usize = 400;
+    let mut placed = Vec::new();
+    e.doc.edit("Character", |scene| {
+        let layer = scene.layers().iter().next().map(|l| l.id).expect("a layer");
+        for part in 0..PARTS as i32 {
+            let symbol = scene.add_symbol(
+                format!("Part {part}"),
+                buzz_scene::SymbolKind::Graphic,
+                None,
+            );
+            let inner = scene
+                .library()
+                .get(symbol)
+                .and_then(|s| s.layers.iter().next())
+                .map(|l| l.id)
+                .expect("a layer inside");
+            let art: Vec<std::sync::Arc<Object>> = (0..12)
+                .map(|i| {
+                    let id = scene.next_object_id();
+                    std::sync::Arc::new(Object::shape(
+                        id,
+                        ShapeData::filled(
+                            buzz_geom::Rect::new(i as f64 * 9.0, part as f64 * 3.0, i as f64 * 9.0 + 14.0, part as f64 * 3.0 + 14.0).to_path(1e-9),
+                            Color::WHITE,
+                        ),
+                    ))
+                })
+                .collect();
+            scene.library_mut().update(symbol, |s| {
+                s.layers.update(inner, |l| {
+                    l.frames.set_objects(0, art);
+                });
+            });
+            if let Some(id) = scene.add_instance_at(
+                layer,
+                0,
+                symbol,
+                Affine::translate((part as f64 * 11.0, 40.0)),
+            ) {
+                placed.push(id);
+            }
+        }
+    });
+    assert_eq!(placed.len(), PARTS, "the character was built");
+
+    // One part picked up and dragged across the stage, exactly as the
+    // window drives it: press, a run of moves, release.
+    let id = placed[20];
+    e.selection.select_one(id);
+    let camera = e.camera.clone();
+    let screen = |p: Point| camera.doc_to_screen(p);
+    let start = Point::new(220.0 + 5.0, 45.0);
+
+    const MOVES: usize = 120;
+    let began = std::time::Instant::now();
+    e.pointer_down(screen(start), buzz_app::tools::Mods::default());
+    for step in 1..=MOVES {
+        let at = Point::new(start.x + step as f64 * 2.0, start.y);
+        e.pointer_move(screen(at), buzz_app::tools::Mods::default());
+        // The window asks for these every frame of the drag: the preview
+        // for the stage, and the bounds for the transform box.
+        let _ = e.preview();
+        let _ = e.selection_bounds_drawn();
+    }
+    e.pointer_up(screen(Point::new(start.x + MOVES as f64 * 2.0, start.y)));
+    let elapsed = began.elapsed();
+
+    let per_move = elapsed.as_secs_f64() * 1000.0 / MOVES as f64;
+    // A drag has to fit inside a frame with the rest of the window's work
+    // still to do. Generous enough not to fail on a loaded CI machine, and
+    // far below where a re-measure of the whole library per move lands.
+    // The window re-encodes the stage after every one of those moves, and
+    // that is what a drag actually waits on. Measured here with a move
+    // between each encode, so anything keyed on the document revision is
+    // as cold as it is during a real drag.
+    let mut vello = buzz_render::vello::Scene::new();
+    let mut cache = buzz_render::document::DrawCache::default();
+    let area = buzz_geom::Rect::new(0.0, 0.0, 1600.0, 1000.0);
+    const ENCODES: usize = 20;
+    let encode_began = std::time::Instant::now();
+    for step in 0..ENCODES {
+        e.doc.edit("Move", |scene| {
+            scene.update_object_at(0, id, |o| {
+                o.transform = Affine::translate((step as f64 * 0.5, 0.0)) * o.transform;
+            });
+        });
+        buzz_app::stage::build_scene(&mut vello, &e, area, 1.0, &mut cache);
+    }
+    let per_encode = encode_began.elapsed().as_secs_f64() * 1000.0 / ENCODES as f64;
+
+    assert!(
+        per_move < 2.0,
+        "a pointer move cost {per_move:.2} ms; a drag cannot afford that"
+    );
+    // Generous enough not to fail on a loaded machine, and well under where
+    // re-walking the whole library per move lands.
+    assert!(
+        per_encode < 5.0,
+        "re-encoding the stage mid-drag cost {per_encode:.2} ms a frame"
     );
 }

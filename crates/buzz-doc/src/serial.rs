@@ -1456,6 +1456,12 @@ pub struct LayerDto {
     /// Where a lifted Cast character came from (see `Layer::cast_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast_source: Option<String>,
+    /// The moods set on a character (see `Layer::moods`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moods: Vec<buzz_scene::mood::MoodSpan>,
+    /// A character's own traits (see `Layer::traits`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traits: Option<buzz_scene::mood::CharacterTraits>,
     /// Filters applied to the whole layer. Version 9.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<FilterDto>,
@@ -2904,6 +2910,8 @@ impl LayerDto {
             puppet_instance: layer.puppet_instance.map(|id| id.0),
             main_sound: layer.main_sound,
             cast_source: layer.cast_source.clone(),
+            moods: layer.moods.clone(),
+            traits: layer.traits,
             filters: layer.filters.iter().map(FilterDto::from_filter).collect(),
             length: layer.frames.length(),
             keyframes: layer
@@ -2978,6 +2986,8 @@ impl LayerDto {
         layer.puppet_instance = self.puppet_instance.map(buzz_scene::ObjectId);
         layer.main_sound = self.main_sound;
         layer.cast_source = self.cast_source.clone();
+        layer.moods = self.moods.clone();
+        layer.traits = self.traits;
         layer.brightness = self.brightness;
         if let Some(t) = &self.tint {
             layer.tint = color_from_hex(t).unwrap_or(peniko::Color::WHITE);
@@ -4228,6 +4238,20 @@ mod tests {
     /// **A pose's memory round-trips**: the first drawing kept and the
     /// earlier versions, in order, each with the place its part had; a symbol
     /// never saved over writes neither key.
+    #[test]
+    fn a_characters_moods_and_traits_round_trip() {
+        let mut scene = Scene::empty();
+        let folder = scene.add_layer("Raju", buzz_scene::LayerKind::Folder);
+        scene.update_layer(folder, |l| {
+            l.moods = vec![buzz_scene::mood::MoodSpan { from: 10, to: 40, mood: "Sad".into(), base_mouth: vec![(10, 0), (14, 3)] }];
+            l.traits = Some(buzz_scene::mood::CharacterTraits { mouth_size: 1.3, droopy_lids: true, ..Default::default() });
+        });
+        let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
+        let layer = back.layers().get(folder).unwrap();
+        assert_eq!(layer.moods, scene.layers().get(folder).unwrap().moods);
+        assert_eq!(layer.traits, scene.layers().get(folder).unwrap().traits);
+    }
+
     #[test]
     fn a_poses_memory_round_trips() {
         use buzz_geom::Shape as _;

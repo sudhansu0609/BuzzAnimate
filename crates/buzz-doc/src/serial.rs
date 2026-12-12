@@ -1538,6 +1538,9 @@ pub struct KeyframeDto {
     /// `color` replaced it. Never written.
     #[serde(default = "one_f32", skip_serializing)]
     pub alpha: f32,
+    /// Written by the automation (breathing, a mood), not by hand.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub generated: bool,
 }
 
 fn one_f32() -> f32 {
@@ -2930,6 +2933,7 @@ impl LayerDto {
                     ease_curve: k.ease_curve.clone(),
                     color: (!k.color.is_identity()).then_some(k.color),
                     alpha: 1.0,
+                    generated: k.generated,
                     sound: k.sound.map(|s| SoundDto {
                         sound: s.sound.0,
                         sync: s.sync,
@@ -3010,6 +3014,7 @@ impl LayerDto {
                 sound: None,
                 color: None,
                 alpha: 1.0,
+                generated: false,
             }]
         } else {
             self.keyframes.clone()
@@ -3028,6 +3033,7 @@ impl LayerDto {
                 tween: k.tween,
                 ease_curve: k.ease_curve.clone(),
                 color: k.color.unwrap_or_else(|| buzz_scene::ColorTransform::alpha(k.alpha)),
+                generated: k.generated,
                 sound: k.sound.map(|s| buzz_scene::SoundRef {
                     sound: buzz_scene::SoundId(s.sound),
                     sync: s.sync,

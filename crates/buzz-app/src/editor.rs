@@ -4800,6 +4800,30 @@ impl Editor {
             })
             .collect();
 
+        // **A child that follows a selected parent is not moved again**: it
+        // inherits the parent's move through `follows`, so moving both would
+        // carry it once for itself and once per ancestor in the chain.
+        let moves: Vec<(ObjectId, Affine)> = {
+            let layers = scene.layers();
+            let held: Vec<(ObjectId, LayerId)> = moves.iter().filter_map(|(id, _)| Some((*id, scene.find_object(*id)?.0))).collect();
+            let limit = layers.iter().count();
+            moves
+                .into_iter()
+                .filter(|(id, _)| {
+                    let Some(&(_, layer)) = held.iter().find(|(h, _)| h == id) else { return true };
+                    let mut up = layers.get(layer).and_then(|l| l.follows);
+                    for _ in 0..limit {
+                        let Some(a) = up else { break };
+                        if held.iter().any(|(h, l)| *l == a && h != id) {
+                            return false;
+                        }
+                        up = layers.get(a).and_then(|l| l.follows);
+                    }
+                    true
+                })
+                .collect()
+        };
+
         // **A remembered box goes where the artwork goes** (see `BoxSession`):
         // the same step, applied to the map that carries the box's rectangle onto
         // the stage, keeps the box on the artwork. Brought up to date after the
@@ -4815,6 +4839,7 @@ impl Editor {
         self.doc.edit(label, |scene| {
             for (id, local) in moves {
                 update_object(scene, at, id, |o| o.transform = local * o.transform);
+                carry_across_generated(scene, at.frame, id, local);
             }
             for layer in puppet_layers.iter().flatten() {
                 crate::puppet::ease_around(scene, *layer, at.frame);
@@ -11487,6 +11512,10 @@ impl Editor {
             .iter()
             .filter_map(|(layer, start)| {
                 let l = scene.layers().get(*layer)?;
+                // Spans the automation wrote (breathing) do not count: C then makes tweens, not removes them.
+                if l.frames.keyframe_at(*start).is_some_and(|k| k.generated) {
+                    return None;
+                }
                 l.frames.keyframes().iter().any(|k| k.start > *start).then(|| l.frames.tween_at(*start).kind)
             })
             .peekable();
@@ -18513,6 +18542,41 @@ fn reading_order(bounds: &[Rect]) -> Vec<usize> {
 
 fn update_object(scene: &mut Scene, at: EditAt, id: ObjectId, f: impl FnMut(&mut Object)) {
     scene.update_object_where(at, id, f);
+}
+
+/// **A move at a key carries across the generated keys around it** (breathing from Add Life, a mood):
+/// the key edited becomes the user's own; the generated keys before it, back to the last key made by
+/// hand, take a share of the move in proportion to how far along the span they are (when that span
+/// is tweened), and the generated keys after it, up to the next hand-made key, take all of it. So a
+/// character moved at one frame travels with its breathing instead of standing still and lurching.
+fn carry_across_generated(scene: &mut Scene, frame: u32, id: ObjectId, delta: Affine) {
+    let Some((layer, _)) = scene.find_object(id) else { return };
+    scene.update_layer(layer, |l| {
+        let Some(e_start) = l.frames.keyframe_start(frame) else { return };
+        if !l.frames.keyframes().iter().any(|k| k.generated) {
+            return;
+        }
+        let keys = l.frames.keyframes_mut();
+        let Some(ei) = keys.iter().position(|k| k.start == e_start) else { return };
+        keys[ei].generated = false;
+        let pi = keys[..ei].iter().rposition(|k| !k.generated).unwrap_or(0);
+        let shift = |k: &mut buzz_scene::Keyframe, d: Affine| {
+            if let Some(i) = k.objects.iter().position(|o| o.id == id) {
+                let o = Arc::make_mut(&mut Arc::make_mut(&mut k.objects)[i]);
+                o.transform = d * o.transform;
+            }
+        };
+        let p_start = keys[pi].start;
+        if pi < ei && keys[pi].tween.is_active() && e_start > p_start {
+            for k in keys[pi + 1..ei].iter_mut().filter(|k| k.generated) {
+                let w = f64::from(k.start - p_start) / f64::from(e_start - p_start);
+                shift(k, buzz_scene::tween::lerp_affine(Affine::IDENTITY, delta, w, 0));
+            }
+        }
+        for k in keys[ei + 1..].iter_mut().take_while(|k| k.generated) {
+            shift(k, delta);
+        }
+    });
 }
 
 /// A character: tagged `character`, or filed under `Cast`.

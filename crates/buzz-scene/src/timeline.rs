@@ -51,6 +51,9 @@ pub struct Keyframe {
     /// span (see [`LayerTimeline::color_at`]). Identity for nearly every
     /// keyframe. Unlike the layer's alpha, which the export ignores.
     pub color: crate::ColorTransform,
+    /// Written by the automation (breathing from Add Life, casting, a mood),
+    /// not by hand; a move of the character carries across it.
+    pub generated: bool,
 }
 
 impl Keyframe {
@@ -63,6 +66,7 @@ impl Keyframe {
             ease_curve: None,
             sound: None,
             color: crate::ColorTransform::default(),
+            generated: false,
         }
     }
 
@@ -461,6 +465,7 @@ impl LayerTimeline {
             // the new frame, on top of the one already playing.
             sound: None,
             color,
+            generated: false,
         });
         true
     }

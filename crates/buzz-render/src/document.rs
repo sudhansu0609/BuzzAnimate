@@ -4420,11 +4420,44 @@ fn rig_shadow_groups<'a>(
     std::collections::HashMap<buzz_scene::LayerId, buzz_scene::LayerId>,
     std::collections::HashMap<buzz_scene::LayerId, RigShadow<'a>>,
 ) {
-    let roots = layers.follow_roots();
+    let mut roots = layers.follow_roots();
     let mut groups: std::collections::HashMap<buzz_scene::LayerId, RigShadow<'a>> =
         std::collections::HashMap::new();
     if roots.is_empty() {
         return (roots, groups);
+    }
+    // One Cast character is one shadow, however many roots its rig has (a body and two legs
+    // each follow nothing): its roots merge into the one with the most parts, earlier first, and
+    // its parts that follow nothing join it. The shadow is then thrown from every part's feet.
+    let mut folders: Vec<(buzz_scene::LayerId, Vec<buzz_scene::LayerId>)> = Vec::new();
+    for layer in layers.iter() {
+        if roots.get(&layer.id) != Some(&layer.id) {
+            continue;
+        }
+        let Some(folder) = cast_character_folder(layers, layer.id) else { continue };
+        match folders.iter_mut().find(|(f, _)| *f == folder) {
+            Some((_, list)) => list.push(layer.id),
+            None => folders.push((folder, vec![layer.id])),
+        }
+    }
+    for (folder, list) in folders {
+        let followers = |root: buzz_scene::LayerId| roots.values().filter(|r| **r == root).count();
+        let mut primary = list[0];
+        for root in list.iter().copied() {
+            if followers(root) > followers(primary) {
+                primary = root;
+            }
+        }
+        for root in roots.values_mut() {
+            if list.contains(root) {
+                *root = primary;
+            }
+        }
+        for layer in ordered.iter().copied() {
+            if casts_with_rig(layer) && !roots.contains_key(&layer.id) && cast_character_folder(layers, layer.id) == Some(folder) {
+                roots.insert(layer.id, primary);
+            }
+        }
     }
     for layer in ordered.iter().copied() {
         let Some(root) = roots.get(&layer.id).copied() else {

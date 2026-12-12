@@ -255,7 +255,7 @@ pub const TOOL_ROWS: &[&[&[ToolId]]] = &[
         &[ToolId::PaintBucket, ToolId::InkBottle, ToolId::Eyedropper],
         &[ToolId::Bone, ToolId::AssetWarp, ToolId::MotionPath],
     ],
-    &[&[ToolId::Hand, ToolId::Zoom, ToolId::Camera]],
+    &[&[ToolId::Hand, ToolId::Zoom], &[ToolId::Camera]],
 ];
 
 /// Every tool, in toolbar order.

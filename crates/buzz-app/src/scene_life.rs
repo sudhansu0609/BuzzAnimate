@@ -158,6 +158,45 @@ pub fn character_of(scene: &Scene, layer: LayerId) -> Option<LayerId> {
 /// [`Mood::Normal`] takes a mood off, bringing back the lip sync it reshaped.
 /// Everything is made from the character's own traits ([`buzz_scene::mood::CharacterTraits`]).
 pub fn apply_mood(scene: &mut Scene, folder: LayerId, from: u32, to: u32, mood: Mood) -> Result<MoodReport, String> {
+    let range_to = to.max(from + 1);
+    mark_generated(scene, from, range_to, |scene| apply_mood_inner(scene, folder, from, to, mood))
+}
+
+/// Run `write` and mark as generated every keyframe starting in `from..to` that it made or whose
+/// artwork it changed, so a later move of the character can carry across them. Keys it left alone
+/// keep their flag.
+fn mark_generated<R>(scene: &mut Scene, from: u32, to: u32, write: impl FnOnce(&mut Scene) -> R) -> R {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    let mut before: HashMap<(LayerId, u32), Arc<Vec<Arc<buzz_scene::Object>>>> = HashMap::new();
+    for l in scene.layers().iter() {
+        for k in l.frames.keyframes() {
+            before.insert((l.id, k.start), k.objects.clone());
+        }
+    }
+    let out = write(scene);
+    let mut touched: Vec<(LayerId, u32)> = Vec::new();
+    for l in scene.layers().iter() {
+        for k in l.frames.keyframes() {
+            if k.generated || k.start < from || k.start >= to {
+                continue;
+            }
+            if before.get(&(l.id, k.start)).is_none_or(|o| !Arc::ptr_eq(o, &k.objects)) {
+                touched.push((l.id, k.start));
+            }
+        }
+    }
+    for (id, start) in touched {
+        scene.update_layer(id, |l| {
+            if let Some(k) = l.frames.keyframes_mut().iter_mut().find(|k| k.start == start) {
+                k.generated = true;
+            }
+        });
+    }
+    out
+}
+
+fn apply_mood_inner(scene: &mut Scene, folder: LayerId, from: u32, to: u32, mood: Mood) -> Result<MoodReport, String> {
     let ch = stage_characters(scene).into_iter().find(|c| c.folder == folder).ok_or("Not a Cast character on the stage")?;
     let to = to.max(from + 1);
     let fps = scene.stage().frame_rate.max(1.0);
@@ -377,6 +416,10 @@ pub fn add_life(scene: &mut Scene, from: u32, to: u32) -> LifeReport {
 }
 
 fn life_of(scene: &mut Scene, ch: &StageCharacter, from: u32, to: u32, fps: f64, report: &mut LifeReport) -> bool {
+    mark_generated(scene, from, to, |scene| life_of_inner(scene, ch, from, to, fps, report))
+}
+
+fn life_of_inner(scene: &mut Scene, ch: &StageCharacter, from: u32, to: u32, fps: f64, report: &mut LifeReport) -> bool {
     let Some(view) = rig_of(scene, ch, from) else { return false };
     let body = view.body;
     let mut any = false;

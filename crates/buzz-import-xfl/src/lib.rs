@@ -1164,6 +1164,7 @@ fn bake_motion_object(
         buzz_scene::Keyframe {
             // Animate has no keyframe colour effect; every imported keyframe is plain.
             color: buzz_scene::ColorTransform::default(),
+            generated: false,
             start,
             objects: std::sync::Arc::new(vec![std::sync::Arc::new(object)]),
             label,
@@ -2857,6 +2858,7 @@ impl FrameContext {
         self.keyframes.push(buzz_scene::Keyframe {
             // Animate has no keyframe colour effect; every imported keyframe is plain.
             color: buzz_scene::ColorTransform::default(),
+            generated: false,
             start: frame.start,
             objects: std::sync::Arc::new(frame.objects),
             label: frame.label,

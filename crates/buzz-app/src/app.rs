@@ -37076,6 +37076,57 @@ mod slim_tools_and_flyout_tests {
         );
     }
 
+    /// **The Camera tool is one click away on the slimmest tool strip** (user
+    /// 2026-12-12: "the camera controls are no more available and seen"). One
+    /// button wide, each line of tools folds to one button; Camera folded
+    /// behind Hand and Zoom, and with it the on-stage camera controls, which
+    /// only the Camera tool (or the camera row) brings up. Its button is drawn
+    /// inside the column, a click takes it, and the stage's camera strip shows.
+    #[test]
+    fn the_camera_is_one_click_away_on_the_slimmest_tool_strip() {
+        let (mut app, ctx) = app();
+        ctx.enable_accesskit();
+        app.editor.workspace.left_width = buzz_ui::workspace::TOOLS_ONLY_LEFT_MIN;
+        let out = frames(&mut app, &ctx, 4);
+        let left = app.dock_rects.iter().find(|(d, _)| *d == buzz_ui::Dock::Left).map(|(_, r)| *r).expect("a left column");
+        let tree = out.platform_output.accesskit_update.as_ref().expect("accesskit is on");
+        let camera = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("Camera")))
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+            .find(|r| r.max.x <= left.max.x + 0.5 && r.min.x >= left.min.x - 0.5)
+            .expect("the Camera tool has a button of its own in the tool strip");
+        let at = camera.center();
+        let m = egui::Modifiers::default();
+        let mut t = 1.0;
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: m }],
+            vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: m }],
+        ] {
+            t += 0.05;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.build_ui(ui);
+                },
+            );
+        }
+        assert_eq!(app.editor.tool(), buzz_ui::ToolId::Camera, "one click on the button takes the Camera tool");
+        let _ = frames(&mut app, &ctx, 2);
+        assert!(
+            ctx.memory(|mem| mem.area_rect(egui::Id::new("stage-camera"))).is_some(),
+            "the on-stage camera controls show with the Camera tool in hand"
+        );
+    }
+
     /// Another panel in the left column keeps the old floor: rows of text
     /// are no use one button wide.
     #[test]

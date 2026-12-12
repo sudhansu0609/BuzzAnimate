@@ -4935,7 +4935,7 @@ fn draw_layer(
             tops: Vec::new(),
                         };
                         if let Some(cast) =
-                            shadow_group_bounds(&resolved, &shadow, &ctx, &mut cache.bounds)
+                            shadow_group_bounds(builder, &resolved, &shadow, &ctx, &mut cache.bounds)
                         {
                             run_shadow_pass(
                                 &mut child,
@@ -4962,7 +4962,7 @@ fn draw_layer(
                 }
                 (None, None) => {
                     if let Some(cast) =
-                        shadow_group_bounds(&resolved, &shadow, &ctx, &mut cache.bounds)
+                        shadow_group_bounds(builder, &resolved, &shadow, &ctx, &mut cache.bounds)
                     {
                         run_shadow_pass(
                             builder,
@@ -9490,6 +9490,7 @@ fn draw_object_shadow(
     ctx: &DrawCtx<'_>,
 ) {
     use buzz_geom::Shape as _;
+    let caster = drawn_bounds(builder, casters).unwrap_or(caster);
     let thrown = settings.throw().at(caster);
     let mut gathered = Caster::default();
     for (object, doc, part_ctx) in casters {
@@ -9630,6 +9631,7 @@ fn draw_rig_object_shadow(
 ///
 /// `None` when the layer draws nothing, or nothing whose shadow can be seen.
 fn shadow_group_bounds(
+    builder: &SceneBuilder<'_>,
     resolved: &buzz_scene::ResolvedFrame<'_>,
     shadow: &buzz_light::ShadowThrow,
     ctx: &DrawCtx<'_>,
@@ -9641,7 +9643,7 @@ fn shadow_group_bounds(
         // ground shadow is anchored at the feet of the figure that casts it, so
         // one box thrown once would be the shadow of the whole layer treated as
         // a single enormous caster.
-        let b = caster_bounds(object, owner, ctx, bounds);
+        let b = ground_box(builder, object, owner, Affine::IDENTITY, ctx, bounds);
         let thrown = shadow.at(b).transform_rect_bbox(b);
         area = Some(match area {
             Some(a) => a.union(thrown),
@@ -9667,6 +9669,25 @@ fn resolved_layer_bounds(scene: &Scene, layer: &buzz_scene::Layer, frame: u32) -
         .map(|o| scene.resolved_bounds(o))
         .filter(|b| b.width() > 0.0 || b.height() > 0.0)
         .reduce(|a, b| a.union(b))
+}
+
+/// The box a caster's shadow hangs from, in the plane `doc` carries it to: what
+/// is drawn on this frame ([`drawn_bounds`]), not `Scene::resolved_bounds` (a
+/// symbol's box spans all its frames, a rotated part's box reaches below its
+/// foot). The group's area, the lit pass and the rig pass all use this, so the
+/// throw and the area it must cover agree. Falls back to the resolved bounds.
+fn ground_box(
+    builder: &SceneBuilder<'_>,
+    object: &Object,
+    owner: Option<&Arc<Object>>,
+    doc: Affine,
+    ctx: &DrawCtx<'_>,
+    bounds: &mut BoundsCache,
+) -> buzz_geom::Rect {
+    match drawn_bounds(builder, &[(object, doc, ctx)]) {
+        Some(b) => b,
+        None => doc.transform_rect_bbox(caster_bounds(object, owner, ctx, bounds)),
+    }
 }
 
 /// One caster's resolved bounds: from the [`BoundsCache`] when the object is a
@@ -9707,7 +9728,7 @@ fn run_shadow_pass(
         // Resolved bounds, so a character symbol is measured through the
         // library rather than by its placeholder box; the memo makes it a
         // lookup.
-        let thrown = shadow.at(caster_bounds(object, owner, ctx, bounds));
+        let thrown = shadow.at(ground_box(builder, object, owner, Affine::IDENTITY, ctx, bounds));
         cast_shadows(builder, object, Affine::IDENTITY, thrown, ctx);
     }
     builder.pop_isolation();
@@ -9833,11 +9854,11 @@ fn run_rig_shadow_pass(
     let mut boxes: Vec<buzz_geom::Rect> = Vec::new();
     for (part, ctx) in parts.iter().zip(ctxs) {
         for (object, owner) in part.resolved.iter_owned() {
-            let b = caster_bounds(object, owner, ctx, bounds);
+            let b = ground_box(builder, object, owner, part.follows, ctx, bounds);
             if b.width() <= 0.0 && b.height() <= 0.0 {
                 continue;
             }
-            boxes.push(part.follows.transform_rect_bbox(b));
+            boxes.push(b);
         }
     }
     let Some(rig_box) = boxes.iter().copied().reduce(|a, b| a.union(b)) else {
@@ -10069,6 +10090,11 @@ struct Caster {
     strokes: Vec<(buzz_geom::BezPath, f64)>,
     /// Hairlines, which are a pixel wide at every zoom and so carry no width.
     hairlines: Vec<buzz_geom::BezPath>,
+    /// Only measuring: gather the document-space box of what is drawn instead
+    /// of building a silhouette. See [`drawn_bounds`].
+    measuring: bool,
+    /// The box gathered while `measuring`.
+    drawn: Option<buzz_geom::Rect>,
 }
 
 impl Caster {
@@ -10081,6 +10107,22 @@ impl Caster {
         shadow: Affine,
         ctx: &DrawCtx<'_>,
     ) {
+        if self.measuring {
+            use buzz_geom::Shape as _;
+            let mut bounds = ctx.breathe(doc * shape.path.clone()).bounding_box();
+            if let Some(stroke) = &shape.stroke {
+                if !stroke.hairline {
+                    let [a, b, c, d, _, _] = doc.as_coeffs();
+                    let grow = stroke.width * a.hypot(b).max(c.hypot(d)) / 2.0;
+                    bounds = bounds.inflate(grow, grow);
+                }
+            }
+            self.drawn = Some(match self.drawn {
+                Some(seen) => seen.union(bounds),
+                None => bounds,
+            });
+            return;
+        }
         // Breathed where the artwork is and *then* thrown: a breathing
         // character's shadow breathes with it, which is what makes the shadow
         // read as its own.
@@ -10150,6 +10192,29 @@ impl Caster {
             builder.stroke_hairline(path, Color::BLACK, 1.0);
         }
     }
+}
+
+/// The document-space box of what the casters draw on this frame, or `None`
+/// when nothing is drawn.
+///
+/// The shadow hangs from the bottom of this, not from `Scene::resolved_bounds`:
+/// a symbol's bounds span all its frames and layers (a sitting character's
+/// box stays where the standing feet were), and a rotated rig part's box
+/// reaches below its foot. This is the same walk the silhouette takes, so
+/// hidden objects, instance frames, rigs and warps count exactly as the
+/// shadow sees them.
+fn drawn_bounds(
+    builder: &SceneBuilder<'_>,
+    casters: &[(&Object, Affine, &DrawCtx<'_>)],
+) -> Option<buzz_geom::Rect> {
+    let mut m = Caster {
+        measuring: true,
+        ..Caster::default()
+    };
+    for (object, doc, part_ctx) in casters {
+        cast_shadows_within(builder, &mut m, object, *doc, Affine::IDENTITY, part_ctx, 0);
+    }
+    m.drawn.filter(|r| r.width() > 0.0 || r.height() > 0.0)
 }
 
 /// [`cast_shadows`], carrying how deep into nested symbols it has gone.

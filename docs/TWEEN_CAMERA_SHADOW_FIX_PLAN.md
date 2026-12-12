@@ -257,3 +257,79 @@ is not `Clone`, and a cold light cache on a second thread would draw provisional
 ### Not now
 - Lit scenes stay on one thread. If they are too slow, a later step can show them on twos (every
   second frame on a steady beat), which looks smoother than uneven late frames.
+
+## Round 4 — the shadow does not touch the character (user 2026-12-12: "the shadow still does not touch the character if it sits")
+
+**Measured** (copy of alaxmi5 saved 21:31; scratch `zz_sit_shadow`, render 960 wide, red hard
+shadow on the character instance, every other layer hidden):
+- The user's file has the Shadow layer on, with one key at frame 3556 that is now empty: they
+  tried it and took it off.
+- Frame 100, Alakshmi (`Symbol 7 1 1` on layer DeepakFront), standing: her feet end at
+  **row 446**. The instance's resolved bounds end at row 464 (doc y 928). The red shadow starts
+  at **row 478**, a 32-row gap.
+
+**Why.** Both shadow paths take the ground line from a box that is not what is drawn on this frame:
+- `ShadowRole::Own` (document.rs ~5004) uses `caster_bounds`, which is `Scene::resolved_bounds`.
+  For an instance that is the symbol's box over all its frames and layers, not this frame's
+  drawing. When the character sits, the feet rise inside the symbol and the box stays where the
+  standing feet were.
+- The rig path (`draw_rig_object_shadow`) unions each part's box rotated into place. A bent leg's
+  rotated box reaches below its foot.
+
+The thrown silhouette is a mirrored copy hung from that line, so the gap shows about twice.
+
+| # | Step | Status |
+|---|------|--------|
+| S1 | `draw_object_shadow` hangs the shadow from the bottom of what is drawn on this frame | done |
+| S2 | The built-in sun's character shadow (the grey one, drawn with no light on) hangs from what is drawn too | done |
+| SV | Measured before → after, 960-wide renders, hard shadows. alaxmi5 frame 100 (Alakshmi standing, feet row 446): grey built-in sun shadow top **485 → 450**, red Shadow-layer shadow **478 → 450** (the 4 rows are her broom tip, the lowest drawn point). Frame 1000: 462 both (already touching). Cast characters posed sitting (thighs turned 80°, body lowered), lowest drawn row → shadow top: RADHE 450 → 452 before / 451 after; DEEPAK 413 → 418–419 before / 414 after; MISHRA JI 504 → 505 both. Workspace suite (--no-fail-fast): 197 binaries, 4950 passed, 0 failed. | done |
+
+### S1 — crates/buzz-render/src/document.rs
+- `struct Caster` (~10064) gets `measuring: bool` and `drawn: Option<buzz_geom::Rect>`.
+  `Caster::add`, first thing when `measuring`:
+  - Take `ctx.breathe(doc * shape.path.clone()).bounding_box()`. This is document space: no
+    throw, no projection.
+  - For a non-hairline stroke, inflate it by `stroke.width × (largest scale of doc) / 2`.
+  - Union it into `drawn` and return. Nothing is projected or pushed.
+- New `fn drawn_bounds(builder: &SceneBuilder<'_>, casters: &[(&Object, Affine, &DrawCtx<'_>)])
+  -> Option<buzz_geom::Rect>`.
+  - A measuring `Caster`; for each caster call
+    `cast_shadows_within(builder, &mut m, object, doc, Affine::IDENTITY, part_ctx, 0)`.
+  - Return `m.drawn` if it has width or height.
+  - This is the same walk the silhouette takes: hidden objects, instance frames, rigs and warps
+    all exactly as the shadow sees them.
+- `draw_object_shadow` (~9485), first line:
+  `let caster = drawn_bounds(builder, casters).unwrap_or(caster);`.
+  Everything after (the throw, the blur's scale at the feet) uses it. Both callers are unchanged;
+  their boxes become the fallback.
+- Doc comments: a line on `drawn_bounds` saying why (a symbol's bounds span all its frames; a
+  rotated part's box reaches below its foot).
+- `a_characters_parts_throw_one_shadow_from_its_feet_and_keep_it_across_poses` and every other
+  buzz-render shadow test must still pass.
+
+**S1 measured** (after): Alakshmi frame 100, the red shadow starts at row 450 (feet 446; was 478).
+Frame 1000: 461 → 462. Cast characters posed sitting (thighs turned 80°): RADHE 450 → 451,
+MISHRA JI 504 → 505, DEEPAK 413 → 414. **But** the plain render (no Shadow layer) still shows a
+**grey** shadow starting about row 485, under feet at 446. That one is the built-in sun's character
+shadow (`LightRig::with_character_shadows`, on whenever no light is on and
+`no_character_shadows` is false), drawn by the lit shadow pass. It is most likely what the user
+sees.
+
+### S2 — the lit shadow pass (same file)
+Three places take the ground line from `caster_bounds` (the symbol's all-frames box). They must
+change together: the group's area is the throw of the same boxes, so changing one alone clips the
+shadow.
+- `shadow_group_bounds` (~9655): per object, the box is
+  `drawn_bounds(builder, &[(object, Affine::IDENTITY, ctx)])`, falling back to `caster_bounds`.
+  Use it both for `shadow.at(b)` and for `transform_rect_bbox(b)`.
+  - Add a `builder: &SceneBuilder<'_>` parameter. At both call sites (~4938 inside the memo
+    branch, ~4965) pass the **outer** `builder`. The measuring walk never draws, so which one is
+    passed doesn't matter.
+- `run_shadow_pass` (~9711): `shadow.at(<the same per-object box>)`.
+- `run_rig_shadow_pass` (~9834): each object's box is
+  `drawn_bounds(builder, &[(object, part.follows, ctx)])`, which is already in the rig's plane,
+  so no `transform_rect_bbox`. Fall back to `part.follows.transform_rect_bbox(caster_bounds(..))`.
+- A small helper (e.g. `fn ground_box(builder, object, owner, doc, ctx, bounds) -> Rect`) keeps
+  the three identical. Its doc comment says why, pointing at `drawn_bounds`.
+- The memos (`ShadowMemo`, the rig signature) are unchanged. The box comes from the same objects,
+  frames and transforms the silhouette does, which the signatures already cover.

@@ -1653,6 +1653,14 @@ pub struct App {
     /// `light_last_lines`, `light_cache_empty`, `Prepared`) or *other*
     /// (thumbnails, previews, Test Movie: they run against the stand-in).
     pipeline: crate::encode_ahead::Pipeline,
+    /// Was playback on last frame? Its rising edge starts a pre-roll.
+    was_playing: bool,
+    /// When the current pre-roll hold began.
+    preroll_started: Option<Instant>,
+    /// How long the stage's last whole-frame encode took on this thread. A
+    /// frame reused as it is (pressing play on the frame showing) encodes
+    /// nothing, so the pipeline judges "heavy" by this, not by that frame.
+    last_stage_build_ms: f64,
     /// **E7: stamps built ahead for a seek or a scrub** (home cache only; see
     /// `encode_ahead::SeekAhead`).
     seek: crate::encode_ahead::SeekAhead,
@@ -2193,6 +2201,9 @@ impl App {
             presets: crate::presets::PresetLibrary::load(),
             lights: fresh_light_cache(),
             pipeline: crate::encode_ahead::Pipeline::for_app(Arc::clone(&jobs)),
+            was_playing: false,
+            preroll_started: None,
+            last_stage_build_ms: 0.0,
             seek: crate::encode_ahead::SeekAhead::new(jobs),
             warm: crate::warm_open::WarmState {
                 on: crate::warm_open::enabled(),
@@ -2974,6 +2985,7 @@ impl Ahead<'_> {
         area_px: buzz_geom::Rect,
         scale: f64,
         settled: bool,
+        last_encode_ms: f64,
     ) {
         use crate::encode_ahead::{PlayRange, step_frame};
         if self.pipeline.is_running() || !self.can(settled) {
@@ -2995,8 +3007,30 @@ impl Ahead<'_> {
         let mut stand_in = fresh_light_cache();
         stand_in.set_scale(self.lights.scale());
         stand_in.set_max_scale(self.lights.max_scale());
+        // A heavy, unlit scene is drawn on several threads, each with its own
+        // cache, starting where the home cache is. Nothing is pinned: unlit,
+        // every light detail level draws the same picture, and the buffer
+        // scale sizes the GPU buffers (the render thread grows to each frame's
+        // before drawing it), not the picture. A pin would also stop the
+        // ladder growing the scale, and a busier frame would end the run.
+        let interval_ms = 1000.0 / f64::from(self.editor.scene().stage().frame_rate.max(1.0));
+        let heavy = !self.editor.scene().lights().is_active() && last_encode_ms > 0.5 * interval_ms;
+        let mut extras = Vec::new();
+        if heavy {
+            let (home_scale, home_max, home_detail) =
+                (self.lights.scale(), self.lights.max_scale(), self.lights.detail());
+            for _ in 1..crate::encode_ahead::max_workers() {
+                let mut extra = fresh_light_cache();
+                extra.set_scale(home_scale);
+                extra.set_max_scale(home_max);
+                // The home cache's level, still judged each frame.
+                extra.pin_detail(Some(home_detail));
+                extra.pin_detail(None);
+                extras.push(extra);
+            }
+        }
         let cache = std::mem::replace(self.lights, stand_in);
-        self.pipeline.start(cache, epoch, inputs, play, first, frame);
+        self.pipeline.start(cache, extras, epoch, inputs, play, first, frame);
     }
 }
 
@@ -5157,6 +5191,21 @@ impl App {
                             .expand2(egui::vec2(10.0, 4.0));
                         ui.painter().rect_filled(rect, 6.0, egui::Color32::from_rgba_unmultiplied(20, 20, 20, 210));
                         ui.painter().galley(rect.min + egui::vec2(10.0, 4.0), galley, egui::Color32::WHITE);
+                    }
+                    // M3: playback waits for its frames to be ready.
+                    if self.editor.playback_held() {
+                        let font = egui::FontId::proportional(13.0);
+                        let galley = ui.painter().layout_no_wrap(
+                            "Getting playback ready\u{2026}".to_string(),
+                            font,
+                            egui::Color32::WHITE,
+                        );
+                        let rect = egui::Rect::from_min_size(
+                            area.min + egui::vec2(8.0, 8.0),
+                            galley.size() + egui::vec2(16.0, 8.0),
+                        );
+                        ui.painter().rect_filled(rect, 4.0, egui::Color32::from_black_alpha(190));
+                        ui.painter().galley(rect.min + egui::vec2(8.0, 4.0), galley, egui::Color32::WHITE);
                     }
                     if let Some(guide) = response.new_guide {
                         self.editor.view.add_guide(guide);
@@ -22113,6 +22162,50 @@ impl App {
         light_detail_of(&self.pipeline, &self.lights)
     }
 
+    /// **Pre-roll** (M3): when playback starts, hold the playhead and the sound
+    /// until the encode threads have a buffer ready, so a heavy scene does not
+    /// stutter through its cold start. Released when the buffer is primed, after
+    /// 5 s, or after 300 ms if the pipeline cannot run (lit and unsettled, bands).
+    fn tick_preroll(&mut self, now: Instant) {
+        use crate::encode_ahead::{self, PRIME, PlayRange, step_frame};
+        let playing = self.editor.playback.playing;
+        let rising = playing && !self.was_playing;
+        self.was_playing = playing;
+        if rising && encode_ahead::enabled() {
+            self.editor.hold_playback();
+            self.preroll_started = Some(now);
+        }
+        if !self.editor.playback_held() {
+            self.preroll_started = None;
+            return;
+        }
+        let started = *self.preroll_started.get_or_insert(now);
+        let waited = now.duration_since(started);
+        let running = self.pipeline.is_running();
+        let ready = running && {
+            // Frames left to play, up to the buffer's depth.
+            let play = PlayRange {
+                count: self.editor.playing_length(),
+                looping: self.editor.playback.looping,
+            };
+            let (mut frame, mut want) = (self.editor.current_frame, 0);
+            while want < PRIME {
+                let Some(next) = step_frame(self.editor.scene(), play, frame) else { break };
+                frame = next;
+                want += 1;
+            }
+            self.pipeline.primed(want)
+        };
+        if !playing
+            || ready
+            || waited >= Duration::from_secs(5)
+            || (!running && waited >= Duration::from_millis(300))
+        {
+            self.editor.release_playback();
+            self.preroll_started = None;
+        }
+    }
+
     fn render(&mut self) -> Result<()> {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
@@ -22144,6 +22237,7 @@ impl App {
         if let Some(movie) = self.test_movie.as_mut() {
             movie.advance(elapsed.as_secs_f64(), self.editor.sound.playing_frame());
         } else {
+            self.tick_preroll(now);
             self.editor.advance_playback(elapsed.as_secs_f64());
         }
         // E4: tell the encode thread where the playhead is now.
@@ -22652,6 +22746,10 @@ impl App {
                 // runs while there are none): the stamp, and whether the shading
                 // was provisional.
                 self.stage_stamp = pending_stamp.take();
+                // A late frame is on screen, not the playhead's: say so.
+                if let Some(stamp) = self.stage_stamp.as_mut() {
+                    stamp.frame = prepared.frame;
+                }
                 self.stage_stale = prepared.light.stale;
                 self.band_frames_since_ladder = 0;
                 self.band_last_frame = self.editor.current_frame;
@@ -22739,17 +22837,26 @@ impl App {
         }
         // A plain stage that plays from here on is drawn ahead from the next
         // frame (the one just drawn above is the cache's warm starting point).
+        if !pipelined && !reuse {
+            self.last_stage_build_ms = encode_started.elapsed().as_secs_f64() * 1e3;
+        }
         if !pipelined && !self.pipeline.is_running() {
             (Ahead {
                 pipeline: &mut self.pipeline,
                 lights: &mut self.lights,
-                editor: &self.editor,
+                    editor: &self.editor,
                 stage_bands: self.stage_bands,
                 test_movie_open: self.test_movie.is_some(),
                 stage_stale: self.stage_stale,
                 shade_building: self.shade_build.is_some(),
             })
-            .start(self.stage_stamp.as_ref(), area_px, scale, settled);
+            .start(
+                self.stage_stamp.as_ref(),
+                area_px,
+                scale,
+                settled,
+                self.last_stage_build_ms,
+            );
         }
         encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
 
@@ -32143,7 +32250,7 @@ mod encode_ahead_tests {
         stage::build_scene(&mut vello, &app.editor, area(), 1.0, &mut app.lights);
         app.stage_stamp = Some(stamp_of(app));
         let stamp = app.stage_stamp.clone();
-        app.ahead().start(stamp.as_ref(), area(), 1.0, true);
+        app.ahead().start(stamp.as_ref(), area(), 1.0, true, 0.0);
     }
 
     fn take(app: &mut App, frame: u32) -> PipeSource {

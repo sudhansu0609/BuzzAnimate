@@ -25,8 +25,8 @@
 //! runs under and, on any difference, stops the pipeline and draws the frame
 //! itself: an encoding from before an edit is never shown.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use std::sync::atomic::{AtomicU64, AtomicU8};
@@ -37,14 +37,31 @@ use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, bounded, unbound
 
 use crate::stage::{self, StageInputs};
 
-/// Finished frames the thread may hold ready ahead of the render thread.
-pub const QUEUE_DEPTH: usize = 2;
-/// `vello::Scene`s the thread cycles through. Together with the one the render
-/// thread draws from, the encodings in the queue and the one being built.
-const SCENES: usize = 3;
-/// How many steps ahead of the playhead a frame may be and still count as
-/// "ahead" (depth-2 queue, one in flight, one of slack).
-const LOOKAHEAD: usize = 4;
+/// Finished frames the threads may hold ready ahead of the render thread: half
+/// a second at 24 fps. The pre-roll waits for this many before playing.
+///
+/// The `vello::Scene`s in use, and how many steps ahead of the playhead a frame
+/// may be and still count as "ahead", are `PRIME + 2 * workers` per run.
+pub const PRIME: usize = 12;
+
+/// How many encode threads a heavy, unlit scene may use: `BUZZ_ENCODE_WORKERS`
+/// (at least 1) if set, else a quarter of the cores, 1 to 4. Read once.
+pub fn max_workers() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("BUZZ_ENCODE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or_else(|| {
+                let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                (cores / 4).clamp(1, 4)
+            })
+    })
+}
+/// How many steps behind the playhead a late frame may be and still be shown
+/// when the exact frame misses its time.
+const LATE_LIMIT: usize = 12;
 
 /// `BUZZ_NO_ENCODE_AHEAD=1` turns the pipeline off: the stage is encoded on the
 /// render thread exactly as before. Read once.
@@ -709,10 +726,10 @@ pub fn step_frame(scene: &buzz_scene::Scene, play: PlayRange, frame: u32) -> Opt
     }
 }
 
-/// Is `to` the playhead `from`, or at most [`LOOKAHEAD`] steps in front of it?
-fn is_ahead(scene: &buzz_scene::Scene, play: PlayRange, from: u32, to: u32) -> bool {
+/// Is `to` the playhead `from`, or at most `limit` steps in front of it?
+fn is_ahead(scene: &buzz_scene::Scene, play: PlayRange, from: u32, to: u32, limit: usize) -> bool {
     let mut f = from;
-    for _ in 0..=LOOKAHEAD {
+    for _ in 0..=limit {
         if f == to {
             return true;
         }
@@ -752,6 +769,8 @@ impl LightState {
 /// One finished stage encoding.
 pub struct Prepared {
     pub epoch: Epoch,
+    /// The run (see [`Pipeline::start`]) it was drawn in; an older run's frame is dropped.
+    pub run: u64,
     pub frame: u32,
     pub scene: vello::Scene,
     pub light: LightState,
@@ -789,6 +808,22 @@ struct Start {
     play: PlayRange,
     first: u32,
     cache: DrawCache,
+    ticket: Arc<Mutex<Ticket>>,
+    run: u64,
+    /// `PRIME + 2 * workers`: scenes made, and steps ahead a frame may be.
+    limit: usize,
+}
+
+/// **One frame ticket per run**, shared by all its workers: who encodes which frame.
+struct Ticket {
+    /// The frame the render thread last said it wants.
+    head: u32,
+    /// The next frame to encode; `None` once a non-looping run has ended.
+    next: Option<u32>,
+}
+
+fn lock(ticket: &Mutex<Ticket>) -> MutexGuard<'_, Ticket> {
+    ticket.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Job {
@@ -796,23 +831,27 @@ struct Job {
     inputs: StageInputs,
     play: PlayRange,
     cache: DrawCache,
-    /// The frame the render thread last said it wants.
-    head: u32,
-    /// The next frame to encode; `None` once a non-looping run has ended.
-    next: Option<u32>,
+    ticket: Arc<Mutex<Ticket>>,
+    run: u64,
+    limit: usize,
 }
 
-/// The `buzz-encode` thread's state.
+/// An encode thread's state. Worker 0 owns the pre-build pool and hands its
+/// cache back; the others drop theirs on their own thread when stopped.
 struct Worker {
     cmd_rx: Receiver<Cmd>,
     prepared_tx: Sender<Prepared>,
-    back_tx: Sender<DrawCache>,
+    /// Worker 0 only.
+    back_tx: Option<Sender<DrawCache>>,
     recycle_rx: Receiver<vello::Scene>,
     abort: Arc<AtomicBool>,
     pool: Vec<vello::Scene>,
-    made: usize,
+    /// Scenes made by all workers.
+    made: Arc<AtomicUsize>,
     job: Option<Job>,
     closed: bool,
+    /// How long the last frame took to encode, for aiming ahead when behind.
+    last_encode_ms: f64,
     /// E6: the stamp pre-build pool; `None` without a job system or under
     /// `BUZZ_NO_PREBUILD=1`.
     prebuild: Option<Prebuild>,
@@ -822,7 +861,7 @@ struct Worker {
 impl Worker {
     fn run(mut self) {
         while !self.closed {
-            let busy = self.job.as_ref().is_some_and(|j| j.next.is_some());
+            let busy = self.job.as_ref().is_some_and(|j| lock(&j.ticket).next.is_some());
             let cmd = if busy {
                 match self.cmd_rx.try_recv() {
                     Ok(c) => Some(c),
@@ -846,7 +885,7 @@ impl Worker {
         match cmd {
             Cmd::Start(start) => {
                 self.trace.phase.store(PHASE_START, Ordering::Relaxed);
-                let Start { epoch, mut inputs, play, first, mut cache } = *start;
+                let Start { epoch, mut inputs, play, first, mut cache, ticket, run, limit } = *start;
                 self.abort.store(false, Ordering::Relaxed);
                 cache.set_abort(Arc::clone(&self.abort));
                 // What a pass evicts is freed on the background pool, not here
@@ -857,21 +896,19 @@ impl Worker {
                     pb.reset(Some(&cache.symbols));
                 }
                 inputs.frame = first;
-                self.job = Some(Job {
-                    epoch,
-                    inputs,
-                    play,
-                    cache,
-                    head: first,
-                    next: Some(first),
-                });
+                self.job = Some(Job { epoch, inputs, play, cache, ticket, run, limit });
             }
-            Cmd::Playhead(frame) => {
-                if let Some(job) = &mut self.job {
-                    job.head = frame;
-                }
-            }
+            // The head is in the ticket; this only wakes a worker that waits.
+            Cmd::Playhead(_) => {}
             Cmd::Stop => {
+                // An extra thread idles until the next heavy run: its spare
+                // scenes are freed and leave the shared count, so a run on
+                // fewer threads can make its own instead of waiting for
+                // scenes parked here.
+                if self.back_tx.is_none() {
+                    self.made.fetch_sub(self.pool.len(), Ordering::Relaxed);
+                    self.pool.clear();
+                }
                 self.trace.mark(&self.trace.taken);
                 self.trace.phase.store(PHASE_IDLE, Ordering::Relaxed);
                 // Cleared here, after the render thread raised it before
@@ -892,14 +929,16 @@ impl Worker {
                     // Marked before the send: the render thread may read it as
                     // soon as the cache arrives.
                     self.trace.mark(&self.trace.returned);
-                    let _ = self.back_tx.send(job.cache);
+                    if let Some(back_tx) = &self.back_tx {
+                        let _ = back_tx.send(job.cache);
+                    }
                 }
             }
         }
     }
 
     /// A scene to draw into: one from the pool, one the render thread gave
-    /// back, a new one while fewer than [`SCENES`] exist, else wait for one.
+    /// back, a new one while fewer than the run's limit exist, else wait for one.
     /// `None` when a command arrived while waiting (already applied).
     fn scene(&mut self) -> Option<vello::Scene> {
         if let Some(s) = self.pool.pop() {
@@ -911,8 +950,12 @@ impl Worker {
         if let Some(s) = self.pool.pop() {
             return Some(s);
         }
-        if self.made < SCENES {
-            self.made += 1;
+        let cap = self.job.as_ref().map_or(PRIME + 2, |j| j.limit);
+        let may_make = self
+            .made
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then_some(n + 1))
+            .is_ok();
+        if may_make {
             return Some(vello::Scene::new());
         }
         let recycle_rx = self.recycle_rx.clone();
@@ -939,15 +982,30 @@ impl Worker {
             self.pool.push(vello);
             return;
         };
-        let Some(mut frame) = job.next else {
+        // The ticket hands each worker the next frame of the run.
+        let mut ticket = lock(&job.ticket);
+        let Some(mut frame) = ticket.next else {
+            drop(ticket);
             self.pool.push(vello);
             return;
         };
         // Behind the playhead: nothing older than the frame being shown is of
-        // any use, so skip ahead to it.
-        if !is_ahead(&job.inputs.scene, job.play, job.head, frame) {
-            frame = job.head;
+        // any use, so skip ahead to it, and a little past it by what one encode
+        // costs, so the frame is ready when the playhead gets there.
+        if !is_ahead(&job.inputs.scene, job.play, ticket.head, frame, job.limit) {
+            frame = ticket.head;
+            let interval_ms = 1000.0 / job.inputs.scene.stage().frame_rate.max(1.0);
+            let lead = ((self.last_encode_ms / interval_ms).ceil().max(0.0) as usize)
+                .min(job.limit - 1);
+            for _ in 0..lead {
+                match step_frame(&job.inputs.scene, job.play, frame) {
+                    Some(n) => frame = n,
+                    None => break,
+                }
+            }
         }
+        ticket.next = step_frame(&job.inputs.scene, job.play, frame);
+        drop(ticket);
         job.inputs.frame = frame;
         // The cache grows its own scale as the ladder demands, and the line
         // budget the encode judges against is per thread.
@@ -967,6 +1025,7 @@ impl Worker {
         stage::build_plain_scene(&mut vello, &job.inputs, &mut job.cache);
         self.trace.phase.store(PHASE_DELIVER, Ordering::Relaxed);
         let encode_ms = started.elapsed().as_secs_f64() * 1e3;
+        self.last_encode_ms = encode_ms;
         let junk = job.cache.take_graveyard();
         if let (Some(pb), false) = (&self.prebuild, junk.is_empty()) {
             pb.reap(junk);
@@ -980,9 +1039,9 @@ impl Worker {
         if let Some(pb) = self.prebuild.as_mut() {
             pb.note_pass(misses(&job.cache) > before);
         }
-        job.next = step_frame(&job.inputs.scene, job.play, frame);
         let prepared = Prepared {
             epoch: job.epoch,
+            run: job.run,
             frame,
             scene: vello,
             light: LightState::of(&job.cache),
@@ -1049,6 +1108,12 @@ struct Running {
     shown: Option<u32>,
     stash: Vec<Prepared>,
     light: LightState,
+    run: u64,
+    /// Workers started (the home cache's, plus one per extra cache).
+    workers: usize,
+    /// `PRIME + 2 * workers`.
+    limit: usize,
+    ticket: Arc<Mutex<Ticket>>,
 }
 
 /// Counters, for the log and for tests.
@@ -1058,6 +1123,9 @@ pub struct Stats {
     pub taken: u64,
     /// Waits that ended without the frame.
     pub not_ready: u64,
+    /// Frames shown late: the exact frame missed its time, a newer-than-shown
+    /// frame behind the playhead stood in.
+    pub late: u64,
     /// Encodings dropped as the wrong frame or the wrong epoch.
     pub discarded: u64,
     /// Pipeline stops.
@@ -1115,16 +1183,20 @@ impl StopTrace {
 }
 
 struct Channels {
-    cmd_tx: Sender<Cmd>,
+    /// One command channel per worker.
+    cmd_txs: Vec<Sender<Cmd>>,
     prepared_rx: Receiver<Prepared>,
     back_rx: Receiver<DrawCache>,
     recycle_tx: Sender<vello::Scene>,
 }
 
-/// The render thread's end of the encode thread. Spawned on first use.
+/// The render thread's end of the encode threads. Spawned on first use.
 pub struct Pipeline {
     chan: Option<Channels>,
-    abort: Arc<AtomicBool>,
+    /// One abort flag per worker.
+    aborts: Vec<Arc<AtomicBool>>,
+    /// Starts so far; names the current run.
+    runs: u64,
     running: Option<Running>,
     pub stats: Stats,
     /// E6: where the stamp pre-build runs; `None` pre-builds nothing.
@@ -1143,7 +1215,8 @@ impl Pipeline {
     pub fn new() -> Self {
         Self {
             chan: None,
-            abort: Arc::new(AtomicBool::new(false)),
+            aborts: (0..max_workers()).map(|_| Arc::new(AtomicBool::new(false))).collect(),
+            runs: 0,
             running: None,
             stats: Stats::default(),
             jobs: None,
@@ -1181,6 +1254,11 @@ impl Pipeline {
         self.running.is_some()
     }
 
+    /// How many encode threads the running pipeline draws on (0 when stopped).
+    pub fn workers_running(&self) -> usize {
+        self.running.as_ref().map_or(0, |r| r.workers)
+    }
+
     /// Encodings finished and waiting for the render thread (queued or stashed).
     pub fn queued(&self) -> usize {
         match (self.running.as_ref(), self.chan.as_ref()) {
@@ -1199,35 +1277,44 @@ impl Pipeline {
         self.running.as_ref().map(|r| r.light)
     }
 
+    /// Spawn the workers: worker 0 (cache hand-back, pre-build) and the extras
+    /// a heavy scene may use, all idle until started.
     fn spawn(&mut self) -> &Channels {
         self.chan.get_or_insert_with(|| {
-            let (cmd_tx, cmd_rx) = unbounded();
-            let (prepared_tx, prepared_rx) = bounded(QUEUE_DEPTH);
+            let (prepared_tx, prepared_rx) = bounded(PRIME);
             let (back_tx, back_rx) = bounded(1);
             let (recycle_tx, recycle_rx) = unbounded();
-            let prebuild = self
-                .jobs
-                .clone()
-                .filter(|_| prebuild_enabled())
-                .map(|jobs| Prebuild::with_counters(jobs, Arc::clone(&self.prebuild_counters)));
-            let worker = Worker {
-                cmd_rx,
-                prepared_tx,
-                back_tx,
-                recycle_rx,
-                abort: Arc::clone(&self.abort),
-                pool: Vec::new(),
-                made: 0,
-                job: None,
-                closed: false,
-                prebuild,
-                trace: Arc::clone(&self.trace),
-            };
-            std::thread::Builder::new()
-                .name("buzz-encode".into())
-                .spawn(move || worker.run())
-                .expect("spawning the encode thread");
-            Channels { cmd_tx, prepared_rx, back_rx, recycle_tx }
+            let made = Arc::new(AtomicUsize::new(0));
+            let mut cmd_txs = Vec::new();
+            for (i, abort) in self.aborts.iter().enumerate() {
+                let (cmd_tx, cmd_rx) = unbounded();
+                cmd_txs.push(cmd_tx);
+                let first = i == 0;
+                let prebuild = self
+                    .jobs
+                    .clone()
+                    .filter(|_| first && prebuild_enabled())
+                    .map(|jobs| Prebuild::with_counters(jobs, Arc::clone(&self.prebuild_counters)));
+                let worker = Worker {
+                    cmd_rx,
+                    prepared_tx: prepared_tx.clone(),
+                    back_tx: first.then(|| back_tx.clone()),
+                    recycle_rx: recycle_rx.clone(),
+                    abort: Arc::clone(abort),
+                    pool: Vec::new(),
+                    made: Arc::clone(&made),
+                    job: None,
+                    closed: false,
+                    last_encode_ms: 0.0,
+                    prebuild,
+                    trace: if first { Arc::clone(&self.trace) } else { Arc::new(StopTrace::new()) },
+                };
+                std::thread::Builder::new()
+                    .name("buzz-encode".into())
+                    .spawn(move || worker.run())
+                    .expect("spawning the encode thread");
+            }
+            Channels { cmd_txs, prepared_rx, back_rx, recycle_tx }
         })
     }
 
@@ -1236,9 +1323,16 @@ impl Pipeline {
     ///
     /// `inputs` carries the scene, camera, area, scale and buffer scale every
     /// frame is drawn with; its `frame` is ignored.
+    ///
+    /// `extras` are more caches for more encode threads, drawing the same frames
+    /// from one shared ticket (at most `max_workers() - 1` are used, the rest
+    /// dropped). They must match `cache`'s scale and pinned detail. With none,
+    /// one thread runs.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         cache: DrawCache,
+        mut extras: Vec<DrawCache>,
         epoch: Epoch,
         inputs: StageInputs,
         play: PlayRange,
@@ -1246,12 +1340,29 @@ impl Pipeline {
         shown: u32,
     ) {
         assert!(self.running.is_none(), "a pipeline is already running");
+        extras.truncate(max_workers() - 1);
+        let workers = extras.len() + 1;
+        let limit = PRIME + 2 * workers;
         let light = LightState::of(&cache);
         let scene = Arc::clone(&inputs.scene);
-        self.abort.store(false, Ordering::Relaxed);
+        self.aborts[0].store(false, Ordering::Relaxed);
+        self.runs += 1;
+        let run = self.runs;
+        let ticket = Arc::new(Mutex::new(Ticket { head: first, next: Some(first) }));
         let chan = self.spawn();
-        let start = Start { epoch, inputs, play, first, cache };
-        let _ = chan.cmd_tx.send(Cmd::Start(Box::new(start)));
+        for (i, cache) in std::iter::once(cache).chain(extras).enumerate() {
+            let start = Start {
+                epoch,
+                inputs: inputs.clone(),
+                play,
+                first,
+                cache,
+                ticket: Arc::clone(&ticket),
+                run,
+                limit,
+            };
+            let _ = chan.cmd_txs[i].send(Cmd::Start(Box::new(start)));
+        }
         self.running = Some(Running {
             epoch,
             scene,
@@ -1259,6 +1370,10 @@ impl Pipeline {
             shown: Some(shown),
             stash: Vec::new(),
             light,
+            run,
+            workers,
+            limit,
+            ticket,
         });
     }
 
@@ -1276,8 +1391,15 @@ impl Pipeline {
         };
         self.trace.mark(&self.trace.raised);
         let phase = self.trace.phase.load(Ordering::Relaxed);
-        self.abort.store(true, Ordering::Relaxed);
-        if chan.cmd_tx.send(Cmd::Stop).is_err() {
+        for abort in &self.aborts[..running.workers] {
+            abort.store(true, Ordering::Relaxed);
+        }
+        // Only worker 0's cache is waited for; the extras drop theirs on their
+        // own threads.
+        for tx in &chan.cmd_txs[1..running.workers] {
+            let _ = tx.send(Cmd::Stop);
+        }
+        if chan.cmd_txs[0].send(Cmd::Stop).is_err() {
             return Stopped::Lost;
         }
         let cache = chan.back_rx.recv();
@@ -1307,11 +1429,19 @@ impl Pipeline {
 
     /// Tell the thread where the playhead is now.
     pub fn playhead(&self, frame: u32) {
-        if self.running.is_some()
-            && let Some(chan) = &self.chan
-        {
-            let _ = chan.cmd_tx.send(Cmd::Playhead(frame));
+        if let (Some(running), Some(chan)) = (&self.running, &self.chan) {
+            lock(&running.ticket).head = frame;
+            for tx in &chan.cmd_txs[..running.workers] {
+                let _ = tx.send(Cmd::Playhead(frame));
+            }
         }
+    }
+
+    /// Are `want` encodings ready, or is there nothing more to encode (a
+    /// non-looping run that reached its end)?
+    pub fn primed(&self, want: usize) -> bool {
+        self.queued() >= want
+            || self.running.as_ref().is_some_and(|r| lock(&r.ticket).next.is_none())
     }
 
     /// Give a scene the render thread has finished with back for reuse.
@@ -1330,16 +1460,36 @@ impl Pipeline {
         if running.shown == Some(frame) {
             return Taken::Shown;
         }
-        let epoch = running.epoch;
+        let (epoch, run, limit) = (running.epoch, running.run, running.limit);
         let (scene, play) = (Arc::clone(&running.scene), running.play);
-        // Anything kept that is no longer in front of the playhead is dead.
+        // The newest frame that came too late for the playhead but is still
+        // after what is on screen: shown if the exact frame never arrives.
+        let mut late: Option<Prepared> = None;
+        let shown = running.shown;
+        // Offer `p` as the late frame; the older of the two goes back for reuse.
+        let offer_late = |late: &mut Option<Prepared>, p: Prepared| {
+            let behind = |p: &Prepared| {
+                steps_between(&scene, play, p.frame, frame, LATE_LIMIT)
+            };
+            let fresh = shown.is_none_or(|s| {
+                s != p.frame && steps_between(&scene, play, s, p.frame, LATE_LIMIT).is_some()
+            });
+            let usable = fresh && behind(&p).is_some();
+            let keep_new = usable && late.as_ref().is_none_or(|l| behind(&p) < behind(l));
+            let dead = if keep_new { late.replace(p) } else { Some(p) };
+            if let Some(d) = dead {
+                let _ = chan.recycle_tx.send(d.scene);
+            }
+        };
+        // Anything kept that is no longer in front of the playhead is dead,
+        // or a late candidate.
         let mut i = 0;
         while i < running.stash.len() {
-            if is_ahead(&scene, play, frame, running.stash[i].frame) {
+            if is_ahead(&scene, play, frame, running.stash[i].frame, limit) {
                 i += 1;
             } else {
                 let dead = running.stash.swap_remove(i);
-                let _ = chan.recycle_tx.send(dead.scene);
+                offer_late(&mut late, dead);
                 self.stats.discarded += 1;
             }
         }
@@ -1365,38 +1515,52 @@ impl Pipeline {
             let Some(p) = got else {
                 break;
             };
-            if p.epoch != epoch {
+            // A frame of an older run (a worker finished it after Stop) is dead.
+            if p.epoch != epoch || p.run != run {
                 let _ = chan.recycle_tx.send(p.scene);
                 self.stats.discarded += 1;
             } else if p.frame == frame {
                 found = Some(p);
-            } else if is_ahead(&scene, play, frame, p.frame) {
+            } else if is_ahead(&scene, play, frame, p.frame, limit) {
                 running.stash.push(p);
             } else {
-                let _ = chan.recycle_tx.send(p.scene);
+                offer_late(&mut late, p);
                 self.stats.discarded += 1;
             }
         }
         match found {
             Some(p) => {
+                if let Some(l) = late {
+                    let _ = chan.recycle_tx.send(l.scene);
+                }
                 running.shown = Some(frame);
                 running.light = p.light;
                 self.stats.taken += 1;
                 Taken::Ready(p)
             }
-            None => {
-                self.stats.not_ready += 1;
-                Taken::NotReady
-            }
+            None => match late {
+                Some(l) => {
+                    running.shown = Some(l.frame);
+                    running.light = l.light;
+                    self.stats.late += 1;
+                    Taken::Ready(l)
+                }
+                None => {
+                    self.stats.not_ready += 1;
+                    Taken::NotReady
+                }
+            },
         }
     }
 }
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        // The thread ends when its command channel closes; a frame it is still
-        // drawing is cut short.
-        self.abort.store(true, Ordering::Relaxed);
+        // The threads end when their command channels close; a frame one is
+        // still drawing is cut short.
+        for abort in &self.aborts {
+            abort.store(true, Ordering::Relaxed);
+        }
     }
 }
 

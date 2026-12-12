@@ -164,7 +164,7 @@ fn thirty_played_frames_are_byte_identical_to_sequential_build_scene() {
     let mut pipeline = Pipeline::new();
     let mut inputs = StageInputs::from_editor(&editor, area(), 1.0);
     inputs.frame = 1;
-    pipeline.start(lent, epoch(), inputs, play, 1, 0);
+    pipeline.start(lent, Vec::new(), epoch(), inputs, play, 1, 0);
     assert!(pipeline.is_running());
 
     for (frame, bytes) in want.iter().skip(1) {
@@ -198,7 +198,7 @@ fn the_cache_is_returned_within_10_ms_of_stop() {
         let mut pipeline = Pipeline::new();
         let mut inputs = StageInputs::from_editor(&editor, area(), 1.0);
         inputs.frame = 1;
-        pipeline.start(lent, epoch(), inputs, play, 1, 0);
+        pipeline.start(lent, Vec::new(), epoch(), inputs, play, 1, 0);
         // Take a few frames, then stop at a different moment each trial: the
         // thread is encoding, delivering or idle depending on the trial.
         for f in 1..=(trial % 4) {
@@ -235,7 +235,7 @@ fn a_stopped_pipeline_restarts_under_a_new_epoch_and_shows_no_old_frame() {
     let mut pipeline = Pipeline::new();
     let mut inputs = StageInputs::from_editor(&editor, area(), 1.0);
     inputs.frame = 4;
-    pipeline.start(lent, epoch(), inputs.clone(), play, 4, 3);
+    pipeline.start(lent, Vec::new(), epoch(), inputs.clone(), play, 4, 3);
     pipeline.playhead(4);
     let Taken::Ready(p) = pipeline.take(4, Duration::from_secs(10)) else {
         panic!("frame 4 not ready");
@@ -249,7 +249,7 @@ fn a_stopped_pipeline_restarts_under_a_new_epoch_and_shows_no_old_frame() {
         panic!("cache not returned");
     };
     let next = Epoch { revision: 2, ..epoch() };
-    pipeline.start(*back, next, inputs, play, 5, 4);
+    pipeline.start(*back, Vec::new(), next, inputs, play, 5, 4);
     for f in 5..12 {
         pipeline.playhead(f);
         match pipeline.take(f, Duration::from_secs(10)) {

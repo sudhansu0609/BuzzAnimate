@@ -698,6 +698,9 @@ pub struct Playback {
     pub looping: bool,
     /// Seconds accumulated towards the next frame.
     accumulator: f64,
+    /// Pre-roll: playing, but the playhead and the sound wait for the encoded
+    /// frames to be ready.
+    held: bool,
 }
 
 impl Default for Playback {
@@ -707,6 +710,7 @@ impl Default for Playback {
             // Animate loops by default in the timeline.
             looping: true,
             accumulator: 0.0,
+            held: false,
         }
     }
 }
@@ -2284,7 +2288,7 @@ impl Editor {
 
     /// Advance playback by `elapsed` seconds. Call once per frame.
     pub fn advance_playback(&mut self, elapsed: f64) {
-        if !self.playback.playing {
+        if !self.playback.playing || self.playback.held {
             return;
         }
         let fps = self.doc.scene().stage().frame_rate.max(0.01);
@@ -2371,6 +2375,7 @@ impl Editor {
     pub fn toggle_playback(&mut self) {
         self.playback.playing = !self.playback.playing;
         self.playback.accumulator = 0.0;
+        self.playback.held = false;
 
         // Sound follows the transport, and does so from the *document's*
         // timeline — so pressing Enter inside a character symbol plays the
@@ -2382,6 +2387,33 @@ impl Editor {
         } else {
             self.sound.stop();
         }
+    }
+
+    /// Pre-roll: freeze the playhead and silence the sound until
+    /// [`Self::release_playback`], while the encode threads fill their buffer.
+    pub fn hold_playback(&mut self) {
+        self.playback.held = true;
+        self.sound.stop();
+    }
+
+    /// End a pre-roll hold: the playhead and the sound start from here, as
+    /// [`Self::toggle_playback`] starts them.
+    pub fn release_playback(&mut self) {
+        if !self.playback.held {
+            return;
+        }
+        self.playback.held = false;
+        self.playback.accumulator = 0.0;
+        if self.playback.playing {
+            let frame = self.current_frame;
+            let scene = self.doc.scene().clone();
+            self.sound.play(&scene, frame);
+        }
+    }
+
+    /// Is playback waiting for its pre-roll?
+    pub fn playback_held(&self) -> bool {
+        self.playback.held
     }
 
     /// Move the sound to wherever the playhead now is.

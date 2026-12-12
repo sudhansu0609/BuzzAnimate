@@ -2971,7 +2971,7 @@ fn play_pipelined(
                 let epoch = epoch_for(revision, &runner.cache, &inputs);
                 let stand_in = stand_in_for(&runner.cache);
                 let cache = std::mem::replace(&mut runner.cache, stand_in);
-                pipeline.start(cache, epoch, inputs, play, first, f);
+                pipeline.start(cache, Vec::new(), epoch, inputs, play, first, f);
             }
         }
         record.render_thread_ms = ms(t0);

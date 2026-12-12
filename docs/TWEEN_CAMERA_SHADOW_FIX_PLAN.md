@@ -99,3 +99,161 @@ tools.rs tests green.
 - `cargo test --profile fasttest` on buzz-scene, buzz-doc, buzz-ui, buzz-render, and the buzz-app
   tween, shadow, camera and life tests, then the workspace suite.
 - Release build, so the user's next app start has the fixes.
+
+## Round 2 — playback shows a frozen picture on heavy scenes (user 2026-12-12, after the release)
+
+User: "not at all fixed. when I click play the tween is not seen, nor the character animations
+like lip sync". Their document: `Khayal3Baje/stories/alaxmi/Animate/alaxmi5.buzz` (10 layers,
+`DeepakFront` character symbol with classic tweens 0–228, 233–445, 446–768).
+
+**Measured.** The document animates: the export and `stage::build_scene` (the window's own stage
+path) both change about 500 px a frame, cache on and off identical. The user's app log while
+playing: every frame's 'encode' section ran 45–55 ms, which is the window's wait in
+`Pipeline::take` (one frame interval, 41.7 ms) plus overhead. A real-time play of the document
+through the pipeline (temporary ignored test `zz_scratch_real_time_play`, app.rs
+`encode_ahead_tests`) gave **ready 0, not ready 57, normal 13 in 4 s**: the screen changed only
+when the pipeline was restarted, every 8–10 frames.
+
+**Why.** A frame of this scene takes ~50 ms to encode, longer than a frame at 24 fps. The thread
+draws the playhead's frame (`encode_one`: behind → `frame = job.head`), and it is behind again by
+the time it is done. `take` keeps only the exact frame or ones ahead, and discards the rest. So no
+frame is ever shown (`NotReady` leaves the old picture up), and lip sync and tweens look frozen.
+
+| # | Step | Status |
+|---|------|--------|
+| P1 | `take`: when the exact frame does not come in time, show the newest late frame | done |
+| P2 | Encode thread: when behind, aim `lead` frames ahead of the playhead | done |
+| P3 | App: a late frame records its own frame in the stage stamp | done |
+| PV | Verified: real-time play of alaxmi5 through the pipeline at the real app's limits (scale 2, max 8, Full detail): before 0 frames shown in 4 s (screen stuck on frame 100, 80 misses, 43 late frames discarded); after 43 shown (13 on time, 30 late), 0 restarts, screen 1-2 frames behind the playhead. (A first measurement at max scale 1 was over budget every frame; that was the headless cache, not the app.) buzz-app lib 1313 passed. | done |
+
+### P1 — late frame fallback (crates/buzz-app/src/encode_ahead.rs, `Pipeline::take`)
+Keep a `late: Option<Prepared>` candidate: a prepared frame of the current epoch that is **behind**
+the playhead by at most `LATE_LIMIT` (new const, 12) steps, using the existing
+`steps_between(scene, play, from, to, limit)`, and **after** the frame last shown
+(`running.shown`, when set). Of several, keep the newest (fewest steps behind) and recycle the
+other. Both the stash purge at the top (it now discards everything not ahead) and the receive loop
+feed it. On the exact frame: return it and recycle `late`. At the deadline with no exact frame:
+if `late` is set, `running.shown = Some(late.frame)`, count it (`stats.late`, new field next to
+`not_ready`) and return `Taken::Ready(late)`. Else `NotReady` as now.
+
+### P2 — aim ahead when behind (same file, `encode_one`)
+Where the thread finds `frame` behind the playhead and sets `frame = job.head`, step `lead` frames
+past the head with `step_frame` (stop early at `None`). `lead = ceil(last_encode_ms /
+interval_ms)` clamped to `0..=LOOKAHEAD - 1`. `interval_ms = 1000 / frame_rate` of
+`job.inputs.scene`, and `last_encode_ms` is the thread's own last `encode_ms` (keep it on the
+job or the worker). So the frame is ready when the playhead reaches it, and `take` finds it in
+the stash (`is_ahead` allows `LOOKAHEAD` steps).
+
+### P3 — honest stamp (crates/buzz-app/src/app.rs, `PipeSource::Ready` arm in `render`, ~22646)
+After `self.stage_stamp = pending_stamp.take();` set that stamp's `frame` to `prepared.frame`.
+On a late frame the stamp then says which frame is on screen, so a pause on the playhead's frame
+redraws it rather than reusing the late picture. Exact frames are unchanged.
+
+## Round 3 — smooth playback on heavy scenes (user 2026-12-12: "works but slight lag and jitter… or take 2–5 s at the beginning and then play smooth")
+
+**Measured** (alaxmi5, frames 100–148, stage 1400×788, scale 2, Full detail, release-like `fasttest`):
+- One thread, warm cache: **95 ms a frame** (10.5 fps). The same frame again, with every stamp cached,
+  still costs **52 ms**: most of the time goes into putting the picture together, not rebuilding
+  stamps. Encoding about 18 MB a frame; stamp cache 60 MB.
+- Several threads, each with its own fresh `DrawCache`, on interleaved frames: 1 → 10.4 fps,
+  **4 → 33 fps**, 8 → 46 fps.
+- In the user's app (release, their window size), the window still waits 45–55 ms on every frame
+  (`frame section 'encode'`), so one thread delivers about 20 fps against 24. Round 2's late
+  frames fill the gaps, so the screen shows frames 1–2 behind at an uneven rate. That is the jitter.
+
+**Decision.** A wait alone cannot fix it: at 10–20 fps a buffer drains within seconds. So, when a
+scene is heavy, encode on several threads (throughput above the frame rate), and before playing,
+hold the playhead briefly until a buffer of frames is ready. That buffer covers the cold start
+and the uneven frame times. Light scenes and lit scenes keep the single thread as now. `LightCache`
+is not `Clone`, and a cold light cache on a second thread would draw provisional shading.
+
+| # | Step | Status |
+|---|------|--------|
+| M1 | Several encode threads sharing one frame ticket (heavy, unlit scenes) | done |
+| M2 | Deeper buffer: `PRIME` frames, run id on `Prepared` | done |
+| M3 | Pre-roll: hold the playhead (and sound) until the buffer is primed, ≤ 5 s, with a label | done |
+| MR | Review fixes: (1) "heavy" judged by the last whole-frame encode (`App::last_stage_build_ms`), since pressing play on the frame showing reuses it and encodes nothing; (2) an extra thread frees its spare scenes on Stop, so a later one-thread run is never starved of scenes; (3) **no pinning**: `DrawCache::reconsider` returns early while a detail is pinned, so a pin also froze the buffer scale, and the busier frame 446 went over budget and ended the run. Unlit, every detail level draws the same picture; scale sizes GPU buffers only. Extras start at the home cache's scale, max scale and detail, unpinned. `pinned_detail` and the restore field were removed. | done |
+| MV | Verified 2026-12-12. Real-time headless play of alaxmi5, 1400×788: frames 100–243, 4 threads, pre-roll 0.42 s, **143/143 frames exact**; frames 300–659 (15 s, across the 446 keyframe), pre-roll 0.25 s, **359/359 exact**, 0 late, 0 stops. One thread for comparison: 61 exact, 43 late, 37 missed of 141. Warm-cache vs fresh-cache encodings of 5 frames: 3 byte-identical, 2 with identical path data and 47 more path tags (the existing warm/fresh difference, not new). **Real app** (release, BUZZ_AUTOPLAY=8, BUZZ_FRAME_LOG=1, copy of alaxmi5): pre-roll 0.46 s, frames 0→392 in 16.3 s = 24.0 fps, window wait (`encode_ms`) max 0.1 ms (was 45–55), render call median 5 ms, 2 double steps in 977 window frames. Tests: buzz-app all 67 binaries 1743 passed, 0 failed. One earlier lib run had 11 failures that did not come back in 4 reruns; names not caught. | done |
+
+### M1 — worker threads (crates/buzz-app/src/encode_ahead.rs)
+- `pub fn max_workers() -> usize`: `BUZZ_ENCODE_WORKERS` (≥1) if set, else
+  `(available_parallelism / 4).clamp(1, 4)`. Read once.
+- `Pipeline` spawns `max_workers()` worker threads lazily (as `spawn` does now). **Each worker has
+  its own `cmd` channel and its own abort flag.** They share one `prepared_tx`, which stays bounded
+  and multi-producer, and one recycle channel (crossbeam MPMC).
+  - Only worker 0 has `back_tx`, the `Prebuild` pool and the real `StopTrace`. Extra workers get
+    `prebuild: None` and their own `StopTrace`.
+- `Pipeline::start(cache, extras: Vec<DrawCache>, epoch, inputs, play, first, shown)`.
+  - Worker 0 gets `cache`, as now. Worker i gets `extras[i-1]`, so `extras.len() + 1` workers run;
+    0 extras is today's behaviour.
+  - `extras.len()` must be at most `max_workers() - 1`; drop the surplus.
+  - Workers that get no Start stay idle.
+- **One frame ticket for the run:** `Arc<Mutex<Ticket { head: u32, next: Option<u32> }>>`, made
+  at start and passed to every started worker.
+  - `encode_one` locks it, picks the frame, sets `next = step_frame(frame)`, unlocks, then encodes.
+    The pick keeps Round 2's rule: behind the head, jump to the head plus `lead`.
+  - A worker is busy while `ticket.next.is_some()`.
+  - `Pipeline::playhead` writes `ticket.head` directly, and still sends `Cmd::Playhead` to each
+    worker, so a worker waiting in `deliver`/`scene()` wakes.
+  - `Job.head` and `Job.next` go away, in favour of the ticket.
+- **`Pipeline::stop`:** raise every started worker's abort flag, then send `Stop` to each.
+  - Wait **only** for worker 0's cache on `back_rx`, as now.
+  - Extra workers drop their job, and with it their cache, on their own thread. No waiting, so
+    stop latency is unchanged.
+- App (`Ahead::start`, app.rs ~2971) gets a new argument `last_encode_ms`: at the call site
+  (~22747), `encode_started.elapsed()` in ms, read before the call.
+  - Extras: `max_workers() - 1` when `!scene.lights().is_active()` and `last_encode_ms > 0.5 ×
+    frame interval`. Else none.
+  - Each extra is built like the stand-in: `fresh_light_cache()`, `set_scale(home.scale())`,
+    `set_max_scale(home.scale())` (no growth mid-run), `pin_detail(Some(home.detail()))`.
+- **With extras, pin the home cache the same way for the run.** Remember its
+  `max_scale()` and pin (add `pub fn pinned_detail(&self) -> Option<LightDetail>` on `DrawCache`).
+  Set `max_scale = scale` and `pin_detail(Some(detail))` before lending it.
+  - Restore both when it comes home (`Ahead::stop`'s `Returned` arm). The value is kept in a new
+    `App` field, passed into `Ahead` by `&mut`.
+  - This is so every thread draws at the same scale and detail, and no frame looks different from
+    its neighbours.
+
+### M2 — deeper buffer (same file)
+- `pub const PRIME: usize = 12;`, half a second at 24 fps.
+- `prepared` channel `bounded(PRIME)`.
+- Scenes: a shared `Arc<AtomicUsize>` count of made scenes. A worker makes a new `vello::Scene`
+  while the count is below `PRIME + 2 × workers`, else waits on the recycle channel (as `scene()`
+  does now).
+- `LOOKAHEAD` becomes per run: `PRIME + 2 × workers`, kept in `Running` and passed to `is_ahead`
+  (add a `limit` parameter). `lead` is clamped to it − 1.
+- **Run id:** `Pipeline` counts starts. `Prepared` carries `run: u64`, and `take` discards (and
+  recycles) any prepared frame whose `run` is not the current one. That covers a frame an extra
+  worker finished after Stop, even if the next run has the same epoch.
+- `pub fn queued(&self)` stays (channel + stash). Add `pub fn primed(&self, want: usize) -> bool`:
+  `queued() >= want`, or the ticket's `next` is `None` (a non-looping run has nothing more to
+  encode).
+
+### M3 — pre-roll (crates/buzz-app/src/editor.rs, app.rs)
+- `Playback` gets `held: bool`.
+  - `Editor::hold_playback()`: `held = true`, `sound.stop()`.
+  - `Editor::release_playback()`: if held, `held = false`, `accumulator = 0`, and if playing,
+    `sound.play(&scene, current_frame)`, exactly as `toggle_playback` starts it.
+  - `pub fn playback_held(&self) -> bool`.
+  - `advance_playback` returns at once while held. `toggle_playback` clears `held`.
+- App, `render`, just before `advance_playback`: on the **rising edge** of
+  `playback.playing` (a new `App` field remembers last frame's value), when
+  `encode_ahead::enabled()` and no Test Movie is open, call `hold_playback()` and remember
+  `preroll_started = Some(now)`.
+- While held, release (`release_playback()`, `preroll_started = None`) as soon as one of these
+  holds:
+  - (a) the pipeline is running and `primed(want)`, where `want` = `PRIME` capped at the frames
+    left to play (count steps with `step_frame` up to `PRIME`);
+  - (b) 5 s have passed since the hold began;
+  - (c) 300 ms have passed and the pipeline is not running (it could not start: lit and
+    unsettled, bands, …).
+
+  On a light scene the buffer fills in a few frames, so the wait is not noticeable.
+- While held, paint a small label **"Getting playback ready…"** at the stage's top left (8 px in,
+  dark translucent box, white text), in the same pass the stage overlays are painted.
+- The timeline's play button shows playing while held. Pressing stop while held cancels
+  (`toggle_playback` clears `held`).
+
+### Not now
+- Lit scenes stay on one thread. If they are too slow, a later step can show them on twos (every
+  second frame on a steady beat), which looks smoother than uneven late frames.

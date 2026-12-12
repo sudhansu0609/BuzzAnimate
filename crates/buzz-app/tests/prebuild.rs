@@ -301,7 +301,7 @@ fn a_pipeline_with_a_job_system_prebuilds_and_still_delivers_every_frame() {
     let mut pipeline = Pipeline::with_jobs(jobs());
     let mut inputs = StageInputs::from_editor(&editor, area(), 1.0);
     inputs.frame = 1;
-    pipeline.start(lent, epoch(), inputs, play, 1, 0);
+    pipeline.start(lent, Vec::new(), epoch(), inputs, play, 1, 0);
 
     let mut frame = 1u32;
     for _ in 0..29 {
@@ -468,7 +468,7 @@ fn a_stop_with_the_prebuild_running_is_prompt_and_the_next_frame_whole() {
         let mut pipeline = Pipeline::with_jobs(Arc::clone(&jobs));
         let mut inputs = StageInputs::from_editor(&editor, area(), 1.0);
         inputs.frame = 1;
-        pipeline.start(lent, epoch(), inputs, play, 1, 0);
+        pipeline.start(lent, Vec::new(), epoch(), inputs, play, 1, 0);
         let taken = 3 + trial % 5;
         let mut f = 1u32;
         for _ in 0..taken {

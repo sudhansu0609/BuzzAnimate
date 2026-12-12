@@ -6,15 +6,18 @@
 //! editor writes straight into that keymap; the caller saves the workspace when
 //! this reports a change.
 //!
-//! Rebinding is a capture: press **Set** on a row, then the next key combination
-//! becomes that command's shortcut. It is deliberately live rather than a text
-//! field — nobody knows how to *spell* their own keyboard, and typing "Ctrl+K"
-//! into a box is a different thing from pressing it.
+//! A command can have any number of keys. Press **Add** on a row, then the next
+//! key combination is added to that command; the **✕** on a key removes just
+//! that key. If another action already held the key it moves here — the newest
+//! assignment wins, and a line under the filter says what moved. It is
+//! deliberately live rather than a text field — nobody knows how to *spell*
+//! their own keyboard, and typing "Ctrl+K" into a box is a different thing from
+//! pressing it.
 
 use egui::{Event, Key, RichText};
 
-use crate::command::{Command, palette_commands};
-use crate::workspace::{KeyChord, Workspace};
+use crate::command::{Command, bindable_commands, command_label};
+use crate::workspace::{KeyChord, KeyHolder, Workspace};
 
 /// The editor's open state and what it is doing.
 #[derive(Debug, Default)]
@@ -23,6 +26,8 @@ pub struct ShortcutEditorState {
     filter: String,
     /// The command whose next keypress is being captured, if any.
     capturing: Option<Command>,
+    /// What the last change did, shown under the filter until the next one.
+    note: Option<String>,
 }
 
 impl ShortcutEditorState {
@@ -30,6 +35,24 @@ impl ShortcutEditorState {
         self.open = true;
         self.filter.clear();
         self.capturing = None;
+        self.note = None;
+    }
+
+    /// Whether a row is waiting for a key. The app holds its own key shortcuts
+    /// back while this is true, so the key being bound does not also run.
+    pub fn is_capturing(&self) -> bool {
+        self.capturing.is_some()
+    }
+}
+
+/// The line that says where a key went, e.g. "Ctrl+K added to Zoom In — taken
+/// from Show All".
+fn moved_note(keys: &str, target: &str, lost: &[KeyHolder]) -> String {
+    if lost.is_empty() {
+        format!("{keys} added to {target}")
+    } else {
+        let from: Vec<String> = lost.iter().map(KeyHolder::label).collect();
+        format!("{keys} added to {target} — taken from {}", from.join(", "))
     }
 }
 
@@ -46,25 +69,34 @@ pub fn shortcut_editor(
     let mut changed = false;
 
     // If a row is waiting for a key, take the first real key pressed this frame
-    // (Escape cancels the capture rather than binding it).
+    // (Escape cancels the capture rather than binding it). The event is removed
+    // so the same press does not also run the command that key already does.
     if let Some(command) = state.capturing {
-        let captured = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => Some((*key, *modifiers)),
+        let captured = ctx.input_mut(|i| {
+            let at = i
+                .events
+                .iter()
+                .position(|e| matches!(e, Event::Key { pressed: true, .. }))?;
+            match i.events.remove(at) {
+                Event::Key { key, modifiers, .. } => Some((key, modifiers)),
                 _ => None,
-            })
+            }
         });
         if let Some((key, modifiers)) = captured {
             if key != Key::Escape {
-                workspace.rebind(
-                    command,
-                    KeyChord::from_shortcut(egui::KeyboardShortcut::new(modifiers, key)),
-                );
+                let chord = KeyChord::from_shortcut(egui::KeyboardShortcut::new(modifiers, key));
+                let target = command_label(command);
+                let keys = chord.label();
+                let already = workspace
+                    .keys_of(command)
+                    .iter()
+                    .any(|k| k.same_keys(&chord));
+                let lost = workspace.add_key(command, chord);
+                state.note = Some(if already {
+                    format!("{keys} is already on {target}")
+                } else {
+                    moved_note(&keys, &target, &lost)
+                });
                 changed = true;
             }
             state.capturing = None;
@@ -88,9 +120,13 @@ pub fn shortcut_editor(
                     .clicked()
                 {
                     workspace.reset_all_shortcuts();
+                    state.note = None;
                     changed = true;
                 }
             });
+            if let Some(note) = &state.note {
+                ui.label(RichText::new(note).weak());
+            }
             ui.separator();
 
             let query = state.filter.to_lowercase();
@@ -102,50 +138,69 @@ pub fn shortcut_editor(
                         .striped(true)
                         .spacing([10.0, 4.0])
                         .show(ui, |ui| {
-                            for command in palette_commands() {
-                                let label = command.label();
+                            for command in bindable_commands() {
+                                let label = command_label(command);
                                 if !query.is_empty() && !label.to_lowercase().contains(&query) {
                                     continue;
                                 }
-                                ui.label(label);
-
-                                // The current binding, or a prompt while capturing.
-                                let capturing = state.capturing == Some(command);
-                                let shown = if capturing {
-                                    RichText::new("press a key…").italics()
-                                } else {
-                                    match workspace
-                                        .shortcut_for(command)
-                                        .map(KeyChord::from_shortcut)
-                                    {
-                                        Some(chord) => RichText::new(chord.label()).monospace(),
-                                        None => RichText::new("—").weak(),
-                                    }
-                                };
                                 let overridden = workspace.has_shortcut_override(command);
-                                let shown = if overridden { shown.strong() } else { shown };
-                                ui.label(shown);
+                                let name = RichText::new(label.as_str());
+                                ui.label(if overridden { name.strong() } else { name });
+
+                                // Every key as a button that removes it, then a
+                                // prompt while a key is being captured.
+                                let capturing = state.capturing == Some(command);
+                                let keys = workspace.keys_of(command);
+                                ui.horizontal_wrapped(|ui| {
+                                    if keys.is_empty() && !capturing {
+                                        ui.label(RichText::new("—").weak());
+                                    }
+                                    for chord in &keys {
+                                        let text =
+                                            RichText::new(format!("{} ✕", chord.label())).monospace();
+                                        let text = if overridden { text.strong() } else { text };
+                                        if ui
+                                            .small_button(text)
+                                            .on_hover_text("Remove this key")
+                                            .clicked()
+                                        {
+                                            workspace.remove_key(command, chord);
+                                            state.note = None;
+                                            changed = true;
+                                        }
+                                    }
+                                    if capturing {
+                                        ui.label(RichText::new("press a key…").italics());
+                                    }
+                                });
 
                                 ui.horizontal(|ui| {
-                                    let set = if capturing { "…" } else { "Set" };
-                                    if ui.small_button(set).clicked() {
-                                        state.capturing = Some(command);
-                                    }
+                                    let add = if capturing { "…" } else { "Add" };
                                     if ui
-                                        .small_button("Clear")
-                                        .on_hover_text("No shortcut")
+                                        .small_button(add)
+                                        .on_hover_text(
+                                            "Add another key — a key another action has moves here",
+                                        )
                                         .clicked()
                                     {
-                                        workspace.unbind(command);
-                                        state.capturing = None;
-                                        changed = true;
+                                        state.capturing = Some(command);
                                     }
                                     if ui
                                         .add_enabled(overridden, egui::Button::new("Reset").small())
                                         .on_hover_text("Back to the default")
                                         .clicked()
                                     {
-                                        workspace.reset_shortcut(command);
+                                        let lost = workspace.restore_default_keys(command);
+                                        let keys: Vec<String> = workspace
+                                            .keys_of(command)
+                                            .iter()
+                                            .map(KeyChord::label)
+                                            .collect();
+                                        state.note = if lost.is_empty() {
+                                            None
+                                        } else {
+                                            Some(moved_note(&keys.join(", "), &label, &lost))
+                                        };
                                         changed = true;
                                     }
                                 });
@@ -175,6 +230,7 @@ mod tests {
             open: false,
             filter: "save".into(),
             capturing: Some(Command::Save),
+            note: None,
         };
         state.open();
         assert!(state.open);

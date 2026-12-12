@@ -113,3 +113,15 @@
 | **`Ctrl + '`** | Toggle Grid |
 | **`Ctrl + ;`** | Toggle Snapping Guides |
 | **`Ctrl + Shift + U`** | Toggle Object Snapping |
+
+---
+
+## ⌨️ Your Own Shortcuts
+
+**Window ▸ Keyboard Shortcuts…** lists every command, tool and panel.
+
+- **Add** — press it, then press a key. An action can have as many keys as you like.
+- **✕** on a key removes just that key.
+- **A key that is already used moves to the action you are editing** — the newest assignment wins. The other action keeps its other keys, and a line at the top says where the key came from. This includes tool letters and Commands-shelf scripts.
+- **Reset** brings an action's default keys back (taking them from anyone using them now). **Reset all** returns every command, tool and panel to its defaults.
+- Your keys are saved with your workspace and come back on the next launch.

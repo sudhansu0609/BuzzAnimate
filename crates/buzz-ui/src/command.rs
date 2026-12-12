@@ -2165,6 +2165,35 @@ pub fn palette_commands() -> Vec<Command> {
     ]
 }
 
+/// Every command a key can be given to: the palette's catalogue plus every
+/// panel toggle and every tool, which the palette leaves out. The Keyboard
+/// Shortcuts window lists these, and "who holds this key" looks through them.
+pub fn bindable_commands() -> Vec<Command> {
+    let mut all = palette_commands();
+    all.extend(super::workspace::PanelId::ALL.iter().map(|p| Command::TogglePanel(*p)));
+    all.extend(super::tools::all_tools().into_iter().map(Command::SelectTool));
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|c| seen.insert(*c));
+    all
+}
+
+/// What a command is called when a person reads it in a list: tools and panels
+/// carry data, so their plain `label` ("Tool", "Panel") would say nothing.
+pub fn command_label(c: Command) -> String {
+    match c {
+        Command::SelectTool(t) => {
+            let name = t.name();
+            if name.ends_with("Tool") {
+                name.to_string()
+            } else {
+                format!("{name} Tool")
+            }
+        }
+        Command::TogglePanel(p) => format!("Window ▸ {}", p.title()),
+        other => other.label().to_string(),
+    }
+}
+
 /// Format a command's built-in shortcut the way a menu shows it.
 pub fn shortcut_text(ctx: &egui::Context, command: Command) -> String {
     format_shortcut(ctx, command.shortcut())

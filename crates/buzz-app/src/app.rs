@@ -4717,7 +4717,11 @@ impl App {
         self.thumbnails.invalidate_stale(&scene);
         // Taken before the panels are built, so the code editor never sees the
         // keystroke that ran it.
-        commands.extend(script_shortcuts(&ctx, &self.editor.workspace));
+        // Held back while the Keyboard Shortcuts window waits for a key, or the
+        // key being bound would also run its script.
+        if !self.shortcut_editor.is_capturing() {
+            commands.extend(script_shortcuts(&ctx, &self.editor.workspace));
+        }
 
         let stage_area = {
             // egui 0.35 unified the panel types into `Panel::top/bottom/left/right`.
@@ -5586,7 +5590,21 @@ impl App {
         // per-command keymap, so it opens even from a focused field.
         // Not with Shift: egui ignores an extra Shift, and Ctrl+Shift+K is
         // Distribute to Keyframes.
-        if ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+        // A Ctrl+K the person gave a command or script runs that instead, so
+        // the holder check only happens on the frame the key is pressed.
+        let ctrl_k_pressed = ctx.input(|i| {
+            !i.modifiers.shift && i.modifiers.command && i.key_pressed(egui::Key::K)
+        });
+        if ctrl_k_pressed
+            && self
+                .editor
+                .workspace
+                .key_holders(&buzz_ui::workspace::KeyChord::from_shortcut(
+                    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K),
+                ))
+                .is_empty()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+        {
             self.command_palette.toggle();
         }
         let has_selection = !self.editor.selection.is_empty();

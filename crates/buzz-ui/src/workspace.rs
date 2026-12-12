@@ -600,14 +600,17 @@ pub struct Workspace {
     /// The user's keyboard-shortcut overrides, keyed by a stable command id.
     ///
     /// `Some(chord)` rebinds a command; `None` explicitly unbinds one that has a
-    /// default. A command absent from the map keeps its built-in shortcut. Held
-    /// here because a keymap belongs to the person, not to any one film.
+    /// default. A command absent from the map keeps its built-in shortcut. `None`
+    /// plus an [`Self::extra_keys`] list is a list the person set in the
+    /// Keyboard Shortcuts window. Held here because a keymap belongs to the
+    /// person, not to any one film.
     #[serde(default)]
     pub keymap: std::collections::BTreeMap<String, Option<KeyChord>>,
     /// **Second (and further) keys for a command or tool**, by the same id as
     /// [`Self::keymap`] — Animate lets one command have several (Insert
     /// Keyframe on both F6 and S), and a keymap brought over from it should
-    /// keep them all.
+    /// keep them all. Beside a `None` main key, the list is the command's whole
+    /// key list as the person set it in the Keyboard Shortcuts window.
     #[serde(default)]
     pub extra_keys: std::collections::BTreeMap<String, Vec<KeyChord>>,
     /// **Keys that run a JSFL command from the shelf**, by its file stem
@@ -750,6 +753,24 @@ impl KeyChord {
         Some(egui::KeyboardShortcut::new(modifiers, key))
     }
 
+    /// Whether two chords are the same key press. On Windows and Linux the
+    /// Ctrl and Command flags are one key, so they are folded together; on a
+    /// Mac they are different keys. `R` and `Shift+R` are different chords.
+    pub fn same_keys(&self, other: &KeyChord) -> bool {
+        let mac = cfg!(target_os = "macos");
+        let norm = |c: &KeyChord| {
+            if mac {
+                (c.command, c.ctrl)
+            } else {
+                (c.command || c.ctrl, false)
+            }
+        };
+        norm(self) == norm(other)
+            && self.alt == other.alt
+            && self.shift == other.shift
+            && self.key == other.key
+    }
+
     /// How this chord reads on screen — "Ctrl+Shift+S" on Windows, "⌘⇧S"-style
     /// names on a Mac, where the command key is ⌘ and Alt is Option.
     pub fn label(&self) -> String {
@@ -774,6 +795,39 @@ impl KeyChord {
         out.push_str(&self.key);
         out
     }
+}
+
+/// Who holds a key: a command (a menu command, tool or panel toggle) or a
+/// script on the Commands shelf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyHolder {
+    Command(crate::command::Command),
+    Script(String),
+}
+
+impl KeyHolder {
+    /// The name to show when a key moves away from this holder.
+    pub fn label(&self) -> String {
+        match self {
+            KeyHolder::Command(c) => crate::command::command_label(*c),
+            KeyHolder::Script(name) => format!("{name} (Commands shelf)"),
+        }
+    }
+}
+
+/// A command's built-in keys, whatever the person has changed: its default
+/// main key (a tool's letter) and its built-in extra keys.
+fn builtin_keys(command: crate::command::Command) -> Vec<KeyChord> {
+    let main = match command {
+        crate::command::Command::SelectTool(tool) => tool
+            .shortcut()
+            .map(|key| egui::KeyboardShortcut::new(egui::Modifiers::NONE, key)),
+        other => other.shortcut(),
+    };
+    main.into_iter()
+        .chain(command.extra_shortcuts())
+        .map(KeyChord::from_shortcut)
+        .collect()
 }
 
 /// The stable id a shortcut override is stored under: the command's own name.
@@ -1152,18 +1206,13 @@ impl Workspace {
         })
     }
 
-    /// The shortcut a command runs on now: the user's override if there is one,
-    /// otherwise the command's built-in default. An override of `None` means the
-    /// user has unbound it, so it has no shortcut at all.
+    /// The first key a command runs on, which is the one menus show. A command
+    /// with several keys shows the first of [`Self::shortcuts_for`]; one the
+    /// user has left with no keys shows nothing.
     pub fn shortcut_for(&self, command: crate::command::Command) -> Option<egui::KeyboardShortcut> {
-        match self.keymap.get(&command_id(command)) {
-            Some(Some(chord)) => chord.to_shortcut(),
-            Some(None) => None,
-            None => command.shortcut(),
-        }
+        self.shortcuts_for(command).first().copied()
     }
 
-    /// Whether the user has changed this command's shortcut from its default.
     /// **Every key that raises `command`**: its main key (the override, else
     /// the built-in one), its built-in extra keys
     /// ([`crate::command::Command::extra_shortcuts`]) unless the user unbound
@@ -1193,6 +1242,7 @@ impl Workspace {
         keys
     }
 
+    /// Whether the user has changed this command's shortcut from its default.
     pub fn has_shortcut_override(&self, command: crate::command::Command) -> bool {
         self.keymap.contains_key(&command_id(command))
     }
@@ -1207,14 +1257,133 @@ impl Workspace {
         self.keymap.insert(command_id(command), None);
     }
 
-    /// Drop any override, returning the command to its built-in shortcut.
+    /// Drop any override (the main key and the extra keys), returning the
+    /// command to its built-in shortcuts.
     pub fn reset_shortcut(&mut self, command: crate::command::Command) {
-        self.keymap.remove(&command_id(command));
+        let id = command_id(command);
+        self.keymap.remove(&id);
+        self.extra_keys.remove(&id);
     }
 
-    /// Forget every override.
+    /// Forget every override, main keys and extra keys alike. The shelf's
+    /// script keys are the person's own additions, so they stay.
     pub fn reset_all_shortcuts(&mut self) {
         self.keymap.clear();
+        self.extra_keys.clear();
+    }
+
+    /// Every key that raises `command`, as chords.
+    pub fn keys_of(&self, command: crate::command::Command) -> Vec<KeyChord> {
+        self.shortcuts_for(command)
+            .into_iter()
+            .map(KeyChord::from_shortcut)
+            .collect()
+    }
+
+    /// Set the complete list of keys for a command, in order. A list equal to
+    /// the defaults clears the override instead of storing a copy of them.
+    /// Otherwise the command gets no main key and the list as its extra keys,
+    /// which `shortcuts_for` reads as exactly these keys and no built-in ones.
+    pub fn set_keys(&mut self, command: crate::command::Command, keys: Vec<KeyChord>) {
+        let id = command_id(command);
+        let mut unique: Vec<KeyChord> = Vec::new();
+        for key in keys {
+            if !unique.iter().any(|k| k.same_keys(&key)) {
+                unique.push(key);
+            }
+        }
+        self.keymap.remove(&id);
+        self.extra_keys.remove(&id);
+        let defaults = self.keys_of(command);
+        let same_set = defaults.len() == unique.len()
+            && defaults.iter().all(|d| unique.iter().any(|k| k.same_keys(d)));
+        if same_set {
+            return;
+        }
+        self.keymap.insert(id.clone(), None);
+        if !unique.is_empty() {
+            self.extra_keys.insert(id, unique);
+        }
+    }
+
+    /// Everything that holds `chord` now: commands, tools, panel toggles and
+    /// shelf scripts.
+    pub fn key_holders(&self, chord: &KeyChord) -> Vec<KeyHolder> {
+        let mut holders: Vec<KeyHolder> = crate::command::bindable_commands()
+            .into_iter()
+            .filter(|c| self.keys_of(*c).iter().any(|k| k.same_keys(chord)))
+            .map(KeyHolder::Command)
+            .collect();
+        for (name, keys) in &self.script_keys {
+            if keys.iter().any(|k| k.same_keys(chord)) {
+                holders.push(KeyHolder::Script(name.clone()));
+            }
+        }
+        holders
+    }
+
+    /// Give `command` one more key. Whoever else holds the key loses it (the
+    /// newest assignment wins, so no key stays on two actions) and is
+    /// returned; they keep their other keys.
+    ///
+    /// **Except a pair that shares the key by design**: Run Script and Test
+    /// Movie both answer Ctrl+Enter (the code editor's focus decides), and
+    /// Show All and the Pasteboard share Animate's key. When both hold it by
+    /// default, adding it to one (or resetting one) must not split them.
+    pub fn add_key(&mut self, command: crate::command::Command, chord: KeyChord) -> Vec<KeyHolder> {
+        let by_default = |c: crate::command::Command| builtin_keys(c).iter().any(|k| k.same_keys(&chord));
+        let mine_by_default = by_default(command);
+        let mut lost = Vec::new();
+        for holder in self.key_holders(&chord) {
+            match &holder {
+                KeyHolder::Command(other) if *other == command => continue,
+                KeyHolder::Command(other) if mine_by_default && by_default(*other) => continue,
+                KeyHolder::Command(other) => {
+                    let keys = self
+                        .keys_of(*other)
+                        .into_iter()
+                        .filter(|k| !k.same_keys(&chord))
+                        .collect();
+                    self.set_keys(*other, keys);
+                }
+                KeyHolder::Script(name) => {
+                    if let Some(keys) = self.script_keys.get_mut(name) {
+                        keys.retain(|k| !k.same_keys(&chord));
+                        if keys.is_empty() {
+                            self.script_keys.remove(name);
+                        }
+                    }
+                }
+            }
+            lost.push(holder);
+        }
+        let mut keys = self.keys_of(command);
+        if !keys.iter().any(|k| k.same_keys(&chord)) {
+            keys.push(chord);
+            self.set_keys(command, keys);
+        }
+        lost
+    }
+
+    /// Take one key away from a command.
+    pub fn remove_key(&mut self, command: crate::command::Command, chord: &KeyChord) {
+        let keys = self
+            .keys_of(command)
+            .into_iter()
+            .filter(|k| !k.same_keys(chord))
+            .collect();
+        self.set_keys(command, keys);
+    }
+
+    /// Back to the default keys, taking them from anyone holding them now (the
+    /// reset is the newest assignment). Returns everyone who lost a key.
+    pub fn restore_default_keys(&mut self, command: crate::command::Command) -> Vec<KeyHolder> {
+        self.reset_shortcut(command);
+        let mut lost = Vec::new();
+        for key in self.keys_of(command) {
+            lost.extend(self.add_key(command, key));
+        }
+        lost
     }
 
     /// **Put every panel back where it started, and change nothing else.**

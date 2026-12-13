@@ -488,6 +488,12 @@ pub struct Editor {
     /// The frames picked on that light's row, `(first, last)`: what its frame
     /// commands act on while the playhead is among them.
     pub light_frames: Option<(u32, u32)>,
+    /// The frames picked on the Shadow row, `(first, last)`: what its frame
+    /// commands act on while the playhead is among them (user 2026-12-13).
+    pub shadow_frames: Option<(u32, u32)>,
+    /// Copy / Cut Frames on the Shadow row: the run's length and its keys,
+    /// their frames relative to the run's first.
+    pub shadow_clipboard: Option<(u32, Vec<buzz_scene::ShadowKey>)>,
     /// Where the panels are. View state, saved beside the preferences rather
     /// than in the document: a layout belongs to the person, not to the film.
     pub workspace: buzz_ui::Workspace,
@@ -995,6 +1001,8 @@ impl Editor {
             shadow_selected: false,
             light_row_selected: false,
             light_frames: None,
+            shadow_frames: None,
+            shadow_clipboard: None,
             workspace,
             light_gesture: None,
             shape_gesture: None,
@@ -6834,6 +6842,12 @@ impl Editor {
                     self.light_panel.selected = None;
                     self.light_row_selected = false;
                     self.light_frames = None;
+                    return;
+                }
+                // **The Shadow row selected: Delete clears the keys in the
+                // picked run**, like Clear Keyframe — it deletes no stage objects.
+                if self.shadow_selected && self.doc.scene().shadow_layer().enabled {
+                    self.shadow_frame_op(FrameOp::ClearKeyframe);
                     return;
                 }
                 // With anchors selected under Subselection, Delete takes those
@@ -13679,18 +13693,87 @@ impl Editor {
             .unwrap_or_default()
     }
 
-    /// **The frame commands on the camera row.** The camera is not a layer, so
-    /// F5/F6/F7 and the frame menu act on its own keys at the playhead: Insert
-    /// Keyframe keys the camera as it is now, Insert Blank Keyframe keys it
-    /// reset (centred, 1x, level), Insert/Remove Frame open or close a span
-    /// by moving the later keys, Clear Keyframe removes the key. Returns
-    /// `false` for ops the camera has no meaning for, so they fall through.
-    /// **The frame commands on the Shadow row**, as on the camera's: Insert
-    /// Keyframe (F6) keys every object's shadow as it is at the playhead;
-    /// Insert Blank Keyframe (F7) keys none — no shadows from there; Clear
-    /// Keyframe and Clear Frames take the key out; Insert/Remove Frame (F5,
-    /// Shift+F5) move the later keys. `false` for a command the row does not
-    /// take, which then goes to the layers.
+    /// **The characters on the stage at `frame`**, with the names the Shadow
+    /// panel gives them: objects on stage layers that hold artwork, are not
+    /// the master audio's or an audio guide's, and pass the same
+    /// [`buzz_render::is_character_layer`] test the built-in grey shadow uses.
+    /// The name is the symbol's, else the layer's.
+    fn characters_on_stage(&self, frame: u32) -> Vec<(ObjectId, String)> {
+        let scene = self.doc.scene();
+        let master = self.doc.master_audio().map(|(_, layer)| layer);
+        let mut found = Vec::new();
+        for layer in scene.stage_layers().iter() {
+            if !layer.kind.holds_artwork() || Some(layer.id) == master || layer.audio_guide {
+                continue;
+            }
+            if !buzz_render::is_character_layer(scene, layer, frame) {
+                continue;
+            }
+            for object in layer.objects_at(frame).iter() {
+                let name = object
+                    .instance()
+                    .and_then(|i| scene.library().get(i.symbol))
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| layer.name.clone());
+                found.push((object.id, name));
+            }
+        }
+        found
+    }
+
+    /// **Insert Keyframe on the Shadow row at `frame`**: the key as shown
+    /// there; and when no shadow is on in it, every character gets
+    /// `ObjectShadow::default()` so something appears at once (user
+    /// 2026-12-13: "the shadow layer does nothing"). Returns whether anything
+    /// changed, the names given a shadow, and whether none was on to begin with.
+    fn key_shadows_as_inserted(
+        scene: &mut buzz_scene::Scene,
+        frame: u32,
+        characters: &[(ObjectId, String)],
+    ) -> (bool, Vec<String>, bool) {
+        let had = scene.shadow_layer().has_key_at(frame);
+        let shown = scene.shadow_state_at(frame);
+        let none_on = !shown.values().any(|s| s.on);
+        scene.shadow_layer_mut().key_as_shown(frame, shown);
+        let mut names = Vec::new();
+        if none_on {
+            for (id, name) in characters {
+                if scene.shadow_layer_mut().put_shadow(frame, *id, buzz_scene::ObjectShadow::default()) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        (!had || !names.is_empty(), names, none_on)
+    }
+
+    /// The status for a Shadow keyframe made by Insert Keyframe, when it gave
+    /// shadows or found no character to give them to.
+    fn shadow_seed_status(frame: u32, names: &[String], none_on: bool) -> Option<String> {
+        if !names.is_empty() {
+            Some(format!("Shadow keyframe at frame {}: shadows for {} \u{2014} set them in Properties", frame + 1, names.join(", ")))
+        } else if none_on {
+            Some(format!(
+                "Shadow keyframe at frame {} \u{2014} no character on stage; give objects shadows in Properties \u{25b8} Object Shadows",
+                frame + 1
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// **The frame commands on the Shadow row**, as on the camera's. The rule
+    /// (user 2026-12-13): a key's **entries** decide — an object with an entry
+    /// (on or off) at a frame takes its shadow from this row and the built-in
+    /// grey one steps aside; an object with none keeps the grey one. Insert
+    /// Keyframe (F6) keys every object's shadow as it is at the playhead, and
+    /// when none is on gives every character on stage a default shadow;
+    /// Insert Blank Keyframe (F7) keys an explicit off entry for every object
+    /// shown and every character — no shadows from there, the grey ones
+    /// included; Clear Keyframe and Clear Frames take the key out;
+    /// Insert/Remove Frame (F5, Shift+F5) move the later keys. Each acts on
+    /// the frames picked on the row (one when only the playhead is), as a
+    /// light's do. `false` for a command the row does not take, which then
+    /// goes to the layers.
     fn shadow_frame_op(&mut self, op: FrameOp) -> bool {
         if !matches!(
             op,
@@ -13707,58 +13790,229 @@ impl Editor {
             self.status = Some(SHADOWS_LOCKED.into());
             return true;
         }
-        let frame = self.current_frame;
+        // The frames picked on the row (a click picks one), as on a layer.
+        let (first, last) = self.shadow_frames_here();
+        let count = last - first + 1;
+        let frames = if count == 1 { format!("frame {}", first + 1) } else { format!("frames {}\u{2013}{}", first + 1, last + 1) };
         let mut changed = false;
+        let mut seeded: (Vec<String>, bool) = (Vec::new(), false);
+        let characters: Vec<Vec<(ObjectId, String)>> = if matches!(op, FrameOp::InsertKeyframe | FrameOp::InsertBlankKeyframe) {
+            (first..=last).map(|f| self.characters_on_stage(f)).collect()
+        } else {
+            Vec::new()
+        };
         self.doc.edit(op.label(), |scene| match op {
             FrameOp::InsertKeyframe => {
-                let had = scene.shadow_layer().has_key_at(frame);
                 // Keyed as drawn: each object's shadow as its own pose shows it.
-                let shown = scene.shadow_state_at(frame);
-                scene.shadow_layer_mut().key_as_shown(frame, shown);
-                changed = !had;
+                for (i, frame) in (first..=last).enumerate() {
+                    let (did, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters[i]);
+                    changed |= did;
+                    if i == 0 {
+                        seeded = (names, none_on);
+                    }
+                }
             }
             FrameOp::InsertBlankKeyframe => {
-                let ease = scene.shadow_layer().keys().iter().rev().find(|k| k.frame <= frame).map_or_else(Default::default, |k| k.ease);
-                scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { ease, ..buzz_scene::ShadowKey::new(frame) });
+                for (i, frame) in (first..=last).enumerate() {
+                    let ease = scene.shadow_layer().keys().iter().rev().find(|k| k.frame <= frame).map_or_else(Default::default, |k| k.ease);
+                    // An explicit off entry for each object shown and each
+                    // character: "no shadows from here" removes the grey ones too.
+                    let shown = scene.shadow_state_at(frame);
+                    let mut key = buzz_scene::ShadowKey { ease, ..buzz_scene::ShadowKey::new(frame) };
+                    for id in shown.keys().copied().chain(characters[i].iter().map(|(id, _)| *id)) {
+                        let base = shown.get(&id).copied().unwrap_or_default();
+                        key.shadows.insert(id, buzz_scene::ObjectShadow { on: false, ..base });
+                    }
+                    scene.shadow_layer_mut().set_key(key);
+                }
                 changed = true;
             }
             FrameOp::ClearKeyframe | FrameOp::ClearFrames => {
-                if scene.shadow_layer().has_key_at(frame) {
-                    changed = scene.shadow_layer_mut().remove_key(frame);
+                for frame in first..=last {
+                    if scene.shadow_layer().has_key_at(frame) {
+                        changed |= scene.shadow_layer_mut().remove_key(frame);
+                    }
                 }
             }
-            FrameOp::InsertFrame | FrameOp::RemoveFrame => {
-                let delta = if matches!(op, FrameOp::InsertFrame) { 1 } else { -1 };
-                if scene.shadow_layer().keys().iter().any(|k| k.frame > frame) {
-                    changed = scene.shadow_layer_mut().shift_after(frame, delta);
+            FrameOp::InsertFrame => {
+                // As many frames as are picked, after the first of them.
+                if scene.shadow_layer().keys().iter().any(|k| k.frame > first) {
+                    changed = scene.shadow_layer_mut().shift_after(first, count as i32);
+                }
+            }
+            FrameOp::RemoveFrame => {
+                // The picked frames go, with any key on them; the later keys
+                // close up by as many.
+                let later: Vec<buzz_scene::ShadowKey> =
+                    scene.shadow_layer().keys().iter().filter(|k| k.frame > last).cloned().collect();
+                for frame in first..=last {
+                    changed |= scene.shadow_layer_mut().remove_key(frame);
+                }
+                for key in &later {
+                    scene.shadow_layer_mut().remove_key(key.frame);
+                }
+                changed |= !later.is_empty();
+                for mut key in later {
+                    key.frame -= count;
+                    scene.shadow_layer_mut().set_key(key);
                 }
             }
             _ => {}
         });
+        if count > 1 {
+            self.doc.end_gesture();
+        }
+        let seed = if count == 1 { Self::shadow_seed_status(first, &seeded.0, seeded.1) } else { None };
         self.status = Some(match (op, changed) {
-            (FrameOp::InsertKeyframe, true) => format!("Shadow keyframe at frame {}", frame + 1),
-            (FrameOp::InsertKeyframe, false) => format!("The Shadow row already has a keyframe at frame {}", frame + 1),
-            (FrameOp::InsertBlankKeyframe, _) => format!("Blank shadow keyframe at frame {}: no shadows from there", frame + 1),
-            (FrameOp::ClearKeyframe | FrameOp::ClearFrames, true) => format!("Shadow keyframe at frame {} removed", frame + 1),
-            (FrameOp::ClearKeyframe | FrameOp::ClearFrames, false) => format!("The Shadow row has no keyframe at frame {}", frame + 1),
+            (FrameOp::InsertKeyframe, _) if seed.is_some() => seed.unwrap_or_default(),
+            (FrameOp::InsertKeyframe, true) if count > 1 && !seeded.0.is_empty() => {
+                format!("Shadow keyframes at {frames}: shadows for {} \u{2014} set them in Properties", seeded.0.join(", "))
+            }
+            (FrameOp::InsertKeyframe, true) => format!("Shadow keyframe at {frames}"),
+            (FrameOp::InsertKeyframe, false) => format!("The Shadow row already has a keyframe at {frames}"),
+            (FrameOp::InsertBlankKeyframe, _) => format!("Blank shadow keyframe at {frames}: no shadows from there"),
+            (FrameOp::ClearKeyframe | FrameOp::ClearFrames, true) => format!("Shadow keyframes at {frames} removed"),
+            (FrameOp::ClearKeyframe | FrameOp::ClearFrames, false) => format!("The Shadow row has no keyframe at {frames}"),
+            (FrameOp::InsertFrame, true) => format!("{count} frame{} inserted on the Shadow row at frame {}", if count == 1 { "" } else { "s" }, first + 1),
+            (FrameOp::RemoveFrame, true) => format!("Removed {frames} from the Shadow row"),
             (_, true) => "Shadow keyframes moved".into(),
             (_, false) => "No shadow keyframes after the playhead".into(),
         });
         true
     }
 
+    /// The frames a Shadow row command acts on: those picked on the row when
+    /// the playhead is among them, else the playhead's own. Like
+    /// `light_frames_here`.
+    fn shadow_frames_here(&self) -> (u32, u32) {
+        let frame = self.current_frame;
+        self.shadow_frames.filter(|(a, b)| (*a..=*b).contains(&frame)).unwrap_or((frame, frame))
+    }
+
+    /// **Move or copy the picked run of Shadow keys** by `delta` whole frames
+    /// (a drag on the row, Alt copies): a moved key replaces any key already
+    /// at its new frame, and none goes below frame 0. One undo step. The run
+    /// picked follows the keys, and the playhead goes to its first frame.
+    pub fn move_shadow_keys(&mut self, first: u32, last: u32, delta: i32, copy: bool) {
+        if self.doc.scene().shadow_layer().locked {
+            self.status = Some(SHADOWS_LOCKED.into());
+            return;
+        }
+        let keys: Vec<buzz_scene::ShadowKey> =
+            self.doc.scene().shadow_layer().keys().iter().filter(|k| (first..=last).contains(&k.frame)).cloned().collect();
+        if keys.is_empty() || delta == 0 {
+            return;
+        }
+        let label = if copy { "Copy Shadow Keyframes" } else { "Move Shadow Keyframes" };
+        self.doc.edit(label, |scene| {
+            if !copy {
+                for key in &keys {
+                    scene.shadow_layer_mut().remove_key(key.frame);
+                }
+            }
+            for key in &keys {
+                let to = key.frame as i64 + delta as i64;
+                if to >= 0 {
+                    scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { frame: to as u32, ..key.clone() });
+                }
+            }
+        });
+        self.doc.end_gesture();
+        let shift = |f: u32| (f as i64 + delta as i64).max(0) as u32;
+        self.shadow_frames = Some((shift(first), shift(last)));
+        self.current_frame = shift(first);
+        let n = keys.len();
+        self.status = Some(format!(
+            "{} {n} Shadow keyframe{} by {} frame{}",
+            if copy { "Copied" } else { "Moved" },
+            if n == 1 { "" } else { "s" },
+            delta.abs(),
+            if delta.abs() == 1 { "" } else { "s" }
+        ));
+    }
+
+    /// **Copy or Cut Frames on the Shadow row**: the keys in the picked run,
+    /// kept relative to its first frame, on the Shadow clipboard. Cut also
+    /// takes them off the row.
+    fn copy_shadow_keys(&mut self, and_clear: bool) {
+        let (first, last) = self.shadow_frames_here();
+        let frames = if first == last { format!("frame {}", first + 1) } else { format!("frames {}\u{2013}{}", first + 1, last + 1) };
+        let keys: Vec<buzz_scene::ShadowKey> = self
+            .doc
+            .scene()
+            .shadow_layer()
+            .keys()
+            .iter()
+            .filter(|k| (first..=last).contains(&k.frame))
+            .map(|k| buzz_scene::ShadowKey { frame: k.frame - first, ..k.clone() })
+            .collect();
+        if keys.is_empty() {
+            self.status = Some(format!("The Shadow row has no keyframe at {frames}"));
+            return;
+        }
+        if and_clear && self.doc.scene().shadow_layer().locked {
+            self.status = Some(SHADOWS_LOCKED.into());
+            return;
+        }
+        let n = keys.len();
+        self.shadow_clipboard = Some((last - first + 1, keys));
+        if and_clear {
+            self.doc.edit("Cut Shadow Keyframes", |scene| {
+                for frame in first..=last {
+                    scene.shadow_layer_mut().remove_key(frame);
+                }
+            });
+            self.doc.end_gesture();
+        }
+        self.status = Some(format!(
+            "{} {n} Shadow keyframe{} at {frames}",
+            if and_clear { "Cut" } else { "Copied" },
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+
+    /// **Paste Frames on the Shadow row**: the clipboard's keys at the
+    /// playhead, replacing the keys in the span they cover.
+    fn paste_shadow_keys(&mut self) {
+        let Some((span, keys)) = self.shadow_clipboard.clone() else {
+            self.status = Some("There are no Shadow keyframes on the clipboard".into());
+            return;
+        };
+        if self.doc.scene().shadow_layer().locked {
+            self.status = Some(SHADOWS_LOCKED.into());
+            return;
+        }
+        let at = self.current_frame;
+        self.doc.edit("Paste Shadow Keyframes", |scene| {
+            for frame in at..at + span {
+                scene.shadow_layer_mut().remove_key(frame);
+            }
+            for key in &keys {
+                scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { frame: at + key.frame, ..key.clone() });
+            }
+        });
+        self.doc.end_gesture();
+        self.shadow_frames = Some((at, at + span - 1));
+        self.status = Some(format!("Pasted {} Shadow keyframe{} at frame {}", keys.len(), if keys.len() == 1 { "" } else { "s" }, at + 1));
+    }
+
     /// **Add or remove the Shadow layer**, as the Camera button adds and
     /// removes the camera's: its keys are kept while it is away. Added, it
-    /// has a first key at the playhead (no shadows yet) and its row is the
+    /// has a first key at the playhead (made as Insert Keyframe makes one, so
+    /// every character has a shadow at once) and its row is the
     /// one selected, so the Properties panel lists the objects to give
     /// shadows to.
     fn toggle_shadow_layer(&mut self) {
         let frame = self.current_frame;
+        let characters = self.characters_on_stage(frame);
+        let mut seeded: Option<String> = None;
         self.doc.edit("Shadow Layer", |scene| {
             let layer = scene.shadow_layer_mut();
             layer.enabled = !layer.enabled;
             if layer.enabled && layer.keys().is_empty() {
-                layer.set_key(buzz_scene::ShadowKey::new(frame));
+                // The first key is made as Insert Keyframe makes one.
+                let (_, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters);
+                seeded = Self::shadow_seed_status(frame, &names, none_on);
             }
         });
         let on = self.doc.scene().shadow_layer().enabled;
@@ -13767,7 +14021,9 @@ impl Editor {
             self.camera_selected = false;
             self.light_row_selected = false;
         }
-        self.status = Some(if on {
+        self.status = Some(if let (true, Some(seeded)) = (on, seeded) {
+            seeded
+        } else if on {
             "Shadow layer added \u{2014} its row is under the Camera's; give each object its shadow in Properties".into()
         } else {
             "Shadow layer removed \u{2014} its keyframes are kept for when it is added again".into()
@@ -13812,6 +14068,12 @@ impl Editor {
         });
     }
 
+    /// **The frame commands on the camera row.** The camera is not a layer, so
+    /// F5/F6/F7 and the frame menu act on its own keys at the playhead: Insert
+    /// Keyframe keys the camera as it is now, Insert Blank Keyframe keys it
+    /// reset (centred, 1x, level), Insert/Remove Frame open or close a span
+    /// by moving the later keys, Clear Keyframe removes the key. Returns
+    /// `false` for ops the camera has no meaning for, so they fall through.
     fn camera_frame_op(&mut self, op: FrameOp) -> bool {
         if !matches!(
             op,
@@ -15033,6 +15295,11 @@ impl Editor {
     /// first frame always counts), by their offset from the selection's first
     /// frame, and how many frames it covered.
     fn copy_frames(&mut self, and_clear: bool) {
+        // The Shadow row's own keys, while it is the row selected.
+        if self.shadow_selected && self.doc.scene().shadow_layer().enabled {
+            self.copy_shadow_keys(and_clear);
+            return;
+        }
         let targets = self.timeline_targets();
         let scene = self.doc.scene();
         // Each layer's span of selected frames, in the order first met.
@@ -15173,6 +15440,10 @@ impl Editor {
     /// user had not asked for after every paste. The objects are given fresh ids, so pasting twice gives two drawings
     /// rather than one shared between two frames.
     fn paste_frames(&mut self) {
+        if self.shadow_selected && self.doc.scene().shadow_layer().enabled {
+            self.paste_shadow_keys();
+            return;
+        }
         let Some(clip) = self.frame_clipboard.clone() else {
             self.status = Some("There are no frames on the clipboard".into());
             return;
@@ -31108,6 +31379,7 @@ mod tests {
         e.current_frame = 30;
         e.run(Command::InsertBlankKeyframe);
         assert!(e.scene().shadow_layer().shadow_at(30, id).is_none(), "F7: no shadows from there");
+        assert!(e.scene().shadow_state_at(30).get(&id).is_some_and(|s| !s.on), "F7 leaves an explicit off entry");
         e.run(Command::ClearKeyframe);
         assert!(!e.scene().shadow_layer().has_key_at(30), "Shift+F6 took it out");
         e.current_frame = 15;

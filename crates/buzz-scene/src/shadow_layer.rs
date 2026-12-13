@@ -19,8 +19,13 @@
 //! Like the camera's: a key on the Shadow row is the state of every object's
 //! shadow at that frame, and the frames between two keys blend from one to the
 //! next (the numbers ease; whether a shadow is on holds until the next key).
-//! After the last key the shadows hold. An object missing from a key has no
-//! shadow there.
+//! After the last key the shadows hold. A key's **entries** decide (user
+//! 2026-12-13): an object with an entry, on or off, takes its shadow from this
+//! row and the built-in grey character shadow steps aside for it; an object
+//! with no entry keeps the grey shadow. Insert Keyframe on the row gives every
+//! character a default shadow when none is on; Insert Blank Keyframe writes an
+//! explicit off entry for each, so "no shadows from here" holds the grey ones
+//! back too.
 
 use std::collections::BTreeMap;
 

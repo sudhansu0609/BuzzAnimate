@@ -39,6 +39,12 @@ pub struct TimelineResponse {
     /// The Shadow row was clicked: its shadows are what Properties shows and
     /// what the frame commands key (user 2026-11-28).
     pub select_shadow: bool,
+    /// Frames picked on the Shadow row — a click, a drag along it, or a
+    /// Shift+click from the frame already picked: `(first, last)`.
+    pub select_shadow_cells: Option<(u32, u32)>,
+    /// The picked run of Shadow keys was dragged sideways: `(first, last,
+    /// delta, copy)` — moved by `delta` whole frames, or copied with Alt held.
+    pub move_shadow_keys: Option<(u32, u32, i32, bool)>,
     /// The Shadow row's eye: shadows drawn or not.
     pub toggle_shadow_eye: bool,
     /// The Shadow row's padlock.
@@ -843,6 +849,9 @@ pub struct TimelineState {
     /// The frames selected on that light's row, `(first, last)`, drawn as a
     /// layer's selected frames are.
     pub light_cells: Option<(u32, u32)>,
+    /// The frames picked on the Shadow row, `(first, last)`, drawn as a
+    /// layer's selected frames are (user 2026-12-13).
+    pub shadow_cells: Option<(u32, u32)>,
     pub playing: bool,
     pub onion_enabled: bool,
     /// Auto Keyframe: changing artwork at a frame with no keyframe of its own
@@ -3382,9 +3391,13 @@ fn shadow_cell(layer: &buzz_scene::ShadowLayer, frame: u32, end: u32) -> FrameKi
 }
 
 /// **The Shadow layer's row**, under the Camera's: its keys, its eye and
-/// padlock, a click selecting it, and the same frame menu a layer's frames
-/// have — the editor sends the frame commands to its keys while it is the
-/// row selected.
+/// padlock, and the same frame menu a layer's frames have — the editor sends
+/// the frame commands to its keys while it is the row selected.
+///
+/// **Frames work as a layer's do** (user 2026-12-13): a click picks a frame, a
+/// drag along the row picks the run it covers, Shift+click picks from the
+/// frame already picked; pressing inside the picked run and dragging moves its
+/// keys (Alt copies), outlining where they would land.
 fn shadow_row(
     ui: &mut Ui,
     scene: &Scene,
@@ -3395,11 +3408,13 @@ fn shadow_row(
     let height = Metrics::LAYER_ROW * state.row_scale;
     let cell_width = state.frame_width;
     let width = columns as f32 * cell_width;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(LAYER_COLUMN + width, height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(LAYER_COLUMN + width, height), Sense::click_and_drag());
     let pinned_left = ui.clip_rect().min.x;
     let name_row = egui::Rect::from_min_size(egui::pos2(pinned_left, rect.min.y), egui::vec2(LAYER_COLUMN, height));
     let grid_left = rect.min.x + LAYER_COLUMN;
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(SHADOW_ROW_RECT), rect));
+    // This row's picked frames, when it is the row selected.
+    let selected_here = state.shadow_cells.filter(|_| state.shadow_selected);
 
     let painter = ui.painter_at(
         egui::Rect::from_min_max(egui::pos2(pinned_left + LAYER_COLUMN, rect.min.y), rect.max).intersect(ui.clip_rect()),
@@ -3421,7 +3436,8 @@ fn shadow_row(
             kind,
             tween,
             false,
-            frame == state.current_frame,
+            selected_here.is_some_and(|(a, b)| (a..=b).contains(&frame))
+                || (selected_here.is_none() && frame == state.current_frame),
             None,
             Some(shadow_fill()),
             !layer.keys().is_empty() && frame == end,
@@ -3448,6 +3464,66 @@ fn shadow_row(
     crate::panels::paint_layer_icon(&names, eye, crate::panels::LayerIcon::Eye, !layer.hidden, ink, hover.is_some_and(|p| eye.contains(p) && response.hovered()));
     crate::panels::paint_layer_icon(&names, lock, crate::panels::LayerIcon::Lock, layer.locked, ink, hover.is_some_and(|p| lock.contains(p) && response.hovered()));
 
+    // **Picking and moving**: a press inside the picked run drags its keys
+    // sideways; anywhere else a drag picks the run it covers.
+    let frame_at = |x: f32| (((x - grid_left) / cell_width).max(0.0) as u32).min(columns.saturating_sub(1));
+    let drag_id = ui.id().with("timeline-shadow-drag");
+    let delta_id = ui.id().with("timeline-shadow-drag-delta");
+    if response.drag_started()
+        && let Some(press) = ui.ctx().input(|i| i.pointer.press_origin())
+        && press.x > grid_left
+        && !name_row.contains(press)
+    {
+        let at = frame_at(press.x);
+        // Only a run with a key in it moves: a drag from an empty picked
+        // frame picks a run, as anywhere else.
+        let moving = selected_here
+            .is_some_and(|(a, b)| (a..=b).contains(&at) && layer.keys().iter().any(|k| (a..=b).contains(&k.frame)));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(drag_id, (at, moving));
+            d.insert_temp(delta_id, 0i32);
+        });
+    }
+    let drag = ui.ctx().data(|d| d.get_temp::<(u32, bool)>(drag_id));
+    if let Some((anchor, moving)) = drag
+        && response.dragged()
+        && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+    {
+        let here = frame_at(pos.x);
+        match selected_here.filter(|_| moving) {
+            Some((a, b)) => {
+                // No key goes below frame 0: the run stops at the start.
+                let delta = (here as i64 - anchor as i64).max(-(a as i64)) as i32;
+                ui.ctx().data_mut(|d| d.insert_temp(delta_id, delta));
+                let land = egui::Rect::from_min_max(
+                    egui::pos2(grid_left + (a as i64 + delta as i64) as f32 * cell_width, rect.min.y),
+                    egui::pos2(grid_left + (b as i64 + delta as i64 + 1) as f32 * cell_width, rect.max.y),
+                );
+                painter.rect_stroke(land, 0.0, Stroke::new(2.0, Palette::active()), StrokeKind::Inside);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            None => {
+                let (a, b) = (anchor.min(here), anchor.max(here));
+                out.select_shadow = true;
+                out.select_shadow_cells = Some((a, b));
+                out.scrub_to = Some(a);
+            }
+        }
+    }
+    if response.drag_stopped() {
+        if let Some((_, true)) = drag
+            && let Some((a, b)) = selected_here
+        {
+            let delta = ui.ctx().data(|d| d.get_temp::<i32>(delta_id)).unwrap_or(0);
+            if delta != 0 {
+                out.move_shadow_keys = Some((a, b, delta, ui.input(|i| i.modifiers.alt)));
+            }
+        }
+        ui.ctx().data_mut(|d| {
+            d.remove::<(u32, bool)>(drag_id);
+            d.remove::<i32>(delta_id);
+        });
+    }
     if response.clicked() {
         let hit = ui.ctx().input(|i| i.pointer.interact_pos());
         if hit.is_some_and(|p| eye.contains(p)) {
@@ -3459,7 +3535,12 @@ fn shadow_row(
             if let Some(pos) = hit
                 && pos.x > grid_left
             {
-                out.scrub_to = Some((((pos.x - grid_left) / cell_width) as u32).min(columns.saturating_sub(1)));
+                let frame = frame_at(pos.x);
+                let shift = ui.input(|i| i.modifiers.shift);
+                let from = selected_here.map_or(state.current_frame, |(a, _)| a);
+                let (a, b) = if shift { (from.min(frame), from.max(frame)) } else { (frame, frame) };
+                out.select_shadow_cells = Some((a, b));
+                out.scrub_to = Some(a);
             }
         }
     }
@@ -3475,12 +3556,30 @@ fn shadow_row(
     response.context_menu(|ui| {
         let frame = ui.ctx().data(|d| d.get_temp::<Option<u32>>(menu_frame_id)).flatten();
         out.select_shadow = true;
-        if let Some(frame) = frame
-            && out.scrub_to.is_none()
-        {
-            out.scrub_to = Some(frame);
+        // Inside the frames picked, the menu acts on all of them; anywhere
+        // else it picks the frame it was opened on.
+        if let Some(frame) = frame {
+            match selected_here.filter(|(a, b)| (*a..=*b).contains(&frame)) {
+                Some((a, _)) => out.scrub_to = Some(a),
+                None => {
+                    out.select_shadow_cells = Some((frame, frame));
+                    out.scrub_to = Some(frame);
+                }
+            }
         }
         frame_action_items(ui, out);
+        ui.separator();
+        for command in [
+            crate::Command::CutFrames,
+            crate::Command::CopyFrames,
+            crate::Command::PasteFrames,
+            crate::Command::ClearFrames,
+        ] {
+            if ui.button(command.label()).clicked() {
+                out.command = Some(command);
+                ui.close();
+            }
+        }
         ui.separator();
         for tween in [TweenRequest::Classic, TweenRequest::Motion] {
             if ui.button(tween.label()).clicked() {
@@ -5986,6 +6085,7 @@ mod tests {
             selected_light: None,
             light_row_selected: false,
             light_cells: None,
+            shadow_cells: None,
             playing: false,
             onion_enabled: false,
             auto_keyframe: false,

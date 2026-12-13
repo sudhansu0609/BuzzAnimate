@@ -4257,8 +4257,9 @@ fn mask_geometry(
 
 /// **Is this layer a character** for the built-in character shadows: a Cast
 /// character's layer, or one showing a character symbol — one with head, body
-/// or arm layers inside, or holding such a symbol (a container).
-fn is_character_layer(scene: &Scene, layer: &buzz_scene::Layer, frame: u32) -> bool {
+/// or arm layers inside, or holding such a symbol (a container). Public so the
+/// editor's Shadow row picks the same characters the grey shadow does.
+pub fn is_character_layer(scene: &Scene, layer: &buzz_scene::Layer, frame: u32) -> bool {
     if layer.cast_source.is_some() {
         return true;
     }
@@ -4643,9 +4644,22 @@ fn draw_layer(
         };
         // A layer with **Cast shadow** off (set pieces) is still shaded and
         // tinted above; it only throws nothing. A layer rig follows its root.
+        //
+        // **One shadow per character** (user 2026-12-13): the built-in grey
+        // shadow (`characters_only`) steps aside for a caster the Shadow layer
+        // has an entry for at this frame, on or off — see
+        // [`shadow_layer_takes_over`].
         let casts_shadow = match role {
-            ShadowRole::Rig(group) => layers.get(group.root).map_or(true, |root| root.casts_shadow),
-            ShadowRole::Own => layer.casts_shadow && (!rig.characters_only || is_character_layer(scene, layer, frame)),
+            ShadowRole::Rig(group) => {
+                layers.get(group.root).map_or(true, |root| root.casts_shadow)
+                    && !(rig.characters_only && shadow_layer_takes_over(scene, layers, layer, role, frame))
+            }
+            ShadowRole::Own => {
+                layer.casts_shadow
+                    && (!rig.characters_only
+                        || (is_character_layer(scene, layer, frame)
+                            && !shadow_layer_takes_over(scene, layers, layer, role, frame)))
+            }
             ShadowRole::Member => false,
         };
         let shadow = (lit && cache.detail().casts() && casts_shadow)
@@ -9544,6 +9558,43 @@ fn cast_character_folder(layers: &buzz_scene::LayerStack, layer: buzz_scene::Lay
         at = layers.get(at.parent?)?;
     }
     None
+}
+
+/// **Does the Shadow layer take this caster over at `frame`**: it draws, and an
+/// object of the caster has an entry (on or off) in the state there — or, for a
+/// layer rig, the cast-folder fallback of [`draw_rig_object_shadow`] would find
+/// one. The built-in grey shadow then steps aside, so a character throws one
+/// shadow, not two. Only the main timeline's layers: the row belongs to the stage.
+fn shadow_layer_takes_over(
+    scene: &Scene,
+    layers: &buzz_scene::LayerStack,
+    layer: &buzz_scene::Layer,
+    role: ShadowRole<'_>,
+    frame: u32,
+) -> bool {
+    if !scene.shadow_layer().draws() || scene.stage_layers().get(layer.id).is_none() {
+        return false;
+    }
+    let state = scene.shadow_state_at(frame);
+    if state.is_empty() {
+        return false;
+    }
+    let has_entry = |l: &buzz_scene::Layer| l.objects_at(frame).iter().any(|o| state.contains_key(&o.id));
+    match role {
+        ShadowRole::Own => has_entry(layer),
+        ShadowRole::Rig(group) => {
+            group.members.iter().any(|m| has_entry(m))
+                || cast_character_folder(layers, group.root).is_some_and(|folder| {
+                    state.keys().any(|id| {
+                        layers
+                            .iter()
+                            .find(|l| l.find_object(*id).is_some())
+                            .is_some_and(|home| cast_character_folder(layers, home.id) == Some(folder))
+                    })
+                })
+        }
+        ShadowRole::Member => false,
+    }
 }
 
 /// **A layer rig's one shadow from the Shadow layer**: every part's silhouette

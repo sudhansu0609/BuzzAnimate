@@ -49,6 +49,7 @@ fn state() -> TimelineState {
         selected_light: None,
         light_row_selected: false,
         light_cells: None,
+        shadow_cells: None,
         playing: false,
         onion_enabled: false,
         auto_keyframe: false,

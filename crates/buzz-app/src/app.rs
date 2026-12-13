@@ -8763,6 +8763,7 @@ impl App {
                     selected_light: self.editor.light_panel.selected,
                     light_row_selected: self.editor.light_row_selected,
                     light_cells: self.editor.light_frames,
+                    shadow_cells: self.editor.shadow_frames,
                     playing: self.editor.playback.playing,
                     onion_enabled: self.editor.onion.enabled,
                     auto_keyframe: self.editor.auto_keyframe,
@@ -11505,12 +11506,14 @@ impl App {
             // clicking any row takes it from the one before.
             self.editor.camera_selected = false;
             self.editor.shadow_selected = false;
+            self.editor.shadow_frames = None;
             self.editor.light_row_selected = false;
         }
         if let Some(layers) = response.select_layers {
             self.editor.select_layers(&layers);
             self.editor.camera_selected = false;
             self.editor.shadow_selected = false;
+            self.editor.shadow_frames = None;
             self.editor.light_row_selected = false;
         }
         if clicked_a_layer {
@@ -11553,6 +11556,7 @@ impl App {
                 .select_timeline_contents(self.editor.doc.scene(), frame);
             self.editor.camera_selected = false;
             self.editor.shadow_selected = false;
+            self.editor.shadow_frames = None;
             self.editor.light_row_selected = false;
         }
         if let Some(m) = response.move_frames {
@@ -11669,6 +11673,7 @@ impl App {
         if response.select_camera {
             self.editor.camera_selected = true;
             self.editor.shadow_selected = false;
+            self.editor.shadow_frames = None;
             self.editor.light_row_selected = false;
             // Selecting the camera row selects the Camera tool, which is what
             // Animate does — the row and the tool are the same idea.
@@ -11689,11 +11694,21 @@ impl App {
         // what Properties shows — brought forward where it already is, the
         // layout untouched — and what the frame commands key.
         if response.select_shadow {
+            // The picked frames go with a pick on the row; clicking its name
+            // alone keeps them while the row is already the selected one.
+            match response.select_shadow_cells {
+                Some(cells) => self.editor.shadow_frames = Some(cells),
+                None if !self.editor.shadow_selected => self.editor.shadow_frames = None,
+                None => {}
+            }
             self.editor.shadow_selected = true;
             self.editor.camera_selected = false;
             self.editor.light_row_selected = false;
             self.editor.selection.clear_timeline();
             self.editor.workspace.reveal(buzz_ui::PanelId::Properties);
+        }
+        if let Some((first, last, delta, copy)) = response.move_shadow_keys {
+            self.editor.move_shadow_keys(first, last, delta, copy);
         }
         if response.toggle_shadow_eye {
             self.editor.doc.edit("Show/Hide Shadows", |scene| {
@@ -11713,6 +11728,7 @@ impl App {
             self.editor.light_panel.selected = Some(id);
             self.editor.camera_selected = false;
             self.editor.shadow_selected = false;
+            self.editor.shadow_frames = None;
             // ...and F5/F6/F7 key the light, as they would a layer.
             self.editor.light_row_selected = true;
             self.editor.light_frames = response.select_light_cells.map(|(_, a, b)| (a, b));

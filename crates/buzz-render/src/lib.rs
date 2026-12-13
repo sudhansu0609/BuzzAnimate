@@ -17,6 +17,7 @@ pub mod compositor;
 pub mod document;
 pub mod filters;
 pub mod lighting;
+mod smooth_image;
 pub mod warm;
 
 use anyhow::{Context, Result};
@@ -1931,7 +1932,34 @@ impl<'a> SceneBuilder<'a> {
         // space `ImageFill::transform` is defined in, so the two agree with no
         // conversion at all.
         if let Some(fill) = paint.image() {
-            let asset = &fill.asset;
+            let mut asset = Arc::clone(&fill.asset);
+            let mut quality = if fill.smooth {
+                peniko::ImageQuality::Medium
+            } else {
+                peniko::ImageQuality::Low
+            };
+            // A smoothed picture enlarged a lot is enlarged on the CPU, because
+            // the GPU does not interpolate (see `smooth_image`). `m` is device
+            // pixels per source pixel along the larger axis.
+            if fill.smooth {
+                let texel_to_render = self.doc_to_render()
+                    * to_doc
+                    * fill.transform
+                    * Affine::scale_non_uniform(
+                        1.0 / f64::from(asset.width).max(1.0),
+                        1.0 / f64::from(asset.height).max(1.0),
+                    );
+                let c = texel_to_render.as_coeffs();
+                let sum = c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + c[3] * c[3];
+                let det = c[0] * c[3] - c[1] * c[2];
+                let larger = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) * 0.5).sqrt();
+                let m = self.device_scale * larger;
+                if let Some(k) = smooth_image::factor_for(asset.width, asset.height, m) {
+                    asset = smooth_image::enlarged(&fill.asset, k, fill.tile);
+                    // The copy is already about one texel per device pixel.
+                    quality = peniko::ImageQuality::Low;
+                }
+            }
             let data = peniko::ImageData {
                 // The same allocation the document holds, not a copy: an
                 // `Arc<Vec<u8>>` coerces to the trait object Blob wants, so a
@@ -1952,11 +1980,6 @@ impl<'a> SceneBuilder<'a> {
                 alpha_type: peniko::ImageAlphaType::Alpha,
                 width: asset.width,
                 height: asset.height,
-            };
-            let quality = if fill.smooth {
-                peniko::ImageQuality::Medium
-            } else {
-                peniko::ImageQuality::Low
             };
             // A tiling fill (a seamless texture) repeats across the shape; an
             // ordinary photograph pads its last row of pixels out to the edge.

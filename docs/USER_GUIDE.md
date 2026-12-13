@@ -552,6 +552,11 @@ BuzzAnimate features a specialized studio vector lighting system (`Window ▸ Li
   - **Ground** (default) — the floor the figure stands on. The shadow starts at its feet and lies away from the light, short when the light is high and long when it is low; a figure walking away from a lamp grows a longer shadow as it goes.
   - **Wall** — the surface behind it. The shadow is the figure's own silhouette, upright and full size, offset away from the light and enlarged by a lamp's divergence. Right for a figure standing close in front of a wall. *Stands off* sets how far in front, and only appears in this mode.
 
+- **The Shadow row** (under the Camera's row on the timeline): gives each character a shadow of its own, set in *Properties ▸ Object Shadows*. It works like a layer's frames.
+  - **F6 copies what is shown.** On the Shadow row, Insert Keyframe keeps the picture you see: each character gets the shadow the frame's light throws (the grey shadow, or the built-in sun's), so nothing changes until you edit it.
+  - **Keys hold.** A key's shadows stay as they are until the next key; the row shows a plain span, with no tint. Frame 1 shows a blank key where the built-in shadows hold.
+  - **A tween is something you ask for.** Right-click the row and choose *Create Classic Tween* or *Create Motion Tween* to blend from that key to the next (the span is tinted with an arrow). *Remove Tween* appears there when the key is tweened, and makes it hold again. A tween needs a later key to go to.
+
 - **Edges** (bottom of the panel, before *Modelling*): what the shaded side and the highlight are measured around. Three buttons:
   - **Figure** (default) — one shaded side and one highlight per figure, taken from the silhouette of the whole object: a group, a rig, a character symbol and everything inside it. This is what a light does to a body, and it is *cheaper* than Shapes on a character, because the whole figure costs one pair of outlines instead of one pair per shape.
   - **Shapes** — a shaded side and a highlight on every shape, each measured against its own outline. Right for a layer of separate props. On a character it outlines every piece of the drawing separately, interior shading included.
@@ -1152,6 +1157,23 @@ Open the Export dialog via **`File ▸ Export`**:
 
 > [!NOTE]
 > **Non-Blocking Background Tasks**: All video and sequence exports run on asynchronous background threads. Open the **Tasks panel (`Window ▸ Tasks`)** to monitor progress bars, cancel jobs, or queue multiple exports while continuing to animate without interruption.
+
+### New angle of a picture (`AI ▸ Generate Image…`)
+
+The Generate Image window has a switch at the top: **From a prompt** (a picture from words) or **New angle of a picture**, which re-shoots a picture you already have from another camera angle, keeping the same place.
+
+| Control | What it does |
+|---|---|
+| **Angle workflow** | The ComfyUI workflow the models and angle prompts are read from. It starts as `workflows/multiple_scene_angles-v1.0.json`; the note under it names the models it loads. With none found, built-in settings are used (Qwen Image Edit 2509 + the Multiple-angles LoRA). |
+| **Picture** | The picture to re-angle: type a path, **Browse…**, or **Use selected** (the bitmap selected on the stage, or in the Library). A thumbnail shows it with its pixel size. |
+| **Angle** | Close-up, Wide angle, Aerial view, Low angle, 45° left or right, 90° left or right (the prompts come from the workflow). **All angles** makes every one in turn; **Custom…** takes a prompt you type. |
+| **Input size** | **Auto** is the workflow's own 1 MP. Off, type a width and height (multiples of 16), or press **From picture** for the picture's shape at about 1 MP. |
+| **Output size** | **Same as input** by default. Off, type the size you want; **×2** doubles the input size. A larger output is upscaled with RealESRGAN ×4 and then resized to the exact size (a plain resize if that upscaler is not installed in ComfyUI). |
+| **Seed**, **ComfyUI**, **Start ComfyUI**, **Put it in** | As in the prompt mode. Every angle of one run uses the same seed. |
+
+Every picture goes into the Library, named like `<picture>_<angle>_<seed>`; with **Stage** the first is also placed. The files are kept beside the Generate Image settings, never over an earlier one.
+
+**Models ComfyUI needs:** `qwen_image_edit_2509_fp8_e4m3fn`, `qwen_image_vae`, `qwen_2.5_vl_7b_fp8_scaled`, and the LoRAs `Qwen-Edit-2509-Multiple-angles` and `Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16`; for a larger output also `RealESRGAN_x4plus`. A missing file is named in the message before anything runs.
 
 ---
 

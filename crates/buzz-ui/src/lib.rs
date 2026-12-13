@@ -50,6 +50,7 @@ pub mod rig_panel;
 pub mod screen_color;
 pub mod selection;
 pub mod sequence_panel;
+pub mod numpad;
 pub mod shortcut_editor;
 pub mod sound_panel;
 pub mod splash;

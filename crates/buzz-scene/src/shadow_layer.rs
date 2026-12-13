@@ -16,10 +16,13 @@
 //!
 //! # Keys
 //!
-//! Like the camera's: a key on the Shadow row is the state of every object's
-//! shadow at that frame, and the frames between two keys blend from one to the
-//! next (the numbers ease; whether a shadow is on holds until the next key).
-//! After the last key the shadows hold. A key's **entries** decide (user
+//! A key on the Shadow row is the state of every object's shadow at that
+//! frame, and **it holds**, like a layer's keyframe, until the next key
+//! (user 2026-12-13: "no previous frames were made and it looked like tween").
+//! The frames after a key blend to the next only when the key was made a
+//! tween from the row's menu ([`ShadowKey::tween`]): then the numbers ease
+//! (whether a shadow is on still holds until the next key). After the last key
+//! the shadows hold. A key's **entries** decide (user
 //! 2026-12-13): an object with an entry, on or off, takes its shadow from this
 //! row and the built-in grey character shadow steps aside for it; an object
 //! with no entry keeps the grey shadow. Insert Keyframe on the row gives every
@@ -80,6 +83,29 @@ impl Default for ObjectShadow {
 }
 
 impl ObjectShadow {
+    /// **The shadow a light throws, as the renderer draws it**: black, a hard
+    /// edge, at the light's `shadow_strength`, laid by [`buzz_light::shadow_throw`]
+    /// (document.rs, `Caster::draw`). A new keyframe copies what is shown, as
+    /// Animate's does, so F6 keeps the picture. `None` for a lamp, a wall
+    /// fall or a light that casts none — those cannot be said in these numbers.
+    pub fn from_light(light: &buzz_light::Light) -> Option<Self> {
+        match buzz_light::shadow_throw(light, 0.0)? {
+            buzz_light::ShadowThrow::Ground { away: Some(a), stretch: Some(s), lamp: None, adjustment } => Some(Self {
+                on: true,
+                angle: a.y.atan2(a.x).to_degrees().rem_euclid(360.0),
+                length: s,
+                offset: adjustment.offset,
+                scale_x: adjustment.scale_x,
+                scale_y: adjustment.scale_y,
+                skew: adjustment.skew_x.to_degrees(),
+                softness: 0.0,
+                darkness: light.shadow_strength,
+                color: Color::BLACK,
+            }),
+            _ => None,
+        }
+    }
+
     /// The shadow `t` of the way from `self` to `to`: every number blended,
     /// the colour mixed, and on or off held from `self` (a shadow does not
     /// fade in by switching on half way).
@@ -143,13 +169,17 @@ pub struct ShadowKey {
     pub frame: u32,
     /// The shadows, by the object casting them. An object not here has none.
     pub shadows: BTreeMap<ObjectId, ObjectShadow>,
-    /// How the frames after this key, up to the next, move between the two.
+    /// How the frames after this key, up to the next, move between the two —
+    /// when `tween` is set.
     pub ease: Easing,
+    /// The frames after this key blend to the next key. Off, the key holds,
+    /// as a layer's keyframe does; a tween is asked for from the row's menu.
+    pub tween: bool,
 }
 
 impl ShadowKey {
     pub fn new(frame: u32) -> Self {
-        Self { frame, shadows: BTreeMap::new(), ease: Easing::Linear }
+        Self { frame, shadows: BTreeMap::new(), ease: Easing::Linear, tween: false }
     }
 }
 
@@ -232,10 +262,10 @@ impl ShadowLayer {
         changed
     }
 
-    /// **Every object's shadow at `frame`**: the key there; between two keys
-    /// each object present in both blended by the first key's ease, one in
-    /// only the earlier key held; after the last key, the last key's; before
-    /// the first, none.
+    /// **Every object's shadow at `frame`**: the key governing it, held; when
+    /// that key is a tween, each object present in it and the next key blended
+    /// by its ease, one in only the earlier key held; after the last key, the
+    /// last key's; before the first, none.
     pub fn state_at(&self, frame: u32) -> BTreeMap<ObjectId, ObjectShadow> {
         self.state_at_in(frame, |_| None)
     }
@@ -256,7 +286,7 @@ impl ShadowLayer {
         let Some(before) = at.checked_sub(1).map(|i| &self.keys[i]) else {
             return BTreeMap::new();
         };
-        let Some(after) = self.keys.get(at) else {
+        let Some(after) = self.keys.get(at).filter(|_| before.tween) else {
             return before.shadows.clone();
         };
         let t = before.ease.apply(((frame - before.frame) as f64 / (after.frame - before.frame) as f64).clamp(0.0, 1.0));
@@ -292,7 +322,7 @@ impl ShadowLayer {
             if !self.has_key_at(frame) {
                 let shadows = self.state_at(frame);
                 let ease = governing.map_or(Easing::Linear, |i| self.keys[i].ease);
-                self.set_key(ShadowKey { frame, shadows, ease });
+                self.set_key(ShadowKey { frame, shadows, ease, tween: false });
             }
             return self.keys.iter_mut().find(|k| k.frame == frame);
         }
@@ -345,7 +375,7 @@ impl ShadowLayer {
             return;
         }
         let ease = self.keys.iter().rev().find(|k| k.frame <= frame).map_or(Easing::Linear, |k| k.ease);
-        self.set_key(ShadowKey { frame, shadows: shown, ease });
+        self.set_key(ShadowKey { frame, shadows: shown, ease, tween: false });
     }
 
     /// One object's shadow set on the key at `frame`, which must exist.
@@ -359,14 +389,20 @@ impl ShadowLayer {
         }
     }
 
-    /// The ease of the key governing `frame` — the Shadow row's tween.
-    pub fn set_ease_at(&mut self, frame: u32, ease: Easing) -> bool {
+    /// **The Shadow row's tween**, on the key governing `frame`: `Some(ease)`
+    /// makes the frames after it blend to the next key by `ease`, `None`
+    /// removes the tween so the key holds again. `false` when locked or there
+    /// is no key.
+    pub fn set_tween_at(&mut self, frame: u32, ease: Option<Easing>) -> bool {
         if self.locked {
             return false;
         }
         match self.keys.iter_mut().rev().find(|k| k.frame <= frame) {
             Some(key) => {
-                key.ease = ease;
+                key.tween = ease.is_some();
+                if let Some(ease) = ease {
+                    key.ease = ease;
+                }
                 true
             }
             None => false,
@@ -397,7 +433,9 @@ mod tests {
 
     #[test]
     fn shadows_blend_between_keys_and_hold_after_the_last() {
-        let layer = layer_with(&[(0, 0.2), (10, 1.2)]);
+        let mut layer = layer_with(&[(0, 0.2), (10, 1.2)]);
+        // Keys hold; the blend is asked for, as the row's Create Tween does.
+        layer.set_tween_at(0, Some(Easing::Linear));
         let length = |f| layer.shadow_at(f, ObjectId(7)).map(|s| s.length);
         assert_eq!(length(0), Some(0.2));
         assert!((length(5).unwrap() - 0.7).abs() < 1e-9, "half way: {:?}", length(5));

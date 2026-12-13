@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::editor::Editor;
+use crate::angle_image::{self, AngleRequest};
+use crate::comfy_profile::{self, AngleChoice};
 use crate::prompt_image::{self, Generated, LoraSlot, Request};
 
 /// Where a finished picture goes.
@@ -24,10 +26,65 @@ pub enum Destination {
     Stage,
 }
 
+/// What the window makes: a picture from a prompt, or a new angle of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Mode {
+    #[default]
+    Prompt,
+    Angle,
+}
+
+/// Which angle(s) the New angle mode makes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AnglePick {
+    /// One of the dropdown's angles, by label; empty is the first.
+    Label(String),
+    /// Every angle of the dropdown, one after the other.
+    All,
+    /// A prompt typed by hand.
+    Custom,
+}
+
+/// What the New angle mode remembers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AngleSettings {
+    pub workflow: String,
+    pub picture: String,
+    pub pick: AnglePick,
+    pub custom_prompt: String,
+    /// The workflow's own 1 MP, rather than the sizes below.
+    pub auto_input: bool,
+    pub input_w: u32,
+    pub input_h: u32,
+    pub same_output: bool,
+    pub output_w: u32,
+    pub output_h: u32,
+}
+
+impl Default for AngleSettings {
+    fn default() -> Self {
+        Self {
+            workflow: String::new(),
+            picture: String::new(),
+            pick: AnglePick::Label(String::new()),
+            custom_prompt: String::new(),
+            auto_input: true,
+            input_w: 1024,
+            input_h: 576,
+            same_output: true,
+            output_w: 2048,
+            output_h: 1152,
+        }
+    }
+}
+
 /// What is remembered between sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub mode: Mode,
+    pub angle: AngleSettings,
     pub workflow: String,
     pub url: String,
     pub positive: String,
@@ -61,6 +118,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            mode: Mode::Prompt,
+            angle: AngleSettings::default(),
             workflow: String::new(),
             url: String::new(),
             positive: String::new(),
@@ -126,13 +185,17 @@ fn output_dir() -> PathBuf {
 enum JobState {
     /// What the job is doing, and how far through the picture it is.
     Running(String, Option<f32>),
-    Done(Result<(Generated, Vec<String>), String>),
+    Done(Result<(Vec<Generated>, Vec<String>), String>),
 }
 
 /// What the window asks the shell to do, which it cannot do itself.
 pub enum Action {
     /// Open a file dialog for the workflow.
     BrowseWorkflow,
+    /// Open a file dialog for the New angle mode's workflow.
+    BrowseAngleWorkflow,
+    /// Open a file dialog for the picture to re-angle.
+    BrowseAnglePicture,
 }
 
 pub struct GenerateImage {
@@ -156,6 +219,13 @@ pub struct GenerateImage {
     memory: Arc<Mutex<ComfyMemory>>,
     /// The window was open last frame — so opening it is noticed.
     was_open: bool,
+    /// New angle mode: the angles the workflow offers, and which file they
+    /// were read from, so editing the path rereads it.
+    angle_choices: Vec<AngleChoice>,
+    angle_read_from: Option<String>,
+    angle_note: String,
+    /// The picture's thumbnail, for the path it was made from, and its size.
+    angle_thumb: Option<(String, egui::TextureHandle, (u32, u32))>,
 }
 
 impl Default for GenerateImage {
@@ -177,6 +247,10 @@ impl Default for GenerateImage {
             job_began: None,
             memory: Arc::new(Mutex::new(ComfyMemory::Unknown)),
             was_open: false,
+            angle_choices: comfy_profile::angle_choices(None),
+            angle_read_from: None,
+            angle_note: String::new(),
+            angle_thumb: None,
         }
     }
 }
@@ -187,6 +261,77 @@ impl GenerateImage {
         self.settings.workflow = path.display().to_string();
         self.read_from = None;
         self.save();
+    }
+
+    /// A workflow chosen in the file dialog, for the New angle mode.
+    pub fn set_angle_workflow(&mut self, path: PathBuf) {
+        self.settings.angle.workflow = path.display().to_string();
+        self.save();
+    }
+
+    /// A picture chosen in the file dialog, for the New angle mode.
+    pub fn set_angle_picture(&mut self, path: PathBuf) {
+        self.settings.angle.picture = path.display().to_string();
+        self.save();
+    }
+
+    /// Read the angle workflow's prompts and model names when its path changes.
+    fn refresh_angle_workflow(&mut self) {
+        if self.settings.angle.workflow.trim().is_empty() {
+            self.settings.angle.workflow = default_angle_workflow().map(|p| p.display().to_string()).unwrap_or_default();
+        }
+        if self.angle_read_from.as_deref() == Some(self.settings.angle.workflow.as_str()) {
+            return;
+        }
+        self.angle_read_from = Some(self.settings.angle.workflow.clone());
+        let parsed = std::fs::read_to_string(self.settings.angle.workflow.trim())
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        self.angle_choices = comfy_profile::angle_choices(parsed.as_ref());
+        self.angle_note = match &parsed {
+            Some(v) => {
+                let m = comfy_profile::qwen_models_from_workflow(v);
+                let loras: Vec<&str> = m.loras.iter().map(|(n, _)| n.as_str()).collect();
+                format!("Loads {} + {} + {}; LoRAs: {}", m.unet, m.vae, m.clip, loras.join(", "))
+            }
+            None => "Built-in settings (Qwen Image Edit 2509 + Multiple-angles LoRA)".into(),
+        };
+    }
+
+    /// The picture's thumbnail, made again when the path changes.
+    fn refresh_angle_thumb(&mut self, ctx: &egui::Context) {
+        let path = self.settings.angle.picture.trim().to_string();
+        if self.angle_thumb.as_ref().map(|t| t.0.as_str()) == Some(path.as_str()) {
+            return;
+        }
+        self.angle_thumb = None;
+        if path.is_empty() {
+            return;
+        }
+        if let Ok(img) = image::open(&path) {
+            let size = (img.width(), img.height());
+            let rgba = img.thumbnail(160, 160).to_rgba8();
+            let dims = [rgba.width() as usize, rgba.height() as usize];
+            let colour = egui::ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw());
+            let tex = ctx.load_texture("generate-image-angle-thumb", colour, egui::TextureOptions::LINEAR);
+            self.angle_thumb = Some((path, tex, size));
+        }
+    }
+
+    /// The angles the settings ask for.
+    fn chosen_angles(&self) -> Vec<AngleChoice> {
+        match &self.settings.angle.pick {
+            AnglePick::All => self.angle_choices.clone(),
+            AnglePick::Custom => vec![AngleChoice { label: "Custom".into(), prompt: self.settings.angle.custom_prompt.trim().to_string() }],
+            AnglePick::Label(l) => self
+                .angle_choices
+                .iter()
+                .find(|c| &c.label == l)
+                .or(self.angle_choices.first())
+                .cloned()
+                .into_iter()
+                .collect(),
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -252,19 +397,27 @@ impl GenerateImage {
             self.settings.seed = random_seed();
         }
         self.save();
-        let req = Request {
-            workflow: PathBuf::from(self.settings.workflow.trim()),
-            url: self.settings.url.clone(),
-            positive: self.settings.positive.clone(),
-            negative: self.settings.negative.clone(),
-            loras: self.loras.clone(),
-            seed: self.settings.seed,
-            size: (self.settings.width.max(64), self.settings.height.max(64)),
-            skip_upscale: self.settings.skip_upscale,
-            start_comfy: self.settings.start_comfy,
-            show_in_comfy: self.settings.show_in_comfy,
-            small_models: self.settings.small_models,
+        enum Job {
+            Prompt(Request),
+            Angle(AngleRequest),
+        }
+        let job = if self.settings.mode == Mode::Angle {
+            let a = &self.settings.angle;
+            let workflow = PathBuf::from(a.workflow.trim());
+            Job::Angle(AngleRequest {
+                picture: PathBuf::from(a.picture.trim()),
+                workflow: workflow.is_file().then_some(workflow),
+                angles: self.chosen_angles(),
+                input: (!a.auto_input).then_some((a.input_w, a.input_h)),
+                output: (!a.same_output).then_some((a.output_w, a.output_h)),
+                seed: self.settings.seed,
+                url: self.settings.url.clone(),
+                start_comfy: self.settings.start_comfy,
+            })
+        } else {
+            Job::Prompt(self.prompt_request())
         };
+        let url = self.settings.url.clone();
         let keep = self.settings.keep_models_loaded;
         let shared = Arc::new(Mutex::new(JobState::Running("Starting…".into(), None)));
         self.job = Some(Arc::clone(&shared));
@@ -278,11 +431,14 @@ impl GenerateImage {
                     *shared.lock().unwrap() = JobState::Running(text.to_string(), fraction);
                     ctx.request_repaint();
                 };
-                let result = prompt_image::generate(&req, &output_dir(), &progress);
+                let result = match &job {
+                    Job::Prompt(req) => prompt_image::generate(req, &output_dir(), &progress).map(|(g, n)| (vec![g], n)),
+                    Job::Angle(req) => angle_image::generate(req, &output_dir(), &progress),
+                };
                 // Not kept: unload them now the picture is in, so the memory
                 // is free for whatever comes next.
                 if !keep
-                    && let Ok(client) = prompt_image::connect(&req.url, false, &|_, _| {})
+                    && let Ok(client) = prompt_image::connect(&url, false, &|_, _| {})
                 {
                     let _ = client.free_memory();
                 }
@@ -290,6 +446,22 @@ impl GenerateImage {
                 ctx.request_repaint();
             })
             .expect("spawn generate-image thread");
+    }
+
+    fn prompt_request(&self) -> Request {
+        Request {
+            workflow: PathBuf::from(self.settings.workflow.trim()),
+            url: self.settings.url.clone(),
+            positive: self.settings.positive.clone(),
+            negative: self.settings.negative.clone(),
+            loras: self.loras.clone(),
+            seed: self.settings.seed,
+            size: (self.settings.width.max(64), self.settings.height.max(64)),
+            skip_upscale: self.settings.skip_upscale,
+            start_comfy: self.settings.start_comfy,
+            show_in_comfy: self.settings.show_in_comfy,
+            small_models: self.settings.small_models,
+        }
     }
 
     /// A finished job: into the document, and into the preview.
@@ -306,7 +478,11 @@ impl GenerateImage {
         self.ask_memory(ctx);
         match done {
             Err(e) => self.status = Some(format!("Failed: {e}")),
-            Ok((picture, notes)) => {
+            Ok((pictures, notes)) => {
+                let Some(picture) = pictures.first().cloned() else {
+                    self.status = Some("Failed: ComfyUI returned no picture".into());
+                    return;
+                };
                 let stem = picture.file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 // **Into the Library always**, then onto the stage when asked:
                 // a picture that could not be placed (a locked layer, say) is
@@ -318,6 +494,16 @@ impl GenerateImage {
                         .map(|a| (a.id, a.name.clone()))
                         .map_err(|e| e.to_string());
                 });
+                // The other angles of a run: into the Library, not placed.
+                let mut rest_added = 0;
+                for other in pictures.iter().skip(1) {
+                    let name = other.file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    editor.doc.edit("Generate Image", |scene| {
+                        if scene.add_image(&name, &other.bytes).is_ok() {
+                            rest_added += 1;
+                        }
+                    });
+                }
                 editor.doc.end_gesture();
                 let mut text = match &added {
                     Ok((id, name)) => match self.settings.destination {
@@ -339,6 +525,15 @@ impl GenerateImage {
                     },
                     Err(e) => format!("Generated, but could not add it: {e}"),
                 };
+                if pictures.len() > 1 && added.is_ok() {
+                    match self.settings.destination {
+                        Destination::Stage if text.starts_with("Placed") => {
+                            text = format!("{} angles added to the Library; the first placed on the stage", 1 + rest_added);
+                        }
+                        Destination::Stage => {}
+                        Destination::Library => text = format!("{} angles added to the Library", 1 + rest_added),
+                    }
+                }
                 for n in notes {
                     text.push_str(&format!("\nNote: {n}"));
                 }
@@ -416,6 +611,140 @@ impl GenerateImage {
         });
     }
 
+    /// The New angle mode's controls; returns what the shell must do for them.
+    fn angle_ui(&mut self, ui: &mut egui::Ui, selected: Option<&Arc<buzz_scene::ImageAsset>>) -> Option<Action> {
+        let mut action = None;
+        egui::Grid::new("generate-image-angle-source").num_columns(2).show(ui, |ui| {
+            ui.label("Angle workflow");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.settings.angle.workflow).desired_width(300.0))
+                    .on_hover_text("workflows/multiple_scene_angles-v1.0.json: the models and the angle prompts are read from it");
+                if ui.button("Browse\u{2026}").clicked() {
+                    action = Some(Action::BrowseAngleWorkflow);
+                }
+            });
+            ui.end_row();
+            ui.label("Picture");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.settings.angle.picture).desired_width(220.0));
+                if ui.button("Browse\u{2026}").clicked() {
+                    action = Some(Action::BrowseAnglePicture);
+                }
+                if ui
+                    .add_enabled(selected.is_some(), egui::Button::new("Use selected"))
+                    .on_hover_text("The bitmap selected on the stage, or in the Library")
+                    .clicked()
+                    && let Some(asset) = selected
+                {
+                    match save_source(asset) {
+                        Ok(path) => self.settings.angle.picture = path.display().to_string(),
+                        Err(e) => self.status = Some(format!("Could not use the selected picture: {e}")),
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("ComfyUI");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.url)
+                    .hint_text("found automatically (8188\u{2013}8208, 8000)")
+                    .desired_width(300.0),
+            )
+            .on_hover_text("e.g. http://127.0.0.1:8000 — leave empty to find it");
+            ui.end_row();
+        });
+        ui.label(egui::RichText::new(&self.angle_note).small().weak());
+        let picture_size = self.angle_thumb.as_ref().map(|t| t.2);
+        if let Some((_, tex, (w, h))) = &self.angle_thumb {
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new(tex).fit_to_exact_size(tex.size_vec2()));
+                ui.label(egui::RichText::new(format!("{w} \u{d7} {h} px")).small().weak());
+            });
+        }
+
+        ui.separator();
+        egui::Grid::new("generate-image-angle-params").num_columns(2).show(ui, |ui| {
+            ui.label("Angle");
+            let current = match &self.settings.angle.pick {
+                AnglePick::All => "All angles".to_string(),
+                AnglePick::Custom => "Custom\u{2026}".to_string(),
+                AnglePick::Label(l) => self
+                    .angle_choices
+                    .iter()
+                    .find(|c| &c.label == l)
+                    .or(self.angle_choices.first())
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default(),
+            };
+            egui::ComboBox::from_id_salt("generate-image-angle-pick").selected_text(current).show_ui(ui, |ui| {
+                for c in &self.angle_choices {
+                    let on = matches!(&self.settings.angle.pick, AnglePick::Label(l) if *l == c.label);
+                    if ui.selectable_label(on, &c.label).on_hover_text(&c.prompt).clicked() {
+                        self.settings.angle.pick = AnglePick::Label(c.label.clone());
+                    }
+                }
+                if ui.selectable_label(self.settings.angle.pick == AnglePick::All, "All angles").clicked() {
+                    self.settings.angle.pick = AnglePick::All;
+                }
+                if ui.selectable_label(self.settings.angle.pick == AnglePick::Custom, "Custom\u{2026}").clicked() {
+                    self.settings.angle.pick = AnglePick::Custom;
+                }
+            });
+            ui.end_row();
+            if self.settings.angle.pick == AnglePick::Custom {
+                ui.label("Prompt");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.angle.custom_prompt)
+                        .hint_text("e.g. Rotate the camera 30 degrees to the left.")
+                        .desired_width(300.0),
+                );
+                ui.end_row();
+            }
+            ui.label("Input size");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut self.settings.angle.auto_input, "Auto (the workflow's 1 MP)");
+                if !self.settings.angle.auto_input {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.settings.angle.input_w).range(256..=4096).speed(16));
+                        ui.label("\u{d7}");
+                        ui.add(egui::DragValue::new(&mut self.settings.angle.input_h).range(256..=4096).speed(16));
+                        if ui
+                            .add_enabled(picture_size.is_some(), egui::Button::new("From picture").small())
+                            .on_hover_text("The picture's shape at about 1 MP")
+                            .clicked()
+                            && let Some((w, h)) = picture_size
+                        {
+                            (self.settings.angle.input_w, self.settings.angle.input_h) = about_one_megapixel(w, h);
+                        }
+                    });
+                }
+            });
+            ui.end_row();
+            ui.label("Output size");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut self.settings.angle.same_output, "Same as input");
+                if !self.settings.angle.same_output {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.settings.angle.output_w).range(64..=8192).speed(16));
+                        ui.label("\u{d7}");
+                        ui.add(egui::DragValue::new(&mut self.settings.angle.output_h).range(64..=8192).speed(16));
+                        if ui.small_button("\u{d7}2").on_hover_text("Twice the input size").clicked() {
+                            let a = &mut self.settings.angle;
+                            let (w, h) = if a.auto_input { picture_size.unwrap_or((a.input_w, a.input_h)) } else { (a.input_w * 2, a.input_h * 2) };
+                            (a.output_w, a.output_h) = (w.clamp(64, 8192), h.clamp(64, 8192));
+                        }
+                    });
+                    let a = &self.settings.angle;
+                    let larger = a.auto_input || a.output_w > a.input_w || a.output_h > a.input_h;
+                    if larger {
+                        ui.label(egui::RichText::new("upscaled with RealESRGAN \u{d7}4, then resized").small().weak());
+                    }
+                }
+            });
+            ui.end_row();
+        });
+        action
+    }
+
     /// Draw the window; returns what the shell must do for it.
     pub fn show(&mut self, ctx: &egui::Context, editor: &mut Editor) -> Option<Action> {
         // A job finishes whether or not the window is still open.
@@ -429,6 +758,11 @@ impl GenerateImage {
             self.ask_memory(ctx);
         }
         self.refresh_workflow();
+        if self.settings.mode == Mode::Angle {
+            self.refresh_angle_workflow();
+            self.refresh_angle_thumb(ctx);
+        }
+        let selected = selected_bitmap(editor);
         let mut action = None;
         let mut open = true;
         let running = self.is_running();
@@ -442,61 +776,70 @@ impl GenerateImage {
             .max_height(ctx.content_rect().height() - 60.0)
             .show(ctx, |ui| {
               egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new("generate-image-source").num_columns(2).show(ui, |ui| {
-                    ui.label("Workflow");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.settings.workflow).desired_width(300.0))
-                            .on_hover_text("A workflow saved from ComfyUI (Workflow ▸ Save, or Export API)");
-                        if ui.button("Browse\u{2026}").clicked() {
-                            action = Some(Action::BrowseWorkflow);
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("ComfyUI");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.url)
-                            .hint_text("found automatically (8188\u{2013}8208, 8000)")
-                            .desired_width(300.0),
-                    )
-                    .on_hover_text("e.g. http://127.0.0.1:8000 — leave empty to find it");
-                    ui.end_row();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.settings.mode, Mode::Prompt, "From a prompt");
+                    ui.selectable_value(&mut self.settings.mode, Mode::Angle, "New angle of a picture");
                 });
-                if let Some(note) = &self.workflow_note {
-                    ui.label(egui::RichText::new(note).small().weak());
-                }
-
                 ui.separator();
-                ui.label("Positive prompt");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.settings.positive)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("What the picture should show"),
-                );
-                ui.label("Negative prompt");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.settings.negative)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("What it must not show \u{2014} empty keeps the workflow's own"),
-                );
-
-                if !self.loras.is_empty() {
-                    ui.separator();
-                    ui.label("LoRA strength");
-                    for l in &mut self.loras {
+                if self.settings.mode == Mode::Prompt {
+                    egui::Grid::new("generate-image-source").num_columns(2).show(ui, |ui| {
+                        ui.label("Workflow");
                         ui.horizontal(|ui| {
-                            let short: String = l.name.trim_end_matches(".safetensors").chars().take(36).collect();
-                            ui.label(short).on_hover_text(&l.name);
-                            if ui
-                                .add(egui::Slider::new(&mut l.strength, 0.0..=2.0).step_by(0.01).fixed_decimals(2))
-                                .on_hover_text("0 turns the LoRA off; 1 is its full trained strength")
-                                .changed()
-                            {
-                                self.settings.lora_strengths.insert(l.name.clone(), l.strength);
+                            ui.add(egui::TextEdit::singleline(&mut self.settings.workflow).desired_width(300.0))
+                                .on_hover_text("A workflow saved from ComfyUI (Workflow ▸ Save, or Export API)");
+                            if ui.button("Browse\u{2026}").clicked() {
+                                action = Some(Action::BrowseWorkflow);
                             }
                         });
+                        ui.end_row();
+                        ui.label("ComfyUI");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.url)
+                                .hint_text("found automatically (8188\u{2013}8208, 8000)")
+                                .desired_width(300.0),
+                        )
+                        .on_hover_text("e.g. http://127.0.0.1:8000 — leave empty to find it");
+                        ui.end_row();
+                    });
+                    if let Some(note) = &self.workflow_note {
+                        ui.label(egui::RichText::new(note).small().weak());
                     }
+
+                    ui.separator();
+                    ui.label("Positive prompt");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.settings.positive)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("What the picture should show"),
+                    );
+                    ui.label("Negative prompt");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.settings.negative)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("What it must not show \u{2014} empty keeps the workflow's own"),
+                    );
+
+                    if !self.loras.is_empty() {
+                        ui.separator();
+                        ui.label("LoRA strength");
+                        for l in &mut self.loras {
+                            ui.horizontal(|ui| {
+                                let short: String = l.name.trim_end_matches(".safetensors").chars().take(36).collect();
+                                ui.label(short).on_hover_text(&l.name);
+                                if ui
+                                    .add(egui::Slider::new(&mut l.strength, 0.0..=2.0).step_by(0.01).fixed_decimals(2))
+                                    .on_hover_text("0 turns the LoRA off; 1 is its full trained strength")
+                                    .changed()
+                                {
+                                    self.settings.lora_strengths.insert(l.name.clone(), l.strength);
+                                }
+                            });
+                        }
+                    }
+                } else if let Some(a) = self.angle_ui(ui, selected.as_ref()) {
+                    action = Some(a);
                 }
 
                 ui.separator();
@@ -507,6 +850,7 @@ impl GenerateImage {
                         ui.checkbox(&mut self.settings.random_seed, "New seed each time");
                     });
                     ui.end_row();
+                    if self.settings.mode == Mode::Prompt {
                     ui.label("Size");
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut self.settings.width).range(64..=4096).speed(8));
@@ -525,6 +869,7 @@ impl GenerateImage {
                     ui.checkbox(&mut self.settings.show_in_comfy, "Show the run in ComfyUI")
                         .on_hover_text("Opens ComfyUI's page on this workflow, with your prompt, seed, size and LoRA strengths in it, and shows each node as it runs");
                     ui.end_row();
+                    }
                     ui.label("");
                     ui.checkbox(&mut self.settings.start_comfy, "Start ComfyUI if it isn't running")
                         .on_hover_text("Starts your Comfy Desktop install in the background (log: ~/.config/BuzzAnimate/comfyui.log). It keeps running after BuzzAnimate quits, so the next picture is quick");
@@ -629,7 +974,13 @@ impl GenerateImage {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let ready = !self.settings.positive.trim().is_empty() && !self.settings.workflow.trim().is_empty();
+                    let ready = match self.settings.mode {
+                        Mode::Prompt => !self.settings.positive.trim().is_empty() && !self.settings.workflow.trim().is_empty(),
+                        Mode::Angle => {
+                            std::path::Path::new(self.settings.angle.picture.trim()).is_file()
+                                && self.chosen_angles().iter().all(|c| !c.prompt.is_empty())
+                        }
+                    };
                     if running {
                         ui.spinner();
                         if ui.button("Cancel").clicked() {
@@ -705,11 +1056,75 @@ impl GenerateImage {
             self.settings.apply_memory();
             self.save();
         }
-        if self.settings.url != before.url || self.settings.workflow != before.workflow {
+        if self.settings.url != before.url
+            || self.settings.workflow != before.workflow
+            || self.settings.mode != before.mode
+            || self.settings.angle != before.angle
+        {
             self.save();
         }
         action
     }
+}
+
+/// The bitmap the user has selected: an instance on the stage, else one in the Library.
+fn selected_bitmap(editor: &Editor) -> Option<Arc<buzz_scene::ImageAsset>> {
+    let on_stage = editor.selection.ids().into_iter().find_map(|id| {
+        let (_, object) = editor.doc.scene().find_object(id)?;
+        let buzz_scene::ObjectKind::Shape(shape) = &object.kind else { return None };
+        let Some(buzz_scene::Paint::Image(fill)) = shape.fill.as_ref().map(|f| &f.paint) else { return None };
+        (fill.asset.width > 0 && fill.asset.height > 0 && !buzz_scene::is_trace_texture(&fill.asset)).then(|| fill.asset.clone())
+    });
+    on_stage.or_else(|| match editor.library.selected_media {
+        Some(buzz_ui::library_panel::LibraryMedia::Picture(id)) => editor.doc.scene().images().get(id).cloned(),
+        _ => None,
+    })
+}
+
+/// The selected bitmap's pixels as a PNG under `angle_sources/`, for the
+/// picture box.
+fn save_source(asset: &buzz_scene::ImageAsset) -> Result<PathBuf, String> {
+    let name: String = asset
+        .name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = output_dir().join("angle_sources");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let file = dir.join(format!("{}.png", if name.is_empty() { "picture" } else { &name }));
+    let rgba = image::RgbaImage::from_raw(asset.width, asset.height, asset.pixels.as_ref().clone()).ok_or("the bitmap has no pixels")?;
+    rgba.save(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// The first `multiple_scene_angles*.json` in a `workflows/` folder beside the
+/// running program's repo (walking up from the exe), else the current
+/// directory's `workflows/`.
+fn default_angle_workflow() -> Option<PathBuf> {
+    let first_in = |dir: &std::path::Path| -> Option<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+                name.starts_with("multiple_scene_angles") && name.ends_with(".json") && !name.ends_with(".api.json")
+            })
+            .collect();
+        found.sort();
+        found.into_iter().next()
+    };
+    let exe = std::env::current_exe().ok();
+    let repo = exe.as_deref().and_then(|e| e.ancestors().skip(1).find(|d| d.join("workflows").is_dir()));
+    repo.and_then(|d| first_in(&d.join("workflows"))).or_else(|| first_in(&PathBuf::from("workflows")))
+}
+
+/// A size of about 1 MP with the picture's aspect, in multiples of 16.
+fn about_one_megapixel(w: u32, h: u32) -> (u32, u32) {
+    let aspect = w.max(1) as f64 / h.max(1) as f64;
+    let nw = (1_048_576.0 * aspect).sqrt();
+    let round = |v: f64| ((((v / 16.0).round() as u32) * 16).max(256)).min(4096);
+    (round(nw), round(nw / aspect))
 }
 
 fn random_seed() -> u64 {

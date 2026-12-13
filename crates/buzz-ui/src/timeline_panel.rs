@@ -3378,15 +3378,25 @@ fn shadow_fill() -> Color32 {
     }
 }
 
-/// What one cell of the Shadow row shows: a key, a blank key (no shadows
-/// from there), the span after a key, or its end.
+/// What one cell of the Shadow row shows, drawn as a layer's frames are: a
+/// key, a blank key (no shadows from there), a span that holds the key before
+/// it and ends on the frame before the next key (or at `end`). With keys, the
+/// frames before the first key are a span from a drawn blank key at frame 1
+/// (the built-in shadows hold there); with none, only that blank key is drawn.
+/// This is drawing only — none of it is a stored key.
 fn shadow_cell(layer: &buzz_scene::ShadowLayer, frame: u32, end: u32) -> FrameKind {
-    match layer.keys().iter().find(|k| k.frame == frame) {
+    let keys = layer.keys();
+    match keys.iter().find(|k| k.frame == frame) {
         Some(key) if key.shadows.values().any(|s| s.on) => FrameKind::Keyframe,
         Some(_) => FrameKind::BlankKeyframe,
-        None if !layer.keys().is_empty() && frame > layer.keys()[0].frame && frame < end => FrameKind::Span,
-        None if !layer.keys().is_empty() && frame > layer.keys()[0].frame && frame == end => FrameKind::SpanEnd,
-        None => FrameKind::Empty,
+        None if frame == 0 => FrameKind::BlankKeyframe,
+        None if keys.is_empty() => FrameKind::Empty,
+        None if frame < keys[0].frame => {
+            if frame + 1 == keys[0].frame { FrameKind::SpanEnd } else { FrameKind::Span }
+        }
+        None if frame > end => FrameKind::Empty,
+        None if frame == end || layer.has_key_at(frame + 1) => FrameKind::SpanEnd,
+        None => FrameKind::Span,
     }
 }
 
@@ -3428,8 +3438,11 @@ fn shadow_row(
         let x = grid_left + frame as f32 * cell_width;
         let cell = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(cell_width, height));
         let kind = shadow_cell(layer, frame, end);
-        let blending = layer.keys().len() > 1 && frame < last && !layer.has_key_at(frame) && layer.keys()[0].frame < frame;
-        let tween = blending.then_some(TweenCell { tint, complete: true, arrow: false });
+        // The tween wash only on the run after a key that was made a tween
+        // and has a later key to run to; a plain hold has none.
+        let at = layer.keys().partition_point(|k| k.frame <= frame);
+        let tweened = at.checked_sub(1).is_some_and(|i| layer.keys()[i].tween) && at < layer.keys().len();
+        let tween = tweened.then_some(TweenCell { tint, complete: true, arrow: true });
         draw_frame_cell(
             &painter,
             cell,
@@ -3581,7 +3594,20 @@ fn shadow_row(
             }
         }
         ui.separator();
-        for tween in [TweenRequest::Classic, TweenRequest::Motion] {
+        // Where the playhead goes: the run's first frame, else the frame the
+        // menu opened on.
+        let at = match (frame, selected_here) {
+            (Some(f), Some((a, b))) if (a..=b).contains(&f) => a,
+            (Some(f), _) => f,
+            (None, _) => state.current_frame,
+        };
+        let tweened = layer.keys().iter().rev().find(|k| k.frame <= at).is_some_and(|k| k.tween);
+        let tweens: &[TweenRequest] = if tweened {
+            &[TweenRequest::Classic, TweenRequest::Motion, TweenRequest::Remove]
+        } else {
+            &[TweenRequest::Classic, TweenRequest::Motion]
+        };
+        for tween in tweens.iter().copied() {
             if ui.button(tween.label()).clicked() {
                 out.tween = Some(tween);
                 ui.close();

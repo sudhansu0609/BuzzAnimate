@@ -72,19 +72,31 @@ pub fn shortcut_editor(
     // (Escape cancels the capture rather than binding it). The event is removed
     // so the same press does not also run the command that key already does.
     if let Some(command) = state.capturing {
-        let captured = ctx.input_mut(|i| {
-            let at = i
-                .events
-                .iter()
-                .position(|e| matches!(e, Event::Key { pressed: true, .. }))?;
-            match i.events.remove(at) {
-                Event::Key { key, modifiers, .. } => Some((key, modifiers)),
-                _ => None,
-            }
-        });
-        if let Some((key, modifiers)) = captured {
-            if key != Key::Escape {
-                let chord = KeyChord::from_shortcut(egui::KeyboardShortcut::new(modifiers, key));
+        // A number-pad press comes first: egui reports it as the top-row key,
+        // so `take` also removes that egui key and it is bound as a chord of
+        // its own.
+        // `Some(None)` is Escape: the capture ends with nothing bound.
+        let captured: Option<Option<KeyChord>> =
+            if let Some(press) = crate::numpad::take(ctx, |_| true) {
+                Some(Some(crate::numpad::chord(&press)))
+            } else {
+                ctx.input_mut(|i| {
+                    let at = i
+                        .events
+                        .iter()
+                        .position(|e| matches!(e, Event::Key { pressed: true, .. }))?;
+                    match i.events.remove(at) {
+                        Event::Key { key, modifiers, .. } => Some(if key == Key::Escape {
+                            None
+                        } else {
+                            Some(KeyChord::from_shortcut(egui::KeyboardShortcut::new(modifiers, key)))
+                        }),
+                        _ => None,
+                    }
+                })
+            };
+        if let Some(chord) = captured {
+            if let Some(chord) = chord {
                 let target = command_label(command);
                 let keys = chord.label();
                 let already = workspace

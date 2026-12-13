@@ -2172,6 +2172,9 @@ pub fn bindable_commands() -> Vec<Command> {
     let mut all = palette_commands();
     all.extend(super::workspace::PanelId::ALL.iter().map(|p| Command::TogglePanel(*p)));
     all.extend(super::tools::all_tools().into_iter().map(Command::SelectTool));
+    all.extend(super::align::Align::ALL.iter().map(|op| Command::Align { op: *op, to_stage: false }));
+    all.extend(super::align::Distribute::ALL.iter().map(|op| Command::Distribute(*op)));
+    all.extend(super::align::MatchSize::ALL.iter().map(|op| Command::MatchSize(*op)));
     let mut seen = std::collections::HashSet::new();
     all.retain(|c| seen.insert(*c));
     all
@@ -2190,6 +2193,9 @@ pub fn command_label(c: Command) -> String {
             }
         }
         Command::TogglePanel(p) => format!("Window ▸ {}", p.title()),
+        Command::Align { op, .. } => format!("Align {}", op.label()),
+        Command::Distribute(op) => format!("Distribute {}", op.label()),
+        Command::MatchSize(op) => format!("Match Size: {}", op.label()),
         other => other.label().to_string(),
     }
 }

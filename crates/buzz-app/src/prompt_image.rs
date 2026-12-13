@@ -21,7 +21,7 @@ use crate::comfy_profile;
 
 /// How long one picture may take, a cold model load included: Z-Image Turbo
 /// reads ~20 GB of weights the first time.
-const GENERATE_TIMEOUT: Duration = Duration::from_secs(1200);
+pub(crate) const GENERATE_TIMEOUT: Duration = Duration::from_secs(1200);
 /// A cold ComfyUI start: Python, PyTorch and every custom node to import.
 const START_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -350,27 +350,15 @@ fn cache_dir() -> PathBuf {
         .join("comfy_api_cache")
 }
 
-/// Run one picture to the end, reporting each stage as ComfyUI reaches it.
-pub fn generate(req: &Request, out_dir: &Path, progress: Progress<'_>) -> Result<(Generated, Vec<String>), String> {
-    progress("Connecting to ComfyUI…", None);
-    let client = connect(&req.url, req.start_comfy, progress)?;
-    progress("Preparing the workflow…", None);
-    let (api, mut notes, bound) = prepare(req, &client)?;
-    if req.show_in_comfy {
-        match show_in_comfy(req, &client, &bound) {
-            Ok(Some(note)) => notes.push(note),
-            Ok(None) => {}
-            Err(e) => notes.push(format!("could not show the workflow in ComfyUI: {e}")),
-        }
-    }
+/// Queue `api` and wait for it, reporting each stage as ComfyUI reaches it.
+/// ComfyUI's live feed runs on a thread of its own while the job is queued and
+/// waited for; `wait` (history polling) stays the word on when it is done.
+pub fn run_watched(client: &ComfyClient, api: Value, progress: Progress<'_>) -> Result<Vec<Output>, String> {
     let stages = Stages::of(&api);
     progress("Queued — waiting for ComfyUI…", Some(0.0));
-
-    // ComfyUI's live feed on a thread of its own while the job is queued and
-    // waited for; `wait` (history polling) stays the word on when it is done.
     let stop = std::sync::atomic::AtomicBool::new(false);
     let prompt_id: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let outputs = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut run = RunState::default();
             let _ = client.watch(&stop, |message| {
@@ -389,7 +377,23 @@ pub fn generate(req: &Request, out_dir: &Path, progress: Progress<'_>) -> Result
         })();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         result
-    })?;
+    })
+}
+
+/// Run one picture to the end, reporting each stage as ComfyUI reaches it.
+pub fn generate(req: &Request, out_dir: &Path, progress: Progress<'_>) -> Result<(Generated, Vec<String>), String> {
+    progress("Connecting to ComfyUI…", None);
+    let client = connect(&req.url, req.start_comfy, progress)?;
+    progress("Preparing the workflow…", None);
+    let (api, mut notes, bound) = prepare(req, &client)?;
+    if req.show_in_comfy {
+        match show_in_comfy(req, &client, &bound) {
+            Ok(Some(note)) => notes.push(note),
+            Ok(None) => {}
+            Err(e) => notes.push(format!("could not show the workflow in ComfyUI: {e}")),
+        }
+    }
+    let outputs = run_watched(&client, api, progress)?;
     let pick = best_output(&outputs).ok_or("ComfyUI finished but returned no picture")?;
     progress("Fetching the picture…", Some(1.0));
     let bytes = client.view(pick)?;
@@ -617,7 +621,7 @@ fn fill_ui_workflow(ui: &mut Value, req: &Request, bound: &comfy_profile::Bound)
 
 /// ComfyUI's history lists previews (`temp`) beside saves (`output`); the
 /// saved picture is the finished one.
-fn best_output(outputs: &[Output]) -> Option<&Output> {
+pub(crate) fn best_output(outputs: &[Output]) -> Option<&Output> {
     outputs.iter().find(|o| o.kind == "output").or_else(|| outputs.first())
 }
 

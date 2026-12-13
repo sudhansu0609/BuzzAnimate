@@ -839,6 +839,10 @@ pub enum Pick {
     AiSceneImage,
     /// The ComfyUI workflow for AI ▸ Generate Image.
     GenerateWorkflow,
+    /// The angle workflow for AI ▸ Generate Image ▸ New angle of a picture.
+    AngleWorkflow,
+    /// The picture to re-angle there.
+    AnglePicture,
     /// A recording to use as the Voices panel's take.
     VoiceTake,
     /// An Animate keyboard-shortcut file to bring over.
@@ -1593,6 +1597,9 @@ pub struct App {
     os_pen_moves: Vec<Option<f64>>,
     /// [`Self::os_pen_moves`] for the frame being built, taken with egui's input.
     frame_pen_moves: Vec<Option<f64>>,
+    /// Number-pad key presses seen at the window, before egui merges Num 4 with
+    /// the top-row 4. Handed to `buzz_ui::numpad::set_frame` every frame.
+    numpad_presses: Vec<buzz_ui::numpad::NumpadPress>,
     /// The last pressure the OS reported for a pen press or drag, cleared by
     /// any mouse event that was not a pen's — what a press takes when egui only
     /// calls the drag started a frame or two after the button went down.
@@ -2187,6 +2194,7 @@ impl App {
             pen_pressure: None,
             os_pen_moves: Vec::new(),
             frame_pen_moves: Vec::new(),
+            numpad_presses: Vec::new(),
             os_pen_last: None,
             pan_last_screen: None,
             quit_prompt: false,
@@ -3548,7 +3556,7 @@ fn update_bone(
 fn script_shortcuts(ctx: &egui::Context, workspace: &buzz_ui::Workspace) -> Vec<Command> {
     let mut out = Vec::new();
     for shortcut in workspace.shortcuts_for(Command::ToggleActionsPanel) {
-        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+        if ctx.input_mut(|i| consume_exact(i, &shortcut)) {
             out.push(Command::ToggleActionsPanel);
             break;
         }
@@ -3563,11 +3571,12 @@ fn script_shortcuts(ctx: &egui::Context, workspace: &buzz_ui::Workspace) -> Vec<
     let test_keys = workspace.shortcuts_for(Command::TestMovie);
     let mut keys = run_keys.clone();
     keys.extend(test_keys.iter().copied().filter(|k| !run_keys.contains(k)));
-    // Most modifiers first: egui ignores an extra Shift, so ⌘Enter would
-    // otherwise take ⌘⇧Enter as well.
+    // Matching is exact (`consume_exact`, Animate parity: an extra Shift or
+    // Alt no longer falls through to the plainer key). Most modifiers first
+    // is kept; it does no harm.
     keys.sort_by_key(|k| std::cmp::Reverse(modifier_count(k.modifiers)));
     for shortcut in keys {
-        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+        if ctx.input_mut(|i| consume_exact(i, &shortcut)) {
             let editor_focused = ctx.memory(|m| m.has_focus(egui::Id::new(buzz_ui::actions_panel::CODE_EDITOR_ID)));
             let run = run_keys.contains(&shortcut);
             let test = test_keys.contains(&shortcut);
@@ -3650,6 +3659,53 @@ fn tablet_pressure_now() -> Option<f64> {
 /// The letter is read the way egui-winit reads it — the logical key, falling
 /// back to the physical one — because ⌥C on a Mac types "ç", and it is the
 /// physical key that says C was pressed.
+/// **Note a number-pad key press before egui merges it with the top row.**
+///
+/// egui-winit reports Num 4 and 4 as the same `Key::Num4` and Num `*` as no
+/// key, so a keymap that gives them different jobs (Animate's eye scripts on
+/// the pad, the hand scripts on the top row) could not be matched through egui.
+/// The physical key says which was pressed. Only with Num Lock on — the
+/// logical key is then a character; with it off the pad is arrows and Home —
+/// and number-pad Enter stays plain Enter. Repeats count, as egui's do.
+fn capture_numpad_key(
+    state: &mut egui_winit::State,
+    event: &WindowEvent,
+    out: &mut Vec<buzz_ui::numpad::NumpadPress>,
+) {
+    use buzz_ui::numpad::NumpadPress;
+    use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
+    let WindowEvent::KeyboardInput { event, .. } = event else {
+        return;
+    };
+    if event.state != ElementState::Pressed || !matches!(event.logical_key, WinitKey::Character(_)) {
+        return;
+    }
+    let PhysicalKey::Code(code) = event.physical_key else {
+        return;
+    };
+    use egui::Key as K;
+    let (key, egui_key) = match code {
+        KeyCode::Numpad0 => ("0", Some(K::Num0)),
+        KeyCode::Numpad1 => ("1", Some(K::Num1)),
+        KeyCode::Numpad2 => ("2", Some(K::Num2)),
+        KeyCode::Numpad3 => ("3", Some(K::Num3)),
+        KeyCode::Numpad4 => ("4", Some(K::Num4)),
+        KeyCode::Numpad5 => ("5", Some(K::Num5)),
+        KeyCode::Numpad6 => ("6", Some(K::Num6)),
+        KeyCode::Numpad7 => ("7", Some(K::Num7)),
+        KeyCode::Numpad8 => ("8", Some(K::Num8)),
+        KeyCode::Numpad9 => ("9", Some(K::Num9)),
+        KeyCode::NumpadAdd => ("+", Some(K::Plus)),
+        KeyCode::NumpadSubtract => ("-", Some(K::Minus)),
+        KeyCode::NumpadMultiply => ("*", None),
+        KeyCode::NumpadDivide => ("/", Some(K::Slash)),
+        KeyCode::NumpadDecimal => (".", Some(K::Period)),
+        KeyCode::NumpadEqual => ("=", None),
+        _ => return,
+    };
+    out.push(NumpadPress { key, modifiers: state.egui_input().modifiers, egui_key });
+}
+
 fn restore_clipboard_key(state: &mut egui_winit::State, event: &WindowEvent) {
     use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
     let WindowEvent::KeyboardInput { event, .. } = event else {
@@ -3827,9 +3883,8 @@ const SCRIPT_SHORTCUT_COMMANDS: &[Command] = &[Command::ToggleActionsPanel, Comm
 /// bound costs nothing per frame.
 fn bindable_command(id: &str) -> Option<Command> {
     static TABLE: std::sync::LazyLock<std::collections::HashMap<String, Command>> = std::sync::LazyLock::new(|| {
-        buzz_ui::command::palette_commands()
+        buzz_ui::command::bindable_commands()
             .into_iter()
-            .chain(buzz_ui::workspace::PanelId::ALL.iter().map(|p| Command::TogglePanel(*p)))
             .filter(|c| !matches!(c, Command::SelectTool(_)))
             .filter(|c| !KEYBOARD_COMMANDS.contains(c) && !SCRIPT_SHORTCUT_COMMANDS.contains(c))
             .map(|c| (buzz_ui::workspace::command_id(c), c))
@@ -3851,6 +3906,72 @@ fn modifier_count(m: egui::Modifiers) -> usize {
         .into_iter()
         .filter(|on| *on)
         .count()
+}
+
+/// **Consume a key press only when its modifiers match exactly** (Animate
+/// parity, 2026-12-13). egui's `consume_shortcut` matches logically and
+/// ignores an extra Shift or Alt, so a key Animate gives a command BuzzAnimate
+/// lacks (Ctrl+Shift+E, Alt+F6, Shift+W...) fell through to the plainer
+/// binding and ran the wrong thing. Animate never does that.
+///
+/// Ctrl/Command match as `cmd_ctrl_matches` does, Alt must be equal, Shift
+/// must be equal — except that a held Shift is allowed when the shortcut has
+/// none and the key is a symbol (not a letter, F-key or named key), since
+/// symbols such as `+` are typed with Shift on some layouts.
+fn consume_exact(i: &mut egui::InputState, shortcut: &egui::KeyboardShortcut) -> bool {
+    use egui::Key;
+    let key = shortcut.logical_key;
+    let named = matches!(
+        key,
+        Key::ArrowDown
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::Enter
+            | Key::Escape
+            | Key::Tab
+            | Key::Backspace
+            | Key::Delete
+            | Key::Insert
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Space
+    );
+    let letter = matches!(
+        key,
+        Key::A | Key::B | Key::C | Key::D | Key::E | Key::F | Key::G | Key::H | Key::I
+            | Key::J | Key::K | Key::L | Key::M | Key::N | Key::O | Key::P | Key::Q
+            | Key::R | Key::S | Key::T | Key::U | Key::V | Key::W | Key::X | Key::Y | Key::Z
+    );
+    let f_key = matches!(
+        key,
+        Key::F1 | Key::F2 | Key::F3 | Key::F4 | Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9
+            | Key::F10 | Key::F11 | Key::F12 | Key::F13 | Key::F14 | Key::F15 | Key::F16
+            | Key::F17 | Key::F18 | Key::F19 | Key::F20 | Key::F21 | Key::F22 | Key::F23
+            | Key::F24 | Key::F25 | Key::F26 | Key::F27 | Key::F28 | Key::F29 | Key::F30
+            | Key::F31 | Key::F32 | Key::F33 | Key::F34 | Key::F35
+    );
+    let shift_free = !shortcut.modifiers.shift && !letter && !f_key && !named;
+    let pattern = shortcut.modifiers;
+    let at = i.events.iter().position(|event| {
+        matches!(
+            event,
+            egui::Event::Key { key: k, pressed: true, modifiers, .. }
+                if *k == key
+                    && modifiers.alt == pattern.alt
+                    && modifiers.cmd_ctrl_matches(pattern)
+                    && (modifiers.shift == pattern.shift || (shift_free && modifiers.shift))
+        )
+    });
+    match at {
+        Some(index) => {
+            i.events.remove(index);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Collect commands raised by the keyboard, and the shelf scripts whose keys
@@ -3898,13 +4019,50 @@ fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> (Vec<Command>,
     }
 
     // **One list: commands, tools and the shelf's scripts, most specific
-    // first.** egui matches a shortcut *logically* — an extra Shift or Alt held
-    // down is ignored — so a bare `1` would also fire on ⌥⌘1, and `R` on
-    // Shift+R, unless the bindings with more modifiers are tried first. A
-    // keymap brought over from Animate is full of exactly those pairs (an eye
-    // on `1` and its reverse on ⌥⌘1), which is why commands, tools and scripts
-    // cannot each be matched in a loop of their own.
+    // first.** Matching is exact (`consume_exact`) because Animate matches
+    // modifiers exactly: egui's own `consume_shortcut` ignores an extra Shift
+    // or Alt, which let Ctrl+Shift+E run the plainer binding Animate never
+    // would. A keymap brought over from Animate is full of pairs like an eye
+    // on `1` and its reverse on ⌥⌘1, so commands, tools and scripts are
+    // matched in one list, most specific first (harmless now, kept).
     let plain = ctx.input(|i| !i.modifiers.any());
+
+    // **Number-pad keys first**, matched on what the window saw because egui
+    // cannot tell Num 4 from 4. A press nobody wants is left alone, and its
+    // egui key then fires the top-row binding as before.
+    {
+        let mut pad: Vec<(buzz_ui::workspace::KeyChord, Bound)> = Vec::new();
+        for (name, chords) in &editor.workspace.script_keys {
+            for chord in chords.iter().filter(|c| c.numpad) {
+                pad.push((chord.clone(), Bound::Script(name.clone())));
+            }
+        }
+        let mut commands: Vec<Command> = KEYBOARD_COMMANDS.to_vec();
+        for id in editor.workspace.keymap.keys().chain(editor.workspace.extra_keys.keys()) {
+            if let Some(command) = bindable_command(id)
+                && !commands.contains(&command)
+            {
+                commands.push(command);
+            }
+        }
+        for tool in tool_catalogue::all_tools() {
+            commands.push(Command::SelectTool(tool));
+        }
+        for command in commands {
+            for chord in editor.workspace.keys_of(command).into_iter().filter(|c| c.numpad) {
+                pad.push((chord, Bound::Command(command)));
+            }
+        }
+        for (chord, target) in pad {
+            if buzz_ui::numpad::take(ctx, |p| buzz_ui::numpad::chord(p).same_keys(&chord)).is_some() {
+                match target {
+                    Bound::Command(command) => out.push(command),
+                    Bound::Script(name) => scripts.push(name),
+                }
+            }
+        }
+    }
+
     let mut bound: Vec<(egui::KeyboardShortcut, Bound)> = Vec::new();
     // The person's own commands first: at equal specificity a key they gave a
     // shelf command beats a built-in default left on the same key.
@@ -3949,7 +4107,7 @@ fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> (Vec<Command>,
         {
             continue;
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+        if ctx.input_mut(|i| consume_exact(i, &shortcut)) {
             match target {
                 Bound::Command(command) => out.push(command),
                 Bound::Script(name) => scripts.push(name),
@@ -3959,13 +4117,13 @@ fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> (Vec<Command>,
 
     // Animate also accepts Ctrl+Y / Cmd+Y for redo.
     let redo_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
-    if ctx.input_mut(|i| i.consume_shortcut(&redo_shortcut)) {
+    if ctx.input_mut(|i| consume_exact(i, &redo_shortcut)) {
         out.push(Command::Redo);
     }
     #[cfg(target_os = "macos")]
     {
         let ctrl_y = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y);
-        if ctx.input_mut(|i| i.consume_shortcut(&ctrl_y)) {
+        if ctx.input_mut(|i| consume_exact(i, &ctrl_y)) {
             out.push(Command::Redo);
         }
     }
@@ -5326,11 +5484,20 @@ impl App {
         self.snapshots_dialog(&ctx);
         self.estate_dialog(&ctx);
         self.pasteboard_colour_dialog(&ctx);
-        if let Some(crate::generate_image::Action::BrowseWorkflow) = self.generate_image.show(&ctx, &mut self.editor) {
-            self.ask_for_path(
+        match self.generate_image.show(&ctx, &mut self.editor) {
+            Some(crate::generate_image::Action::BrowseWorkflow) => self.ask_for_path(
                 crate::dialogs::Request::open_file().filter("ComfyUI workflow", &["json"]),
                 Pick::GenerateWorkflow,
-            );
+            ),
+            Some(crate::generate_image::Action::BrowseAngleWorkflow) => self.ask_for_path(
+                crate::dialogs::Request::open_file().filter("ComfyUI workflow", &["json"]),
+                Pick::AngleWorkflow,
+            ),
+            Some(crate::generate_image::Action::BrowseAnglePicture) => self.ask_for_path(
+                crate::dialogs::Request::open_file().filter("Pictures", &["png", "jpg", "jpeg", "webp"]),
+                Pick::AnglePicture,
+            ),
+            None => {}
         }
         // The shortcut editor writes straight into the workspace keymap; save it
         // when it reports a change, the way every other preference is saved.
@@ -14662,6 +14829,8 @@ impl App {
             Pick::ExportFla => self.export_fla_to(path),
             Pick::AiSceneImage => self.ai_scene_from_image_from(path),
             Pick::GenerateWorkflow => self.generate_image.set_workflow(path),
+            Pick::AngleWorkflow => self.generate_image.set_angle_workflow(path),
+            Pick::AnglePicture => self.generate_image.set_angle_picture(path),
             Pick::BringFromFile => self.bring_load_file(path),
         }
     }
@@ -22293,6 +22462,9 @@ impl App {
 
         let raw_input = active.egui_state.take_egui_input(&active.window);
         let egui_ctx = active.egui_ctx.clone();
+        // This frame's number-pad presses, even when there are none, so last
+        // frame's never linger.
+        buzz_ui::numpad::set_frame(&egui_ctx, std::mem::take(&mut self.numpad_presses));
 
         // A theme change asked for last frame: restyle before anything is
         // drawn, so the whole window changes at once rather than a panel at a
@@ -23436,6 +23608,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         let response = active.egui_state.on_window_event(&active.window, &event);
         restore_clipboard_key(&mut active.egui_state, &event);
+        capture_numpad_key(&mut active.egui_state, &event, &mut self.numpad_presses);
         // **Not for `RedrawRequested`:** egui-winit answers every one of those
         // with `repaint: true`, so asking for a redraw here made each frame
         // order the next one and an idle document re-rendered forever (Bimari5:
@@ -26366,7 +26539,7 @@ mod idle_tests {
     fn imported_keys_fire_the_most_specific_binding() {
         use buzz_ui::workspace::KeyChord;
         let mut app = App::new(GpuPreference::Automatic);
-        let chord = |command: bool, alt: bool, shift: bool, key: &str| KeyChord { command, ctrl: false, alt, shift, key: key.into() };
+        let chord = |command: bool, alt: bool, shift: bool, key: &str| KeyChord { command, ctrl: false, alt, shift, numpad: false, key: key.into() };
         let ws = &mut app.editor.workspace;
         ws.script_keys.insert("eyeBottomLeft".into(), vec![chord(false, false, false, "1")]);
         ws.script_keys.insert("RevEyeBottomLeft".into(), vec![chord(true, true, false, "1")]);
@@ -26430,7 +26603,7 @@ mod idle_tests {
     #[test]
     fn a_key_given_to_any_menu_command_runs_it() {
         use buzz_ui::workspace::KeyChord;
-        let chord = KeyChord { command: true, ctrl: false, alt: true, shift: true, key: "F11".into() };
+        let chord = KeyChord { command: true, ctrl: false, alt: true, shift: true, numpad: false, key: "F11".into() };
         let mods = egui::Modifiers::COMMAND | egui::Modifiers::ALT | egui::Modifiers::SHIFT;
         let mut app = App::new(GpuPreference::Automatic);
         let base = app.editor.workspace.clone();
@@ -26461,7 +26634,7 @@ mod idle_tests {
     fn the_users_keys_for_menu_commands_run_them() {
         use buzz_ui::workspace::KeyChord;
         let mut app = App::new(GpuPreference::Automatic);
-        let chord = |alt: bool, shift: bool, key: &str| KeyChord { command: false, ctrl: false, alt, shift, key: key.into() };
+        let chord = |alt: bool, shift: bool, key: &str| KeyChord { command: false, ctrl: false, alt, shift, numpad: false, key: key.into() };
         let ws = &mut app.editor.workspace;
         ws.keymap.insert("FlipHorizontal".into(), Some(chord(false, false, "Z")));
         ws.keymap.insert("SelectTool(Zoom)".into(), None);
@@ -26489,7 +26662,7 @@ mod idle_tests {
         // The Actions panel and Test Movie, read before the panels, follow the keymap.
         let ws = &mut app.editor.workspace;
         ws.keymap.insert("ToggleActionsPanel".into(), Some(chord(true, false, "F2")));
-        ws.keymap.insert("TestMovie".into(), Some(KeyChord { command: true, ctrl: false, alt: false, shift: true, key: "Enter".into() }));
+        ws.keymap.insert("TestMovie".into(), Some(KeyChord { command: true, ctrl: false, alt: false, shift: true, numpad: false, key: "Enter".into() }));
         let ctx = egui::Context::default();
         let mut script_press = |key: egui::Key, modifiers: egui::Modifiers| {
             let input = egui::RawInput {

@@ -362,6 +362,10 @@ pub struct ShadowKeyDto {
     pub frame: u32,
     #[serde(default)]
     pub ease: buzz_scene::Easing,
+    /// The frames after this key blend to the next key (a tween was asked for).
+    /// Files from before keys held load as `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tween: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadows: Vec<ObjectShadowDto>,
 }
@@ -400,6 +404,7 @@ impl ShadowLayerDto {
                 .map(|k| ShadowKeyDto {
                     frame: k.frame,
                     ease: k.ease,
+                    tween: k.tween,
                     shadows: k
                         .shadows
                         .iter()
@@ -429,6 +434,7 @@ impl ShadowLayerDto {
         for k in &self.keys {
             let mut key = buzz_scene::ShadowKey::new(k.frame);
             key.ease = k.ease;
+            key.tween = k.tween;
             for s in &k.shadows {
                 key.shadows.insert(
                     buzz_scene::ObjectId(s.object),

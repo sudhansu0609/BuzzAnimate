@@ -125,3 +125,14 @@
 - **A key that is already used moves to the action you are editing** — the newest assignment wins. The other action keeps its other keys, and a line at the top says where the key came from. This includes tool letters and Commands-shelf scripts.
 - **Reset** brings an action's default keys back (taking them from anyone using them now). **Reset all** returns every command, tool and panel to its defaults.
 - Your keys are saved with your workspace and come back on the next launch.
+- **Number-pad keys are keys of their own.** Num 4 and the top-row 4 can do different things, as in Animate. Press a number-pad key while adding one and it is saved as "Num 4". This needs Num Lock on. A number-pad key with nothing on it does what the top-row key does.
+- **Modifiers must match exactly**, as in Animate. Ctrl+Shift+E does not run what is on Ctrl+E. A symbol such as + may still be typed with Shift.
+
+### Bringing your Animate keys over
+
+**Commands ▸ Import Animate Shortcuts** lists the keymaps in your Adobe Animate settings, newest version first, with **(active)** marking the one Animate uses. Click one to give BuzzAnimate the same keys:
+
+- menu commands, tools and panels;
+- your Commands-shelf scripts, number-pad keys included.
+
+The status line says how many keys came over and which BuzzAnimate defaults were moved off keys Animate uses. Keys for Animate commands BuzzAnimate does not have are skipped. A BuzzAnimate command already on such a key keeps it.

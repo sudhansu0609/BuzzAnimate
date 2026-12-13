@@ -401,7 +401,7 @@ mod tests {
     }
 
     fn bind(script: &str, key: &str, ctrl: bool) -> core::KeyBinding {
-        core::KeyBinding { script: script.into(), chord: KeyChord { command: false, ctrl, alt: false, shift: false, key: key.into() } }
+        core::KeyBinding { script: script.into(), chord: KeyChord { command: false, ctrl, alt: false, shift: false, numpad: false, key: key.into() } }
     }
 
     /// The script lookup is case-insensitive, like Animate's own command names.

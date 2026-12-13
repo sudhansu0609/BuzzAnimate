@@ -288,7 +288,15 @@ pub fn missing_models(info: &Value, api: &Value) -> Vec<String> {
                 continue;
             }
             let spec = ["required", "optional"].iter().find_map(|g| info.get(class)?.get("input")?.get(*g)?.get(key));
-            let Some(choices) = spec.and_then(|s| s.get(0)).and_then(Value::as_array) else { continue };
+            // Old shape `[["a","b"], {..}]`, new shape `["COMBO", {"options": ["a","b"], ..}]`.
+            let choices = spec.and_then(|s| s.get(0)).and_then(Value::as_array).or_else(|| {
+                let s = spec?;
+                if s.get(0).and_then(Value::as_str) != Some("COMBO") {
+                    return None;
+                }
+                s.get(1)?.get("options")?.as_array()
+            });
+            let Some(choices) = choices else { continue };
             if !choices.iter().filter_map(Value::as_str).any(|c| norm(c) == norm(file)) {
                 let line = format!("{file} is not installed");
                 if !out.contains(&line) {
@@ -336,29 +344,230 @@ pub fn angle_prompt(camera: &str, left: bool) -> Option<&'static str> {
     })
 }
 
+/// The model files of the Qwen angle graph: UNET, VAE, text encoder and the
+/// LoRAs chained onto the model, each at its strength.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QwenAngleModels {
+    pub unet: String,
+    pub vae: String,
+    pub clip: String,
+    pub loras: Vec<(String, f32)>,
+}
+
+impl Default for QwenAngleModels {
+    /// What the producer and backdrops use: Lightning, then the angles LoRA.
+    fn default() -> Self {
+        Self {
+            unet: QWEN_UNET.into(),
+            vae: QWEN_VAE.into(),
+            clip: QWEN_CLIP.into(),
+            loras: vec![(QWEN_LORA_LIGHTNING.into(), 1.0), (QWEN_LORA_ANGLES.into(), 1.0)],
+        }
+    }
+}
+
+/// One camera angle the window offers: the name shown and the prompt sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AngleChoice {
+    pub label: String,
+    pub prompt: String,
+}
+
+/// The eight angles of his flow, as (label, today's text). The order is the
+/// order of the dropdown.
+const ANGLE_LABELS: [(&str, &str); 8] = [
+    ("Close-up", "Turn the camera to a close-up."),
+    ("Wide angle", "Turn the camera to a wide-angle lens."),
+    ("Aerial view", "Turn the camera to an aerial view."),
+    ("Low angle", "Turn the camera to a low-angle view."),
+    ("45° left", "Rotate the camera 45 degrees to the left."),
+    ("45° right", "Rotate the camera 45 degrees to the right."),
+    ("90° left", "Rotate the camera 90 degrees to the left."),
+    ("90° right", "Rotate the camera 90 degrees to the right."),
+];
+
+/// Which of the eight a prompt text says (index into [`ANGLE_LABELS`]).
+fn angle_slot(text: &str) -> Option<usize> {
+    let t = text.to_lowercase();
+    let has = |w: &str| t.contains(w);
+    if has("close-up") || has("close up") {
+        Some(0)
+    } else if has("wide-angle") || has("wide angle") {
+        Some(1)
+    } else if has("aerial") {
+        Some(2)
+    } else if has("low-angle") || has("low angle") {
+        Some(3)
+    } else if has("45") && has("left") {
+        Some(4)
+    } else if has("45") && has("right") {
+        Some(5)
+    } else if has("90") && has("left") {
+        Some(6)
+    } else if has("90") && has("right") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+/// The angles to offer: always the eight, with the prompt text read from the
+/// workflow's `PrimitiveStringMultiline` nodes when it has them; a prompt node
+/// that is none of the eight follows, labelled by its title without "Prompt ".
+pub fn angle_choices(workflow: Option<&Value>) -> Vec<AngleChoice> {
+    let mut texts: [Option<String>; 8] = Default::default();
+    let mut extra: Vec<AngleChoice> = Vec::new();
+    let nodes = workflow.and_then(|w| w.get("nodes")).and_then(Value::as_array);
+    for node in nodes.into_iter().flatten() {
+        if node.get("type").and_then(Value::as_str) != Some("PrimitiveStringMultiline") {
+            continue;
+        }
+        let Some(text) = node.get("widgets_values").and_then(|w| w.get(0)).and_then(Value::as_str) else { continue };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match angle_slot(text) {
+            Some(i) => {
+                if texts[i].is_none() {
+                    texts[i] = Some(text.to_string());
+                }
+            }
+            None => {
+                let title = node.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                let label = title.strip_prefix("Prompt ").unwrap_or(title).trim();
+                let label = if label.is_empty() { text.chars().take(24).collect() } else { label.to_string() };
+                extra.push(AngleChoice { label, prompt: text.to_string() });
+            }
+        }
+    }
+    let mut out: Vec<AngleChoice> = ANGLE_LABELS
+        .iter()
+        .zip(texts)
+        .map(|((label, today), read)| AngleChoice { label: (*label).into(), prompt: read.unwrap_or_else(|| (*today).into()) })
+        .collect();
+    out.extend(extra);
+    out
+}
+
+/// The model files his workflow loads, from its nodes and its subgraphs'
+/// nodes; anything the file does not name keeps the default.
+pub fn qwen_models_from_workflow(workflow: &Value) -> QwenAngleModels {
+    let mut found = QwenAngleModels::default();
+    let mut loras: Vec<(String, f32)> = Vec::new();
+    let subgraphs = workflow
+        .pointer("/definitions/subgraphs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("nodes").and_then(Value::as_array));
+    let tops = workflow.get("nodes").and_then(Value::as_array);
+    for node in tops.into_iter().chain(subgraphs).flatten() {
+        // Bypassed or muted nodes never run.
+        if matches!(node.get("mode").and_then(Value::as_u64), Some(2 | 4)) {
+            continue;
+        }
+        let w = node.get("widgets_values");
+        let name = w.and_then(|w| w.get(0)).and_then(Value::as_str).filter(|n| !n.trim().is_empty());
+        let Some(name) = name else { continue };
+        match node.get("type").and_then(Value::as_str).unwrap_or("") {
+            "UNETLoader" => found.unet = name.into(),
+            "VAELoader" => found.vae = name.into(),
+            "CLIPLoader" => found.clip = name.into(),
+            "LoraLoaderModelOnly" => {
+                let strength = w.and_then(|w| w.get(1)).and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                if !loras.iter().any(|(n, _)| n == name) {
+                    loras.push((name.into(), strength));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !loras.is_empty() {
+        found.loras = loras;
+    }
+    found
+}
+
+/// Round to a multiple of 16, at least 256 (the sizes Qwen takes cleanly).
+fn round_input(v: u32) -> u32 {
+    (((v + 8) / 16) * 16).max(256)
+}
+
+/// A LoRA strength as JSON: whole numbers stay integers, as in the graph the
+/// producer has always sent.
+fn strength_json(s: f32) -> Value {
+    if s.fract() == 0.0 { Value::from(s as i64) } else { Value::from(s as f64) }
+}
+
 /// The Qwen Image Edit 2509 API graph of one "Generate ..." subgraph of his
 /// flow, built from that subgraph's own node settings (Lightning then
 /// Multiple-angles LoRA, ModelSamplingAuraFlow 3, CFGNorm 1, picture scaled to
 /// 1 MP, KSampler euler/simple 4 steps cfg 1, an empty negative prompt).
 /// `image` is the name of the uploaded wide picture.
 pub fn qwen_angle_graph(image: &str, prompt: &str, seed: u64, prefix: &str) -> Value {
-    json!({
-        "1": {"class_type": "VAELoader", "inputs": {"vae_name": QWEN_VAE}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": QWEN_CLIP, "type": "qwen_image", "device": "default"}},
-        "3": {"class_type": "UNETLoader", "inputs": {"unet_name": QWEN_UNET, "weight_dtype": "default"}},
-        "4": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["3", 0], "lora_name": QWEN_LORA_LIGHTNING, "strength_model": 1}},
-        "5": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["4", 0], "lora_name": QWEN_LORA_ANGLES, "strength_model": 1}},
-        "6": {"class_type": "LoadImage", "inputs": {"image": image}},
-        "7": {"class_type": "ImageScaleToTotalPixels", "inputs": {"image": ["6", 0], "upscale_method": "nearest-exact", "megapixels": 1, "resolution_steps": 1}},
-        "8": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["5", 0], "shift": 3}},
-        "9": {"class_type": "CFGNorm", "inputs": {"model": ["8", 0], "strength": 1}},
-        "10": {"class_type": "VAEEncode", "inputs": {"pixels": ["7", 0], "vae": ["1", 0]}},
-        "11": {"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"clip": ["2", 0], "vae": ["1", 0], "image1": ["7", 0], "prompt": prompt}},
-        "12": {"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"clip": ["2", 0], "vae": ["1", 0], "image1": ["7", 0], "prompt": ""}},
-        "13": {"class_type": "KSampler", "inputs": {"model": ["9", 0], "positive": ["11", 0], "negative": ["12", 0], "latent_image": ["10", 0], "seed": seed, "steps": 4, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "denoise": 1}},
-        "14": {"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": ["1", 0]}},
-        "15": {"class_type": "SaveImage", "inputs": {"images": ["14", 0], "filename_prefix": prefix}}
-    })
+    qwen_angle_graph_sized(&QwenAngleModels::default(), image, prompt, seed, prefix, None, None, None)
+}
+
+/// [`qwen_angle_graph`] with the models and the sizes chosen. `input` is the
+/// size the picture is scaled to before editing (`None`: 1 MP, as the flow
+/// does); `output` the size of the saved picture (`None` or equal to the input:
+/// as the model made it). A larger output goes through `upscaler` (a model
+/// file) and is then resized to the exact size; without one it is only resized.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen_angle_graph_sized(
+    models: &QwenAngleModels,
+    image: &str,
+    prompt: &str,
+    seed: u64,
+    prefix: &str,
+    input: Option<(u32, u32)>,
+    output: Option<(u32, u32)>,
+    upscaler: Option<&str>,
+) -> Value {
+    let mut g = Map::new();
+    g.insert("1".into(), json!({"class_type": "VAELoader", "inputs": {"vae_name": models.vae}}));
+    g.insert("2".into(), json!({"class_type": "CLIPLoader", "inputs": {"clip_name": models.clip, "type": "qwen_image", "device": "default"}}));
+    g.insert("3".into(), json!({"class_type": "UNETLoader", "inputs": {"unet_name": models.unet, "weight_dtype": "default"}}));
+    // The first two LoRAs keep ids 4 and 5; more go past the fixed ids.
+    let mut model = json!(["3", 0]);
+    for (i, (name, strength)) in models.loras.iter().enumerate() {
+        let id = if i < 2 { (4 + i).to_string() } else { (100 + i).to_string() };
+        g.insert(id.clone(), json!({"class_type": "LoraLoaderModelOnly", "inputs": {"model": model, "lora_name": name, "strength_model": strength_json(*strength)}}));
+        model = json!([id, 0]);
+    }
+    g.insert("6".into(), json!({"class_type": "LoadImage", "inputs": {"image": image}}));
+    let input = input.map(|(w, h)| (round_input(w), round_input(h)));
+    match input {
+        None => g.insert("7".into(), json!({"class_type": "ImageScaleToTotalPixels", "inputs": {"image": ["6", 0], "upscale_method": "nearest-exact", "megapixels": 1, "resolution_steps": 1}})),
+        Some((w, h)) => g.insert("7".into(), json!({"class_type": "ImageScale", "inputs": {"image": ["6", 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"}})),
+    };
+    g.insert("8".into(), json!({"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model, "shift": 3}}));
+    g.insert("9".into(), json!({"class_type": "CFGNorm", "inputs": {"model": ["8", 0], "strength": 1}}));
+    g.insert("10".into(), json!({"class_type": "VAEEncode", "inputs": {"pixels": ["7", 0], "vae": ["1", 0]}}));
+    g.insert("11".into(), json!({"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"clip": ["2", 0], "vae": ["1", 0], "image1": ["7", 0], "prompt": prompt}}));
+    g.insert("12".into(), json!({"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"clip": ["2", 0], "vae": ["1", 0], "image1": ["7", 0], "prompt": ""}}));
+    g.insert("13".into(), json!({"class_type": "KSampler", "inputs": {"model": ["9", 0], "positive": ["11", 0], "negative": ["12", 0], "latent_image": ["10", 0], "seed": seed, "steps": 4, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "denoise": 1}}));
+    g.insert("14".into(), json!({"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": ["1", 0]}}));
+    // What the editor produced is the input size, or ~1 MP when that is automatic.
+    let mut last = json!(["14", 0]);
+    if let Some((ow, oh)) = output {
+        let larger = match input {
+            Some((iw, ih)) => ow > iw || oh > ih,
+            None => (ow as u64) * (oh as u64) > 1_048_576,
+        };
+        if input != Some((ow, oh)) {
+            if larger && let Some(model) = upscaler {
+                g.insert("16".into(), json!({"class_type": "UpscaleModelLoader", "inputs": {"model_name": model}}));
+                g.insert("17".into(), json!({"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["16", 0], "image": last}}));
+                last = json!(["17", 0]);
+            }
+            g.insert("18".into(), json!({"class_type": "ImageScale", "inputs": {"image": last, "upscale_method": "lanczos", "width": ow, "height": oh, "crop": "center"}}));
+            last = json!(["18", 0]);
+        }
+    }
+    g.insert("15".into(), json!({"class_type": "SaveImage", "inputs": {"images": last, "filename_prefix": prefix}}));
+    Value::Object(g)
 }
 
 // ------------------------------------------------------------------ cache

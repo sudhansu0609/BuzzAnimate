@@ -409,6 +409,7 @@ impl AnimateKey {
             ctrl: false,
             alt: self.alt,
             shift: self.shift,
+            numpad: false,
             key,
         })
     }

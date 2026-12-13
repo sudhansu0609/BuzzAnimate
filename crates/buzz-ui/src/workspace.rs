@@ -720,6 +720,12 @@ pub struct KeyChord {
     pub alt: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shift: bool,
+    /// A number-pad key. egui reports Num 4 and the top-row 4 as the same
+    /// `Key::Num4`, so a number-pad chord is told apart here and matched by
+    /// `numpad` before egui merges the press. Its `key` is "0"–"9", "+", "-",
+    /// "*", "/", "." or "=".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numpad: bool,
     /// The key's egui name, e.g. "A", "F5", "Enter".
     pub key: String,
 }
@@ -733,12 +739,18 @@ impl KeyChord {
             ctrl: m.ctrl,
             alt: m.alt,
             shift: m.shift,
+            numpad: false,
             key: shortcut.logical_key.name().to_string(),
         }
     }
 
     /// Rebuild an egui shortcut, or `None` if the key name is not one egui knows.
     pub fn to_shortcut(&self) -> Option<egui::KeyboardShortcut> {
+        // A number-pad chord has no egui key of its own, so nothing that matches
+        // through egui can take it.
+        if self.numpad {
+            return None;
+        }
         let key = egui::Key::ALL
             .iter()
             .copied()
@@ -768,6 +780,7 @@ impl KeyChord {
         norm(self) == norm(other)
             && self.alt == other.alt
             && self.shift == other.shift
+            && self.numpad == other.numpad
             && self.key == other.key
     }
 
@@ -791,6 +804,9 @@ impl KeyChord {
         let mut out = parts.join("+");
         if !out.is_empty() {
             out.push('+');
+        }
+        if self.numpad {
+            out.push_str("Num ");
         }
         out.push_str(&self.key);
         out
@@ -1272,12 +1288,30 @@ impl Workspace {
         self.extra_keys.clear();
     }
 
-    /// Every key that raises `command`, as chords.
+    /// Every key that raises `command`, as chords. **Number-pad chords are
+    /// listed too**: `shortcuts_for` cannot hold them (egui has no key for
+    /// them), but `set_keys` and `add_key` rebuild a command's keys from this
+    /// list, so leaving them out would drop them on the next edit.
     pub fn keys_of(&self, command: crate::command::Command) -> Vec<KeyChord> {
-        self.shortcuts_for(command)
+        let id = command_id(command);
+        let mut keys: Vec<KeyChord> = self
+            .shortcuts_for(command)
             .into_iter()
             .map(KeyChord::from_shortcut)
-            .collect()
+            .collect();
+        let pad = self
+            .keymap
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .chain(self.extra_keys.get(&id).into_iter().flatten())
+            .filter(|k| k.numpad);
+        for key in pad {
+            if !keys.iter().any(|k| k.same_keys(key)) {
+                keys.push(key.clone());
+            }
+        }
+        keys
     }
 
     /// Set the complete list of keys for a command, in order. A list equal to
@@ -3186,6 +3220,7 @@ mod tests {
             ctrl: true,
             alt: true,
             shift: false,
+            numpad: false,
             key: "P".to_string(),
         };
         ws.rebind(cmd, chord.clone());
@@ -3212,6 +3247,7 @@ mod tests {
                 ctrl: false,
                 alt: false,
                 shift: true,
+                numpad: false,
                 key: "S".into(),
             },
         );

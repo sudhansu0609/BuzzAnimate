@@ -11431,23 +11431,41 @@ impl Editor {
             return;
         }
         if self.shadow_selected {
-            // The Shadow row blends between its keys; its tween is how: Motion
-            // eases in and out, anything else is even.
+            // Shadow keys hold, as a layer's do; the row blends between two
+            // keys only when asked: Create Tween sets it on the key governing
+            // the playhead (Motion eases in and out, anything else is even),
+            // Remove Tween sets it back to a hold.
             let frame = self.current_frame;
-            let ease = if tween.kind == buzz_scene::TweenKind::Motion {
-                buzz_scene::camera_track::SMOOTH
+            let ease = if !tween.is_active() {
+                None
+            } else if tween.kind == buzz_scene::TweenKind::Motion {
+                Some(buzz_scene::camera_track::SMOOTH)
             } else {
-                buzz_scene::Easing::Linear
+                Some(buzz_scene::Easing::Linear)
             };
             if self.doc.scene().shadow_layer().locked {
                 self.status = Some(SHADOWS_LOCKED.into());
                 return;
             }
+            let keys = self.doc.scene().shadow_layer().keys();
+            let governing = keys.iter().rposition(|k| k.frame <= frame);
+            if governing.is_none() {
+                self.status = Some("Tween: key the Shadow row first (F6)".into());
+                return;
+            }
+            if ease.is_some() && governing.is_some_and(|i| i + 1 >= keys.len()) {
+                self.status = Some("Tween: a later Shadow keyframe is needed".into());
+                return;
+            }
             let mut set = false;
-            self.doc.edit("Shadow Tween", |scene| {
-                set = scene.shadow_layer_mut().set_ease_at(frame, ease);
+            self.doc.edit(if ease.is_some() { "Shadow Tween" } else { "Remove Shadow Tween" }, |scene| {
+                set = scene.shadow_layer_mut().set_tween_at(frame, ease);
             });
-            self.status = Some(if set { "Shadow tween set".into() } else { "Tween: key the Shadow row first (F6)".into() });
+            self.status = Some(match (set, ease.is_some()) {
+                (true, true) => "Shadow tween set".into(),
+                (true, false) => "Shadow tween removed".into(),
+                (false, _) => "Tween: key the Shadow row first (F6)".into(),
+            });
             return;
         }
         if self.camera_selected {
@@ -13721,15 +13739,32 @@ impl Editor {
         found
     }
 
+    /// **The shadow the frame's light throws**, as the renderer picks it
+    /// (document.rs, where the frame's rig is resolved): the rig at `frame`,
+    /// the built-in character sun when nothing lights the picture (main
+    /// timeline only), then its key light as numbers. `None` when that cannot
+    /// be said (a lamp, a wall fall, shadows off).
+    fn shadow_thrown_at(scene: &buzz_scene::Scene, frame: u32) -> Option<buzz_scene::ObjectShadow> {
+        let rig = scene.lights().resolved_at_rate(frame, scene.stage().frame_rate.max(1.0)).into_owned();
+        let rig = match scene.edit_path().is_empty() {
+            true => rig.with_character_shadows().unwrap_or(rig),
+            false => rig,
+        };
+        rig.key().and_then(buzz_scene::ObjectShadow::from_light)
+    }
+
     /// **Insert Keyframe on the Shadow row at `frame`**: the key as shown
-    /// there; and when no shadow is on in it, every character gets
-    /// `ObjectShadow::default()` so something appears at once (user
-    /// 2026-12-13: "the shadow layer does nothing"). Returns whether anything
-    /// changed, the names given a shadow, and whether none was on to begin with.
+    /// there (Animate's new keyframe copies the picture); and when no shadow
+    /// is on in it, every character gets the shadow the frame's light throws
+    /// (`seed`), so F6 keeps what the picture shows (user 2026-12-13: "I
+    /// pressed F6 and shadows vanished"). `seed` is `ObjectShadow::default()`
+    /// only when no light throws one. Returns whether anything changed, the
+    /// names given a shadow, and whether none was on to begin with.
     fn key_shadows_as_inserted(
         scene: &mut buzz_scene::Scene,
         frame: u32,
         characters: &[(ObjectId, String)],
+        seed: buzz_scene::ObjectShadow,
     ) -> (bool, Vec<String>, bool) {
         let had = scene.shadow_layer().has_key_at(frame);
         let shown = scene.shadow_state_at(frame);
@@ -13738,7 +13773,7 @@ impl Editor {
         let mut names = Vec::new();
         if none_on {
             for (id, name) in characters {
-                if scene.shadow_layer_mut().put_shadow(frame, *id, buzz_scene::ObjectShadow::default()) {
+                if scene.shadow_layer_mut().put_shadow(frame, *id, seed) {
                     names.push(name.clone());
                 }
             }
@@ -13750,7 +13785,11 @@ impl Editor {
     /// shadows or found no character to give them to.
     fn shadow_seed_status(frame: u32, names: &[String], none_on: bool) -> Option<String> {
         if !names.is_empty() {
-            Some(format!("Shadow keyframe at frame {}: shadows for {} \u{2014} set them in Properties", frame + 1, names.join(", ")))
+            Some(format!(
+                "Shadow keyframe at frame {}: shadows for {} \u{2014} as the light throws them; change them in Properties \u{25b8} Object Shadows",
+                frame + 1,
+                names.join(", ")
+            ))
         } else if none_on {
             Some(format!(
                 "Shadow keyframe at frame {} \u{2014} no character on stage; give objects shadows in Properties \u{25b8} Object Shadows",
@@ -13801,11 +13840,17 @@ impl Editor {
         } else {
             Vec::new()
         };
+        // What the frame's light throws, once per frame, for F6 to key.
+        let seeds: Vec<buzz_scene::ObjectShadow> = if matches!(op, FrameOp::InsertKeyframe) {
+            (first..=last).map(|f| Self::shadow_thrown_at(self.doc.scene(), f).unwrap_or_default()).collect()
+        } else {
+            Vec::new()
+        };
         self.doc.edit(op.label(), |scene| match op {
             FrameOp::InsertKeyframe => {
                 // Keyed as drawn: each object's shadow as its own pose shows it.
                 for (i, frame) in (first..=last).enumerate() {
-                    let (did, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters[i]);
+                    let (did, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters[i], seeds[i]);
                     changed |= did;
                     if i == 0 {
                         seeded = (names, none_on);
@@ -13814,11 +13859,11 @@ impl Editor {
             }
             FrameOp::InsertBlankKeyframe => {
                 for (i, frame) in (first..=last).enumerate() {
-                    let ease = scene.shadow_layer().keys().iter().rev().find(|k| k.frame <= frame).map_or_else(Default::default, |k| k.ease);
                     // An explicit off entry for each object shown and each
-                    // character: "no shadows from here" removes the grey ones too.
+                    // character: "no shadows from here" removes the grey ones
+                    // too. The key holds; a tween is the row menu's to ask for.
                     let shown = scene.shadow_state_at(frame);
-                    let mut key = buzz_scene::ShadowKey { ease, ..buzz_scene::ShadowKey::new(frame) };
+                    let mut key = buzz_scene::ShadowKey::new(frame);
                     for id in shown.keys().copied().chain(characters[i].iter().map(|(id, _)| *id)) {
                         let base = shown.get(&id).copied().unwrap_or_default();
                         key.shadows.insert(id, buzz_scene::ObjectShadow { on: false, ..base });
@@ -13913,7 +13958,9 @@ impl Editor {
             for key in &keys {
                 let to = key.frame as i64 + delta as i64;
                 if to >= 0 {
-                    scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { frame: to as u32, ..key.clone() });
+                    // A copy is a new key and holds; a moved key keeps its tween.
+                    let tween = key.tween && !copy;
+                    scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { frame: to as u32, tween, ..key.clone() });
                 }
             }
         });
@@ -13988,7 +14035,7 @@ impl Editor {
                 scene.shadow_layer_mut().remove_key(frame);
             }
             for key in &keys {
-                scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { frame: at + key.frame, ..key.clone() });
+                scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { frame: at + key.frame, tween: false, ..key.clone() });
             }
         });
         self.doc.end_gesture();
@@ -14005,13 +14052,14 @@ impl Editor {
     fn toggle_shadow_layer(&mut self) {
         let frame = self.current_frame;
         let characters = self.characters_on_stage(frame);
+        let seed = Self::shadow_thrown_at(self.doc.scene(), frame).unwrap_or_default();
         let mut seeded: Option<String> = None;
         self.doc.edit("Shadow Layer", |scene| {
             let layer = scene.shadow_layer_mut();
             layer.enabled = !layer.enabled;
             if layer.enabled && layer.keys().is_empty() {
                 // The first key is made as Insert Keyframe makes one.
-                let (_, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters);
+                let (_, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters, seed);
                 seeded = Self::shadow_seed_status(frame, &names, none_on);
             }
         });
@@ -31369,6 +31417,9 @@ mod tests {
         e.set_object_shadow(id, short);
         e.current_frame = 10;
         e.set_object_shadow(id, buzz_scene::ObjectShadow { length: 1.0, ..short });
+        // Keys hold; the blend is asked for from the row's tween.
+        e.current_frame = 0;
+        e.run(Command::CreateClassicTween);
         let layer = e.scene().shadow_layer();
         assert!(layer.has_key_at(10), "the change keyed the playhead");
         assert!((layer.shadow_at(5, id).unwrap().length - 0.6).abs() < 1e-9, "and blends from the key before");
@@ -31453,6 +31504,10 @@ mod tests {
         e.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], 10, 10, layer, 10));
         e.run(Command::CreateClassicTween);
         assert!(e.scene().layers().get(layer).unwrap().frames.tween_span_at(10).is_some(), "tweened");
+        // Shadow keys hold unless the row is tweened: ask for it, as its menu does.
+        e.shadow_selected = true;
+        e.set_frame(0);
+        e.run(Command::CreateClassicTween);
         let mid = offset(&e, 25).unwrap();
         assert!(mid > -40.0 && mid < 99.0, "blends across a tween: {mid}");
     }

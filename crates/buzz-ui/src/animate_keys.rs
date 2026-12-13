@@ -6,6 +6,15 @@
 //! years teaching their hands Animate's keys (and their own JSFL commands' keys)
 //! gets the same keys here.
 //!
+//! # Where keymaps are found
+//!
+//! * The shelf's own Configuration folder ([`keymap_files`]).
+//! * Animate's own preferences, `<Adobe Animate prefs>/<version>/Shortcuts/*.xml`:
+//!   `%APPDATA%\Adobe\Animate` on Windows, `~/Library/Application Support/Adobe/Animate`
+//!   on a Mac, newest version first and the set that version's `Settings.xml`
+//!   names as `currentShortcutSet` first within it ([`animate_keymap_files`]).
+//! * Any file picked by hand.
+//!
 //! # What maps to what
 //!
 //! * An Animate menu or tool command with a BuzzAnimate equivalent takes the
@@ -59,6 +68,8 @@ pub struct AnimateBinding {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    /// `<ext/>`: the key is on the number pad.
+    pub numpad: bool,
     /// Animate's key-repeat duplicate of another binding; ignored.
     pub hold: bool,
 }
@@ -88,6 +99,7 @@ pub fn parse(xml: &str) -> Vec<AnimateBinding> {
             ctrl: modifiers.contains("<ctrl"),
             alt: modifiers.contains("<alt"),
             shift: modifiers.contains("<shift"),
+            numpad: block.contains("<ext/>"),
             hold: block.contains("<hold"),
         });
     }
@@ -110,12 +122,26 @@ pub fn chords(b: &AnimateBinding) -> Vec<KeyChord> {
         ctrl: b.ctrl,
         alt: b.alt,
         shift,
+        numpad: false,
         key: key.name().to_string(),
     };
+    // A `<key>` code with the number-pad flag (number-pad Enter) is the plain
+    // key, so only a character can make a number-pad chord.
     if let Some(code) = b.code {
         return key_for_code(code).map(|k| vec![chord(k, b.shift)]).unwrap_or_default();
     }
     let Some(c) = b.character.as_deref() else { return Vec::new() };
+    // A number-pad key is a chord of its own: egui cannot tell Num 4 from 4.
+    if b.numpad && c.len() == 1 && "0123456789+-*/.=".contains(c) {
+        return vec![KeyChord {
+            command: b.cmdkey,
+            ctrl: b.ctrl,
+            alt: b.alt,
+            shift: b.shift,
+            numpad: true,
+            key: c.to_string(),
+        }];
+    }
     match c {
         // No egui key: typed as Shift+8 on a keyboard without a keypad.
         "*" => vec![chord(egui::Key::Num8, true)],
@@ -186,6 +212,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Edit.Cut", "Cut"),
     ("Edit.Copy", "Copy"),
     ("Edit.Paste", "Paste"),
+    ("Edit.PasteInPlace", "PasteInPlace"),
     ("Edit.Duplicate", "DuplicateSelection"),
     ("Edit.SelectAll", "SelectAll"),
     ("Edit.DeselectAll", "Deselect"),
@@ -197,6 +224,8 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Magnification.Percent100", "ZoomActual"),
     ("Magnification.ShowFrame", "ZoomShowFrame"),
     ("Magnification.ShowAll", "ZoomShowAll"),
+    // Animate's Center Stage has no twin here; Fit in Window is the nearest.
+    ("Magnification.CenterStage", "ZoomFitInWindow"),
     ("Grid.ShowGrid", "ToggleGrid"),
     ("Guides.ShowGuides", "ToggleGuides"),
     ("Snapping.SnapToObjects", "ToggleSnapping"),
@@ -204,6 +233,17 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Modify.Ungroup", "UngroupSelection"),
     ("Modify.BreakApart", "BreakApart"),
     ("Modify.ConvertToSymbol", "ConvertToSymbol"),
+    ("Align.Left", "Align { op: LeftEdges, to_stage: false }"),
+    ("Align.HorizontalCenter", "Align { op: HorizontalCentres, to_stage: false }"),
+    ("Align.Right", "Align { op: RightEdges, to_stage: false }"),
+    ("Align.Top", "Align { op: TopEdges, to_stage: false }"),
+    ("Align.VerticalCenter", "Align { op: VerticalCentres, to_stage: false }"),
+    ("Align.Bottom", "Align { op: BottomEdges, to_stage: false }"),
+    ("Align.DistributeWidths", "Distribute(HorizontalSpacing)"),
+    ("Align.DistributeHeights", "Distribute(VerticalSpacing)"),
+    ("Align.MakeSameWidth", "MatchSize(Width)"),
+    ("Align.MakeSameHeight", "MatchSize(Height)"),
+    ("Modify.Document", "EditDocument"),
     ("Insert.NewSymbol", "NewSymbol"),
     ("Insert.ClassicTween", "CreateClassicTween"),
     ("Timeline.InsertFrame", "InsertFrame"),
@@ -219,6 +259,9 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Timeline.OnionSkin", "ToggleOnionSkin"),
     ("Timeline.AutoKeyframing", "ToggleAutoKeyframe"),
     ("Timeline.EditMultipleFrames", "ToggleEditMultipleFrames"),
+    ("Timeline.SelectAllFrames", "SelectAllFrames"),
+    ("Timeline.DistributeToLayers", "DistributeToLayers"),
+    ("Timeline.DistributeToKeyFrames", "DistributeToKeyframes"),
     ("Control.Play", "PlayPause"),
     ("Control.StepForwardOneFrame", "NextFrame"),
     ("Control.StepBackwardOneFrame", "PreviousFrame"),
@@ -226,16 +269,28 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Control.GoToEnd", "LastFrame"),
     ("Goto.First", "FirstFrame"),
     ("Goto.Last", "LastFrame"),
+    ("Goto.NextTab", "NextDocument"),
+    ("Goto.PrevTab", "PreviousDocument"),
     ("TestMovie.Test", "TestMovie"),
+    ("Export.ExportMovie", "ExportVideo"),
     ("Transform.FlipHorizontal", "FlipHorizontal"),
     ("Transform.Rotate90CW", "RotateClockwise"),
     ("Transform.Rotate90CCW", "RotateAnticlockwise"),
+    ("Shape.AdvancedSmooth", "SmoothSelection"),
+    ("Shape.AdvancedStraighten", "StraightenSelection"),
+    ("Shape.Optimize", "OptimizeShapes"),
     ("Symbol.DuplicateSymbol", "DuplicateSymbol"),
     ("Arrange.BringToFront", "BringToFront"),
     ("Arrange.BringForward", "BringForward"),
     ("Arrange.SendBackward", "SendBackward"),
     ("Arrange.SendToBack", "SendToBack"),
     ("Window.Actions", "ToggleActionsPanel"),
+    ("Window.Timeline", "TogglePanel(Timeline)"),
+    ("Window.Tools", "TogglePanel(Tools)"),
+    ("Window.Properties", "TogglePanel(Properties)"),
+    ("Window.Library", "TogglePanel(Library)"),
+    ("Window.Color", "TogglePanel(Color)"),
+    ("Window.Swatches", "TogglePanel(Swatches)"),
     ("Tool.Selection", "SelectTool(Selection)"),
     ("Tool.SubSelection", "SelectTool(Subselection)"),
     ("Tool.Lasso", "SelectTool(Lasso)"),
@@ -246,6 +301,13 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Tool.Rectangle", "SelectTool(Rectangle)"),
     ("Tool.Oval", "SelectTool(Oval)"),
     ("Tool.Brush", "SelectTool(Brush)"),
+    // One brush with modes here: it takes both the Paint Brush's and the Fluid
+    // Brush's keys.
+    ("Tool.PaintBrush", "SelectTool(Brush)"),
+    ("Tool.GPUBrushRound", "SelectTool(Brush)"),
+    ("Tool.Pencil", "SelectTool(Pencil)"),
+    ("Tool.OvalPrimitive", "SelectTool(Oval)"),
+    ("Tool.LassoPoly", "SelectTool(Lasso)"),
     ("Tool.IKBone", "SelectTool(Bone)"),
     ("Tool.AssetWarp", "SelectTool(AssetWarp)"),
     ("Tool.PaintBucket", "SelectTool(PaintBucket)"),
@@ -423,6 +485,83 @@ pub fn keymap_files(config: &std::path::Path) -> Vec<std::path::PathBuf> {
     files.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The Adobe Animate preferences folder holding one folder per version
+/// (`2023`, `2024`, ...): `%APPDATA%\Adobe\Animate` on Windows,
+/// `~/Library/Application Support/Adobe/Animate` on a Mac.
+fn animate_prefs_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Adobe").join("Animate"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Application Support/Adobe/Animate"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// The set a version's `Settings.xml` names: the `<ustring>` after
+/// `<key>currentShortcutSet</key>`.
+fn active_shortcut_set(settings: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(settings).ok()?;
+    let after = &text[text.find("<key>currentShortcutSet</key>")? + "<key>currentShortcutSet</key>".len()..];
+    let start = after.find("<ustring>")? + "<ustring>".len();
+    let end = start + after[start..].find("</ustring>")?;
+    Some(after[start..end].trim().to_string())
+}
+
+/// Animate's own keymaps: `<prefs>/<version>/Shortcuts/*.xml`, newest version
+/// first (folder names compared as numbers) and, within a version, the set its
+/// `Settings.xml` names first. Missing folders give an empty list.
+pub fn animate_keymap_files() -> Vec<std::path::PathBuf> {
+    let Some(prefs) = animate_prefs_dir() else {
+        return Vec::new();
+    };
+    let mut versions: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&prefs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let version = e.file_name().to_string_lossy().parse::<u64>().ok()?;
+            Some((version, e.path()))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    for (_, dir) in versions {
+        let active = active_shortcut_set(&dir.join("Settings.xml"));
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir.join("Shortcuts"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("xml")))
+            .collect();
+        files.sort();
+        let is_active = |p: &std::path::PathBuf| {
+            active.as_deref().is_some_and(|a| p.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(a)))
+        };
+        let (first, rest): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| is_active(p));
+        out.extend(first);
+        out.extend(rest);
+    }
+    out
+}
+
+/// Whether `file` (from [`animate_keymap_files`]) is the set its version's
+/// `Settings.xml` names as current.
+pub fn animate_keymap_is_active(file: &std::path::Path) -> bool {
+    let version_dir = file.parent().and_then(|p| p.parent());
+    let active = version_dir.and_then(|d| active_shortcut_set(&d.join("Settings.xml")));
+    match (active, file.file_stem()) {
+        (Some(a), Some(stem)) => stem.to_string_lossy().eq_ignore_ascii_case(&a),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,13 +613,13 @@ mod tests {
         ]));
         let report = apply(&mut ws, &b, &commands());
         assert_eq!(report.scripts, 4);
-        assert_eq!(ws.script_keys["renameLayers"][0], KeyChord { command: true, ctrl: false, alt: false, shift: false, key: "R".into() });
+        assert_eq!(ws.script_keys["renameLayers"][0], KeyChord { command: true, ctrl: false, alt: false, shift: false, numpad: false, key: "R".into() });
         for id in ["ImportToStage", "EditSymbol", "RenameFaceLayers"] {
             assert_eq!(ws.keymap.get(id), Some(&None), "{id} should be switched off: {report:?}");
         }
         // Insert Keyframe keeps its own F6, and gains S.
         assert!(!ws.keymap.contains_key("InsertKeyframe"), "F6 is still its key");
-        assert_eq!(ws.extra_keys["InsertKeyframe"], vec![KeyChord { command: false, ctrl: false, alt: false, shift: false, key: "S".into() }]);
+        assert_eq!(ws.extra_keys["InsertKeyframe"], vec![KeyChord { command: false, ctrl: false, alt: false, shift: false, numpad: false, key: "S".into() }]);
         // The Ink Bottle's S went to Insert Keyframe.
         assert_eq!(ws.keymap.get("SelectTool(InkBottle)"), Some(&None));
         assert!(report.unbound.iter().any(|u| u.contains("Ink Bottle")), "{:?}", report.unbound);

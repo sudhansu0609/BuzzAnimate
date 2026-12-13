@@ -389,6 +389,18 @@ impl CommandsPanel {
                         action = Some(CommandsAction::ImportKeymap(file.clone()));
                     }
                 }
+                for file in buzz_ui::animate_keys::animate_keymap_files().iter().take(8) {
+                    let version = file.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                    let stem = file.file_stem().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                    let active = if buzz_ui::animate_keys::animate_keymap_is_active(file) { " (active)" } else { "" };
+                    if ui
+                        .button(format!("Animate {version}: {stem}{active}"))
+                        .on_hover_text("Use this keymap from your Adobe Animate settings: its keys for menus, tools and these commands. Ctrl becomes Cmd on a Mac.")
+                        .clicked()
+                    {
+                        action = Some(CommandsAction::ImportKeymap(file.clone()));
+                    }
+                }
                 if ui.button("Import another Animate keymap\u{2026}").clicked() {
                     action = Some(CommandsAction::PickKeymap);
                 }

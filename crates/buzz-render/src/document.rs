@@ -4764,6 +4764,20 @@ fn draw_layer(
                 }
             });
 
+        let place_pen = stroke_placement_scale(options.place);
+        // The pen follows the lens when the camera says so; off is exactly 1.
+        let lens_pen = if scene.camera().lines_follow_zoom {
+            let at = scene
+                .camera()
+                .state_at(time)
+                .map(|s| s.center)
+                .unwrap_or_else(|| scene.stage().stage_rect().center());
+            let ps = projection_scale(&projection, at);
+            let lens = ps / place_pen;
+            if lens.is_finite() && lens > 0.0 { lens } else { 1.0 }
+        } else {
+            1.0
+        };
         let ctx = DrawCtx {
             // Set per object, where the layer's modifiers are evaluated.
             breath: None,
@@ -4808,7 +4822,8 @@ fn draw_layer(
             // placed at 0.3 drew its outlines 3× too wide once opened, and
             // each level opened inside it compounded that. No stamped child
             // above this ctx yet; see `DrawCtx::stroke_scale`.
-            stroke_scale: stroke_placement_scale(options.place),
+            stroke_scale: place_pen * lens_pen,
+            lens_pen,
             in_stamp_build: false,
         };
         // Phase A3: a layer with a rig parent tweens in that parent's rest
@@ -5611,6 +5626,9 @@ struct DrawCtx<'a> {
     /// that. Kept as a field, and in `SymKey`, so a future stroke mode that
     /// does need compensating has one place to put it.
     stroke_scale: f64,
+    /// The factor the camera lens adds to the pen; 1.0 when lines do not
+    /// follow zoom, and in a stamped child.
+    lens_pen: f64,
     /// **Inside the build of a symbol stamp** (E3 in `docs/BIMARI5_LAG_PLAN.md`).
     /// Set in the neutral context [`try_stamp_symbol`] builds a child with, and
     /// carried to everything nested below it. While set, a nested miss always
@@ -8035,6 +8053,7 @@ fn try_stamp_symbol(
             // would, and `r` is the identity on append: likewise nothing to
             // compensate. See `DrawCtx::stroke_scale`.
             stroke_scale: child_stroke_scale,
+            lens_pen: 1.0,
             // E3: everything nested in this build builds on a miss.
             in_stamp_build: true,
             ..inner_ctx.clone()
@@ -8660,7 +8679,7 @@ fn draw_shape(
                     let outline = buzz_geom::outline_stroke(
                         &shape.path,
                         buzz_geom::StrokeStyle::new(
-                            (stroke.width * ctx.stroke_scale).max(f64::MIN_POSITIVE),
+                            (stroke.width * ctx.stroke_scale / ctx.lens_pen).max(f64::MIN_POSITIVE),
                         ),
                         builder.tolerance(),
                     );

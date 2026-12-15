@@ -9173,6 +9173,12 @@ impl App {
             });
         }
 
+        if let Some(on) = response.set_lines_follow_zoom {
+            self.editor.doc.edit("Lines Grow With Zoom", |scene| {
+                scene.camera_mut().lines_follow_zoom = on;
+            });
+        }
+
         if response.add_key {
             self.editor.run(Command::AddCameraKeyframe);
         }

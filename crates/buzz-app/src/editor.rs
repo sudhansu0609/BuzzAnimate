@@ -16872,7 +16872,7 @@ impl Editor {
             let mut key = current
                 .map(|s| buzz_scene::CameraKey { frame, ..s })
                 .unwrap_or(buzz_scene::CameraKey::new(frame, centre));
-            key.zoom = (key.zoom * factor).clamp(0.01, 1000.0);
+            key.zoom = buzz_scene::camera_zoom(key.zoom * factor).unwrap_or(key.zoom);
             scene.camera_mut().set_key(key);
         });
     }

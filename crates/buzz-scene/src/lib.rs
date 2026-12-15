@@ -94,7 +94,8 @@ pub use buzz_light::{
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupReport, CleanupScope};
 pub use shadow_layer::{KeySpan, ObjectShadow, ShadowKey, ShadowLayer};
 pub use camera_track::{
-    CameraKey, CameraMove, CameraTrack, DEFAULT_FOCAL_DISTANCE, FocusKey, MAX_TILT, NamedAngle,
+    CameraKey, CameraMove, CameraTrack, DEFAULT_FOCAL_DISTANCE, FocusKey, MAX_TILT, MIN_CAMERA_ZOOM, NamedAngle,
+    camera_zoom,
 };
 pub use effect_brush::{EffectKind, EffectStroke, effect_artwork};
 pub use gradient::{

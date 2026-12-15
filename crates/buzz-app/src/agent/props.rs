@@ -69,7 +69,8 @@ pub const PROPERTY_FIELDS: &[(&str, &str, &str, &str)] = &[
     // -- Camera, Depth of Field, Motion Blur, Layer Depth --------------------
     ("camera", "enabled", "bool", "Camera"),
     ("camera", "locked", "bool", "Timeline"),
-    ("camera", "zoom", "number 0.1..8, at the playhead", "Camera"),
+    ("camera", "lines_follow_zoom", "bool", "Camera"),
+    ("camera", "zoom", "number > 0 (1 = 100 %), no upper limit, at the playhead", "Camera"),
     ("camera", "rotation", "degrees -180..180, at the playhead", "Camera"),
     ("camera", "pitch", "degrees about -74..74, at the playhead", "Camera"),
     ("camera", "yaw", "degrees about -74..74, at the playhead", "Camera"),
@@ -616,6 +617,7 @@ fn label_of(target: &Target, field: &str) -> &'static str {
         ("scene", _) => "Rename Scene",
         ("camera", "enabled") => "Camera",
         ("camera", "locked") => "Lock Camera",
+        ("camera", "lines_follow_zoom") => "Lines Grow With Zoom",
         ("camera", "focal_distance") => "Camera Depth",
         ("camera", "zoom" | "rotation" | "pitch" | "yaw") => "Camera",
         ("camera", _) => "Document Properties",
@@ -834,6 +836,14 @@ fn camera(scene: &mut Scene, ctx: &Ctx, field: &str, op: Op) -> Result<Value, St
             }
             Ok(out)
         }
+        "lines_follow_zoom" => {
+            let mut l = cam.lines_follow_zoom;
+            let out = b(&mut l, op, field)?;
+            if set {
+                scene.camera_mut().lines_follow_zoom = l;
+            }
+            Ok(out)
+        }
         "zoom" | "rotation" | "pitch" | "yaw" => {
             let mut key = cam
                 .state_at(frame)
@@ -841,7 +851,7 @@ fn camera(scene: &mut Scene, ctx: &Ctx, field: &str, op: Op) -> Result<Value, St
                 .unwrap_or_else(|| CameraKey::new(frame, buzz_geom::Point::ZERO));
             let tilt = buzz_scene::MAX_TILT.to_degrees();
             let out = match field {
-                "zoom" => f64f(&mut key.zoom, op, field, 1.0, 0.1, 8.0),
+                "zoom" => f64f(&mut key.zoom, op, field, 1.0, buzz_scene::MIN_CAMERA_ZOOM, f64::MAX),
                 "rotation" => f64f(&mut key.rotation, op, field, 180.0 / std::f64::consts::PI, -180.0, 180.0),
                 "pitch" => f64f(&mut key.pitch, op, field, 180.0 / std::f64::consts::PI, -tilt, tilt),
                 _ => f64f(&mut key.yaw, op, field, 180.0 / std::f64::consts::PI, -tilt, tilt),

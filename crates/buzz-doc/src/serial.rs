@@ -1602,6 +1602,9 @@ pub struct CameraDto {
     /// which is every file written before this existed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// Outlines grow with camera zoom. Absent (false) draws them as before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lines_follow_zoom: bool,
     /// Distance to the depth-zero plane. Version 5; older files take the
     /// default, which leaves a document with no depth looking identical.
     #[serde(default = "default_focal_distance")]
@@ -3159,6 +3162,7 @@ impl DocumentDto {
                     || cam.enabled
                     || cam.aperture != 0.0
                     || cam.shutter != 0.0
+                    || cam.lines_follow_zoom
                     || !cam.angles.is_empty()
                     // A shot whose only camera work is a focus pull still has a
                     // camera worth writing.
@@ -3166,6 +3170,7 @@ impl DocumentDto {
                 has_content.then(|| CameraDto {
                     enabled: cam.enabled,
                     locked: cam.locked,
+                    lines_follow_zoom: cam.lines_follow_zoom,
                     focal_distance: cam.focal_distance,
                     aperture: cam.aperture,
                     focus_depth: cam.focus_depth,
@@ -3424,6 +3429,7 @@ impl DocumentDto {
                 camera.focal_distance,
             );
             track.locked = camera.locked;
+            track.lines_follow_zoom = camera.lines_follow_zoom;
             track.aperture = camera.aperture.max(0.0);
             track.focus_depth = camera.focus_depth;
             // A negative or nonsense shutter is simply a shut one; the sample

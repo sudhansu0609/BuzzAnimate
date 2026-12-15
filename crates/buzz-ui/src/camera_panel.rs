@@ -23,6 +23,8 @@ pub struct CameraResponse {
     pub set: Option<CameraKey>,
     /// How far the camera sits from the stage.
     pub set_focal_distance: Option<f64>,
+    /// Outlines grow and shrink with camera zoom, or keep their width.
+    pub set_lines_follow_zoom: Option<bool>,
     pub add_key: bool,
     pub remove_key: bool,
     pub reset: bool,
@@ -85,13 +87,7 @@ pub fn camera_panel(
 
     ui.horizontal(|ui| {
         ui.label("Zoom");
-        changed |= ui
-            .add(
-                egui::Slider::new(&mut key.zoom, 0.1..=8.0)
-                    .logarithmic(true)
-                    .fixed_decimals(2),
-            )
-            .edited();
+        changed |= zoom_control(ui, &mut key.zoom);
     });
 
     changed |= angle(
@@ -153,6 +149,18 @@ pub fn camera_panel(
             out.set_focal_distance = Some(distance);
         }
     });
+    let mut lines = camera.lines_follow_zoom;
+    if ui
+        .checkbox(&mut lines, "Lines grow with zoom")
+        .on_hover_text(
+            "On: camera zoom and layer depth thicken and thin outlines, \
+             as Animate draws them. Off: outlines keep their width however \
+             far the camera pushes in.",
+        )
+        .changed()
+    {
+        out.set_lines_follow_zoom = Some(lines);
+    }
 
     ui.horizontal(|ui| {
         let keyed = camera.has_key_at(frame);
@@ -244,6 +252,62 @@ impl Edited for egui::Response {
     }
 }
 
+/// Zoom controls: `-`, a percent field with no upper limit, `+`. Returns
+/// whether the zoom changed. Every write goes through `camera_zoom`.
+fn zoom_control(ui: &mut Ui, zoom: &mut f64) -> bool {
+    let mut changed = false;
+    if ui.small_button("\u{2212}").on_hover_text("Pull back").clicked() {
+        if let Some(z) = buzz_scene::camera_zoom(*zoom / 1.1) {
+            *zoom = z;
+            changed = true;
+        }
+    }
+    // Shown as a percentage, which is how a shot is talked about, while the
+    // document keeps the multiplier. A drag moves 1 % of the value per pixel.
+    let mut percent = *zoom * 100.0;
+    let speed = percent * 0.01;
+    let response = ui
+        .add(
+            egui::DragValue::new(&mut percent)
+                .speed(speed)
+                .custom_formatter(|v, _| percent_text(v))
+                .suffix(" %"),
+        )
+        .on_hover_text("Drag, or type a percentage");
+    if response.edited() {
+        if let Some(z) = buzz_scene::camera_zoom(percent / 100.0) {
+            *zoom = z;
+            changed = true;
+        }
+    }
+    if ui.small_button("+").on_hover_text("Push in").clicked() {
+        if let Some(z) = buzz_scene::camera_zoom(*zoom * 1.1) {
+            *zoom = z;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Percent text: whole numbers from 10 up, four significant digits below.
+/// Plain decimals only, so the default parser reads it back.
+fn percent_text(v: f64) -> String {
+    if v.abs() >= 10.0 {
+        return format!("{v:.0}");
+    }
+    if v == 0.0 || !v.is_finite() {
+        return "0".to_string();
+    }
+    let magnitude = v.abs().log10().floor() as i32;
+    let decimals = (3 - magnitude).clamp(0, 30) as usize;
+    let text = format!("{v:.decimals$}");
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    }
+}
+
 /// One angle, in degrees. Returns whether it changed.
 fn angle(ui: &mut Ui, label: &str, radians: &mut f64, limit: f64, hint: &str) -> bool {
     let mut degrees = radians.to_degrees();
@@ -327,34 +391,18 @@ pub fn camera_hud(ui: &mut Ui, camera: &CameraTrack, frame: u32, driving: bool) 
 
         // -- zoom ----------------------------------------------------------
         ui.label(RichText::new("Zoom").small().weak());
+        changed |= zoom_control(ui, &mut key.zoom);
+        let mut lines = camera.lines_follow_zoom;
         if ui
-            .small_button("\u{2212}")
-            .on_hover_text("Pull back")
-            .clicked()
-        {
-            key.zoom = (key.zoom / 1.1).clamp(0.1, 8.0);
-            changed = true;
-        }
-        // Shown as a percentage, which is how a shot is talked about, while
-        // the document keeps the multiplier.
-        let mut percent = key.zoom * 100.0;
-        if ui
-            .add(
-                egui::DragValue::new(&mut percent)
-                    .speed(1.0)
-                    .range(10.0..=800.0)
-                    .suffix(" %")
-                    .fixed_decimals(0),
+            .checkbox(&mut lines, "Lines grow with zoom")
+            .on_hover_text(
+                "On: camera zoom and layer depth thicken and thin outlines, \
+                 as Animate draws them. Off: outlines keep their width however \
+                 far the camera pushes in.",
             )
-            .on_hover_text("Drag, or type a percentage")
-            .edited()
+            .changed()
         {
-            key.zoom = percent / 100.0;
-            changed = true;
-        }
-        if ui.small_button("+").on_hover_text("Push in").clicked() {
-            key.zoom = (key.zoom * 1.1).clamp(0.1, 8.0);
-            changed = true;
+            out.set_lines_follow_zoom = Some(lines);
         }
 
         ui.separator();

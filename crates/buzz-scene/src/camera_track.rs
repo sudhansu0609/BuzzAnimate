@@ -169,9 +169,9 @@ impl CameraKey {
     fn moved(self, movement: CameraMove, stage: Rect) -> Self {
         let mut out = self;
         match movement {
-            CameraMove::PushIn => out.zoom = (self.zoom * PUSH).clamp(0.01, 1000.0),
+            CameraMove::PushIn => out.zoom = clamp_zoom(self.zoom * PUSH),
             CameraMove::PullOut | CameraMove::Reveal => {
-                out.zoom = (self.zoom / PUSH).clamp(0.01, 1000.0);
+                out.zoom = clamp_zoom(self.zoom / PUSH);
             }
             CameraMove::PanLeft => out.center.x -= stage.width() * PAN,
             CameraMove::PanRight => out.center.x += stage.width() * PAN,
@@ -180,7 +180,7 @@ impl CameraKey {
                 // across a whole shot. Both together, because a push alone
                 // reads as a zoom and a slide alone reads as a pan; it is the
                 // pair of them that reads as a camera that happens to be there.
-                out.zoom = (self.zoom * 1.08).clamp(0.01, 1000.0);
+                out.zoom = clamp_zoom(self.zoom * 1.08);
                 out.center.x += stage.width() * 0.025;
                 out.center.y -= stage.height() * 0.015;
             }
@@ -196,6 +196,24 @@ impl CameraKey {
 /// something anybody meant. Animate has no equivalent because Animate has no
 /// tilt; the bound is here because the arithmetic needs one.
 pub const MAX_TILT: f64 = 1.3;
+
+/// Smallest camera zoom (0.0001 %); a floor so the maths never meets zero.
+/// There is no ceiling.
+pub const MIN_CAMERA_ZOOM: f64 = 1e-6;
+
+/// A usable camera zoom from `z`, or `None` for NaN, zero, negative or infinite.
+pub fn camera_zoom(z: f64) -> Option<f64> {
+    if z.is_finite() && z > 0.0 {
+        Some(z.clamp(MIN_CAMERA_ZOOM, f64::MAX))
+    } else {
+        None
+    }
+}
+
+/// `z` made usable; an unusable zoom becomes 1.0.
+fn clamp_zoom(z: f64) -> f64 {
+    camera_zoom(z).unwrap_or(1.0)
+}
 
 impl CameraKey {
     pub fn new(frame: u32, center: Point) -> Self {
@@ -222,6 +240,7 @@ impl CameraKey {
     pub fn clamped(mut self) -> Self {
         self.pitch = self.pitch.clamp(-MAX_TILT, MAX_TILT);
         self.yaw = self.yaw.clamp(-MAX_TILT, MAX_TILT);
+        self.zoom = clamp_zoom(self.zoom);
         self
     }
 }
@@ -315,6 +334,8 @@ pub struct CameraTrack {
     /// a locked layer gets, so a shot already cut cannot be nudged by a stray
     /// drag. Defaulted on load: an older file's camera opens unlocked.
     pub locked: bool,
+    /// Camera zoom and layer depth thicken and thin outlines, as Animate does.
+    pub lines_follow_zoom: bool,
     /// Distance from the camera to the depth-zero plane.
     ///
     /// This is what turns a layer's depth into a size: the smaller it is, the
@@ -369,6 +390,7 @@ impl Default for CameraTrack {
         Self {
             enabled: false,
             locked: false,
+            lines_follow_zoom: false,
             focal_distance: DEFAULT_FOCAL_DISTANCE,
             aperture: 0.0,
             focus_depth: 0.0,
@@ -799,6 +821,7 @@ impl CameraTrack {
         Self {
             enabled,
             locked: false,
+            lines_follow_zoom: false,
             // A file written before depth existed, or a corrupt one, must not
             // produce a camera sitting on the artwork.
             focal_distance: if focal_distance.is_finite() && focal_distance > 0.0 {

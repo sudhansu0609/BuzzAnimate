@@ -132,6 +132,34 @@ impl TweenSpan {
     }
 }
 
+/// Each graphic instance of `objects` starts on the frame it was showing
+/// `elapsed` frames after the keyframe it was copied from (see
+/// [`LayerTimeline::insert_keyframe_carrying_on`]).
+fn carry_graphics_on(
+    objects: &mut Arc<Vec<Arc<Object>>>,
+    elapsed: u32,
+    graphics: &std::collections::HashMap<crate::SymbolId, u32>,
+) {
+    let carried = |object: &Object| -> Option<u32> {
+        let instance = object.instance()?;
+        let length = *graphics.get(&instance.symbol)?;
+        if instance.sync_to_root {
+            return None;
+        }
+        let shown = instance.resolve_frame(crate::SymbolKind::Graphic, elapsed, length);
+        (shown != instance.first_frame).then_some(shown)
+    };
+    if objects.iter().any(|o| carried(o).is_some()) {
+        for object in Arc::make_mut(objects).iter_mut() {
+            if let Some(shown) = carried(object)
+                && let crate::ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind
+            {
+                instance.first_frame = shown;
+            }
+        }
+    }
+}
+
 /// A run of frames lifted off a layer by [`LayerTimeline::segment`], ready to
 /// be written somewhere else with [`LayerTimeline::overwrite`].
 ///
@@ -430,6 +458,19 @@ impl LayerTimeline {
     /// Duplicating the content is the point: F6 is how you make a copy to
     /// modify, whereas F7 starts from nothing.
     pub fn insert_keyframe(&mut self, frame: u32) -> bool {
+        self.insert_keyframe_in(frame, None)
+    }
+
+    /// [`Self::insert_keyframe`] with a rig parent's rest pose as the frame of
+    /// reference, so a key put inside a tween holds what the frame drew.
+    pub fn insert_keyframe_with_reference(&mut self, frame: u32, reference: Option<buzz_geom::Affine>) -> bool {
+        self.insert_keyframe_in(frame, reference)
+    }
+
+    /// [`Self::insert_keyframe`], the tweened state worked out in the space of
+    /// `reference` (the lead's rest pose, as `resolved_at_rigged` does) so the
+    /// new key holds exactly what the frame drew.
+    fn insert_keyframe_in(&mut self, frame: u32, reference: Option<buzz_geom::Affine>) -> bool {
         if self.is_keyframe(frame) {
             return false;
         }
@@ -444,7 +485,7 @@ impl LayerTimeline {
             let k = &self.keyframes[i];
             (k.tween.is_active() && self.keyframes.get(i + 1).is_some()).then(|| (k.tween, k.ease_curve.clone()))
         });
-        let objects = match (&split, self.resolved_at(frame)) {
+        let objects = match (&split, self.resolved_at_with_reference(frame, reference)) {
             (Some(_), ResolvedFrame::Tweened(tweened)) => Arc::new(tweened.into_iter().map(Arc::new).collect()),
             _ => self.keyframe_at(frame).map(|k| Arc::clone(&k.objects)).unwrap_or_default(),
         };
@@ -484,33 +525,24 @@ impl LayerTimeline {
     /// Single Frame instance (it already shows the same frame) and one locked
     /// to the root timeline.
     pub fn insert_keyframe_carrying_on(&mut self, frame: u32, graphics: &std::collections::HashMap<crate::SymbolId, u32>) -> bool {
+        self.insert_keyframe_carrying_on_in(frame, graphics, None)
+    }
+
+    fn insert_keyframe_carrying_on_in(
+        &mut self,
+        frame: u32,
+        graphics: &std::collections::HashMap<crate::SymbolId, u32>,
+        reference: Option<buzz_geom::Affine>,
+    ) -> bool {
         let start = self.keyframe_start(frame).filter(|s| *s < frame);
-        if !self.insert_keyframe(frame) {
+        if !self.insert_keyframe_in(frame, reference) {
             return false;
         }
         let Some(start) = start else {
             return true;
         };
-        let elapsed = frame - start;
-        let carried = |object: &Object| -> Option<u32> {
-            let instance = object.instance()?;
-            let length = *graphics.get(&instance.symbol)?;
-            if instance.sync_to_root {
-                return None;
-            }
-            let shown = instance.resolve_frame(crate::SymbolKind::Graphic, elapsed, length);
-            (shown != instance.first_frame).then_some(shown)
-        };
-        if let Some(key) = self.keyframes.iter_mut().find(|k| k.start == frame)
-            && key.objects.iter().any(|o| carried(o).is_some())
-        {
-            for object in Arc::make_mut(&mut key.objects).iter_mut() {
-                if let Some(shown) = carried(object)
-                    && let crate::ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind
-                {
-                    instance.first_frame = shown;
-                }
-            }
+        if let Some(key) = self.keyframes.iter_mut().find(|k| k.start == frame) {
+            carry_graphics_on(&mut key.objects, frame - start, graphics);
         }
         true
     }
@@ -867,6 +899,121 @@ impl LayerTimeline {
             keyframes,
             length: last - first + 1,
         })
+    }
+
+    /// **What the frames `first..=last` showed, as a segment to paste**
+    /// (user 2026-12-18: pasted parts must draw where they were copied).
+    ///
+    /// [`Self::segment`], but a key made at `first` inside a span holds what
+    /// that frame drew (tweened in the space of `reference`, the lead's rest
+    /// pose, as `resolved_at_rigged` does) with its graphics carrying on; when
+    /// the last key tweens on to a key past `last`, a key at `last` holds what
+    /// that frame drew; and the last key has no tween out of it, so it does not
+    /// tween on to whatever key follows where it lands. Labels, sounds and
+    /// `generated` are left out.
+    pub fn copied_span(
+        &self,
+        first: u32,
+        last: u32,
+        reference: Option<buzz_geom::Affine>,
+        graphics: &std::collections::HashMap<crate::SymbolId, u32>,
+    ) -> Option<FrameSegment> {
+        if first >= self.length || last < first {
+            return None;
+        }
+        let last = last.min(self.length - 1);
+        let mut source = self.clone();
+        // A tween that eases (a preset or a curve), turns or follows a path
+        // cannot be cut in two and still draw the same frames, so where the
+        // range cuts one, every frame of it inside the range becomes a key
+        // holding exactly what it drew.
+        let eased = |k: &Keyframe| {
+            k.tween.is_active()
+                && (!matches!(k.tween.easing, crate::tween::Easing::Linear)
+                    || k.ease_curve.is_some()
+                    || k.tween.extra_rotations != 0
+                    || k.tween.orient_to_path)
+        };
+        let mut baked: Vec<Keyframe> = Vec::new();
+        for (i, k) in self.keyframes.iter().enumerate() {
+            let Some(next) = self.keyframes.get(i + 1) else { break };
+            let (a, b) = (k.start, next.start);
+            if !eased(k) || !((a < first && b > first) || (a < last && b > last)) {
+                continue;
+            }
+            for f in (a + 1).max(first)..=(b - 1).min(last) {
+                let mut objects = match self.resolved_at_with_reference(f, reference) {
+                    ResolvedFrame::Stored(_) => Arc::clone(&k.objects),
+                    ResolvedFrame::Tweened(tweened) => Arc::new(tweened.into_iter().map(Arc::new).collect()),
+                };
+                carry_graphics_on(&mut objects, f - a, graphics);
+                baked.push(Keyframe {
+                    objects,
+                    color: self.color_at(f),
+                    ..Keyframe::new(f)
+                });
+            }
+        }
+        for key in baked {
+            source.push_keyframe(key);
+        }
+        source.insert_keyframe_carrying_on_in(first, graphics, reference);
+        // The key governing `last` tweens on to a key past it: `last` gets a
+        // key of its own, holding what it drew.
+        let runs_on = source.index_at(last).is_some_and(|i| {
+            let k = &source.keyframes[i];
+            k.start != last && k.tween.is_active() && source.keyframes.get(i + 1).is_some_and(|n| n.start > last)
+        });
+        if runs_on {
+            source.insert_keyframe_carrying_on_in(last, graphics, reference);
+        }
+        let mut keyframes: Vec<Keyframe> = source
+            .keyframes
+            .into_iter()
+            .filter(|k| k.start >= first && k.start <= last)
+            .map(|mut k| {
+                k.start -= first;
+                k.label = None;
+                k.sound = None;
+                k.generated = false;
+                k
+            })
+            .collect();
+        if let Some(end) = keyframes.last_mut() {
+            end.tween = crate::tween::Tween::default();
+            end.ease_curve = None;
+        }
+        Some(FrameSegment {
+            keyframes,
+            length: last - first + 1,
+        })
+    }
+
+    /// **Write `segment` so it starts at `at`**, replacing the keys in
+    /// `at..end` (user 2026-12-18): every key whole — tween, ease, colour —
+    /// and the layer lengthened to at least `end`. No key is added after it:
+    /// the last pasted drawing holds on. The key that was at `at` gives its
+    /// label and sound to the new one. Frames before `at` are only cut at it.
+    pub fn put_span(&mut self, at: u32, segment: &FrameSegment, end: u32) {
+        let old = self
+            .keyframes
+            .iter()
+            .find(|k| k.start == at)
+            .map(|k| (k.label.clone(), k.sound.clone()));
+        self.keyframes.retain(|k| k.start < at || k.start >= end);
+        for keyframe in &segment.keyframes {
+            let mut keyframe = keyframe.clone();
+            keyframe.start += at;
+            if keyframe.start == at
+                && let Some((label, sound)) = &old
+            {
+                keyframe.label = label.clone();
+                keyframe.sound = sound.clone();
+            }
+            self.push_keyframe(keyframe);
+        }
+        let length = self.length.max(end);
+        *self = Self::from_parts(std::mem::take(&mut self.keyframes), length);
     }
 
     /// Make frames `first..=last` **one blank keyframe** — what a move leaves

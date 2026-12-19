@@ -765,28 +765,14 @@ pub enum RigHome {
     Symbol(buzz_scene::SymbolId),
 }
 
-/// [`Scene::set_follows`] on a stack that need not be the active one: refuse
-/// a cycle, record the parent's rest pose at `frame` if it has none, link.
+/// [`Scene::set_follows`] on a stack that need not be the active one.
 fn set_follows_in(
     stack: &mut buzz_scene::LayerStack,
     child: LayerId,
     parent: Option<LayerId>,
     frame: u32,
 ) -> bool {
-    if let Some(parent) = parent {
-        if !stack.can_follow(child, parent) {
-            return false;
-        }
-        let rest = stack
-            .get(parent)
-            .and_then(|l| l.frames.resolved_at(frame).iter().next().map(|o| o.transform));
-        stack.update(parent, |l| {
-            if l.rest_pose.is_none() {
-                l.rest_pose = rest;
-            }
-        });
-    }
-    stack.update(child, |l| l.follows = parent)
+    stack.set_follows(child, parent, frame)
 }
 
 /// Put each part alone on a new layer named after its slot (in front of

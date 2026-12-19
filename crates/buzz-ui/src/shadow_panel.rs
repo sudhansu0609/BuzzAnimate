@@ -16,6 +16,9 @@ pub struct ShadowEntry {
     pub name: String,
     /// Its shadow at the playhead; `None` when it has none.
     pub shadow: Option<ObjectShadow>,
+    /// With no entry it still casts the default shadow (user 2026-12-16: "all
+    /// objects will have shadow on by default"): the panel shows it as on.
+    pub default_on: bool,
 }
 
 /// What the panel was asked to do this frame.
@@ -29,8 +32,17 @@ pub enum ShadowEdit {
 }
 
 /// Draw the panel. `keyed_here`: the Shadow row has a key at the playhead;
-/// `auto_key`: a change keys the playhead.
-pub fn shadow_panel(ui: &mut Ui, entries: &[ShadowEntry], locked: bool, keyed_here: bool, auto_key: bool) -> Option<ShadowEdit> {
+/// `auto_key`: a change keys the playhead. `light`: the name of the real light
+/// throwing a shadow at the playhead, if one does (user 2026-12-17: the row's
+/// shadows follow it).
+pub fn shadow_panel(
+    ui: &mut Ui,
+    entries: &[ShadowEntry],
+    locked: bool,
+    keyed_here: bool,
+    auto_key: bool,
+    light: Option<&str>,
+) -> Option<ShadowEdit> {
     let mut edit = None;
     ui.heading("Object Shadows");
     ui.label(
@@ -62,7 +74,7 @@ pub fn shadow_panel(ui: &mut Ui, entries: &[ShadowEntry], locked: bool, keyed_he
         });
         ui.separator();
         for entry in entries {
-            let mut shadow = entry.shadow.unwrap_or(ObjectShadow { on: false, ..ObjectShadow::default() });
+            let mut shadow = entry.shadow.unwrap_or(ObjectShadow { on: entry.default_on, ..ObjectShadow::default() });
             let before = shadow;
             let id = ui.make_persistent_id(("shadow-entry", entry.object.0));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
@@ -71,7 +83,7 @@ pub fn shadow_panel(ui: &mut Ui, entries: &[ShadowEntry], locked: bool, keyed_he
                     ui.label(&entry.name);
                 })
                 .body(|ui| {
-                    ui.add_enabled_ui(shadow.on, |ui| shadow_controls(ui, &mut shadow, entry.object));
+                    ui.add_enabled_ui(shadow.on, |ui| shadow_controls(ui, &mut shadow, entry.object, light));
                 });
             if shadow != before {
                 edit = Some(ShadowEdit::Set(entry.object, shadow));
@@ -82,12 +94,31 @@ pub fn shadow_panel(ui: &mut Ui, entries: &[ShadowEntry], locked: bool, keyed_he
 }
 
 /// The numbers of one shadow.
-fn shadow_controls(ui: &mut Ui, shadow: &mut ObjectShadow, object: ObjectId) {
+fn shadow_controls(ui: &mut Ui, shadow: &mut ObjectShadow, object: ObjectId, light: Option<&str>) {
+    ui.checkbox(&mut shadow.follow_light, "Follows the light")
+        .on_hover_text("Throws the same shadow the light does, and moves with it; the controls below then adjust it");
+    // Only while a light really throws one: the direction, length and fall
+    // are the light's (user 2026-12-17).
+    let following = shadow.follow_light.then_some(light).flatten();
     egui::Grid::new(("shadow-grid", object.0)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        ui.label("Falls on");
+        ui.add_enabled_ui(following.is_none(), |ui| ui.horizontal(|ui| {
+            ui.selectable_value(&mut shadow.surface, buzz_light::ShadowFall::Ground, "Ground");
+            ui.selectable_value(&mut shadow.surface, buzz_light::ShadowFall::Wall, "Wall");
+            if let Some(name) = following {
+                ui.label(RichText::new(format!("from {name}")).weak());
+            }
+        }))
+        .response
+        .on_hover_text(
+            "Ground: laid on the floor from the feet. Wall: upright, moved along Direction by Length \u{d7} height.",
+        );
+        ui.end_row();
+
         ui.label("Direction");
         let mut angle = shadow.angle.rem_euclid(360.0);
         if ui
-            .add(egui::DragValue::new(&mut angle).speed(1.0).range(0.0..=360.0).suffix("\u{b0}"))
+            .add_enabled(following.is_none(), egui::DragValue::new(&mut angle).speed(1.0).range(0.0..=360.0).suffix("\u{b0}"))
             .on_hover_text("Which way it falls: 0\u{b0} right, 90\u{b0} down towards you, 180\u{b0} left")
             .changed()
         {
@@ -98,7 +129,7 @@ fn shadow_controls(ui: &mut Ui, shadow: &mut ObjectShadow, object: ObjectId) {
         ui.label("Length");
         let mut length = shadow.length * 100.0;
         if ui
-            .add(egui::DragValue::new(&mut length).speed(1.0).range(0.0..=300.0).suffix("%"))
+            .add_enabled(following.is_none(), egui::DragValue::new(&mut length).speed(1.0).range(0.0..=300.0).suffix("%"))
             .on_hover_text("As a share of the object's height")
             .changed()
         {
@@ -136,9 +167,14 @@ fn shadow_controls(ui: &mut Ui, shadow: &mut ObjectShadow, object: ObjectId) {
         ui.end_row();
 
         ui.label("Darkness");
-        let mut dark = shadow.darkness * 100.0;
-        if ui.add(egui::DragValue::new(&mut dark).speed(1.0).range(0.0..=100.0).suffix("%")).changed() {
-            shadow.darkness = dark / 100.0;
+        if let Some(name) = following {
+            // A multiple of the light's own strength: 1 is as dark as it.
+            ui.add(egui::DragValue::new(&mut shadow.light_strength).speed(0.01).range(0.0..=2.0).prefix(format!("\u{d7} {name} ")));
+        } else {
+            let mut dark = shadow.darkness * 100.0;
+            if ui.add(egui::DragValue::new(&mut dark).speed(1.0).range(0.0..=100.0).suffix("%")).changed() {
+                shadow.darkness = dark / 100.0;
+            }
         }
         ui.end_row();
 
@@ -164,7 +200,7 @@ mod tests {
         crate::theme::apply(&ctx);
         let mut out = None;
         let _ = ctx.run_ui(Default::default(), |ui| {
-            out = shadow_panel(ui, entries, locked, false, true);
+            out = shadow_panel(ui, entries, locked, false, true, None);
         });
         out
     }
@@ -184,19 +220,23 @@ mod tests {
     #[test]
     fn drawing_alone_makes_no_edit() {
         let entries = [
-            ShadowEntry { object: ObjectId(1), name: "Raju".into(), shadow: Some(ObjectShadow::default()) },
-            ShadowEntry { object: ObjectId(2), name: "Tree".into(), shadow: None },
+            ShadowEntry { object: ObjectId(1), name: "Raju".into(), shadow: Some(ObjectShadow::default()), default_on: true },
+            ShadowEntry { object: ObjectId(2), name: "Tree".into(), shadow: None, default_on: false },
         ];
         assert_eq!(run(&entries, false), None);
         assert_eq!(run(&entries, true), None);
     }
 
-    /// An object with no shadow is listed as off (not the default's on), so
-    /// toggling it on yields the default shadow rather than silently casting.
+    /// An object with no entry is listed as on when it casts by default, off
+    /// when it does not (a background), either way with the default numbers.
     #[test]
-    fn missing_shadow_reads_as_off_with_default_numbers() {
-        let entry = ShadowEntry { object: ObjectId(3), name: "x".into(), shadow: None };
-        let shown = entry.shadow.unwrap_or(ObjectShadow { on: false, ..ObjectShadow::default() });
+    fn missing_shadow_reads_as_default_on_with_default_numbers() {
+        let entry = ShadowEntry { object: ObjectId(3), name: "x".into(), shadow: None, default_on: true };
+        let shown = entry.shadow.unwrap_or(ObjectShadow { on: entry.default_on, ..ObjectShadow::default() });
+        assert!(shown.on);
+        assert_eq!(shown, ObjectShadow::default());
+        let bg = ShadowEntry { default_on: false, ..entry };
+        let shown = bg.shadow.unwrap_or(ObjectShadow { on: bg.default_on, ..ObjectShadow::default() });
         assert!(!shown.on);
         assert_eq!(ObjectShadow { on: true, ..shown }, ObjectShadow::default());
     }

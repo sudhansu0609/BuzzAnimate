@@ -183,6 +183,181 @@ pub fn write_viseme_keys(
     }
 }
 
+/// [`apply`], keyed only between two keyframes when `span` is `Some((first,
+/// last))` (inclusive, timeline frames; user 2026-12-17): the whole sound is
+/// heard, but keys are written only at `first..=last`, so the keys outside
+/// the span and the keyframe after it stay as they were.
+pub fn apply_in(
+    scene: &mut Scene,
+    clip: &Clip,
+    sound_start: u32,
+    layer: LayerId,
+    mouth: SymbolId,
+    placement: Affine,
+    options: &LipSyncOptions,
+    span: Option<(u32, u32)>,
+) -> Result<LipSyncReport, LipSyncError> {
+    let Some(span) = span else {
+        return apply(scene, clip, sound_start, layer, mouth, placement, options);
+    };
+    let fps = scene.stage().frame_rate.max(0.01);
+    let frames_in_symbol = scene.library().get(mouth).ok_or(LipSyncError::NoMouth)?.length();
+    if frames_in_symbol < Viseme::COUNT {
+        return Err(LipSyncError::MouthTooShort { found: frames_in_symbol, needed: Viseme::COUNT });
+    }
+    if scene.layers().get(layer).is_none() {
+        return Err(LipSyncError::NoLayer);
+    }
+    let track = analyse_visemes(clip, fps, options);
+    if track.is_empty() {
+        return Err(LipSyncError::NoSound);
+    }
+    let map = crate::face::stored_viseme_map(scene, mouth);
+    let entries: Vec<SpanKey> = track
+        .runs()
+        .iter()
+        .map(|(start, viseme, _)| SpanKey {
+            at: sound_start + start,
+            chart_frame: map.map_or(viseme.frame(), |m| m[viseme.frame() as usize]),
+            name: format!("Mouth {}", viseme.label()),
+            closed: viseme.is_closed(),
+        })
+        .collect();
+    Ok(write_span(scene, entries, sound_start + track.len() as u32, layer, mouth, placement, span))
+}
+
+/// One mouth key waiting to be written inside a span.
+struct SpanKey {
+    /// Timeline frame.
+    at: u32,
+    /// Frame of the mouth chart it shows.
+    chart_frame: u32,
+    name: String,
+    closed: bool,
+}
+
+/// **Write mouth keys only inside `span`** (first..=last, timeline frames).
+/// `entries` are in time order, each holding until the next. The one in force
+/// at `first` is written *at* `first` (reusing a keyframe already there); the
+/// rest only up to `last`. Keys the layer has strictly between `first` and
+/// `last` are cleared first; everything else, including the keyframe after
+/// the span, is untouched, and the last shape holds until that keyframe takes
+/// over. `sound_end` is the first frame after the sound.
+fn write_span(
+    scene: &mut Scene,
+    entries: Vec<SpanKey>,
+    sound_end: u32,
+    layer: LayerId,
+    mouth: SymbolId,
+    placement: Affine,
+    span: (u32, u32),
+) -> LipSyncReport {
+    let (first, last) = span;
+    let sound_begin = entries.first().map_or(sound_end, |e| e.at);
+    // The sound does not reach the span: nothing is changed.
+    if entries.is_empty() || sound_end <= first || sound_begin > last {
+        return LipSyncReport {
+            message: format!(
+                "Lip sync: the sound does not cover frames {}\u{2013}{}, so nothing was changed",
+                first + 1,
+                last + 1
+            ),
+            ..LipSyncReport::default()
+        };
+    }
+    // The shape in force at `first` is carried to it.
+    let mut kept: Vec<SpanKey> = Vec::new();
+    for e in entries {
+        if e.at <= first {
+            kept.clear();
+            kept.push(SpanKey { at: first, ..e });
+        } else if e.at <= last {
+            kept.push(e);
+        }
+    }
+    let ids: Vec<ObjectId> = (0..kept.len()).map(|_| scene.next_object_id()).collect();
+    let silent = kept.iter().filter(|k| k.closed).count() as u32;
+    scene.update_layer(layer, |target| {
+        while target.frames.length() <= last {
+            target.frames.insert_frame(target.frames.length());
+        }
+        let stale: Vec<u32> = target
+            .frames
+            .keyframes()
+            .iter()
+            .map(|k| k.start)
+            .filter(|s| *s > first && *s <= last)
+            .collect();
+        for start in stale {
+            target.frames.clear_keyframe(start);
+        }
+        for (key, id) in kept.iter().zip(&ids) {
+            target.frames.insert_keyframe(key.at);
+            target.frames.set_tween(key.at, buzz_scene::Tween::default());
+            let mut instance = SymbolInstance::new(mouth);
+            instance.first_frame = key.chart_frame;
+            instance.loop_mode = buzz_scene::LoopMode::SingleFrame;
+            let object = Object {
+                id: *id,
+                name: Some(key.name.clone()),
+                transform: placement,
+                kind: ObjectKind::Instance(instance),
+                locked: false,
+                visible: true,
+                filters: Vec::new(),
+                blend: buzz_scene::Blend::Normal,
+                spatial: Default::default(),
+                pivot: None,
+                modifiers: Vec::new(),
+                text: None,
+                turnaround: Default::default(),
+                drawing_object: false,
+                brush: None,
+            };
+            target.frames.set_objects(key.at, vec![Arc::new(object)]);
+        }
+    });
+    LipSyncReport {
+        keyframes: kept.len() as u32,
+        frames: last + 1 - first,
+        silent,
+        message: format!("Lip sync: {} keyframes between frames {} and {}", kept.len(), first + 1, last + 1),
+    }
+}
+
+/// [`write_viseme_keys`] inside `span` only (see [`write_span`]); `keys` are
+/// from `sound_start` as there. `None` is the plain [`write_viseme_keys`].
+pub fn write_viseme_keys_in(
+    scene: &mut Scene,
+    keys: &[(u32, usize)],
+    length: u32,
+    sound_start: u32,
+    layer: LayerId,
+    mouth: SymbolId,
+    placement: Affine,
+    chart: &[u32; 12],
+    span: Option<(u32, u32)>,
+) -> LipSyncReport {
+    let Some(span) = span else {
+        return write_viseme_keys(scene, keys, length, sound_start, layer, mouth, placement, chart);
+    };
+    let rest_frame = chart[0];
+    let mut entries: Vec<SpanKey> = Vec::new();
+    for (frame, slot) in keys {
+        let chart_frame = chart[(*slot).min(11)];
+        if entries.last().is_some_and(|e| e.chart_frame == chart_frame) {
+            continue;
+        }
+        entries.push(SpanKey {
+            at: sound_start + frame,
+            chart_frame,
+            name: format!("Mouth {}", buzz_audio::ANIMATE_VISEMES[(*slot).min(11)]),
+            closed: *slot == 0 || chart_frame == rest_frame,
+        });
+    }
+    write_span(scene, entries, sound_start + length, layer, mouth, placement, span)
+}
+
 /// Write an already-analysed track onto a layer.
 ///
 /// Separated from [`apply`] so the analysis can be reviewed — or replaced by a

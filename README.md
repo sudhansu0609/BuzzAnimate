@@ -25,6 +25,11 @@ the Desktop/Start Menu shortcuts. Re-run it any time to repair the build (e.g.
 after a disk cleaner removes `target\`); `Uninstall BuzzAnimate.exe` removes
 the shortcuts and the Apps & features entry but keeps the folder.
 
+To build, rebuild the installer and install in one go (close BuzzAnimate first):
+`powershell -ExecutionPolicy Bypass -File installer\build_and_install.ps1`
+Starting BuzzAnimate from the Start menu builds changed sources first, and does
+the same after a new build.
+
 To just build the environment without the wizard:
 `powershell -ExecutionPolicy Bypass -File installer\setup_env.ps1`
 

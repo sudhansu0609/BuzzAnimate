@@ -31,6 +31,7 @@ use wgpu::{Device, Instance, Queue, TextureFormat, TextureView};
 pub use adapter::{GpuPreference, Selection, SelectionError};
 pub use compositor::Compositor;
 pub use document::is_character_layer;
+pub use document::casts_shadow_by_default;
 pub use warm::GpuWarmer;
 // Re-export the wgpu that vello uses, so downstream crates cannot accidentally
 // link a second, incompatible copy. Vello itself goes with it, for the same

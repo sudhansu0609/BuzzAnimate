@@ -1093,6 +1093,8 @@ enum AiResult {
         layer: u64,
         placement: buzz_geom::Affine,
         secs: f64,
+        /// Between two keyframes (user 2026-12-17): keys only inside it.
+        span: Option<(u32, u32)>,
     },
     /// A talking command over the talk ranges, with the dialogue under them
     /// heard by Rhubarb: keys as Animate visemes from `start`.
@@ -4884,7 +4886,7 @@ impl App {
         let stage_area = {
             // egui 0.35 unified the panel types into `Panel::top/bottom/left/right`.
             egui::Panel::top("menu")
-                .frame(egui::Frame::new().fill(Palette::bg()).inner_margin(2))
+                .frame(egui::Frame::new().fill(menu_bar_fill()).inner_margin(2))
                 .show(ui, |ui| {
                     self.title_bar_row(
                         ui,
@@ -4895,6 +4897,44 @@ impl App {
                         can_redo,
                     );
                 });
+
+            // The edit-path breadcrumb, under the menus, full width (user
+            // 2026-12-16); the stage loses one line of height for it. It is the
+            // only way back out of a symbol.
+            //
+            // **Always shown.** It names the scene you are editing and holds
+            // the menu that switches, adds, duplicates and reorders scenes.
+            //
+            // Not collapsible: egui's collapsible panel binds a `&mut bool`
+            // the user can also flip, which would let them hide their only way
+            // out of a symbol.
+            //
+            // **The document tabs** (D2) lead the same strip: one per open
+            // file. Click to switch, × or a middle-click to close, + for a
+            // new document. On macOS with native menus they stay on the
+            // window's top line instead (`tabs_in_title`).
+            {
+                let mut tab_action = None;
+                match self.tabs_in_title.take() {
+                    // Already on the top line this frame.
+                    Some(action) => tab_action = action,
+                    None => {
+                        egui::Panel::top("breadcrumb")
+                            .frame(egui::Frame::new().fill(path_row_fill()).inner_margin(3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    tab_action = self.breadcrumb_then_tabs(ui, &mut commands, false);
+                                });
+                            });
+                    }
+                }
+                match tab_action {
+                    Some(TabAction::Switch(i)) => self.switch_to_tab(i),
+                    Some(TabAction::Close(i)) => self.request_close_tab(i),
+                    Some(TabAction::New) => commands.push(Command::New),
+                    None => {}
+                }
+            }
 
             // Every panel is placed by the workspace rather than nailed to a
             // side here, which is what makes the layout the user's to arrange.
@@ -5276,50 +5316,6 @@ impl App {
             for (id, (x, y)) in floated {
                 if let Some(slot) = self.editor.workspace.slot(id) {
                     self.place_floats.push((slot.group, egui::pos2(x, y)));
-                }
-            }
-
-            // The edit-path breadcrumb. Animate keeps this strip directly above
-            // the stage, and it is the only way back out of a symbol.
-            //
-            // **Always shown.** It used to appear only inside a symbol, which
-            // hid the thing at its left end: the scene name, and the menu
-            // behind it that switches, adds, duplicates and reorders scenes.
-            // A document's scenes were therefore unreachable unless you first
-            // opened a symbol — so a feature the file format, the timeline and
-            // the exporter all support could not be found at all. The strip
-            // costs one line of chrome and names the scene you are editing,
-            // which is worth that on its own.
-            //
-            // Not collapsible: egui's collapsible panel binds a `&mut bool`
-            // the user can also flip, which would let them hide their only way
-            // out of a symbol.
-            //
-            // **The document tabs** (D2) lead the same strip: one per open
-            // file, as Animate's tabs sit above its stage. Click to switch, ×
-            // or a middle-click to close, + for a new document. On this row
-            // rather than one of their own, so opening files costs the stage
-            // no height.
-            {
-                let mut tab_action = None;
-                match self.tabs_in_title.take() {
-                    // Already on the top line this frame.
-                    Some(action) => tab_action = action,
-                    None => {
-                        egui::Panel::top("breadcrumb")
-                            .frame(egui::Frame::new().fill(Palette::bg()).inner_margin(3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    tab_action = self.breadcrumb_then_tabs(ui, &mut commands, false);
-                                });
-                            });
-                    }
-                }
-                match tab_action {
-                    Some(TabAction::Switch(i)) => self.switch_to_tab(i),
-                    Some(TabAction::Close(i)) => self.request_close_tab(i),
-                    Some(TabAction::New) => commands.push(Command::New),
-                    None => {}
                 }
             }
 
@@ -7413,11 +7409,8 @@ impl App {
             self.menu_natural_width = Some(measured);
             ui.ctx().request_repaint();
         }
-        if natural.is_some() {
-            ui.add_space(ui.spacing().item_spacing.x);
-            let tabs = self.breadcrumb_then_tabs(ui, commands, true);
-            self.tabs_in_title = Some(tabs);
-        }
+        // The scene path and the document tabs are not on this row: they have
+        // a full-width row of their own under the menu bar (user 2026-12-16).
     }
 
     /// The menus in the macOS menu bar: built (or built again, when anything
@@ -7523,7 +7516,10 @@ impl App {
             }
             return;
         }
-        let (rect, response) = ui.allocate_exact_size(rest, egui::Sense::click_and_drag());
+        // A fixed id, not the auto one: that shifts by a widget between the
+        // first (measuring) frame and the next, losing a press made across it.
+        let (rect, _) = ui.allocate_exact_size(rest, egui::Sense::hover());
+        let response = ui.interact(rect, ui.id().with("title_drag_zone"), egui::Sense::click_and_drag());
         // The name, unless the document tabs are on this line already.
         if self.tabs_in_title.is_none() {
             ui.painter().text(
@@ -7722,7 +7718,7 @@ impl App {
                 let open = self.strip_flyout.is_some_and(|(f, _)| f == id) || revealed;
                 let (rect, response) = ui.allocate_exact_size(egui::vec2(icon, icon), egui::Sense::click());
                 if open {
-                    ui.painter().rect_filled(rect, 4.0, buzz_ui::theme::Palette::active());
+                    ui.painter().rect_filled(rect, 4.0, buzz_ui::theme::Palette::selected());
                 } else if response.hovered() {
                     ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
                 }
@@ -8514,11 +8510,28 @@ impl App {
                 let view = &mut editor.view;
                 let thumbnails = &mut self.thumbnails;
                 let timing = crate::editor::timing_of(editor.doc.scene(), at.frame, &selection.ids());
+                // **Closed sections** (user 2026-12-17): the hidden set goes in
+                // as egui temp data, comes back out after, and is saved with
+                // the workspace when it changed.
+                let hidden_before = editor.workspace.hidden_property_sections.clone();
+                ui.data_mut(|d| d.insert_temp(panels::hidden_sections_id(), hidden_before.clone()));
+                ui.data_mut(|d| d.remove_temp::<(u64, u64)>(panels::lip_sync_request_id()));
                 editor.doc.edit("Document Properties", |scene| {
                     panels::properties_panel_with(ui, scene, selection, style, view, at, &mut |symbol, frame| {
                         thumbnails.get_frame(symbol, frame)
                     });
                 });
+                let hidden_after: Vec<String> = ui.data(|d| d.get_temp(panels::hidden_sections_id())).unwrap_or_default();
+                if hidden_after != hidden_before {
+                    editor.workspace.hidden_property_sections = hidden_after;
+                    editor.workspace.save();
+                }
+                // The Frame Picker's Lip Sync… button.
+                let lip_sync_request: Option<(u64, u64)> = ui.data_mut(|d| d.remove_temp(panels::lip_sync_request_id()));
+                if let Some((symbol, layer)) = lip_sync_request {
+                    self.open_lip_sync_for(buzz_scene::SymbolId(symbol), buzz_scene::LayerId(layer));
+                }
+                let editor = &mut self.editor;
                 // **A First Frame set here carries into the symbols inside**
                 // (user 2026-11-22), once it is set: dragging the number runs
                 // through every frame on the way, which must not each key the
@@ -9072,15 +9085,24 @@ impl App {
                     .and_then(|i| scene.library().get(i.symbol))
                     .map(|s| s.name.clone())
                     .unwrap_or_else(|| layer.name.clone());
-                entries.push(buzz_ui::shadow_panel::ShadowEntry { object: object.id, name, shadow: state.get(&object.id).copied() });
+                let default_on = buzz_render::casts_shadow_by_default(scene, layer, object, frame);
+                entries.push(buzz_ui::shadow_panel::ShadowEntry { object: object.id, name, shadow: state.get(&object.id).copied(), default_on });
             }
         }
+        // The real light throwing a shadow here, by name (user 2026-12-17): the
+        // same resolved rig the renderer uses; the built-in character sun is not one.
+        let rig = scene.lights().resolved_at_rate(frame, scene.stage().frame_rate.max(1.0));
+        let light_name = (!rig.characters_only)
+            .then(|| rig.key())
+            .flatten()
+            .filter(|key| buzz_scene::ObjectShadow::light_throws(key))
+            .map(|key| key.name.clone());
         let shadows = scene.shadow_layer();
         let (locked, keyed) = (shadows.locked, shadows.has_key_at(frame));
         let auto = self.editor.auto_keyframe;
         let Some(edit) = egui::ScrollArea::vertical()
             .id_salt("shadow-panel")
-            .show(ui, |ui| buzz_ui::shadow_panel::shadow_panel(ui, &entries, locked, keyed, auto))
+            .show(ui, |ui| buzz_ui::shadow_panel::shadow_panel(ui, &entries, locked, keyed, auto, light_name.as_deref()))
             .inner
         else {
             return;
@@ -12601,11 +12623,10 @@ impl App {
         // outline, and the track shown only while the pointer is on it.
         // **Blue under the pointer** (user 2026-11-18: "the scrollbar in the
         // stage on hover shall turn blue"): the accent, hovered and dragged.
-        let widgets = &ui.visuals().widgets;
-        let thumb_colour = widgets.inactive.bg_fill;
+        let thumb_colour = buzz_ui::Palette::scroll_thumb();
         let thumb_hover = buzz_ui::Palette::active();
         let thumb_hot = buzz_ui::Palette::active();
-        let track_hover = ui.visuals().extreme_bg_color.gamma_multiply(0.6);
+        let track_hover = buzz_ui::Palette::scroll_track().gamma_multiply(0.6);
         let track_colour = egui::Color32::TRANSPARENT;
         let track_edge = egui::Stroke::NONE;
         let thumb_edge = egui::Stroke::NONE;
@@ -16045,8 +16066,8 @@ impl App {
                     (transcript.load_ms + transcript.run_ms) as f64 / 1000.0
                 ));
             }
-            AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs } => {
-                self.lip_sync_keys(&keys, length, start, mouth, layer, placement);
+            AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs, span } => {
+                self.lip_sync_keys_in(&keys, length, start, mouth, layer, placement, span);
                 if let Some(status) = self.editor.status.as_mut() {
                     status.push_str(&format!(" \u{2014} heard by {} in {secs:.1} s", crate::mouths::ear()));
                 }
@@ -19671,6 +19692,28 @@ impl App {
         }
     }
 
+    /// **Lip Sync from the Properties button** (user 2026-12-17): the instance
+    /// is the mouth chart whatever it is named, on its own layer, and the run
+    /// stays between two keyframes — from the start of the keyframe holding
+    /// it at the playhead to the frame before the next one (or the layer's
+    /// last frame when there is none).
+    fn open_lip_sync_for(&mut self, symbol: buzz_scene::SymbolId, layer: buzz_scene::LayerId) {
+        self.editor.lip_sync = buzz_ui::LipSyncState::opened();
+        self.editor.lip_sync.mouth = Some(symbol.0);
+        self.editor.lip_sync.layer = Some(layer.0);
+        self.editor.lip_sync.only_layer = true;
+        let frame = self.editor.current_frame;
+        self.editor.lip_sync.span = self.editor.doc.scene().layers().get(layer).map(|l| {
+            let starts: Vec<u32> = l.frames.keyframes().iter().map(|k| k.start).collect();
+            let first = starts.iter().copied().filter(|s| *s <= frame).max().unwrap_or(0);
+            let last = match starts.iter().copied().filter(|s| *s > first).min() {
+                Some(next) => next - 1,
+                None => l.frames.length().saturating_sub(1).max(first),
+            };
+            (first, last)
+        });
+    }
+
     /// The **mouth** selected on the stage: an instance whose symbol or layer
     /// is named for a mouth or lips, or whose symbol holds the mouth shapes
     /// lip sync needs. Its symbol and its layer.
@@ -19785,8 +19828,23 @@ impl App {
     /// [`Editor::apply_lip_sync_keys`] with the visemes the window shows for
     /// `mouth` ([`Self::fill_visemes`]).
     fn lip_sync_keys(&mut self, keys: &[(u32, usize)], length: u32, start: u32, mouth: u64, layer: u64, placement: buzz_geom::Affine) {
+        self.lip_sync_keys_in(keys, length, start, mouth, layer, placement, None);
+    }
+
+    /// [`Self::lip_sync_keys`], keyed only inside `span` when one is given.
+    #[allow(clippy::too_many_arguments, reason = "lip_sync_keys plus the span")]
+    fn lip_sync_keys_in(
+        &mut self,
+        keys: &[(u32, usize)],
+        length: u32,
+        start: u32,
+        mouth: u64,
+        layer: u64,
+        placement: buzz_geom::Affine,
+        span: Option<(u32, u32)>,
+    ) {
         self.fill_visemes(mouth);
-        self.editor.apply_lip_sync_keys(keys, length, start, mouth, layer, placement);
+        self.editor.apply_lip_sync_keys_in(keys, length, start, mouth, layer, placement, span);
     }
 
     /// **Save on mouth**: the visemes the Lip Sync window shows, kept on the
@@ -19937,6 +19995,28 @@ impl App {
             return;
         };
         let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
+        // **Between two keyframes** (user 2026-12-17): the Lip Sync window's
+        // own run (no talk range) hears only the stretch of sound under the
+        // span; a span the sound does not reach changes nothing.
+        let span = if range.is_none() { self.editor.lip_sync.span } else { None };
+        let range = match span {
+            Some((first, last)) => {
+                let from = first.max(start);
+                let to = (last + 1).min(start + clip.duration_frames(fps));
+                if to <= from {
+                    let message = format!(
+                        "Lip sync: the sound does not cover frames {}\u{2013}{}, so nothing was changed",
+                        first + 1,
+                        last + 1
+                    );
+                    self.editor.lip_sync.result = Some(message.clone());
+                    self.editor.status = Some(message);
+                    return;
+                }
+                Some((from, to))
+            }
+            None => range,
+        };
         let (clip, start) = match range {
             Some((from, to)) if to > from.max(start) => {
                 let from = from.max(start);
@@ -19953,7 +20033,7 @@ impl App {
             match crate::mouths::heard_keys(&clip, fps, &|| cancel.is_cancelled()) {
                 Ok(keys) => {
                     let secs = began.elapsed().as_secs_f64();
-                    let _ = send.send(AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs });
+                    let _ = send.send(AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs, span });
                     crate::tasks::TaskOutcome::Finished(String::new())
                 }
                 Err(e) => crate::tasks::TaskOutcome::Failed(format!("Lip Sync: {e}")),
@@ -21277,10 +21357,18 @@ impl App {
                             .or(self.tab_document(i).origin())
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|| "Not saved yet".into());
-                        let fill = if active { Palette::panel() } else { Palette::bg() };
+                        // Animate Dark: the open file in the panel's colour on
+                        // the strip's, no blue outline, the others dim.
+                        let strip = Palette::tab_strip() != Palette::panel();
+                        let fill = if active {
+                            Palette::panel()
+                        } else {
+                            path_row_fill()
+                        };
+                        let edge = if active && !strip { Palette::active() } else { Palette::hairline() };
                         egui::Frame::new()
                             .fill(fill)
-                            .stroke(egui::Stroke::new(1.0, if active { Palette::active() } else { Palette::hairline() }))
+                            .stroke(egui::Stroke::new(1.0, edge))
                             .corner_radius(egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 })
                             .inner_margin(egui::Margin { left: 6, right: 0, top: 0, bottom: 0 })
                             .show(ui, |ui| {
@@ -21288,6 +21376,11 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     let text = egui::RichText::new(&label).small();
                                     let text = if active { text.strong() } else { text };
+                                    let text = if strip {
+                                        text.color(if active { Palette::tab_text() } else { Palette::text_disabled() })
+                                    } else {
+                                        text
+                                    };
                                     let tab = ui
                                         .add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false))
                                         .on_hover_text(&tip);
@@ -24327,6 +24420,22 @@ fn paint_restore_glyph(painter: &egui::Painter, rect: egui::Rect, color: egui::C
     painter.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Outside);
 }
 
+/// The menu bar: the window's own colour, and the panels' in Animate Dark,
+/// whose menu bar is the same grey as its panels.
+fn menu_bar_fill() -> egui::Color32 {
+    if Palette::tab_strip() != Palette::panel() { Palette::panel() } else { Palette::bg() }
+}
+
+/// The row of file tabs and the scene path: the window's own colour, and
+/// Animate Dark's tab strip colour where that theme has one.
+fn path_row_fill() -> egui::Color32 {
+    if Palette::tab_strip() != Palette::panel() {
+        Palette::tab_strip()
+    } else {
+        Palette::bg()
+    }
+}
+
 /// A dock's name for "Group With", without the "Dock " every other label
 /// carries — the parenthetical reads as "Library (Far Right)", not "Library
 /// (Dock Far Right)".
@@ -24406,6 +24515,12 @@ fn section_header(
         buzz_ui::theme::Tokens::SPACE_1 as i8,
         0,
     ));
+    // Animate Dark: a strip of its own colour, the front tab in the panel's,
+    // and no blue underline. Every other theme keeps the flat strip.
+    let flat_strip = Palette::tab_strip() == Palette::panel();
+    if !flat_strip {
+        frame = frame.fill(Palette::tab_strip());
+    }
     if let Some(strength) = emphasis {
         frame = frame.stroke(egui::Stroke::new(2.0, accent.gamma_multiply(strength)));
     }
@@ -24705,24 +24820,26 @@ fn section_header(
                                 let label = egui::RichText::new(id.tab_title())
                                     .size(buzz_ui::theme::Tokens::TEXT_SMALL)
                                     .color(if front {
-                                        Palette::text()
+                                        Palette::tab_text()
                                     } else {
-                                        Palette::text_dim()
+                                        Palette::text_disabled()
                                     });
                                 // A tab can be dragged out on its own, which
                                 // is how one panel leaves a group or docks from float.
+                                let mut tab_button = egui::Button::new(label)
+                                    .truncate()
+                                    .sense(egui::Sense::click_and_drag());
+                                if front && !flat_strip {
+                                    tab_button = tab_button.fill(Palette::panel());
+                                }
                                 let tab = ui
-                                    .add(
-                                        egui::Button::new(label)
-                                            .truncate()
-                                            .sense(egui::Sense::click_and_drag()),
-                                    )
+                                    .add(tab_button)
                                     .on_hover_text(if !collapsible {
                                         "Drag tab to dock this panel into any section or column"
                                     } else {
                                         id.title()
                                     });
-                                if front {
+                                if front && flat_strip {
                                     ui.painter().hline(
                                         tab.rect.x_range(),
                                         tab.rect.bottom(),
@@ -33552,7 +33669,10 @@ mod layer_rig_ui_tests {
         app.editor.run(Command::ToggleCamera);
         let before = painted_text(&mut app);
         assert!(before.iter().any(|t| t == "Shadows"), "the button is there before the layer");
-        assert!(!before.iter().any(|t| t == "Shadow"), "no Shadow row yet");
+        assert!(before.iter().any(|t| t == "Shadow"), "new documents start with the Shadow row");
+        app.dispatch(Command::ToggleShadowLayer);
+        let off = painted_text(&mut app);
+        assert!(!off.iter().any(|t| t == "Shadow"), "toggled off, the Shadow row is gone");
         app.dispatch(Command::ToggleShadowLayer);
         app.editor.workspace.reveal(buzz_ui::PanelId::Properties);
         let text = painted_text(&mut app);
@@ -37313,7 +37433,10 @@ mod tools_header_tests {
         out.unwrap().shapes.iter().for_each(|c| collect(&c.shape, &mut shown));
         let left = app.editor.workspace.left_width + 8.0;
         // The Tools header row: under the title row, above the tools.
-        let in_column = |r: &egui::Rect| r.max.x < left && r.min.y > 32.0 && r.max.y < 80.0;
+        // The path row sits under the menus, so the dock starts lower: take
+        // the band from the left column's own top.
+        let top = app.dock_rects.iter().find(|(d, _)| *d == buzz_ui::Dock::Left).map(|(_, r)| r.min.y).expect("a left column");
+        let in_column = |r: &egui::Rect| r.max.x < left && r.min.y >= top - 1.0 && r.max.y < top + 48.0;
         for text in ["Tools", OPEN, ROLLED_UP, GRIP] {
             assert!(
                 !shown.iter().any(|(t, r)| t.as_str() == text && in_column(r)),
@@ -37384,7 +37507,7 @@ mod slim_tools_and_flyout_tests {
         assert!((left.width() - floor).abs() < 0.5, "the column is {} wide, not {floor}", left.width());
         let menu = texts(&out)
             .into_iter()
-            .filter(|(t, r)| t == PANEL_MENU && r.max.x <= left.max.x + 0.5 && r.min.y > 32.0 && r.max.y < 80.0)
+            .filter(|(t, r)| t == PANEL_MENU && r.max.x <= left.max.x + 0.5 && r.min.y >= left.min.y - 1.0 && r.max.y < left.min.y + 48.0)
             .map(|(_, r)| r)
             .next()
             .expect("the tool strip's ... menu, whole, inside its column");

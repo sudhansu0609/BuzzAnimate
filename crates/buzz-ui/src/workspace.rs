@@ -444,6 +444,11 @@ pub struct Workspace {
     /// and it is capped because it is a convenience, not a document history.
     #[serde(default)]
     pub recovery_dirs: Vec<std::path::PathBuf>,
+    /// Properties sections closed with their x (user 2026-12-17: "close
+    /// completely the 3D, stroke and fill and view options"). Kept here so a
+    /// closed section stays closed across launches until Show all.
+    #[serde(default)]
+    pub hidden_property_sections: Vec<String>,
     /// What the last new document was made with, so the next one opens on it.
     ///
     /// Kept here for the same reason the theme is: it belongs to the person,
@@ -1705,6 +1710,7 @@ impl Workspace {
             theme: crate::theme::Theme::default(),
             new_document: crate::new_document::DocumentSetup::default(),
             recovery_dirs: Vec::new(),
+            hidden_property_sections: Vec::new(),
             // One tool column, its padding and the scroll bar — the strip is
             // Animate's narrow one, and the extra half-column of empty space
             // beside it was the first thing anybody noticed.

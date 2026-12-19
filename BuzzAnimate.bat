@@ -138,6 +138,25 @@ if not exist "%EXE%" (
     goto :halt
 )
 
+rem --- a new build: bring the installer and the install up to date -----------
+rem
+rem  Only when the program is newer than the last install, so an ordinary launch
+rem  does not wait for it. xcopy /L copies nothing: with /D it lists the program
+rem  only when it is the newer file. A failure here never stops the editor from
+rem  opening; the shortcuts already lead to the build just made.
+set "NEWBUILD="
+if "%PROFILE%"=="release" (
+    if not exist "installer\installed.json" (
+        set "NEWBUILD=1"
+    ) else (
+        xcopy /L /D /Y "%EXE%" "installer\installed.json" 2>nul | find /I "buzzanimate.exe" >nul && set "NEWBUILD=1"
+    )
+)
+if defined NEWBUILD (
+    echo Updating the installer...
+    powershell -NoProfile -ExecutionPolicy Bypass -File "installer\build_and_install.ps1" -Refresh
+)
+
 echo Starting BuzzAnimate...
 echo.
 rem --- how the program is started, and why it differs by profile -------------

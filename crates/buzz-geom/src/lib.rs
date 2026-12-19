@@ -28,7 +28,7 @@ pub use brush::{
 pub use camera::{Camera, RebasedTransform, RenderSplit};
 pub use clip::RenderClip;
 pub use edit::{
-    StrokeStyle, curvier, expand_fill, optimize_path, outline_stroke, smooth, smoother, split_disjoint,
+    StrokeStyle, curvier, cut_line, expand_fill, optimize_path, outline_stroke, smooth, smoother, split_disjoint,
     straighten, straighter, turns_backwards, wound_forward,
 };
 pub use hit::{

@@ -1519,7 +1519,8 @@ pub fn timeline_panel_with_tools_slot(
     // and no other panel changes.
     let theme_scroll = ui.spacing().scroll;
     ui.spacing_mut().scroll.bar_width = 10.0;
-    ui.spacing_mut().scroll.foreground_color = true;
+    // Animate Dark takes Animate's own thumb grey (user 2026-12-18), still 10 px.
+    ui.spacing_mut().scroll.foreground_color = crate::theme::theme() != crate::theme::Theme::Dark;
     // The horizontal bar runs under the frames only, from the first frame
     // column, not under the layer names (which never scroll sideways).
     let mut bars = ui.available_rect_before_wrap();
@@ -2268,7 +2269,7 @@ fn icon_button(ui: &mut Ui, active: bool, tip: &str, glyph: Glyph) -> bool {
     let size = egui::vec2(22.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if active {
-        Some(Palette::active())
+        Some(Palette::selected())
     } else if resp.hovered() {
         Some(Palette::hover())
     } else {
@@ -2281,7 +2282,7 @@ fn icon_button(ui: &mut Ui, active: bool, tip: &str, glyph: Glyph) -> bool {
     // the accent itself, so accent-coloured ink drew Pause blue on blue and
     // the button looked empty while playing. Same fix as the tool buttons'.
     let ink = if active {
-        Palette::accent_text()
+        Palette::selected_text()
     } else {
         crate::icon_sheet::ink()
     };
@@ -2865,7 +2866,7 @@ fn ruler(
         let last = ((visible.end as f64) / fps).ceil() as u32;
         let seconds_font = FontId::proportional(crate::theme::Tokens::TEXT_SMALL);
         // The theme's accent, so the seconds read apart from the grey frame numbers.
-        let seconds_colour = Palette::active();
+        let seconds_colour = Palette::ruler_seconds();
         for second in first..=last {
             let x = grid_left + (second as f64 * fps) as f32 * cell_width;
             let labelled = second % every == 0;
@@ -3338,6 +3339,10 @@ fn shows_camera_row(scene: &Scene) -> bool {
 /// The camera row's interpolated-run tint: a blue distinct from the accent,
 /// so a camera move reads apart from an ordinary tween.
 fn camera_tween_tint() -> Color32 {
+    // Animate Dark: a blue cast of the same grey.
+    if crate::theme::theme() == crate::theme::Theme::Dark {
+        return Color32::from_rgb(0x6A, 0x83, 0xA8);
+    }
     // Mid-toned in every theme, like a layer's own tween colours — a softer,
     // greyer blue than a motion tween's so the two still read apart.
     Color32::from_rgb(0x9C, 0xB4, 0xD6)
@@ -3346,7 +3351,9 @@ fn camera_tween_tint() -> Color32 {
 /// The camera row's occupied cells: the layers' own paper colour with a
 /// slight blue cast, so the row looks like a layer's but reads as the camera.
 fn camera_fill() -> Color32 {
-    if crate::theme::theme().is_dark() {
+    if crate::theme::theme() == crate::theme::Theme::Dark {
+        Color32::from_rgb(0x87, 0x97, 0xAE)
+    } else if crate::theme::theme().is_dark() {
         Color32::from_rgb(0xC6, 0xD4, 0xE8)
     } else {
         Color32::from_rgb(0xD6, 0xE2, 0xF3)
@@ -3446,6 +3453,7 @@ fn shadow_row(
         draw_frame_cell(
             &painter,
             cell,
+            frame,
             kind,
             tween,
             false,
@@ -3458,7 +3466,7 @@ fn shadow_row(
     }
 
     let names = ui.painter_at(name_row.intersect(ui.clip_rect()));
-    names.rect_filled(name_row, 0.0, if state.shadow_selected { Palette::active() } else { names_bg() });
+    names.rect_filled(name_row, 0.0, if state.shadow_selected { Palette::row_selected() } else { names_bg() });
     if !state.shadow_selected {
         let [r, g, b, _] = shadow_fill().to_array();
         names.rect_filled(name_row, 0.0, Color32::from_rgba_unmultiplied(r, g, b, 56));
@@ -3732,6 +3740,7 @@ fn camera_row(
         draw_frame_cell(
             &painter,
             cell,
+            frame,
             kind,
             tween,
             false,
@@ -3748,7 +3757,7 @@ fn camera_row(
         name_row,
         0.0,
         if state.camera_selected {
-            Palette::active()
+            Palette::row_selected()
         } else {
             names_bg()
         },
@@ -3978,6 +3987,7 @@ fn light_row(
         draw_frame_cell(
             &painter,
             cell,
+            frame,
             kind,
             tween,
             governing.is_some_and(|k| !k.enabled),
@@ -4324,12 +4334,13 @@ fn layer_row(
                 _ => FrameKind::Span,
             };
             let selected = state.timeline_selection.as_ref().is_some_and(|s| s.contains(layer.id, frame));
-            draw_frame_cell(&grid, cell, kind, None, false, selected, highlight_wash, Some(folder_fill()), frame == end);
+            draw_frame_cell(&grid, cell, frame, kind, None, false, selected, highlight_wash, Some(folder_fill()), frame == end);
             continue;
         }
         draw_frame_cell(
             &grid,
             cell,
+            frame,
             layer.frame_kind(frame),
             tween_cell(layer, frame, length),
             blank,
@@ -4410,7 +4421,7 @@ fn layer_row(
         // Animate marks the selected layer with a blue name panel and its own
         // outline colour as a line along the bottom of the row — the theme's
         // own "active/selected" role, not a fixed blue.
-        painter.rect_filled(name_row, 0.0, Palette::active());
+        painter.rect_filled(name_row, 0.0, Palette::row_selected());
         let [r, g, b, _] = layer.color.to_rgba8().to_u8_array();
         painter.rect_filled(
             egui::Rect::from_min_max(
@@ -5475,7 +5486,7 @@ fn tween_cell(layer: &buzz_scene::Layer, frame: u32, length: u32) -> Option<Twee
     let span = layer.frames.tween_span_at(frame)?;
     let (r, g, b) = span.tween.kind.timeline_tint()?;
     Some(TweenCell {
-        tint: Color32::from_rgb(r, g, b),
+        tint: crate::theme::tween_tint(Color32::from_rgb(r, g, b)),
         complete: span.is_complete(),
         // The arrowhead sits on the last frame the tween covers, so the span
         // reads as one arrow running between its two keyframes.
@@ -5496,6 +5507,16 @@ struct TweenCell {
 
 /// Animate's right-click menu on a frame.
 fn frame_context_menu(ui: &mut Ui, scene: &Scene, out: &mut TimelineResponse) {
+    // User 2026-12-18: "on right click I don't have copy or paste frame
+    // options". Cut, Copy and Paste Frames act on the frames selected.
+    for command in [crate::Command::CutFrames, crate::Command::CopyFrames, crate::Command::PasteFrames] {
+        let button = egui::Button::new(command.label()).shortcut_text(crate::command::shortcut_text(ui.ctx(), command));
+        if ui.add(button).clicked() {
+            out.command = Some(command);
+            ui.close();
+        }
+    }
+    ui.separator();
     if ui.button("Select All Layers at This Frame").clicked() {
         let layers: Vec<_> = scene.layers().iter().map(|l| l.id).collect();
         if let Some(anchor) = layers.first().copied() {
@@ -5804,6 +5825,8 @@ fn edge_scroll(ui: &mut Ui, pos: egui::Pos2) {
 fn draw_frame_cell(
     painter: &egui::Painter,
     cell: egui::Rect,
+    // Zero-based frame number: Animate shades every fifth empty one.
+    frame: u32,
     kind: FrameKind,
     tween: Option<TweenCell>,
     blank: bool,
@@ -5825,7 +5848,11 @@ fn draw_frame_cell(
     // paper regardless of theme — see `Colors::timeline_cell_filled`.
     let filled = Palette::timeline_cell_filled();
     let blank_fill = Palette::timeline_cell_blank();
-    let empty = Palette::panel();
+    let empty = if frame % 5 == 4 {
+        Palette::cell_empty_fifth()
+    } else {
+        Palette::cell_empty()
+    };
     let background = match (kind, tween) {
         (FrameKind::Empty, _) => empty,
         (_, Some(t)) => t.tint,
@@ -5857,7 +5884,7 @@ fn draw_frame_cell(
         rule,
     );
     // The same near-black ink as the keyframe dots.
-    let edge = Palette::handle_stroke();
+    let edge = Palette::frame_mark();
     if matches!(kind, FrameKind::Keyframe | FrameKind::BlankKeyframe) {
         painter.rect_filled(
             egui::Rect::from_min_max(cell.min, egui::pos2(cell.min.x + 1.0, cell.max.y)),
@@ -5888,7 +5915,7 @@ fn draw_frame_cell(
     // On Animate's light grid the marks are near-black — the same ink a
     // transform handle's outline uses in every theme, since both have to read
     // against a paper-light fill regardless of which way the chrome runs.
-    let mark = Palette::handle_stroke();
+    let mark = Palette::frame_mark();
 
     match kind {
         FrameKind::Empty => {}
@@ -5919,8 +5946,7 @@ fn draw_frame_cell(
         // Animate marks the current frame's whole column with a translucent
         // wash, not just an outline — drawn in the theme's own accent rather
         // than a colour fixed to one hex value regardless of theme.
-        let [r, g, b, _] = Palette::accent().to_array();
-        painter.rect_filled(cell, 0.0, Color32::from_rgba_unmultiplied(r, g, b, 0x40));
+        painter.rect_filled(cell, 0.0, Palette::frame_selected());
     }
 }
 
@@ -5931,7 +5957,7 @@ fn draw_tween_mark(painter: &egui::Painter, cell: egui::Rect, tween: TweenCell) 
     // The accent, not plain text ink: the line is what says "this span is
     // tweened" at a glance, so it gets the one colour the theme reserves for
     // "the thing that is happening" rather than blending into the grid.
-    let stroke = Stroke::new(1.0, Palette::accent());
+    let stroke = Stroke::new(1.0, Palette::tween_line());
 
     if tween.complete {
         painter.line_segment(
@@ -5957,7 +5983,7 @@ fn draw_tween_mark(painter: &egui::Painter, cell: egui::Rect, tween: TweenCell) 
                 egui::pos2(tip.x - back, y - 3.0),
                 egui::pos2(tip.x - back, y + 3.0),
             ],
-            Palette::accent(),
+            Palette::tween_line(),
             Stroke::NONE,
         ));
     }
@@ -6253,6 +6279,12 @@ mod tests {
 
         name_ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
         name_ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        // Animate Dark (user 2026-12-18: "exactly the same as animate dark
+        // theme"): the ruler's heading cell is the panel's colour too, so the
+        // topmost match is that cell, not a layer.
+        if Palette::ruler_bg() == names_bg && !name_ys.is_empty() {
+            name_ys.remove(0);
+        }
         assert_eq!(name_ys.len(), 3, "expected one name row per layer");
 
         grid_ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -6780,6 +6812,10 @@ mod tests {
             .collect();
         rows.sort_by(|a, b| a.min.y.partial_cmp(&b.min.y).unwrap());
         rows.dedup_by(|a, b| (a.min.y - b.min.y).abs() < 0.5);
+        // Animate Dark: the ruler's heading cell is the panel's colour too.
+        if Palette::ruler_bg() == names_bg && !rows.is_empty() {
+            rows.remove(0);
+        }
         assert_eq!(rows.len(), 6, "expected one row per layer");
         let click_pos = |row: egui::Rect| egui::pos2(row.min.x + 60.0, row.center().y);
 
@@ -6923,11 +6959,21 @@ mod tests {
             let canvas = canvas.unwrap_or_else(|| {
                 panic!("{t:?}: no frame-grid cell painted past the name column")
             });
-            assert_eq!(
-                canvas, panel,
-                "{t:?}: an empty frame cell should read as the panel behind it, \
-                 not a colour fixed to one theme"
-            );
+            // Animate Dark (user 2026-12-18: "exactly the same as animate dark
+            // theme"): its empty cells are its own two greys; every other
+            // theme's read as the panel behind them.
+            if t == Theme::Dark {
+                assert!(
+                    canvas == Palette::cell_empty() || canvas == Palette::cell_empty_fifth(),
+                    "{t:?}: an empty frame cell should be Animate's own empty grey"
+                );
+            } else {
+                assert_eq!(
+                    canvas, panel,
+                    "{t:?}: an empty frame cell should read as the panel behind it, \
+                     not a colour fixed to one theme"
+                );
+            }
             luminances.insert(t, luminance(canvas));
         }
         theme::set_theme(was);

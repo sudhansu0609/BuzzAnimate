@@ -69,7 +69,7 @@ pub fn toggle_icon_button(
 
     if ui.is_rect_visible(rect) {
         let fill = if active {
-            Some(Palette::active())
+            Some(Palette::selected())
         } else if response.hovered() {
             Some(Palette::hover())
         } else {
@@ -80,7 +80,7 @@ pub fn toggle_icon_button(
                 .rect_filled(rect, Tokens::RADIUS as f32, fill);
         }
         let color = if active {
-            Palette::accent()
+            Palette::toggle_text()
         } else {
             Palette::text()
         };

@@ -54,8 +54,43 @@ impl StageCharacter {
     /// Does a script speaker (`DEEPAK`, `Mishra ji`) mean this character?
     pub fn is_speaker(&self, speaker: &str) -> bool {
         let want = normal(speaker);
-        !want.is_empty() && self.names().iter().any(|n| normal(n) == want)
+        if want.is_empty() {
+            return false;
+        }
+        // User 2026-12-17: Cast names carry the pose ("DeepakFront", "radhe Walk Front"), the script
+        // says "DEEPAK"; so a speaker also matches a character's core name (pose/view words dropped).
+        let first = want.split(' ').next().unwrap_or("");
+        self.names().iter().any(|n| {
+            if normal(n) == want {
+                return true;
+            }
+            let core = core_name(n);
+            !core.is_empty() && (core == want || (!core.contains(' ') && core == first))
+        })
     }
+}
+
+/// A name with camelCase split into words, then pose/view words and numbers dropped
+/// ("DeepakFront" -> "deepak", "radhe Walk Front" -> "radhe"). Empty when nothing is left.
+fn core_name(name: &str) -> String {
+    let mut spaced = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_uppercase() && prev_lower {
+            spaced.push(' ');
+        }
+        prev_lower = c.is_lowercase();
+        spaced.push(c);
+    }
+    const DROP: [&str; 16] = [
+        "front", "back", "side", "left", "right", "walk", "walking", "run", "sit", "sitting", "stand", "standing", "pose",
+        "view", "three", "quarter",
+    ];
+    normal(&spaced)
+        .split(' ')
+        .filter(|w| !w.is_empty() && !DROP.contains(w) && !w.chars().all(|c| c.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn normal(name: &str) -> String {

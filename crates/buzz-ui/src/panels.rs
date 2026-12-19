@@ -1428,7 +1428,7 @@ fn tool_button(ui: &mut Ui, tool: ToolId, active: bool, keys: &dyn Fn(ToolId) ->
         // `hover`; the accent is reserved for the tool actually in hand — see
         // Stage 3, item 1.
         let fill = if active {
-            Some(Palette::active())
+            Some(Palette::selected())
         } else if response.hovered() {
             Some(Palette::hover())
         } else {
@@ -1451,7 +1451,7 @@ fn tool_button(ui: &mut Ui, tool: ToolId, active: bool, keys: &dyn Fn(ToolId) ->
         let ink = if !ready {
             Palette::text_dim()
         } else if active {
-            Palette::accent_text()
+            Palette::selected_text()
         } else {
             // White on a dark theme, black on a light one.
             crate::icon_sheet::ink()
@@ -1987,6 +1987,7 @@ fn frame_picker(
     symbol: buzz_scene::SymbolId,
     length: u32,
     key_frames: &[u32],
+    layer: buzz_scene::LayerId,
     is_graphic: bool,
     first_frame: &mut u32,
     loop_mode: &mut buzz_scene::LoopMode,
@@ -2001,13 +2002,44 @@ fn frame_picker(
     let mut keys_only: bool = ui.data_mut(|d| d.get_persisted(keys_id)).unwrap_or(false);
     let mut hold: bool = ui.data_mut(|d| d.get_persisted(hold_id)).unwrap_or(true);
 
-    egui::CollapsingHeader::new(format!("Frame Picker \u{2014} {length} frames"))
-        .id_salt("frame-picker")
+    // **Lip Sync… beside the Frame Picker** (user 2026-12-17), as Animate's
+    // Lip Syncing sits beside its Frame Picker. The header is a
+    // `CollapsingState` (same id as the old `CollapsingHeader`, so the open
+    // state is kept) so the button can live on its row.
+    let state_id = ui.make_persistent_id("frame-picker");
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        state_id,
         // **Open by default** (user 2026-11-29); folded once shut, for the
         // rest of the session.
-        .default_open(true)
-        .open(open)
-        .show(ui, |ui| {
+        true,
+    );
+    if let Some(o) = open {
+        state.set_open(o);
+    }
+    let mut title_clicked = false;
+    state
+        .show_header(ui, |ui| {
+            title_clicked = ui
+                .add(
+                    egui::Label::new(format!("Frame Picker \u{2014} {length} frames"))
+                        .sense(egui::Sense::click()),
+                )
+                .clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(is_graphic, egui::Button::new("Lip Sync\u{2026}").min_size(egui::vec2(24.0, 24.0)))
+                    .on_hover_text("Open Lip Sync on this instance as the mouth chart")
+                    .on_disabled_hover_text(
+                        "Lip sync keys a Graphic symbol's frames; set Symbol type to Graphic",
+                    )
+                    .clicked()
+                {
+                    ui.data_mut(|d| d.insert_temp(lip_sync_request_id(), (symbol.0, layer.0)));
+                }
+            });
+        })
+        .body(|ui| {
             ui.horizontal(|ui| {
                 if ui
                     .checkbox(&mut keys_only, "Keyframes only")
@@ -2082,6 +2114,26 @@ fn frame_picker(
                     });
                 });
         });
+    // The title still folds the picker, as the old header's whole row did.
+    if title_clicked {
+        let mut s = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, true);
+        s.toggle(ui);
+        s.store(ui.ctx());
+    }
+}
+
+/// The request the Frame Picker's Lip Sync… button leaves in egui temp data:
+/// `(symbol id, layer id)` (both `u64`) of the instance, taken by the app after the panel
+/// draws (user 2026-12-17).
+pub fn lip_sync_request_id() -> egui::Id {
+    egui::Id::new("properties-lip-sync")
+}
+
+/// The ids of the Properties sections closed with their x: a `Vec<String>`
+/// in egui temp data, put there by the app before the panel draws and read
+/// back after (user 2026-12-17).
+pub fn hidden_sections_id() -> egui::Id {
+    egui::Id::new("properties-hidden-sections")
 }
 
 /// **Brightness and Alpha, always in view.** The two colour effects reached
@@ -2586,6 +2638,7 @@ fn instance_properties(
             instance.symbol,
             symbol_length,
             &key_frames,
+            layer,
             symbol_kind.follows_parent_timeline(),
             &mut new_first_frame,
             &mut new_loop,
@@ -3047,7 +3100,7 @@ pub fn tool_options_panel(
     // The toolbar answers that by lighting the button; this is the same answer
     // in the same colour, and the accent rule under it carries the eye down
     // into the settings that changed.
-    let accent = Palette::active();
+    let accent = Palette::heading();
     ui.horizontal(|ui| {
         let size = egui::vec2(18.0, 18.0);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -3061,7 +3114,7 @@ pub fn tool_options_panel(
     ui.painter().rect_filled(
         egui::Rect::from_min_size(line.min, egui::vec2(rule, 2.0)),
         1.0,
-        accent,
+        Palette::heading_rule(),
     );
     ui.add_space(2.0);
 
@@ -4279,6 +4332,63 @@ fn property_section_open<R>(
     result
 }
 
+/// [`property_section`] with a close: a small x at the right of the header
+/// hides the section for good (user 2026-12-17: "close completely the 3D,
+/// stroke and fill and view options"). A closed section draws nothing; its id
+/// is in the hidden list ([`hidden_sections_id`]) until Show all.
+fn closable_section<R>(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    default_open: bool,
+    add_body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let hidden: Vec<String> = ui.data(|d| d.get_temp(hidden_sections_id())).unwrap_or_default();
+    if hidden.iter().any(|h| h == id) {
+        return None;
+    }
+    let mut result = None;
+    // Same id the plain `CollapsingHeader` used, so the fold is kept.
+    let state_id = ui.make_persistent_id(id);
+    let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, default_open);
+    let mut close = false;
+    let mut title_clicked = false;
+    state
+        .show_header(ui, |ui| {
+            title_clicked = ui
+                .add(
+                    egui::Label::new(RichText::new(title).strong().color(Palette::text()))
+                        .sense(egui::Sense::click()),
+                )
+                .clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 24x24 at least: the hit-target test's floor.
+                close = ui
+                    .add(egui::Button::new("\u{d7}").min_size(egui::vec2(24.0, 24.0)))
+                    .on_hover_text("Close this section \u{2014} Show all at the bottom of Properties brings it back")
+                    .clicked();
+            });
+        })
+        .body(|ui| {
+            result = Some(add_body(ui));
+        });
+    if title_clicked {
+        let mut s = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, default_open);
+        s.toggle(ui);
+        s.store(ui.ctx());
+    }
+    if close {
+        let mut now = hidden;
+        now.push(id.to_owned());
+        ui.data_mut(|d| d.insert_temp(hidden_sections_id(), now));
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(Tokens::SPACE_1);
+    ui.separator();
+    ui.add_space(Tokens::SPACE_1);
+    result
+}
+
 pub fn properties_panel(
     ui: &mut Ui,
     scene: &mut Scene,
@@ -4449,7 +4559,7 @@ pub fn properties_panel_with(
 
     ui.add_space(Tokens::SPACE_2);
     // Folded by default (user 2026-11-29), like View and 3D.
-    property_section(ui, "stroke-fill-section", "Stroke and Fill", false, |ui| {
+    closable_section(ui, "stroke-fill-section", "Stroke and Fill", false, |ui| {
         property_row(ui, "Width", None, |ui| {
             let mut width = style.stroke_width;
             if ui
@@ -4483,7 +4593,7 @@ pub fn properties_panel_with(
     // **Rolled up.** Ten checkboxes and a number, every one of which is also on
     // the View menu with its keyboard shortcut beside it. Open, they were a
     // quarter of the panel's height for settings chosen once a project.
-    property_section(ui, "view-section", "View", false, |ui| {
+    closable_section(ui, "view-section", "View", false, |ui| {
         ui.checkbox(&mut view.show_rulers, "Rulers");
         ui.checkbox(&mut view.show_grid, "Grid");
         ui.checkbox(&mut view.show_guides, "Guides");
@@ -4501,6 +4611,26 @@ pub fn properties_panel_with(
         ui.checkbox(&mut view.snap.to_objects, "Objects");
         ui.checkbox(&mut view.snap.to_pixels, "Pixels");
     });
+
+    // Sections closed with their x, and the way back (user 2026-12-17).
+    let hidden: Vec<String> = ui.data(|d| d.get_temp(hidden_sections_id())).unwrap_or_default();
+    if !hidden.is_empty() {
+        let names: Vec<&str> = hidden
+            .iter()
+            .map(|h| match h.as_str() {
+                "stroke-fill-section" => "Stroke and Fill",
+                "view-section" => "View",
+                "spatial-section" => "3D",
+                other => other,
+            })
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Closed: {}", names.join(", "))).weak());
+            if ui.small_button("Show all").clicked() {
+                ui.data_mut(|d| d.insert_temp(hidden_sections_id(), Vec::<String>::new()));
+            }
+        });
+    }
 
     changed
 }
@@ -6759,7 +6889,7 @@ fn spatial_properties(
 
     ui.add_space(Tokens::SPACE_2);
     // Folded by default (user 2026-11-29): opened when a part is to be turned.
-    property_section(ui, "spatial-section", "3D", false, |ui| {
+    closable_section(ui, "spatial-section", "3D", false, |ui| {
         if turned {
             ui.label(RichText::new("turned").small().weak());
         }

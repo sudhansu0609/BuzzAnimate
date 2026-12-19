@@ -376,6 +376,9 @@ pub struct ObjectShadowDto {
     /// The object casting it.
     pub object: u64,
     pub on: bool,
+    /// Ground (the default, not written) or wall.
+    #[serde(default, skip_serializing_if = "is_ground")]
+    pub surface: buzz_light::ShadowFall,
     pub angle: f64,
     pub length: f64,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -390,6 +393,12 @@ pub struct ObjectShadowDto {
     pub darkness: f32,
     /// `#RRGGBB` or `#RRGGBBAA`.
     pub color: String,
+    /// Follows the light (user 2026-12-17). Always written, so "absent" means a
+    /// file from before it existed (see the softness migration in `to_layer`).
+    #[serde(default)]
+    pub follow_light: Option<bool>,
+    #[serde(default = "one_f32")]
+    pub light_strength: f32,
 }
 
 impl ShadowLayerDto {
@@ -411,6 +420,7 @@ impl ShadowLayerDto {
                         .map(|(id, s)| ObjectShadowDto {
                             object: id.0,
                             on: s.on,
+                            surface: s.surface,
                             angle: s.angle,
                             length: s.length,
                             offset_x: s.offset.x,
@@ -421,6 +431,8 @@ impl ShadowLayerDto {
                             softness: s.softness,
                             darkness: s.darkness,
                             color: color_to_hex(s.color),
+                            follow_light: Some(s.follow_light),
+                            light_strength: s.light_strength,
                         })
                         .collect(),
                 })
@@ -440,15 +452,24 @@ impl ShadowLayerDto {
                     buzz_scene::ObjectId(s.object),
                     buzz_scene::ObjectShadow {
                         on: s.on,
+                        surface: s.surface,
                         angle: finite(s.angle, 70.0),
                         length: finite(s.length, 0.35).max(0.0),
                         offset: buzz_geom::Vec2::new(finite(s.offset_x, 0.0), finite(s.offset_y, 0.0)),
                         scale_x: finite(s.scale_x, 1.0),
                         scale_y: finite(s.scale_y, 1.0),
                         skew: finite(s.skew, 0.0),
-                        softness: finite(s.softness, 0.0).max(0.0),
+                        // An old file (no `follow_light`) follows the light, and
+                        // its untouched default softness 4.0 becomes the new 0
+                        // (user 2026-12-17: one sharp shadow like the lamp's).
+                        softness: {
+                            let v = finite(s.softness, 0.0).max(0.0);
+                            if s.follow_light.is_none() && v == 4.0 { 0.0 } else { v }
+                        },
                         darkness: if s.darkness.is_finite() { s.darkness.clamp(0.0, 1.0) } else { 0.45 },
                         color: color_from_hex(&s.color)?,
+                        follow_light: s.follow_light.unwrap_or(true),
+                        light_strength: if s.light_strength.is_finite() { s.light_strength.clamp(0.0, 2.0) } else { 1.0 },
                     },
                 );
             }
@@ -2488,6 +2509,10 @@ pub struct HandleDto {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_ground(value: &buzz_light::ShadowFall) -> bool {
+    *value == buzz_light::ShadowFall::Ground
 }
 
 fn is_true(value: &bool) -> bool {

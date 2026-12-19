@@ -94,7 +94,7 @@ impl Theme {
 
     pub fn label(self) -> &'static str {
         match self {
-            Theme::Dark => "Dark",
+            Theme::Dark => "Animate Dark",
             Theme::Light => "Light",
             Theme::Midnight => "Midnight",
             Theme::Slate => "Slate",
@@ -110,7 +110,7 @@ impl Theme {
     /// What the theme is for, for the tooltip beside its name.
     pub fn description(self) -> &'static str {
         match self {
-            Theme::Dark => "The default. Neutral grey, so the artwork's own colours read true.",
+            Theme::Dark => "The default: Animate's own dark theme, colour for colour.",
             Theme::Light => "A light interface for a bright room.",
             Theme::Midnight => "Near-black and cool, for working in the dark.",
             Theme::Slate => "A softer blue-grey dark, easier over a long session.",
@@ -313,6 +313,47 @@ palette!(
     warning,
     /// An irreversible or destructive action.
     danger,
+    /// A button or dropdown at rest. Every theme but Animate Dark paints it
+    /// with [`Colors::field`].
+    button,
+    /// The tool in hand, a toggled button, a selected segment. Every theme but
+    /// Animate Dark paints it with [`Colors::active`].
+    selected,
+    /// Ink on [`Colors::selected`]. Others: [`Colors::accent_text`].
+    selected_text,
+    /// The glyph of a toggled icon button. Others: [`Colors::accent`].
+    toggle_text,
+    /// The selected layer's name row. Others: [`Colors::active`].
+    row_selected,
+    /// A panel tab strip. Others: [`Colors::panel`].
+    tab_strip,
+    /// The front tab's text. Others: [`Colors::text`].
+    tab_text,
+    /// A section heading, and the Tool panel's title. Others: [`Colors::active`].
+    heading,
+    /// The rule under the Tool panel's title. Others: [`Colors::active`].
+    heading_rule,
+    /// Inactive tabs and disabled things. Others: [`Colors::text_dim`].
+    text_disabled,
+    /// The thumb of the stage's scroll bars. Others: [`Colors::field`].
+    scroll_thumb,
+    /// The track of the stage's scroll bars. Others: [`Colors::bg`].
+    scroll_track,
+    /// Inside a text box. Others: [`Colors::bg`].
+    input_bg,
+    /// A frame cell with no layer under it. Others: [`Colors::panel`].
+    cell_empty,
+    /// The same, on every fifth frame. Others: [`Colors::panel`].
+    cell_empty_fifth,
+    /// Keyframe dots, span ends and the edges of a keyframe's block.
+    /// Others: [`Colors::handle_stroke`].
+    frame_mark,
+    /// A tween's line and arrow. Others: [`Colors::accent`].
+    tween_line,
+    /// The wash over selected frames. Others: the accent at 25%.
+    frame_selected,
+    /// The seconds on the timeline ruler. Others: [`Colors::active`].
+    ruler_seconds,
     /// A frame-grid cell that holds artwork — the timeline's own "paper",
     /// a light grey in every theme (not glaring white), as Animate's frame grid is,
     /// rather than following the chrome's own polarity. See
@@ -585,31 +626,90 @@ fn derive(seed: Seed, extras: Extras) -> Colors {
         timeline_cell_blank: extras.timeline_cell_blank,
         timeline_rule_filled: extras.timeline_rule_filled,
         timeline_rule_empty: extras.timeline_rule_empty,
+        // The roles that only Animate Dark sets apart: here each is what was
+        // painted at that spot before the role existed.
+        button: field,
+        selected: seed.accent,
+        selected_text: accent_text,
+        toggle_text: seed.accent,
+        row_selected: seed.accent,
+        tab_strip: panel,
+        tab_text: text,
+        heading: seed.accent,
+        heading_rule: seed.accent,
+        text_disabled: text_dim,
+        scroll_thumb: field,
+        scroll_track: seed.bg,
+        input_bg: seed.bg,
+        cell_empty: panel,
+        cell_empty_fifth: panel,
+        frame_mark: extras.handle_stroke,
+        tween_line: seed.accent,
+        frame_selected: Color32::from_rgba_unmultiplied(seed.accent.r(), seed.accent.g(), seed.accent.b(), 0x40),
+        ruler_seconds: seed.accent,
     }
 }
 
-/// The default. Neutral grey, so the artwork's own colours read true.
-const DARK_SEED: Seed = Seed {
-    bg: rgb(0x1E1E1E),
-    text: rgb(0xE6E6E6),
-    accent: rgb(0x378EF0),
-    tint: rgb(0x378EF0),
-};
-const DARK_EXTRAS: Extras = Extras {
-    ruler_bg: rgb(0x333333),
-    ruler_tick: rgb(0x888888),
-    ruler_text: rgb(0xAAAAAA),
-    guide: rgb(0x00D0C8),
-    guide_locked: rgb(0x8A8A60),
-    grid: rgba(0x606060, 0x60),
-    handle_fill: rgb(0xFFFFFF),
-    handle_stroke: rgb(0x202020),
-    snap: rgb(0xFF4080),
-    timeline_cell_filled: rgb(0xC8C8C8),
-    timeline_cell_blank: rgb(0x909090),
-    timeline_rule_filled: rgb(0x000000),
-    timeline_rule_empty: rgb(0x333333),
-};
+/// **Animate's own dark theme, colour for colour** (user 2026-12-18: "i want
+/// one color theme for the app which is exactly the same as animate dark
+/// theme that is opened on my pc right now"). Measured from the user's open
+/// Animate 2023 window; a literal table, not derived. See
+/// `docs/ANIMATE_DARK_THEME_AND_PARENTING_PLAN.md`.
+fn animate_dark() -> Colors {
+    let bg = rgb(0x252525);
+    Colors {
+        bg,
+        panel: rgb(0x323232),
+        field: rgb(0x262626),
+        hover: rgb(0x3D3D3D),
+        active: rgb(0x3790F0),
+        hairline: rgb(0x252525),
+        control_edge: rgb(0x4A4A4A),
+        divider: rgb(0x252525),
+        text: rgb(0xE3E3E3),
+        // Labels such as "Instance of:".
+        text_dim: rgb(0x8F8F8F),
+        accent: rgb(0x3790F0),
+        accent_text: rgb(0xFFFFFF),
+        pasteboard: rgb(0x252525),
+        stage_border: rgb(0x252525),
+        ruler_bg: rgb(0x323232),
+        ruler_tick: rgb(0x252525),
+        ruler_text: rgb(0x949494),
+        guide: rgb(0x00D0C8),
+        guide_locked: rgb(0x8A8A60),
+        grid: rgba(0x606060, 0x60),
+        selection: rgb(0x00A8FF),
+        handle_fill: rgb(0xFFFFFF),
+        handle_stroke: rgb(0x202020),
+        snap: rgb(0xFF4080),
+        warning: legible_against(rgb(0xE0A020), bg, Color32::WHITE),
+        danger: legible_against(rgb(0xE0524A), bg, Color32::WHITE),
+        timeline_cell_filled: rgb(0x909090),
+        timeline_cell_blank: rgb(0x686868),
+        timeline_rule_filled: rgb(0x252525),
+        timeline_rule_empty: rgb(0x252525),
+        button: rgb(0x2E2E2E),
+        selected: rgb(0x4A4A4A),
+        selected_text: rgb(0xFFFFFF),
+        toggle_text: rgb(0xFFFFFF),
+        row_selected: rgb(0x356191),
+        tab_strip: rgb(0x2F2F2F),
+        tab_text: rgb(0xF0F0F0),
+        heading: rgb(0xBABABA),
+        heading_rule: rgb(0x252525),
+        text_disabled: rgb(0x6E6E6E),
+        scroll_thumb: rgb(0x6E6E6E),
+        scroll_track: rgb(0x272727),
+        input_bg: rgb(0x262626),
+        cell_empty: rgb(0x2F2F2F),
+        cell_empty_fifth: rgb(0x3A3A3A),
+        frame_mark: rgb(0x1A1A1A),
+        tween_line: rgb(0x1A1A1A),
+        frame_selected: Color32::from_rgba_unmultiplied(0x37, 0x90, 0xF0, 0x66),
+        ruler_seconds: rgb(0x949494),
+    }
+}
 
 /// For bright rooms.
 const LIGHT_SEED: Seed = Seed {
@@ -658,7 +758,7 @@ const MIDNIGHT_EXTRAS: Extras = Extras {
     timeline_rule_empty: rgb(0x333333),
 };
 
-/// A softer dark: blue-grey, and a step lighter than [`DARK_SEED`].
+/// A softer dark: blue-grey, and a step lighter than Animate Dark.
 const SLATE_SEED: Seed = Seed {
     bg: rgb(0x2B313B),
     text: rgb(0xDCE1E8),
@@ -852,7 +952,7 @@ fn colors_table() -> &'static [Colors; Theme::ALL.len()] {
     static TABLE: std::sync::OnceLock<[Colors; Theme::ALL.len()]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         Theme::ALL.map(|t| match t {
-            Theme::Dark => derive(DARK_SEED, DARK_EXTRAS),
+            Theme::Dark => animate_dark(),
             Theme::Light => derive(LIGHT_SEED, LIGHT_EXTRAS),
             Theme::Midnight => derive(MIDNIGHT_SEED, MIDNIGHT_EXTRAS),
             Theme::Slate => derive(SLATE_SEED, SLATE_EXTRAS),
@@ -864,6 +964,20 @@ fn colors_table() -> &'static [Colors; Theme::ALL.len()] {
             Theme::Nord => derive(NORD_SEED, NORD_EXTRAS),
         })
     })
+}
+
+/// A tween span's tint in the timeline. Animate Dark paints Animate's own:
+/// classic purple `#7C5DA4`, and the other kinds keep their hue, darkened by
+/// about the same amount. Every other theme paints `base` as it is.
+pub fn tween_tint(base: Color32) -> Color32 {
+    if theme() != Theme::Dark {
+        return base;
+    }
+    if base == rgb(0x9A7CC4) {
+        return rgb(0x7C5DA4);
+    }
+    let dim = |v: u8| (v as f32 * 0.8).round() as u8;
+    Color32::from_rgb(dim(base.r()), dim(base.g()), dim(base.b()))
 }
 
 /// The brand's three colours, in order along the frame.
@@ -1111,7 +1225,7 @@ fn build_visuals() -> Visuals {
 
     visuals.panel_fill = Palette::panel();
     visuals.window_fill = Palette::panel();
-    visuals.extreme_bg_color = Palette::bg();
+    visuals.extreme_bg_color = Palette::input_bg();
     visuals.faint_bg_color = Palette::field();
     visuals.override_text_color = Some(Palette::text());
     // The one accent, on the one thing egui itself paints a link with.
@@ -1126,8 +1240,10 @@ fn build_visuals() -> Visuals {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(Tokens::HAIRLINE, Palette::hairline());
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(Tokens::HAIRLINE, Palette::text_dim());
 
-    visuals.widgets.inactive.bg_fill = Palette::field();
-    visuals.widgets.inactive.weak_bg_fill = Palette::field();
+    // A button or dropdown at rest is `button`; `bg_fill` is what egui draws a
+    // scroll handle and a slider rail with, so that is the thumb's colour.
+    visuals.widgets.inactive.bg_fill = Palette::scroll_thumb();
+    visuals.widgets.inactive.weak_bg_fill = Palette::button();
     visuals.widgets.inactive.bg_stroke = hairline;
     visuals.widgets.inactive.fg_stroke = Stroke::new(Tokens::HAIRLINE, Palette::text());
 
@@ -1139,8 +1255,8 @@ fn build_visuals() -> Visuals {
     // touched them.
     visuals.widgets.hovered.fg_stroke = Stroke::new(Tokens::HAIRLINE, Palette::text());
 
-    visuals.widgets.active.bg_fill = Palette::active();
-    visuals.widgets.active.weak_bg_fill = Palette::active();
+    visuals.widgets.active.bg_fill = Palette::selected();
+    visuals.widgets.active.weak_bg_fill = Palette::selected();
     visuals.widgets.active.bg_stroke = Stroke::new(Tokens::HAIRLINE, Palette::accent());
     // **The body text colour, not `accent_text`.** egui resolves every
     // `.strong()` label through `Visuals::strong_text_color()`, which *is*
@@ -1154,7 +1270,12 @@ fn build_visuals() -> Visuals {
     // Selection is a wash of the accent, not a fill: it marks what is chosen
     // without competing with the one place the accent is meant to be read as
     // *action* — the tab underline, the active tool, focus.
-    visuals.selection.bg_fill = Palette::accent().gamma_multiply(0.25);
+    // Animate Dark marks a selected segment with the `selected` grey instead.
+    visuals.selection.bg_fill = if theme() == Theme::Dark {
+        Palette::selected()
+    } else {
+        Palette::accent().gamma_multiply(0.25)
+    };
     // **The focus ring** — Stage 6, item 2 of `docs/WORKSPACE_DESIGN_PLAN.md`:
     // a 2 px accent outline on the focused widget. egui reads this same
     // `Visuals::selection.stroke` both for a focused widget's outline and for
@@ -1230,8 +1351,13 @@ mod tests {
     fn panel_edges_meet_three_to_one_in_dark_and_light() {
         for theme in [Theme::Dark, Theme::Light] {
             let c = theme.colors();
-            assert!(contrast(c.hairline, c.panel) >= 3.0, "{theme:?}: edge on panel {}", contrast(c.hairline, c.panel));
-            assert!(contrast(c.hairline, c.bg) >= 3.0, "{theme:?}: edge on window {}", contrast(c.hairline, c.bg));
+            // Animate Dark (user 2026-12-18: "exactly the same as animate dark
+            // theme"): Animate's own gaps between panels are #252525 on
+            // #323232, which is 1.2:1. The 3:1 floor holds for every other theme.
+            if theme != Theme::Dark {
+                assert!(contrast(c.hairline, c.panel) >= 3.0, "{theme:?}: edge on panel {}", contrast(c.hairline, c.panel));
+                assert!(contrast(c.hairline, c.bg) >= 3.0, "{theme:?}: edge on window {}", contrast(c.hairline, c.bg));
+            }
             assert!(contrast(c.control_edge, c.panel) < 3.0, "{theme:?}: a control's outline stays soft");
         }
     }
@@ -1337,8 +1463,10 @@ mod tests {
     fn the_pasteboard_contrasts_with_the_stage_in_both_themes() {
         in_each_theme(|t| {
             let luminance = lum(Palette::pasteboard());
+            // Animate Dark's pasteboard is Animate's own #252525 (luminance 37).
+            let floor = if t == Theme::Dark { 30.0 } else { 40.0 };
             assert!(
-                (40.0..200.0).contains(&luminance),
+                (floor..200.0).contains(&luminance),
                 "{t:?}: the pasteboard should be mid-grey, got luminance {luminance}"
             );
             assert!(
@@ -1566,15 +1694,20 @@ mod tests {
                 t.label()
             );
             let dim_ratio = contrast(Palette::text_dim(), panel);
+            // Animate Dark (user 2026-12-18: "exactly the same as animate dark
+            // theme"): Animate's own labels (#8F8F8F on #323232) are 3.9:1 and
+            // its white on its blue (#3790F0) is 3.3:1. The floors stay for
+            // every other theme.
+            let (dim_floor, accent_floor) = if t == Theme::Dark { (3.5, 3.0) } else { (4.5, 4.5) };
             assert!(
-                dim_ratio >= 4.5,
-                "{}: text_dim on the panel is {dim_ratio:.2}:1, below 4.5:1",
+                dim_ratio >= dim_floor,
+                "{}: text_dim on the panel is {dim_ratio:.2}:1, below {dim_floor}:1",
                 t.label()
             );
             let accent_ratio = contrast(Palette::accent_text(), Palette::accent());
             assert!(
-                accent_ratio >= 4.5,
-                "{}: accent_text on the accent is {accent_ratio:.2}:1, below 4.5:1",
+                accent_ratio >= accent_floor,
+                "{}: accent_text on the accent is {accent_ratio:.2}:1, below {accent_floor}:1",
                 t.label()
             );
         });

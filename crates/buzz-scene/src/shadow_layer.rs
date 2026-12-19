@@ -43,6 +43,9 @@ use crate::tween::Easing;
 pub struct ObjectShadow {
     /// Drawn at all.
     pub on: bool,
+    /// **What it falls on** (user 2026-12-16): the ground, laid down from the
+    /// feet, or a wall behind, upright and moved along `angle`.
+    pub surface: buzz_light::ShadowFall,
     /// **Which way it falls**, in degrees on the screen: 0 to the right, 90
     /// straight down towards the viewer, 180 to the left.
     pub angle: f64,
@@ -60,6 +63,15 @@ pub struct ObjectShadow {
     /// **How dark**: `0.0` none, `1.0` solid.
     pub darkness: f32,
     pub color: Color,
+    /// **Follows the light** (user 2026-12-17: "the shadow on the shadow layer
+    /// ... shall look the same as the lamp layer's shadow and have the same
+    /// movements"). When the frame's real light throws a shadow, this one takes
+    /// its geometry and strength from it; `angle`/`length`/`surface`/`darkness`
+    /// then apply only when no light throws one.
+    pub follow_light: bool,
+    /// How dark, as a multiple of the light's `shadow_strength`, while
+    /// `follow_light` holds a light's shadow: 1.0 is as dark as the lamp's.
+    pub light_strength: f32,
 }
 
 impl Default for ObjectShadow {
@@ -69,15 +81,19 @@ impl Default for ObjectShadow {
     fn default() -> Self {
         Self {
             on: true,
+            surface: buzz_light::ShadowFall::Ground,
             angle: 70.0,
             length: 0.35,
             offset: Vec2::ZERO,
             scale_x: 1.0,
             scale_y: 1.0,
             skew: 0.0,
-            softness: 4.0,
+            // Sharp by default (user 2026-12-17): a hard edge like the lamp's.
+            softness: 0.0,
             darkness: 0.45,
             color: Color::BLACK,
+            follow_light: true,
+            light_strength: 1.0,
         }
     }
 }
@@ -92,6 +108,7 @@ impl ObjectShadow {
         match buzz_light::shadow_throw(light, 0.0)? {
             buzz_light::ShadowThrow::Ground { away: Some(a), stretch: Some(s), lamp: None, adjustment } => Some(Self {
                 on: true,
+                surface: buzz_light::ShadowFall::Ground,
                 angle: a.y.atan2(a.x).to_degrees().rem_euclid(360.0),
                 length: s,
                 offset: adjustment.offset,
@@ -101,9 +118,17 @@ impl ObjectShadow {
                 softness: 0.0,
                 darkness: light.shadow_strength,
                 color: Color::BLACK,
+                follow_light: true,
+                light_strength: 1.0,
             }),
             _ => None,
         }
+    }
+
+    /// Whether `light` throws a shadow at all (user 2026-12-17: the panel names
+    /// the light a following shadow takes from).
+    pub fn light_throws(light: &buzz_light::Light) -> bool {
+        buzz_light::shadow_throw(light, 0.0).is_some()
     }
 
     /// The shadow `t` of the way from `self` to `to`: every number blended,
@@ -113,6 +138,7 @@ impl ObjectShadow {
         let mix = |a: f64, b: f64| a + (b - a) * t;
         Self {
             on: self.on,
+            surface: self.surface,
             angle: mix(self.angle, to.angle),
             length: mix(self.length, to.length),
             offset: Vec2::new(mix(self.offset.x, to.offset.x), mix(self.offset.y, to.offset.y)),
@@ -122,6 +148,9 @@ impl ObjectShadow {
             softness: mix(self.softness, to.softness),
             darkness: mix(self.darkness as f64, to.darkness as f64) as f32,
             color: crate::lerp_color(self.color, to.color, t),
+            // Held from `self`, like `on`; the strength multiple blends.
+            follow_light: self.follow_light,
+            light_strength: mix(self.light_strength as f64, to.light_strength as f64) as f32,
         }
     }
 
@@ -134,15 +163,38 @@ impl ObjectShadow {
             away: Some(Vec2::new(cos, sin)),
             stretch: Some(self.length.max(0.0)),
             lamp: None,
-            adjustment: buzz_light::ShadowAdjustment {
-                offset: self.offset,
-                scale_x: self.scale_x,
-                scale_y: self.scale_y,
-                rotation: 0.0,
-                skew_x: self.skew.to_radians(),
-                skew_y: 0.0,
-                pivot: buzz_geom::Point::ZERO,
-            },
+            adjustment: self.adjustment(),
+        }
+    }
+
+    /// The offset, scale and skew about the feet, as the light code names them.
+    pub fn adjustment(&self) -> buzz_light::ShadowAdjustment {
+        buzz_light::ShadowAdjustment {
+            offset: self.offset,
+            scale_x: self.scale_x,
+            scale_y: self.scale_y,
+            rotation: 0.0,
+            skew_x: self.skew.to_radians(),
+            skew_y: 0.0,
+            pivot: buzz_geom::Point::ZERO,
+        }
+    }
+
+    /// **The matrix that lays this shadow for a caster whose box is `caster`**
+    /// (user 2026-12-16: each object's shadow on the ground or on a wall).
+    /// Ground: laid on the floor from the feet, as [`Self::throw`] says. Wall:
+    /// the silhouette stays upright and is moved along `angle` by `length` times
+    /// the caster's height; offset, scale and skew then apply about the feet.
+    pub fn affine_at(&self, caster: buzz_geom::Rect) -> buzz_geom::Affine {
+        match self.surface {
+            buzz_light::ShadowFall::Ground => self.throw().at(caster),
+            buzz_light::ShadowFall::Wall => {
+                let base = buzz_geom::Point::new((caster.x0 + caster.x1) * 0.5, caster.y1);
+                let feet = buzz_geom::Affine::translate(base.to_vec2());
+                let (sin, cos) = self.angle.to_radians().sin_cos();
+                let along = Vec2::new(cos, sin) * (self.length.max(0.0) * caster.height());
+                feet * self.adjustment().affine() * feet.inverse() * buzz_geom::Affine::translate(along)
+            }
         }
     }
 }
@@ -204,7 +256,7 @@ impl ShadowLayer {
 
     /// Shadows are drawn: the layer is added and its eye is open.
     pub fn draws(&self) -> bool {
-        self.enabled && !self.hidden && !self.keys.is_empty()
+        self.enabled && !self.hidden
     }
 
     pub fn keys(&self) -> &[ShadowKey] {

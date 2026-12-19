@@ -961,6 +961,7 @@ dependencies = [
  "buzz-doc",
  "buzz-export",
  "buzz-geom",
+ "buzz-light",
  "buzz-render",
  "buzz-rig",
  "buzz-scene",

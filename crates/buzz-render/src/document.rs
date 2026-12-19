@@ -4274,6 +4274,42 @@ pub fn is_character_layer(scene: &Scene, layer: &buzz_scene::Layer, frame: u32) 
     layer.objects_at(frame).iter().any(|o| o.instance().is_some_and(|i| is_character_symbol(scene, i.symbol, 0)))
 }
 
+/// **May this layer's objects cast the default shadow** (user 2026-12-16:
+/// "all objects will have shadow on by default"): not a layer with Cast shadow
+/// off, not a mask, guide or audio guide, and not a background — a layer named
+/// with a word `bg`, `background`, `backdrop`, `plate` or `sky`, or starting
+/// with `bg`.
+fn layer_casts_by_default(layer: &buzz_scene::Layer) -> bool {
+    if !layer.casts_shadow || layer.kind.is_mask() || layer.kind == LayerKind::Guide || layer.audio_guide {
+        return false;
+    }
+    let name = layer.name.to_lowercase();
+    if name.starts_with("bg") {
+        return false;
+    }
+    !name
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "bg" | "background" | "backdrop" | "plate" | "sky"))
+}
+
+/// **Does this object cast the Shadow layer's default shadow at `frame`** when
+/// no entry says otherwise: its layer passes [`layer_casts_by_default`], and
+/// what it draws does not cover the stage (at least 90 % of its width and 70 %
+/// of its height reads as a background). An explicit entry still wins and can
+/// switch any object on by hand.
+pub fn casts_shadow_by_default(scene: &Scene, layer: &buzz_scene::Layer, object: &Object, _frame: u32) -> bool {
+    if !layer_casts_by_default(layer) {
+        return false;
+    }
+    let bounds = scene.resolved_bounds(object);
+    let stage = scene.stage().size;
+    let covers = stage.width > 0.0
+        && stage.height > 0.0
+        && bounds.width() >= stage.width * 0.9
+        && bounds.height() >= stage.height * 0.7;
+    !covers
+}
+
 /// **Is this a character, by its parts.** The standard names (`head`, `body`,
 /// `rightArm`, `leftArm`) say so at once; otherwise three different body parts
 /// in its layer names do — `armFrontLeft`, `wristFrontleft`, `rajuFaceFront`,
@@ -4651,14 +4687,16 @@ fn draw_layer(
         // [`shadow_layer_takes_over`].
         let casts_shadow = match role {
             ShadowRole::Rig(group) => {
+                // One shadow per object for ANY rig, not only the built-in sun
+                // (user 2026-12-17): the row's shadow follows the lamp, so the
+                // lamp's own would be a second one.
                 layers.get(group.root).map_or(true, |root| root.casts_shadow)
-                    && !(rig.characters_only && shadow_layer_takes_over(scene, layers, layer, role, frame))
+                    && !shadow_layer_takes_over(scene, layers, layer, role, frame)
             }
             ShadowRole::Own => {
                 layer.casts_shadow
-                    && (!rig.characters_only
-                        || (is_character_layer(scene, layer, frame)
-                            && !shadow_layer_takes_over(scene, layers, layer, role, frame)))
+                    && (!rig.characters_only || is_character_layer(scene, layer, frame))
+                    && !shadow_layer_takes_over(scene, layers, layer, role, frame)
             }
             ShadowRole::Member => false,
         };
@@ -5016,7 +5054,20 @@ fn draw_layer(
             && scene.stage_layers().get(layer.id).is_some()
         {
             let state = scene.shadow_state_at(frame);
-            if !state.is_empty() {
+            // **The real light's throw** (user 2026-12-17: the row's shadow
+            // "shall look the same as the lamp layer's shadow and have the same
+            // movements"): any light but the built-in character sun, lit as the
+            // lamp's own pass has it, thrown at this layer's depth. The row's
+            // shadows that follow the light take geometry and strength from it.
+            let light_throw: Option<(buzz_light::ShadowThrow, f32)> = (lit && cache.detail().casts() && !rig.characters_only)
+                .then(|| rig.key())
+                .flatten()
+                .and_then(|key| {
+                    buzz_light::shadow_throw(key, scene.shadow_height(shadow_depth, key)).map(|t| (t, key.shadow_strength))
+                });
+            // Every eligible object casts the default shadow unless an entry
+            // says otherwise (user 2026-12-16), so an empty state still draws.
+            {
                 match role {
                     // **A character's parts throw one shadow** (user
                     // 2026-12-11: "the shadow shall match the character body
@@ -5028,15 +5079,21 @@ fn draw_layer(
                     // rig's, from the rig's feet; the others draw none.
                     ShadowRole::Member => {}
                     ShadowRole::Rig(group) => {
-                        draw_rig_object_shadow(builder, layers, group, &state, layer, follows, placed, time, frame, &ctx, &mut cache.bounds);
+                        draw_rig_object_shadow(builder, layers, group, &state, layer, follows, placed, time, frame, &ctx, &mut cache.bounds, light_throw.as_ref());
                     }
                     ShadowRole::Own => {
                         for (object, owner) in resolved.iter_owned() {
-                            let Some(settings) = state.get(&object.id).filter(|s| s.on && s.darkness > 0.0) else {
-                                continue;
+                            let default_shadow = buzz_scene::ObjectShadow::default();
+                            let settings = match state.get(&object.id) {
+                                Some(entry) => entry,
+                                None if casts_shadow_by_default(scene, layer, object, frame) => &default_shadow,
+                                None => continue,
                             };
+                            if !(settings.on && (settings.darkness > 0.0 || (settings.follow_light && light_throw.is_some()))) {
+                                continue;
+                            }
                             let caster = caster_bounds(object, owner, &ctx, &mut cache.bounds);
-                            draw_object_shadow(builder, &[(object, Affine::IDENTITY, &ctx)], caster, settings, &ctx);
+                            draw_object_shadow(builder, &[(object, Affine::IDENTITY, &ctx)], caster, settings, &ctx, light_throw.as_ref());
                         }
                     }
                 }
@@ -9506,11 +9563,21 @@ fn cast_shadows(
     caster.draw(builder);
 }
 
+/// Copies stacked for a soft shadow edge (1 centre + 6 at half radius + 8 at
+/// full radius).
+const SHADOW_COPIES: usize = 15;
+
 /// **One object's shadow from the Shadow layer** ([`buzz_scene::ObjectShadow`]):
 /// its silhouette — fills and lines alike — thrown onto the ground from the
 /// feet of `caster` (its resolved bounds), softened by the shadow's blur, and
 /// laid in its colour at its darkness. One group per object, so the parts of
 /// a figure overlapping make one silhouette rather than a darker patch.
+///
+/// **The soft edge is stacked offset copies, not a boolean blur.** The old
+/// `buzz_fx::blur_ops` ran a boolean offset per band on the whole silhouette,
+/// uncached: measured 3-7 s per object per frame on alaxmi6, and the user
+/// (2026-12-16) wants every object shadowed by default. 15 translated copies
+/// in alpha groups cost almost nothing.
 ///
 /// `casters` are what throws it, each with what it inherits (a rig part's
 /// `follows`) and the context it is drawn in; `ctx` is the plane they share,
@@ -9521,27 +9588,33 @@ fn draw_object_shadow(
     caster: buzz_geom::Rect,
     settings: &buzz_scene::ObjectShadow,
     ctx: &DrawCtx<'_>,
+    light: Option<&(buzz_light::ShadowThrow, f32)>,
 ) {
-    use buzz_geom::Shape as _;
     let caster = drawn_bounds(builder, casters).unwrap_or(caster);
-    let thrown = settings.throw().at(caster);
+    // **Follows the light** (user 2026-12-17): the light's own throw for this
+    // caster, then the object's offset/scale/skew about its feet on top
+    // (identity by default, so the default is exactly the lamp's), and the
+    // light's strength times the object's multiple as darkness.
+    let followed = light.filter(|_| settings.follow_light);
+    let thrown = match followed {
+        Some((throw, _)) => {
+            let feet = buzz_geom::Point::new((caster.x0 + caster.x1) * 0.5, caster.y1);
+            let feet = buzz_geom::Affine::translate(feet.to_vec2());
+            feet * settings.adjustment().affine() * feet.inverse() * throw.at(caster)
+        }
+        None => settings.affine_at(caster),
+    };
+    let darkness = match followed {
+        Some((_, strength)) => (strength * settings.light_strength).clamp(0.0, 1.0),
+        None => settings.darkness.clamp(0.0, 1.0),
+    };
     let mut gathered = Caster::default();
     for (object, doc, part_ctx) in casters {
         cast_shadows_within(builder, &mut gathered, object, *doc, thrown, part_ctx, 0);
     }
-    // The lines, as filled outlines, so the whole silhouette softens as one.
-    let mut silhouette = gathered.fills;
-    for (path, width) in &gathered.strokes {
-        let outline = buzz_geom::outline_stroke(path, buzz_geom::StrokeStyle::new(width.max(0.5)), builder.tolerance());
-        silhouette.extend(buzz_geom::wound_forward(&outline).elements().iter().copied());
-    }
-    for path in &gathered.hairlines {
-        let outline = buzz_geom::outline_stroke(path, buzz_geom::StrokeStyle::new(1.0), builder.tolerance());
-        silhouette.extend(buzz_geom::wound_forward(&outline).elements().iter().copied());
-    }
-    if silhouette.elements().is_empty() {
+    let Some(silhouette_box) = gathered.screen_bounds() else {
         return;
-    }
+    };
     // The blur is set in document units; the silhouette is already on the
     // screen, so it is carried through the view's scale at the feet.
     let feet = buzz_geom::Point::new((caster.x0 + caster.x1) * 0.5, caster.y1);
@@ -9550,18 +9623,34 @@ fn draw_object_shadow(
         _ => 1.0,
     };
     let radius = (settings.softness.max(0.0) * scale).min(400.0);
-    let area = silhouette.bounding_box().inflate(radius * 2.0 + 1.0, radius * 2.0 + 1.0);
+    let area = silhouette_box.inflate(radius * 2.0 + 1.0, radius * 2.0 + 1.0);
     if !(area.width() > 0.0 && area.height() > 0.0) {
         return;
     }
-    let alpha = settings.darkness.clamp(0.0, 1.0) * if ctx.faded { FADE } else { 1.0 };
+    let alpha = darkness * if ctx.faded { FADE } else { 1.0 };
     builder.push_alpha_group(area, alpha);
     let colour = settings.color.with_alpha(1.0);
     if radius > 0.25 {
-        let ops = buzz_fx::blur_ops(&silhouette, colour, (radius, radius), buzz_fx::Quality::Medium, builder.tolerance());
-        crate::filters::draw_ops(builder, &ops, &buzz_geom::Projection::IDENTITY, 1.0);
+        // Soft edge: K stacked offset copies, each opaque inside its own
+        // alpha group (so its fills and lines union) at weight w, so the core,
+        // where every copy covers, reaches ~99.5 %.
+        let w = (1.0 - 0.005_f64.powf(1.0 / SHADOW_COPIES as f64)) as f32;
+        let mut offsets = vec![buzz_geom::Vec2::ZERO];
+        for i in 0..6 {
+            let a = std::f64::consts::TAU * i as f64 / 6.0;
+            offsets.push(buzz_geom::Vec2::new(a.cos(), a.sin()) * (radius * 0.5));
+        }
+        for i in 0..8 {
+            let a = std::f64::consts::TAU * i as f64 / 8.0;
+            offsets.push(buzz_geom::Vec2::new(a.cos(), a.sin()) * radius);
+        }
+        for offset in offsets {
+            builder.push_alpha_group(area, w);
+            gathered.draw_in(builder, colour, offset);
+            builder.pop_isolation();
+        }
     } else {
-        builder.fill_shape(&silhouette, colour);
+        gathered.draw_in(builder, colour, buzz_geom::Vec2::ZERO);
     }
     builder.pop_isolation();
 }
@@ -9595,14 +9684,18 @@ fn shadow_layer_takes_over(
         return false;
     }
     let state = scene.shadow_state_at(frame);
-    if state.is_empty() {
-        return false;
-    }
-    let has_entry = |l: &buzz_scene::Layer| l.objects_at(frame).iter().any(|o| state.contains_key(&o.id));
+    // An entry (on or off) takes the caster over; so does an object that
+    // would get the default shadow (user 2026-12-16).
+    let has_entry = |l: &buzz_scene::Layer| {
+        l.objects_at(frame)
+            .iter()
+            .any(|o| state.contains_key(&o.id) || casts_shadow_by_default(scene, l, o, frame))
+    };
     match role {
         ShadowRole::Own => has_entry(layer),
         ShadowRole::Rig(group) => {
-            group.members.iter().any(|m| has_entry(m))
+            layers.get(group.root).is_some_and(|root| layer_casts_by_default(root))
+                || group.members.iter().any(|m| has_entry(m))
                 || cast_character_folder(layers, group.root).is_some_and(|folder| {
                     state.keys().any(|id| {
                         layers
@@ -9639,8 +9732,11 @@ fn draw_rig_object_shadow(
     frame: u32,
     ctx: &DrawCtx<'_>,
     bounds: &mut BoundsCache,
+    light: Option<&(buzz_light::ShadowThrow, f32)>,
 ) {
-    let wanted = |id: &buzz_scene::ObjectId| state.get(id).filter(|s| s.on && s.darkness > 0.0).copied();
+    let wanted = |id: &buzz_scene::ObjectId| {
+        state.get(id).filter(|s| s.on && (s.darkness > 0.0 || (s.follow_light && light.is_some()))).copied()
+    };
     // Root first, so its settings win.
     let mut members: Vec<&Arc<buzz_scene::Layer>> = group.members.clone();
     members.sort_by_key(|m| m.id != group.root);
@@ -9665,6 +9761,22 @@ fn draw_rig_object_shadow(
             (cast_character_folder(layers, home.id) == Some(folder)).then_some(*s)
         });
     }
+    // No part has an entry: the default shadow, when the rig's root layer
+    // passes the rule (user 2026-12-16).
+    let folder = cast_character_folder(layers, group.root);
+    let no_entry = !parts.iter().flat_map(|(_, resolved, _)| resolved.iter()).any(|o| state.contains_key(&o.id))
+        && !folder.is_some_and(|folder| {
+            state.keys().any(|id| {
+                layers
+                    .iter()
+                    .find(|l| l.find_object(*id).is_some())
+                    .is_some_and(|home| cast_character_folder(layers, home.id) == Some(folder))
+            })
+        });
+    if settings.is_none() && no_entry && layers.get(group.root).is_some_and(|root| layer_casts_by_default(root)) {
+        let default = buzz_scene::ObjectShadow::default();
+        settings = (default.on && (default.darkness > 0.0 || light.is_some())).then_some(default);
+    }
     let Some(settings) = settings else {
         return;
     };
@@ -9683,7 +9795,7 @@ fn draw_rig_object_shadow(
     let (Some(rig_box), Some((_, _, plane))) = (rig_box, parts.first()) else {
         return;
     };
-    draw_object_shadow(builder, &casters, rig_box, &settings, plane);
+    draw_object_shadow(builder, &casters, rig_box, &settings, plane, light);
 }
 
 /// **Where a layer's shadows land**, as the group they are drawn inside.
@@ -10252,15 +10364,57 @@ impl Caster {
     /// everything overlapping within one caster makes a silhouette rather than
     /// a darker patch. See the shadow pass in `draw_layer`.
     fn draw(self, builder: &mut SceneBuilder<'_>) {
+        self.draw_in(builder, Color::BLACK, buzz_geom::Vec2::ZERO);
+    }
+
+    /// Draw what was gathered in `colour`, every fill, line and hairline moved
+    /// by `offset` (screen units; the silhouette is already projected).
+    fn draw_in(&self, builder: &mut SceneBuilder<'_>, colour: Color, offset: buzz_geom::Vec2) {
+        let shift = Affine::translate(offset);
         if !self.fills.elements().is_empty() {
-            builder.fill_shape(&self.fills, Color::BLACK);
+            if offset == buzz_geom::Vec2::ZERO {
+                builder.fill_shape(&self.fills, colour);
+            } else {
+                builder.fill_shape(&(shift * self.fills.clone()), colour);
+            }
         }
         for (path, width) in &self.strokes {
-            builder.stroke_transformed(path, Color::BLACK, *width, Affine::IDENTITY);
+            if offset == buzz_geom::Vec2::ZERO {
+                builder.stroke_transformed(path, colour, *width, Affine::IDENTITY);
+            } else {
+                builder.stroke_transformed(&(shift * path.clone()), colour, *width, Affine::IDENTITY);
+            }
         }
         for path in &self.hairlines {
-            builder.stroke_hairline(path, Color::BLACK, 1.0);
+            if offset == buzz_geom::Vec2::ZERO {
+                builder.stroke_hairline(path, colour, 1.0);
+            } else {
+                builder.stroke_hairline(&(shift * path.clone()), colour, 1.0);
+            }
         }
+    }
+
+    /// The screen box of everything gathered, lines grown by half their pen.
+    fn screen_bounds(&self) -> Option<buzz_geom::Rect> {
+        use buzz_geom::Shape as _;
+        let mut out: Option<buzz_geom::Rect> = None;
+        let mut take = |r: buzz_geom::Rect| {
+            out = Some(match out {
+                Some(seen) => seen.union(r),
+                None => r,
+            })
+        };
+        if !self.fills.elements().is_empty() {
+            take(self.fills.bounding_box());
+        }
+        for (path, width) in &self.strokes {
+            let g = width.max(0.5) / 2.0 + 1.0;
+            take(path.bounding_box().inflate(g, g));
+        }
+        for path in &self.hairlines {
+            take(path.bounding_box().inflate(1.0, 1.0));
+        }
+        out
     }
 }
 

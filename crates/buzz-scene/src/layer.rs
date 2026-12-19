@@ -805,13 +805,32 @@ impl LayerStack {
         at: impl crate::time::AtTime,
         bone: Option<usize>,
     ) -> Affine {
-        let Some(layer) = self.get(id) else {
+        if self.get(id).is_none() {
+            return Affine::IDENTITY;
+        }
+        let Some(now) = self.anchor_of(id, at.as_time(), bone) else {
             return Affine::IDENTITY;
         };
+        let Some(rest) = self.effective_rest_bone(id, bone) else {
+            return Affine::IDENTITY;
+        };
+
+        // A rest pose scaled to nothing has no inverse; a layer like that
+        // simply passes nothing on, rather than scattering its children.
+        let c = rest.as_coeffs();
+        let determinant = c[0] * c[3] - c[1] * c[2];
+        if determinant.abs() < 1e-12 {
+            return Affine::IDENTITY;
+        }
+        now * rest.inverse()
+    }
+
+    /// Where the layer's first object stood at `at`, through `bone` when given.
+    fn anchor_of(&self, id: LayerId, at: f64, bone: Option<usize>) -> Option<Affine> {
         // The bone's own contribution: how far it has turned from the pose the
         // artwork was drawn in, about its own head. `pose_transform` is the
         // identity at rest, which is what makes this compose with the plain
-        // motion below rather than replacing it.
+        // motion rather than replacing it.
         let through = |object: &crate::Object| match (bone, &object.kind) {
             (Some(index), crate::ObjectKind::Armature(rig)) if index < rig.armature.len() => {
                 rig.armature.pose_transform(index)
@@ -823,40 +842,32 @@ impl LayerStack {
         // scaled arm tweens differently that way than its stored matrix does,
         // and passing the plain tween on left the palm up to 32 px off the
         // wrist mid-tween, back in place on the keys.
-        let anchor = |at: f64| {
-            self.resolved_at_rigged(id, at)
-                .iter()
-                .next()
-                .map(|object| object.transform * through(object))
-        };
-        let Some(now) = anchor(at.as_time()) else {
-            return Affine::IDENTITY;
-        };
-        // The pose the link was made at, when there is one. Falling back to the
-        // first keyframe keeps documents written before rest poses existed
-        // behaving as they did — and those are exactly the documents whose
-        // parenting only ever showed up once they were animated.
-        let rest = match layer.rest_pose {
-            Some(recorded) => recorded,
-            None => {
-                let Some(rest_frame) = layer.frames.keyframes().first().map(|k| k.start) else {
-                    return Affine::IDENTITY;
-                };
-                let Some(rest) = anchor(rest_frame as f64) else {
-                    return Affine::IDENTITY;
-                };
-                rest
-            }
-        };
+        self.resolved_at_rigged(id, at)
+            .iter()
+            .next()
+            .map(|object| object.transform * through(object))
+    }
 
-        // A rest pose scaled to nothing has no inverse; a layer like that
-        // simply passes nothing on, rather than scattering its children.
-        let c = rest.as_coeffs();
-        let determinant = c[0] * c[3] - c[1] * c[2];
-        if determinant.abs() < 1e-12 {
-            return Affine::IDENTITY;
+    /// **The rest pose a layer's followers measure its motion from** (user
+    /// 2026-12-18, so a paste can keep every part where it was): the pose the
+    /// link was made at when there is one; falling back to the first keyframe
+    /// keeps documents written before rest poses existed behaving as they did
+    /// — and those are exactly the documents whose parenting only ever showed
+    /// up once they were animated. `None` when the layer has nothing to rest on.
+    pub fn effective_rest(&self, id: LayerId) -> Option<Affine> {
+        self.effective_rest_bone(id, None)
+    }
+
+    /// [`Self::effective_rest`], through one bone of the layer's rig.
+    pub fn effective_rest_bone(&self, id: LayerId, bone: Option<usize>) -> Option<Affine> {
+        let layer = self.get(id)?;
+        match layer.rest_pose {
+            Some(recorded) => Some(recorded),
+            None => {
+                let rest_frame = layer.frames.keyframes().first().map(|k| k.start)?;
+                self.anchor_of(id, rest_frame as f64, bone)
+            }
         }
-        now * rest.inverse()
     }
 
     /// [`crate::timeline::LayerTimeline::resolved_at`] for `id`, but — Phase
@@ -905,6 +916,200 @@ impl LayerStack {
             current = self.get(id).and_then(|l| l.follows);
         }
         false
+    }
+
+    /// **Link `child` under `parent` (`None` unlinks) so nothing moves**
+    /// (user 2026-12-18: "when I am doing layer parenting, the object shifts
+    /// from its place"). At `frame` the child, and everything that follows it,
+    /// is drawn where it was; at each of the child's other keyframes it stays
+    /// where it was; in between it follows its new parent.
+    ///
+    /// Refuses a cycle or an unknown layer. A link that is already so changes
+    /// nothing. Never touches an object's pivot, tweens, eases or colour.
+    pub fn set_follows(&mut self, child: LayerId, parent: Option<LayerId>, frame: u32) -> bool {
+        use buzz_geom::{Point, Rect};
+        let Some(child_layer) = self.get(child) else {
+            return false;
+        };
+        if let Some(p) = parent {
+            if !self.can_follow(child, p) {
+                return false;
+            }
+        }
+        if child_layer.follows == parent {
+            return true;
+        }
+        let invertible = |a: Affine| {
+            let c = a.as_coeffs();
+            (c[0] * c[3] - c[1] * c[2]).abs() >= 1e-12
+        };
+        let is_identity = |a: Affine| {
+            let id = Affine::IDENTITY.as_coeffs();
+            a.as_coeffs().iter().zip(id.iter()).all(|(x, y)| (x - y).abs() < 1e-9)
+        };
+
+        // 1. What is drawn now: every object of the child and of all that
+        //    follow it, at the playhead.
+        let mut tree = vec![child];
+        let mut next = 0;
+        while next < tree.len() && tree.len() <= self.layers.len() {
+            for f in self.followers_of(tree[next]) {
+                if !tree.contains(&f) {
+                    tree.push(f);
+                }
+            }
+            next += 1;
+        }
+        // (layer, object, drawn transform, corners box in its own space)
+        let mut before: Vec<(LayerId, ObjectId, Affine, Rect)> = Vec::new();
+        for &l in &tree {
+            let inherited = self.inherited_transform(l, frame);
+            for o in self.resolved_at_rigged(l, frame).iter() {
+                let local = o.local_bounds();
+                let local = if local == Rect::ZERO || matches!(o.kind, crate::ObjectKind::Instance(_)) {
+                    Rect::new(0.0, 0.0, 100.0, 100.0)
+                } else {
+                    local
+                };
+                before.push((l, o.id, inherited * o.transform, local));
+            }
+        }
+        // The child's keyframes with the time each is measured at: its own
+        // start, except a held keyframe over the playhead, which is measured
+        // at the playhead so it does not jump there.
+        let holder = child_layer.frames.keyframe_start(frame);
+        let holder_tweens = child_layer
+            .frames
+            .tween_span_at(frame)
+            .is_some_and(|s| s.end.is_some());
+        let keys: Vec<(usize, f64, Affine)> = child_layer
+            .frames
+            .keyframes()
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let t = if Some(k.start) == holder && !holder_tweens {
+                    frame as f64
+                } else {
+                    k.start as f64
+                };
+                (i, t, self.inherited_transform(child, t))
+            })
+            .collect();
+
+        // 2. Rest poses, so what the new parent passes on starts at nothing.
+        if let Some(p) = parent {
+            let followers = self.followers_of(p);
+            let bone_followers = followers
+                .iter()
+                .any(|f| self.get(*f).is_some_and(|l| l.follows_bone.is_some()));
+            let rest = if followers.is_empty() {
+                self.anchor_of(p, frame as f64, None).filter(|a| invertible(*a))
+            } else if self.get(p).is_some_and(|l| l.rest_pose.is_none()) && !bone_followers {
+                self.effective_rest(p).filter(|a| invertible(*a))
+            } else {
+                None
+            };
+            if let Some(rest) = rest {
+                self.update(p, |l| l.rest_pose = Some(rest));
+            }
+        }
+        let own_followers = self.followers_of(child);
+        let own_bone_followers = own_followers
+            .iter()
+            .any(|f| self.get(*f).is_some_and(|l| l.follows_bone.is_some()));
+        if !own_followers.is_empty()
+            && !own_bone_followers
+            && self.get(child).is_some_and(|l| l.rest_pose.is_none())
+        {
+            if let Some(rest) = self.effective_rest(child).filter(|a| invertible(*a)) {
+                self.update(child, |l| l.rest_pose = Some(rest));
+            }
+        }
+
+        // 3. The link.
+        self.update(child, |l| {
+            l.follows = parent;
+            l.follows_bone = None;
+        });
+
+        // 4. Each keyframe answers for the change in what it inherits.
+        let fixes: Vec<(usize, Affine)> = keys
+            .iter()
+            .filter_map(|&(i, t, old)| {
+                let new = self.inherited_transform(child, t);
+                if !invertible(new) {
+                    return None;
+                }
+                let x = new.inverse() * old;
+                (!is_identity(x)).then_some((i, x))
+            })
+            .collect();
+        if !fixes.is_empty() {
+            self.update(child, |l| {
+                let keyframes = l.frames.keyframes_mut();
+                for (i, x) in &fixes {
+                    if let Some(k) = keyframes.get_mut(*i) {
+                        for o in Arc::make_mut(&mut k.objects).iter_mut() {
+                            Arc::make_mut(o).transform = *x * o.transform;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 5. Inside a tween the ends can be right and the middle not: pin the
+        //    playhead with a key of its own when anything drew off by 0.25 px.
+        let tween_here = holder_tweens && holder != Some(frame);
+        if tween_here {
+            let corners = |m: Affine, r: Rect| {
+                [
+                    m * Point::new(r.x0, r.y0),
+                    m * Point::new(r.x1, r.y0),
+                    m * Point::new(r.x1, r.y1),
+                    m * Point::new(r.x0, r.y1),
+                ]
+            };
+            let mut worst = 0.0f64;
+            for (l, id, drawn, local) in &before {
+                let inherited = self.inherited_transform(*l, frame);
+                let now = self
+                    .resolved_at_rigged(*l, frame)
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .map(|o| inherited * o.transform);
+                let Some(now) = now else { continue };
+                for (a, b) in corners(*drawn, *local).iter().zip(corners(now, *local).iter()) {
+                    worst = worst.max((*a - *b).hypot());
+                }
+            }
+            if worst > 0.25 {
+                let reference = parent.and_then(|p| self.get(p)).and_then(|p| p.rest_pose);
+                let inherited = self.inherited_transform(child, frame as f64);
+                let wanted: Vec<(ObjectId, Affine)> = before
+                    .iter()
+                    .filter(|(l, ..)| *l == child)
+                    .map(|(_, id, drawn, _)| (*id, *drawn))
+                    .collect();
+                self.update(child, |l| {
+                    if !l.frames.insert_keyframe_with_reference(frame, reference) {
+                        return;
+                    }
+                    if !invertible(inherited) {
+                        return;
+                    }
+                    let back = inherited.inverse();
+                    if let Some(objects) = l.frames.objects_at_mut(frame) {
+                        for o in objects.iter_mut() {
+                            if let Some((_, drawn)) = wanted.iter().find(|(id, _)| *id == o.id) {
+                                Arc::make_mut(o).transform = back * *drawn;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        true
     }
 
     /// Every layer that follows `id`, directly.

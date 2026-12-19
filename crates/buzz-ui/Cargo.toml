@@ -10,6 +10,8 @@ authors.workspace = true
 [dependencies]
 buzz-geom.workspace = true
 buzz-scene.workspace = true
+# For the Shadow panel's Ground / Wall picker (`buzz_light::ShadowFall`).
+buzz-light.workspace = true
 buzz-act.workspace = true
 # For the font picker's previews, which outline each family in itself with the
 # same call the Text tool draws with.

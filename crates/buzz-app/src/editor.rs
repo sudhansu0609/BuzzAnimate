@@ -48,17 +48,145 @@ const MAX_FRAME: u32 = 999_999;
 const ALT_COPY_LABEL: &str = "Duplicate";
 
 /// One layer's share of Copy Frames: where its selected frames start (from
-/// the selection's first frame), how many there were, and the drawings that
-/// start among them, each by its offset from the selection's first frame.
-/// `row` is how many layers below the topmost copied layer it sat, so a paste
-/// keeps the layers stacked as they were.
+/// the selection's first frame), how many there were, and what those frames
+/// showed (`segment`: every key whole, tween and colour with it, from the
+/// layer's own first copied frame). `row` is how many layers below the topmost
+/// copied layer it sat, so a paste keeps the layers stacked as they were.
 #[derive(Debug, Clone)]
 pub struct ClippedLayer {
     pub layer: LayerId,
+    /// The layer's name when copied: a paste elsewhere looks for the layer of
+    /// the same name.
+    pub name: String,
     pub row: usize,
     pub offset: u32,
     pub length: u32,
-    pub drawings: Vec<(u32, Vec<std::sync::Arc<Object>>)>,
+    pub segment: buzz_scene::FrameSegment,
+    /// User 2026-12-18: a part pasted in another timeline must draw where it
+    /// was copied, so what it drew from is kept: the layer it followed and the
+    /// bone, that lead's effective rest, and what it inherited at each key of
+    /// `segment`.
+    pub follows: Option<LayerId>,
+    pub follows_bone: Option<usize>,
+    pub lead_rest: Option<Affine>,
+    pub inherited: Vec<Affine>,
+}
+
+/// How many different objects a copied layer holds (one object keeps its id
+/// over all the layer's keys).
+fn distinct_objects(segment: &buzz_scene::FrameSegment) -> usize {
+    segment
+        .keyframes
+        .iter()
+        .flat_map(|k| k.objects.iter().map(|o| o.id))
+        .collect::<std::collections::HashSet<ObjectId>>()
+        .len()
+}
+
+/// A copied layer's segment with fresh object ids, the same id for the same
+/// object on every key (a tween pairs objects by id). `merged` is the layer of
+/// the merged copy that points at the symbols as they are here; its objects
+/// are taken in place of the copied ones, key by key.
+fn fresh_segment(scene: &mut Scene, c: &ClippedLayer, merged: Option<&buzz_scene::LayerTimeline>) -> buzz_scene::FrameSegment {
+    let mut fresh: std::collections::HashMap<ObjectId, ObjectId> = std::collections::HashMap::new();
+    let mut segment = c.segment.clone();
+    for key in &mut segment.keyframes {
+        let from = merged.and_then(|m| m.keyframes().iter().find(|k| k.start == c.offset + key.start));
+        let originals: Vec<ObjectId> = key.objects.iter().map(|o| o.id).collect();
+        let mut objects: Vec<Arc<Object>> = match from {
+            Some(m) if m.objects.len() == key.objects.len() => m.objects.to_vec(),
+            _ => key.objects.to_vec(),
+        };
+        for (object, original) in objects.iter_mut().zip(originals) {
+            let id = *fresh.entry(original).or_insert_with(|| scene.next_object_id());
+            Arc::make_mut(object).id = id;
+        }
+        key.objects = Arc::new(objects);
+    }
+    segment
+}
+
+/// A pasted layer, for [`keep_drawn_place`]: the copied layer's index, where
+/// it went, the frame its segment starts on, and the pasted keys' offsets.
+struct PastedLayer {
+    index: usize,
+    layer: LayerId,
+    at: u32,
+    starts: Vec<u32>,
+}
+
+fn invertible(a: &Affine) -> bool {
+    let c = a.as_coeffs();
+    (c[0] * c[3] - c[1] * c[2]).abs() >= 1e-12
+}
+
+/// **Each pasted part is drawn where it was copied** (user 2026-12-18: "when
+/// pasted the positions and pivot points changed"). A layer that follows
+/// another is drawn at `lead drawn x lead rest^-1 x stored`, and each pose has
+/// its own rest poses and leads, so the same stored transform drew elsewhere.
+/// Leads before followers: a layer whose lead there is the row its copied lead
+/// was pasted onto (same bone) gets `rest there x rest copied^-1 x stored`,
+/// exact on every frame, tweens too; any other, per key,
+/// `inherited there^-1 x inherited copied x stored`. A matrix with no inverse
+/// leaves the stored transform; pivots are in the object's own coordinates and
+/// are not touched.
+fn keep_drawn_place(scene: &mut Scene, clip: &FrameClip, pasted: &[PastedLayer], by_lead: bool) {
+    let depth = |scene: &Scene, id: LayerId| {
+        let mut depth = 0usize;
+        let mut at = id;
+        for _ in 0..scene.layers().len() {
+            match scene.layers().get(at).and_then(|l| l.follows) {
+                Some(lead) => {
+                    depth += 1;
+                    at = lead;
+                }
+                None => break,
+            }
+        }
+        depth
+    };
+    let mut order: Vec<&PastedLayer> = pasted.iter().collect();
+    order.sort_by_key(|p| depth(scene, p.layer));
+    for p in order {
+        let c = &clip.layers[p.index];
+        let there = scene.layers().get(p.layer).map(|l| (l.follows, l.follows_bone));
+        let by_rest: Option<Affine> = match (by_lead, c.follows, c.lead_rest, there) {
+            (true, Some(lead), Some(copied), Some((Some(row), bone)))
+                if bone == c.follows_bone
+                    && invertible(&copied)
+                    && pasted.iter().any(|q| clip.layers[q.index].layer == lead && q.layer == row) =>
+            {
+                scene.layers().effective_rest_bone(row, bone).map(|rest_there| rest_there * copied.inverse())
+            }
+            _ => None,
+        };
+        let mut factors: Vec<(u32, Affine)> = Vec::new();
+        for (k, start) in p.starts.iter().enumerate() {
+            let frame = p.at + start;
+            let factor = match by_rest {
+                Some(m) => m,
+                None => {
+                    let inherited_there = scene.layers().inherited_transform(p.layer, frame as f64);
+                    let Some(inherited_copied) = c.inherited.get(k) else { continue };
+                    if !invertible(&inherited_there) {
+                        continue;
+                    }
+                    inherited_there.inverse() * *inherited_copied
+                }
+            };
+            factors.push((frame, factor));
+        }
+        scene.update_layer(p.layer, |l| {
+            for (frame, factor) in factors {
+                if let Some(key) = l.frames.keyframe_at_mut(frame) {
+                    for object in Arc::make_mut(&mut key.objects).iter_mut() {
+                        let object = Arc::make_mut(object);
+                        object.transform = factor * object.transform;
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// The layers that hold artwork frames — every one but the folders and the
@@ -75,6 +203,106 @@ fn frame_rows(scene: &buzz_scene::Scene) -> Vec<LayerId> {
         .collect()
 }
 
+/// Where one copied layer goes in Paste Frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteDest {
+    /// An existing row.
+    Row(LayerId),
+    /// A new layer.
+    New,
+    /// Nothing: pasted elsewhere, a layer with nothing drawn and no namesake.
+    Skip,
+}
+
+/// **Where each copied layer of Paste Frames goes** (user 2026-12-18), worked
+/// out before anything is changed. `pool` is the selected rows in row order,
+/// `first` the row the paste counts down from.
+///
+/// **By order**, as Animate: copied layer `i` of `n` goes to the `i`-th
+/// selected row when exactly `n` are selected, else to `rows[first + its row]`,
+/// and to a new layer when there is no such row.
+///
+/// **By name** when pasted elsewhere and the rows there are the same parts:
+/// two poses of a character stack their layers differently, so by order a palm
+/// landed on a thigh's layer. That is when at least three quarters of the
+/// copied layers with a drawing find their name (in any case) among those
+/// rows. One without a namesake then takes its row by order if it is free,
+/// else any free one; with nothing drawn it goes nowhere, as it would only
+/// blank the body part there. With fewer names in common (a front and a back
+/// view) pairing a few and squeezing in the rest would scramble the stack, so
+/// it goes by order, which keeps the picture as it was copied.
+fn paste_destinations(
+    scene: &buzz_scene::Scene,
+    layers: &[ClippedLayer],
+    rows: &[LayerId],
+    pool: &[LayerId],
+    first: usize,
+    elsewhere: bool,
+) -> Vec<PasteDest> {
+    let n = layers.len();
+    let drawn = |c: &ClippedLayer| c.segment.keyframes.iter().any(|k| !k.objects.is_empty());
+    let by_order: Vec<Option<LayerId>> = layers
+        .iter()
+        .enumerate()
+        .map(|(i, c)| if pool.len() == n { pool.get(i).copied() } else { rows.get(first + c.row).copied() })
+        .collect();
+
+    let mut chosen: Vec<Option<LayerId>> = vec![None; n];
+    let mut by_name = false;
+    if elsewhere {
+        let candidates: Vec<LayerId> =
+            rows.iter().copied().filter(|r| pool.contains(r) || by_order.contains(&Some(*r))).collect();
+        let mut taken: Vec<LayerId> = Vec::new();
+        // The very same name first, then the same but for its capitals.
+        for exact in [true, false] {
+            for (i, c) in layers.iter().enumerate() {
+                if chosen[i].is_some() {
+                    continue;
+                }
+                let named = candidates.iter().copied().find(|r| {
+                    !taken.contains(r)
+                        && scene.layers().get(*r).is_some_and(|l| {
+                            if exact { l.name == c.name } else { l.name.to_lowercase() == c.name.to_lowercase() }
+                        })
+                });
+                if let Some(r) = named {
+                    chosen[i] = Some(r);
+                    taken.push(r);
+                }
+            }
+        }
+        let parts = layers.iter().filter(|c| drawn(c)).count();
+        let found = layers.iter().zip(&chosen).filter(|(c, to)| drawn(c) && to.is_some()).count();
+        by_name = parts > 0 && found * 4 >= parts * 3;
+        if by_name {
+            for (i, c) in layers.iter().enumerate() {
+                if chosen[i].is_some() || !drawn(c) {
+                    continue;
+                }
+                let free = by_order[i]
+                    .filter(|r| !taken.contains(r))
+                    .or_else(|| candidates.iter().copied().find(|r| !taken.contains(r)));
+                if let Some(r) = free {
+                    chosen[i] = Some(r);
+                    taken.push(r);
+                }
+            }
+        }
+    }
+    if !by_name {
+        chosen = by_order;
+    }
+    layers
+        .iter()
+        .zip(chosen)
+        .map(|(c, row)| match row {
+            Some(r) => PasteDest::Row(r),
+            None if elsewhere && !drawn(c) => PasteDest::Skip,
+            None => PasteDest::New,
+        })
+        .collect()
+}
+
 /// The frame clipboard: Copy Frames' layers, in the order they were met, and
 /// where they were copied from.
 #[derive(Debug, Clone)]
@@ -84,11 +312,13 @@ pub struct FrameClip {
     /// frames were copied: pasted there they go back onto their own layers.
     pub source: (u64, Option<buzz_doc::SceneKey>, Vec<buzz_scene::SymbolId>),
     /// The same frames as a document of their own, with the symbols they use
-    /// (`Scene::extract_frames`): pasted anywhere else they arrive from this,
-    /// as new layers.
+    /// (`Scene::extract_frames`), its layers in the order of `layers`: pasted
+    /// anywhere the symbols are not (another document, or ones changed since)
+    /// the drawings are taken from this, and it makes the new layers of a
+    /// timeline with nothing to paste onto (user 2026-12-18).
     pub scene: buzz_scene::Scene,
     /// The first frame copied: pasted `n` frames later, a graphic on it shows
-    /// `n` frames further on ([`shifted_first`]).
+    /// `n` frames further on .
     pub from: u32,
 }
 
@@ -1486,6 +1716,10 @@ impl Editor {
         // at 24 fps — set before the document is built, so it is not an edit
         // to undo and the new document does not open dirty.
         scene.set_frame_count(new_document_frames(setup.frame_rate));
+        // **New documents start with the Shadow layer on** (user 2026-12-16:
+        // "all objects will have shadow on by default"). Old files load as
+        // saved; only a document born here gets it.
+        scene.shadow_layer_mut().enabled = true;
         let mut doc = Document::new(scene);
         doc.mark_clean();
         doc
@@ -4924,12 +5158,9 @@ impl Editor {
         // one cutter, because a reflection reverses a path's orientation — a
         // stroke crossing the axis would have its two halves cancel under the
         // nonzero rule and rub out nothing at all where it mattered most.
+        let mirrors = self.symmetry_mirrors();
         let cutters: Vec<BezPath> = std::iter::once(cutter.clone())
-            .chain(
-                self.symmetry_mirrors()
-                    .into_iter()
-                    .map(|t| t * cutter.clone()),
-            )
+            .chain(mirrors.iter().map(|t| *t * cutter.clone()))
             .collect();
 
         let frame = self.current_frame;
@@ -4942,94 +5173,176 @@ impl Editor {
         let mode = self.style.eraser_mode;
         let selected: Vec<ObjectId> = self.selection.iter().collect();
         self.doc.edit("Erase", |scene| {
-            let ids: Vec<(ObjectId, Affine)> = scene
-                .layers()
-                .get(layer)
-                .map(|l| {
-                    l.objects_at(frame)
-                        .iter()
-                        .filter(|o| match &o.kind {
-                            ObjectKind::Shape(shape) => mode.takes(
-                                shape.fill.is_some(),
-                                shape.stroke.is_some(),
-                                selected.contains(&o.id),
-                            ),
-                            // A group, a symbol or a rig is not a fill or a
-                            // line, so only the unrestricted eraser touches it.
-                            _ => mode == buzz_ui::EraserMode::Normal,
-                        })
-                        .map(|o| (o.id, o.transform))
-                        .collect()
-                })
-                .unwrap_or_default();
+            // **Edit Multiple Frames: each keyframe in the range on its own.**
+            // Its copy of a shape may be drawn differently and stand elsewhere,
+            // so what the rub touches there, and what it parts, is asked there.
+            let stops: Vec<(u32, EditAt)> = match at.span {
+                Some((first, last)) => scene
+                    .layers()
+                    .get(layer)
+                    .map(|l| {
+                        l.frames
+                            .keyframes()
+                            .iter()
+                            .map(|k| k.start)
+                            .filter(|start| (first..=last).contains(start))
+                            .map(|start| (start, EditAt::exact(start)))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                None => vec![(frame, at)],
+            };
+            for (frame, at) in stops {
+                let ids: Vec<(ObjectId, Affine)> = scene
+                    .layers()
+                    .get(layer)
+                    .map(|l| {
+                        l.objects_at(frame)
+                            .iter()
+                            .filter(|o| match &o.kind {
+                                ObjectKind::Shape(shape) => mode.takes(
+                                    shape.fill.is_some(),
+                                    shape.stroke.is_some(),
+                                    selected.contains(&o.id),
+                                ),
+                                // A group, a symbol or a rig is not a fill or a
+                                // line, so only the unrestricted eraser touches it.
+                                _ => mode == buzz_ui::EraserMode::Normal,
+                            })
+                            .map(|o| (o.id, o.transform))
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
-            for (id, transform) in ids {
-                // **Into the shape's own coordinates.** The rub is traced in
-                // edit space but a shape's path is stored under its transform,
-                // so a moved or scaled shape was cut by a rub moved and scaled
-                // the other way — off to one side, and the wrong size.
-                let det = {
-                    let c = transform.as_coeffs();
-                    c[0] * c[3] - c[1] * c[2]
-                };
-                if det.abs() <= f64::MIN_POSITIVE {
-                    continue;
-                }
-                let back = transform.inverse();
-                let local_cutters: Vec<BezPath> =
-                    cutters.iter().map(|c| back * c.clone()).collect();
-                let mut became_empty = false;
-                // **What the rub divided becomes separate shapes.**
-                //
-                // A difference returns one path holding every piece that
-                // survived, so rubbing through the middle of a drawing left the
-                // two halves welded into one object: clicking either selected
-                // both, and dragging one dragged the other. Splitting is what
-                // an eraser is *for* — it is how you cut a shape in two — and
-                // `split_disjoint` keeps each piece's holes with it rather than
-                // turning them into discs.
-                let mut pieces: Vec<buzz_geom::BezPath> = Vec::new();
-                update_shape(scene, at, id, |s| {
-                    let mut cut = s.path.clone();
-                    for cutter in &local_cutters {
-                        cut = buzz_geom::boolean(&cut, cutter, buzz_geom::BoolOp::Difference, opts);
-                    }
-                    became_empty = cut.elements().is_empty();
-                    let mut parts = buzz_geom::split_disjoint(&cut);
-                    // The first piece stays in the object that was already
-                    // there, so it keeps its id, its name and its place in the
-                    // stacking order; only the extra pieces are new.
-                    s.path = if parts.is_empty() {
-                        cut
-                    } else {
-                        parts.remove(0)
+                for (id, transform) in ids {
+                    // **Into the shape's own coordinates.** The rub is traced in
+                    // edit space but a shape's path is stored under its transform,
+                    // so a moved or scaled shape was cut by a rub moved and scaled
+                    // the other way — off to one side, and the wrong size.
+                    let det = {
+                        let c = transform.as_coeffs();
+                        c[0] * c[3] - c[1] * c[2]
                     };
-                    pieces = parts;
-                });
-                if became_empty {
-                    scene.remove_object(id);
-                    continue;
-                }
-                // The offcuts, as objects of their own, carrying the same paint
-                // as the shape they came from.
-                let template = scene.find_object(id).and_then(|(_, o)| match &o.kind {
-                    ObjectKind::Shape(s) => Some(s.clone()),
-                    _ => None,
-                });
-                if let Some(template) = template {
-                    for path in pieces {
-                        // In the same coordinates as the piece they were cut
-                        // from, so they stay where they were drawn.
-                        let offcut = scene.add_shape_at(
-                            layer,
-                            frame,
-                            ShapeData {
-                                path,
-                                ..template.clone()
-                            },
+                    if det.abs() <= f64::MIN_POSITIVE {
+                        continue;
+                    }
+                    let back = transform.inverse();
+                    let local_cutters: Vec<BezPath> =
+                        cutters.iter().map(|c| back * c.clone()).collect();
+
+                    // **Only what the rub touches.** This frame's copy of the
+                    // shape (F6 copies share ids) decides it, and a shape the rub
+                    // misses is left alone, with no keyframe made for it.
+                    let Some(here) = scene.find_object_at(frame, id).and_then(|(_, o)| match &o.kind {
+                        ObjectKind::Shape(s) => Some(s.clone()),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    let shape_box = here.path.bounding_box();
+                    let is_line = here.fill.is_none() && here.stroke.is_some();
+                    let mut line_cut: Option<(BezPath, Vec<BezPath>)> = None;
+                    if is_line {
+                        // The line is drawn with round ends, so the rub reaches it
+                        // from half a line width away.
+                        let (line_width, hairline) = here
+                            .stroke
+                            .as_ref()
+                            .map_or((0.0, true), |st| (st.width, st.hairline));
+                        let stage_line = if hairline { 0.0 } else { line_width * det.abs().sqrt() };
+                        let reach = buzz_geom::outline_stroke(
+                            &path,
+                            buzz_geom::StrokeStyle::new((width + stage_line).max(0.01)),
+                            (width / 40.0).max(1e-4),
                         );
-                        if let Some(offcut) = offcut {
-                            scene.update_object_at(frame, offcut, |o| o.transform = transform);
+                        let local_reaches: Vec<BezPath> = std::iter::once(reach.clone())
+                            .chain(mirrors.iter().map(|t| *t * reach.clone()))
+                            .map(|r| back * r)
+                            .collect();
+                        let ink_width = if hairline {
+                            (shape_box.width().hypot(shape_box.height()) * 1e-3).max(0.05)
+                        } else {
+                            line_width
+                        };
+                        line_cut = rub_line(&here.path, &local_cutters, &local_reaches, ink_width, opts);
+                        if line_cut.is_none() {
+                            continue;
+                        }
+                    } else {
+                        let touched = local_cutters.iter().any(|c| {
+                            c.bounding_box().overlaps(shape_box)
+                                && !buzz_geom::boolean(&here.path, c, buzz_geom::BoolOp::Intersect, opts.fast())
+                                    .elements()
+                                    .is_empty()
+                        });
+                        if !touched {
+                            continue;
+                        }
+                    }
+                    let mut became_empty = false;
+                    // **What the rub divided becomes separate shapes.**
+                    //
+                    // A difference returns one path holding every piece that
+                    // survived, so rubbing through the middle of a drawing left the
+                    // two halves welded into one object: clicking either selected
+                    // both, and dragging one dragged the other. Splitting is what
+                    // an eraser is *for* — it is how you cut a shape in two — and
+                    // `split_disjoint` keeps each piece's holes with it rather than
+                    // turning them into discs.
+                    let mut pieces: Vec<buzz_geom::BezPath> = Vec::new();
+                    update_shape(scene, at, id, |s| {
+                        // A line is cut as a line, not as an area it does not have.
+                        if let Some((kept, groups)) = line_cut.take() {
+                            became_empty = kept.elements().is_empty();
+                            s.path = kept;
+                            pieces = groups;
+                            return;
+                        }
+                        let mut cut = s.path.clone();
+                        for cutter in &local_cutters {
+                            cut = buzz_geom::boolean(&cut, cutter, buzz_geom::BoolOp::Difference, opts);
+                        }
+                        became_empty = cut.elements().is_empty();
+                        let mut parts = buzz_geom::split_disjoint(&cut);
+                        // The first piece stays in the object that was already
+                        // there, so it keeps its id, its name and its place in the
+                        // stacking order; only the extra pieces are new.
+                        s.path = if parts.is_empty() {
+                            cut
+                        } else {
+                            parts.remove(0)
+                        };
+                        pieces = parts;
+                    });
+                    if became_empty {
+                        // This keyframe's copy only: F6 copies share the id.
+                        scene.remove_object_where(at, id);
+                        continue;
+                    }
+                    // The offcuts, as objects of their own, carrying the same paint
+                    // as the shape they came from.
+                    let template = scene.find_object_at(frame, id).and_then(|(_, o)| match &o.kind {
+                        ObjectKind::Shape(s) => Some(s.clone()),
+                        _ => None,
+                    });
+                    if let Some(template) = template {
+                        for path in pieces {
+                            // In the same coordinates as the piece they were cut
+                            // from, and just above it in the stacking, so they stay
+                            // where they were drawn and do not climb over its lines.
+                            let index = object_index(scene, layer, frame, id).map_or(usize::MAX, |i| i + 1);
+                            let offcut = scene.add_shape_at_index(
+                                layer,
+                                frame,
+                                index,
+                                ShapeData {
+                                    path,
+                                    ..template.clone()
+                                },
+                            );
+                            if let Some(offcut) = offcut {
+                                scene.update_object_at(frame, offcut, |o| o.transform = transform);
+                            }
                         }
                     }
                 }
@@ -8941,6 +9254,23 @@ impl Editor {
     /// the sound's start, on the chart's frames as Set Visemes maps them (the
     /// mapping stored on the chart in the same step). One undo step.
     pub fn apply_lip_sync_keys(&mut self, keys: &[(u32, usize)], length: u32, start: u32, mouth: u64, layer: u64, placement: Affine) {
+        self.apply_lip_sync_keys_in(keys, length, start, mouth, layer, placement, None);
+    }
+
+    /// [`Self::apply_lip_sync_keys`], keyed only inside `span` (first, last
+    /// inclusive) when one is given: user 2026-12-17, lip sync from the
+    /// Properties button stays between two keyframes.
+    #[allow(clippy::too_many_arguments, reason = "apply_lip_sync_keys plus the span")]
+    pub fn apply_lip_sync_keys_in(
+        &mut self,
+        keys: &[(u32, usize)],
+        length: u32,
+        start: u32,
+        mouth: u64,
+        layer: u64,
+        placement: Affine,
+        span: Option<(u32, u32)>,
+    ) {
         // The layer it was started on must still be the one open: Rhubarb
         // answers a moment later, and a head left in the meantime (or a copy
         // of it with the same layer ids) is not where these keys belong.
@@ -8970,7 +9300,17 @@ impl Editor {
             }
             let chart = buzz_act::face::animate_chart_of(scene, mouth_id)
                 .unwrap_or_else(|| buzz_act::face::animate_from_map(&buzz_act::face::viseme_map_of(scene, mouth_id)));
-            report = Some(buzz_act::lipsync::write_viseme_keys(scene, keys, length, start, buzz_scene::LayerId(layer), mouth_id, placement, &chart));
+            report = Some(buzz_act::lipsync::write_viseme_keys_in(
+                scene,
+                keys,
+                length,
+                start,
+                buzz_scene::LayerId(layer),
+                mouth_id,
+                placement,
+                &chart,
+                span,
+            ));
         });
         self.doc.end_gesture();
         if let Some(report) = report {
@@ -8989,6 +9329,24 @@ impl Editor {
             hold: self.lip_sync.hold,
         };
 
+        // **Between two keyframes** (user 2026-12-17): a span the sound does
+        // not reach changes nothing.
+        let span = self.lip_sync.span;
+        if let Some((first, last)) = span {
+            let fps = self.doc.scene().stage().frame_rate.max(1.0);
+            let end = start + clip.duration_frames(fps);
+            if end <= first || start > last {
+                let message = format!(
+                    "Lip sync: the sound does not cover frames {}\u{2013}{}, so nothing was changed",
+                    first + 1,
+                    last + 1
+                );
+                self.lip_sync.result = Some(message.clone());
+                self.status = Some(message);
+                return;
+            }
+        }
+
         let mut outcome = None;
         // The visemes set in the window go on the mouth chart first, so the
         // keys below land on the chart's own frames (Animate's Set Visemes).
@@ -8999,7 +9357,7 @@ impl Editor {
             {
                 buzz_act::face::set_animate_chart(scene, buzz_scene::SymbolId(mouth), mapping);
             }
-            outcome = Some(buzz_act::lipsync::apply(
+            outcome = Some(buzz_act::lipsync::apply_in(
                 scene,
                 &clip,
                 start,
@@ -9007,6 +9365,7 @@ impl Editor {
                 buzz_scene::SymbolId(mouth),
                 placement,
                 &options,
+                span,
             ));
         });
         self.doc.end_gesture();
@@ -10809,8 +11168,20 @@ impl Editor {
             .scene()
             .find_object_at(frame, object)
             .and_then(|(layer, object)| {
-                let instance = object.instance()?;
                 let scene = self.doc.scene();
+                // The instance as drawn at the playhead (tween + rig), not the
+                // keyframe's stored copy.
+                let drawn = scene
+                    .layers()
+                    .resolved_at_rigged(layer, frame)
+                    .iter_owned()
+                    .find(|(o, _)| o.id == object.id)
+                    .map(|(o, _)| o.clone());
+                let object: &Object = match &drawn {
+                    Some(o) => o,
+                    None => &**object,
+                };
+                let instance = object.instance()?;
                 let follows = scene.layers().inherited_transform(layer, frame);
                 // The inner frame showing at this playhead, so the symbol
                 // opens on the pose that was double-clicked.
@@ -13739,6 +14110,27 @@ impl Editor {
         found
     }
 
+    /// **Every object that would cast the default shadow at `frame`** — on a
+    /// stage layer that holds artwork (not the master audio's or an audio
+    /// guide's) and passing [`buzz_render::casts_shadow_by_default`] — whether
+    /// or not the Shadow row has an entry for it.
+    fn default_casters_on_stage(&self, frame: u32) -> Vec<ObjectId> {
+        let scene = self.doc.scene();
+        let master = self.doc.master_audio().map(|(_, layer)| layer);
+        let mut found = Vec::new();
+        for layer in scene.stage_layers().iter() {
+            if !layer.kind.holds_artwork() || Some(layer.id) == master || layer.audio_guide {
+                continue;
+            }
+            for object in layer.objects_at(frame).iter() {
+                if buzz_render::casts_shadow_by_default(scene, layer, object, frame) {
+                    found.push(object.id);
+                }
+            }
+        }
+        found
+    }
+
     /// **The shadow the frame's light throws**, as the renderer picks it
     /// (document.rs, where the frame's rig is resolved): the rig at `frame`,
     /// the built-in character sun when nothing lights the picture (main
@@ -13759,16 +14151,19 @@ impl Editor {
     /// (`seed`), so F6 keeps what the picture shows (user 2026-12-13: "I
     /// pressed F6 and shadows vanished"). `seed` is `ObjectShadow::default()`
     /// only when no light throws one. Returns whether anything changed, the
-    /// names given a shadow, and whether none was on to begin with.
+    /// names given a shadow, and whether none was on to begin with — counting
+    /// the objects `by_default` casts (user 2026-12-16), which are on unless an
+    /// entry says otherwise.
     fn key_shadows_as_inserted(
         scene: &mut buzz_scene::Scene,
         frame: u32,
         characters: &[(ObjectId, String)],
+        by_default: &[ObjectId],
         seed: buzz_scene::ObjectShadow,
     ) -> (bool, Vec<String>, bool) {
         let had = scene.shadow_layer().has_key_at(frame);
         let shown = scene.shadow_state_at(frame);
-        let none_on = !shown.values().any(|s| s.on);
+        let none_on = !shown.values().any(|s| s.on) && !by_default.iter().any(|id| !shown.contains_key(id));
         scene.shadow_layer_mut().key_as_shown(frame, shown);
         let mut names = Vec::new();
         if none_on {
@@ -13792,7 +14187,7 @@ impl Editor {
             ))
         } else if none_on {
             Some(format!(
-                "Shadow keyframe at frame {} \u{2014} no character on stage; give objects shadows in Properties \u{25b8} Object Shadows",
+                "Shadow keyframe at frame {} \u{2014} no object on stage casts a shadow; switch objects on in Properties \u{25b8} Object Shadows",
                 frame + 1
             ))
         } else {
@@ -13840,6 +14235,11 @@ impl Editor {
         } else {
             Vec::new()
         };
+        let by_default: Vec<Vec<ObjectId>> = if matches!(op, FrameOp::InsertKeyframe | FrameOp::InsertBlankKeyframe) {
+            (first..=last).map(|f| self.default_casters_on_stage(f)).collect()
+        } else {
+            Vec::new()
+        };
         // What the frame's light throws, once per frame, for F6 to key.
         let seeds: Vec<buzz_scene::ObjectShadow> = if matches!(op, FrameOp::InsertKeyframe) {
             (first..=last).map(|f| Self::shadow_thrown_at(self.doc.scene(), f).unwrap_or_default()).collect()
@@ -13850,7 +14250,7 @@ impl Editor {
             FrameOp::InsertKeyframe => {
                 // Keyed as drawn: each object's shadow as its own pose shows it.
                 for (i, frame) in (first..=last).enumerate() {
-                    let (did, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters[i], seeds[i]);
+                    let (did, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters[i], &by_default[i], seeds[i]);
                     changed |= did;
                     if i == 0 {
                         seeded = (names, none_on);
@@ -13864,7 +14264,14 @@ impl Editor {
                     // too. The key holds; a tween is the row menu's to ask for.
                     let shown = scene.shadow_state_at(frame);
                     let mut key = buzz_scene::ShadowKey::new(frame);
-                    for id in shown.keys().copied().chain(characters[i].iter().map(|(id, _)| *id)) {
+                    // Objects that would cast by default get an off entry too:
+                    // "no shadows from here" must still mean none.
+                    for id in shown
+                        .keys()
+                        .copied()
+                        .chain(characters[i].iter().map(|(id, _)| *id))
+                        .chain(by_default[i].iter().copied())
+                    {
                         let base = shown.get(&id).copied().unwrap_or_default();
                         key.shadows.insert(id, buzz_scene::ObjectShadow { on: false, ..base });
                     }
@@ -14052,6 +14459,7 @@ impl Editor {
     fn toggle_shadow_layer(&mut self) {
         let frame = self.current_frame;
         let characters = self.characters_on_stage(frame);
+        let by_default = self.default_casters_on_stage(frame);
         let seed = Self::shadow_thrown_at(self.doc.scene(), frame).unwrap_or_default();
         let mut seeded: Option<String> = None;
         self.doc.edit("Shadow Layer", |scene| {
@@ -14059,7 +14467,7 @@ impl Editor {
             layer.enabled = !layer.enabled;
             if layer.enabled && layer.keys().is_empty() {
                 // The first key is made as Insert Keyframe makes one.
-                let (_, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters, seed);
+                let (_, names, none_on) = Self::key_shadows_as_inserted(scene, frame, &characters, &by_default, seed);
                 seeded = Self::shadow_seed_status(frame, &names, none_on);
             }
         });
@@ -14363,6 +14771,46 @@ impl Editor {
             targets.retain(|(l, _)| !sound_layers.contains(l));
             kept_sound = before - targets.len();
         }
+        // **Clear Keyframe removes only the keyframes selected**
+        // (docs/CLEAR_KEYFRAME_SELECTION_PLAN.md C1). Per layer, decided once
+        // from the timeline as it is now: the keyframes that start on a
+        // selected frame; else, if the selection lies in one span, that
+        // span's keyframe. Clearing frame by frame let each removal hand the
+        // next frames to an earlier, unselected keyframe.
+        if matches!(op, FrameOp::ClearKeyframe) {
+            let scene = self.doc.scene();
+            let mut chosen: Vec<(LayerId, u32)> = Vec::new();
+            let mut i = 0;
+            while i < targets.len() {
+                let layer = targets[i].0;
+                let mut j = i;
+                while j < targets.len() && targets[j].0 == layer {
+                    j += 1;
+                }
+                let frames: Vec<u32> = targets[i..j].iter().map(|(_, f)| *f).collect();
+                match scene.layers().get(layer) {
+                    Some(l) => {
+                        let starts: Vec<u32> = frames.iter().copied().filter(|f| l.frames.is_keyframe(*f)).collect();
+                        if !starts.is_empty() {
+                            chosen.extend(starts.into_iter().map(|f| (layer, f)));
+                        } else {
+                            let mut owners: Vec<Option<u32>> = frames.iter().map(|f| l.frames.keyframe_start(*f)).collect();
+                            owners.dedup();
+                            if owners.len() == 1 && owners[0].is_some() {
+                                chosen.push((layer, frames[0]));
+                            }
+                        }
+                    }
+                    None => chosen.extend(frames.into_iter().map(|f| (layer, f))),
+                }
+                i = j;
+            }
+            targets = chosen;
+            if targets.is_empty() {
+                self.status = Some(format!("{}: no keyframe selected", op.label()));
+                return;
+            }
+        }
         let label = op.label();
         let mut changed = 0usize;
         let mut skipped = 0usize;
@@ -14452,6 +14900,16 @@ impl Editor {
     /// when a layer now runs past its end: its frame count *is* its longest
     /// layer.
     pub fn move_frames(&mut self, to: u32, rows: i32, copy: bool) {
+        // **Frames that land show the frame they land on** (user 2026-12-16,
+        // docs/PASTE_FRAMES_MATCH_FRAME_PLAN.md M2): a copy sets every long
+        // graphic to the landing frame, as Paste does; a plain move renumbers
+        // only instances that showed their own frame number before it (what
+        // Move Stage Frames always did); timing of its own is kept.
+        self.move_frames_counted(to, rows, copy);
+    }
+
+    /// [`Self::move_frames`], returning how many symbols were renumbered.
+    fn move_frames_counted(&mut self, to: u32, rows: i32, copy: bool) -> usize {
         // With no frame selection, the frame the playhead is on, on the
         // selected layers or the active one — the fallback every frame command
         // has (see `timeline_targets`), and how the AI agent, which moves the
@@ -14466,14 +14924,14 @@ impl Editor {
                 }
                 let Some(&anchor) = layers.first() else {
                     self.status = Some("Select frames in the timeline to move them".into());
-                    return;
+                    return 0;
                 };
                 buzz_ui::TimelineSelection::new(layers, frame, frame, anchor, frame)
             }
         };
         let (first, last) = (selection.first_frame, selection.last_frame);
         if to == first && rows == 0 {
-            return;
+            return 0;
         }
         let label = if copy { "Copy Frames" } else { "Move Frames" };
 
@@ -14487,16 +14945,41 @@ impl Editor {
             Ok(pairs) => pairs,
             Err(why) => {
                 self.status = Some(format!("{label}: {why} \u{2014} nothing was moved"));
-                return;
+                return 0;
             }
         };
         let skipped = selection.layers.len() - pairs.len();
         let mut moved = 0usize;
+        let mut renumbered = 0usize;
 
         self.doc.edit(label, |scene| {
             // 1. Lift every source's frames before anything is written.
             let mut lifted = Vec::new();
+            // Where each keyframe lands (target layer, offset from `first`),
+            // and which instances there showed their own frame number
+            // before the move (target, offset, place among the objects).
+            let mut landings: Vec<(LayerId, u32)> = Vec::new();
+            let mut matched: Vec<(LayerId, u32, usize)> = Vec::new();
             for &(source, target) in &pairs {
+                if let Some(layer) = scene.layers().get(source) {
+                    let mut starts: Vec<u32> = vec![first];
+                    starts.extend(layer.frames.keyframes().iter().map(|k| k.start).filter(|s| *s > first && *s <= last));
+                    for at in starts {
+                        landings.push((target, at - first));
+                        let elapsed = elapsed_on(layer, at);
+                        for (index, object) in layer.objects_at(at).iter().enumerate() {
+                            let Some(instance) = object.instance() else { continue };
+                            let Some(symbol) = scene.library().get(instance.symbol) else { continue };
+                            if symbol.kind.follows_parent_timeline()
+                                && !instance.sync_to_root
+                                && at < symbol.length()
+                                && instance.resolve_frame(symbol.kind, elapsed, symbol.length()) == at
+                            {
+                                matched.push((target, at - first, index));
+                            }
+                        }
+                    }
+                }
                 let Some(mut segment) = scene
                     .layers()
                     .get(source)
@@ -14530,119 +15013,15 @@ impl Editor {
                 scene.update_layer(*target, |l| l.frames.overwrite(to, segment));
                 moved += 1;
             }
-        });
-
-        if moved == 0 {
-            self.status = Some(format!("{label}: there were no frames there to move"));
-            return;
-        }
-
-        // The selection follows the frames to where they landed.
-        let count = last - first + 1;
-        let anchor_frame = to + selection.anchor_frame.saturating_sub(first).min(count - 1);
-        let targets: Vec<LayerId> = pairs.iter().map(|(_, target)| *target).collect();
-        let anchor_layer = pairs
-            .iter()
-            .find(|(source, _)| *source == selection.anchor_layer)
-            .map(|(_, target)| *target)
-            .unwrap_or(targets[0]);
-        let layers: Vec<LayerId> = if rows == 0 {
-            // Along the same rows the selection stays on every layer it had,
-            // locked ones included, as it always has.
-            selection.layers.iter().copied().collect()
-        } else {
-            targets
-        };
-        self.selection.set_timeline(buzz_ui::TimelineSelection::new(
-            layers,
-            to,
-            to + count - 1,
-            anchor_layer,
-            anchor_frame,
-        ));
-        self.set_frame(to);
-        self.selection.prune(self.doc.scene());
-        self.status = Some(format!(
-            "{} {count} frame{} on {moved} layer{}{}",
-            if copy { "Copied" } else { "Moved" },
-            if count == 1 { "" } else { "s" },
-            if moved == 1 { "" } else { "s" },
-            if skipped > 0 {
-                format!(" \u{2014} {skipped} skipped")
-            } else {
-                String::new()
-            }
-        ));
-    }
-
-    /// **Move Stage Frames**: everything on the stage from `first` to `last`
-    /// (timeline frames, inclusive) — every layer of the open timeline at
-    /// once — moved, or copied with `copy`, to start at `to`.
-    ///
-    /// [`Self::move_frames`] over a selection of every layer, so it moves
-    /// what that does: keyframes whole, tweens, sounds, nested symbols. Two
-    /// things are kept out of it:
-    ///
-    /// - **The master audio** (and Master Audio guides): the dialogue is the
-    ///   timeline every shot is cut against, so it stays where it is.
-    /// - Nothing else is renumbered unless it was **matched to the frame
-    ///   number**. A symbol that showed its own frame 2400 on the stage's frame
-    ///   2400 (what F does) shows the new frame where it lands, all the way
-    ///   down, as F would; one with timing of its own keeps it, since a symbol
-    ///   counts its frames from its keyframe and that moves with it.
-    pub fn move_stage_frames(&mut self, first: u32, last: u32, to: u32, copy: bool) {
-        let (first, last) = (first.min(last), first.max(last));
-        if to == first && !copy {
-            return;
-        }
-        let master = self.script_master_audio();
-        let scene = self.doc.scene();
-        let layers: Vec<LayerId> = scene
-            .layers()
-            .iter()
-            .filter(|l| l.kind != buzz_scene::LayerKind::Folder && !l.audio_guide && Some(l.id) != master)
-            .filter(|l| first < l.frames.length())
-            .map(|l| l.id)
-            .collect();
-        let Some(&anchor) = layers.first() else {
-            self.status = Some(format!("Move Stage Frames: nothing on the stage from frame {} to {}", first + 1, last + 1));
-            return;
-        };
-        // The instances matched to the frame number, by (layer, offset from
-        // `first`, place among the keyframe's objects): read before the move,
-        // since a move blanks where they were.
-        let mut matched: Vec<(LayerId, u32, usize)> = Vec::new();
-        for &id in &layers {
-            let Some(layer) = scene.layers().get(id) else { continue };
-            let mut starts: Vec<u32> = vec![first];
-            starts.extend(layer.frames.keyframes().iter().map(|k| k.start).filter(|s| *s > first && *s <= last));
-            for at in starts {
-                let elapsed = elapsed_on(layer, at);
-                for (index, object) in layer.objects_at(at).iter().enumerate() {
-                    let Some(instance) = object.instance() else { continue };
-                    let Some(symbol) = scene.library().get(instance.symbol) else { continue };
-                    if symbol.kind.follows_parent_timeline()
-                        && !instance.sync_to_root
-                        && at < symbol.length()
-                        && instance.resolve_frame(symbol.kind, elapsed, symbol.length()) == at
-                    {
-                        matched.push((id, at - first, index));
+            // 4. Renumber what landed.
+            if copy {
+                for (target, offset) in &landings {
+                    let at = to + offset;
+                    if scene.layers().get(*target).is_some_and(|l| l.frames.is_keyframe(at)) {
+                        renumbered += show_this_frame(scene, *target, at, &[]);
                     }
                 }
-            }
-        }
-
-        let before = self.doc.scene().revision();
-        self.selection.set_timeline(buzz_ui::TimelineSelection::new(layers, first, last, anchor, first));
-        self.move_frames(to, 0, copy);
-        if self.doc.scene().revision() == before {
-            return;
-        }
-        let moved = self.status.clone().unwrap_or_default();
-
-        let mut renumbered = 0usize;
-        if !matched.is_empty() {
-            self.doc.edit(if copy { "Copy Frames" } else { "Move Frames" }, |scene| {
+            } else if !matched.is_empty() {
                 let mut inside: Vec<(buzz_scene::SymbolId, u32)> = Vec::new();
                 for (layer, offset, index) in &matched {
                     let at = to + offset;
@@ -14691,14 +15070,104 @@ impl Editor {
                     seen.clear();
                     renumbered += match_frames_inside(scene, symbol, at, &mut seen);
                 }
-            });
+            }
+        });
+
+        if moved == 0 {
+            self.status = Some(format!("{label}: there were no frames there to move"));
+            return 0;
         }
+
+        // The selection follows the frames to where they landed.
+        let count = last - first + 1;
+        let anchor_frame = to + selection.anchor_frame.saturating_sub(first).min(count - 1);
+        let targets: Vec<LayerId> = pairs.iter().map(|(_, target)| *target).collect();
+        let anchor_layer = pairs
+            .iter()
+            .find(|(source, _)| *source == selection.anchor_layer)
+            .map(|(_, target)| *target)
+            .unwrap_or(targets[0]);
+        let layers: Vec<LayerId> = if rows == 0 {
+            // Along the same rows the selection stays on every layer it had,
+            // locked ones included, as it always has.
+            selection.layers.iter().copied().collect()
+        } else {
+            targets
+        };
+        self.selection.set_timeline(buzz_ui::TimelineSelection::new(
+            layers,
+            to,
+            to + count - 1,
+            anchor_layer,
+            anchor_frame,
+        ));
+        self.set_frame(to);
+        self.selection.prune(self.doc.scene());
         self.status = Some(format!(
-            "{moved}: frames {}\u{2013}{} now start at {}{}{}",
+            "{} {count} frame{} on {moved} layer{}{}",
+            if copy { "Copied" } else { "Moved" },
+            if count == 1 { "" } else { "s" },
+            if moved == 1 { "" } else { "s" },
+            if skipped > 0 {
+                format!(" \u{2014} {skipped} skipped")
+            } else {
+                String::new()
+            }
+        ));
+        if renumbered > 0
+            && let Some(status) = &mut self.status
+        {
+            status.push_str(&format!("; {renumbered} symbols set to the frame they landed on"));
+        }
+        renumbered
+    }
+
+    /// **Move Stage Frames**: everything on the stage from `first` to `last`
+    /// (timeline frames, inclusive) — every layer of the open timeline at
+    /// once — moved, or copied with `copy`, to start at `to`.
+    ///
+    /// [`Self::move_frames`] over a selection of every layer, so it moves
+    /// what that does: keyframes whole, tweens, sounds, nested symbols. Two
+    /// things are kept out of it:
+    ///
+    /// - **The master audio** (and Master Audio guides): the dialogue is the
+    ///   timeline every shot is cut against, so it stays where it is.
+    /// - Nothing else is renumbered unless it was **matched to the frame
+    ///   number**. A symbol that showed its own frame 2400 on the stage's frame
+    ///   2400 (what F does) shows the new frame where it lands, all the way
+    ///   down, as F would; one with timing of its own keeps it, since a symbol
+    ///   counts its frames from its keyframe and that moves with it.
+    pub fn move_stage_frames(&mut self, first: u32, last: u32, to: u32, copy: bool) {
+        let (first, last) = (first.min(last), first.max(last));
+        if to == first && !copy {
+            return;
+        }
+        let master = self.script_master_audio();
+        let scene = self.doc.scene();
+        let layers: Vec<LayerId> = scene
+            .layers()
+            .iter()
+            .filter(|l| l.kind != buzz_scene::LayerKind::Folder && !l.audio_guide && Some(l.id) != master)
+            .filter(|l| first < l.frames.length())
+            .map(|l| l.id)
+            .collect();
+        let Some(&anchor) = layers.first() else {
+            self.status = Some(format!("Move Stage Frames: nothing on the stage from frame {} to {}", first + 1, last + 1));
+            return;
+        };
+        let before = self.doc.scene().revision();
+        self.selection.set_timeline(buzz_ui::TimelineSelection::new(layers, first, last, anchor, first));
+        self.move_frames(to, 0, copy);
+        if self.doc.scene().revision() == before {
+            return;
+        }
+        let moved = self.status.clone().unwrap_or_default();
+
+        self.status = Some(format!(
+            "{moved}: frames {}\u{2013}{} now start at {}{}",
             first + 1,
             last + 1,
             to + 1,
-            if renumbered > 0 { format!(", {renumbered} symbols renumbered to their new frames") } else { String::new() },
             if master.is_some() { " (the master audio stays where it is)" } else { "" }
         ));
     }
@@ -15377,6 +15846,11 @@ impl Editor {
             spans.retain(|(l, ..)| !sound.contains(l));
         }
         let scene = self.doc.scene();
+        // Top layer first, as the timeline shows them: `clip.layers` and the
+        // layers of `clip.scene` then run in the same order, so a paste can
+        // take each copied layer's drawings from the layer that arrives at its
+        // index (user 2026-12-18).
+        spans.sort_by_key(|(l, ..)| scene.layers().index_of(*l).unwrap_or(usize::MAX));
         let Some(first) = spans.iter().map(|(_, a, _)| *a).min() else {
             self.status = Some("There is no frame here to copy".into());
             return;
@@ -15384,28 +15858,58 @@ impl Editor {
         let rows = frame_rows(scene);
         let row_of = |id: LayerId| rows.iter().position(|&r| r == id).unwrap_or(0);
         let top = spans.iter().map(|&(id, ..)| row_of(id)).min().unwrap_or(0);
+        // **What the frames showed is what is copied** (user 2026-12-18: pasted
+        // parts must draw where they were copied, tweens included): each layer
+        // a segment (`copied_span`), with what a paste elsewhere needs to keep
+        // every part where it was drawn.
+        let graphics = scene.graphic_lengths();
         let clipped: Vec<ClippedLayer> = spans
             .iter()
             .filter_map(|&(id, a, b)| {
-                let frames = &scene.layers().get(id)?.frames;
-                let drawings: Vec<(u32, Vec<std::sync::Arc<Object>>)> = (a..=b)
-                    .filter(|&f| f == a || frames.is_keyframe(f))
-                    .filter_map(|f| Some((f - first, frames.frame_contents(f)?)))
+                let source = scene.layers().get(id)?;
+                let reference = source.follows.and_then(|p| scene.layers().get(p)).and_then(|p| p.rest_pose);
+                let segment = source.frames.copied_span(a, b, reference, &graphics)?;
+                let inherited = segment
+                    .keyframes
+                    .iter()
+                    .map(|k| scene.layers().inherited_transform(id, (a + k.start) as f64))
                     .collect();
-                Some(ClippedLayer { layer: id, row: row_of(id) - top, offset: a - first, length: b - a + 1, drawings })
+                Some(ClippedLayer {
+                    layer: id,
+                    name: source.name.clone(),
+                    row: row_of(id) - top,
+                    offset: a - first,
+                    length: b - a + 1,
+                    segment,
+                    follows: source.follows,
+                    follows_bone: source.follows_bone,
+                    lead_rest: source.follows.and_then(|p| scene.layers().effective_rest_bone(p, source.follows_bone)),
+                    inherited,
+                })
             })
             .collect();
-        // Top layer first, as the timeline shows them, for the layers a paste
-        // elsewhere makes.
-        let mut stacked = spans.clone();
-        stacked.sort_by_key(|(l, ..)| scene.layers().index_of(*l).unwrap_or(usize::MAX));
+        // The merge path and Paste Frames as layers read the copy's own
+        // document, so its layers get the same keys, tweens with them.
+        let mut extracted = scene.extract_frames(&spans);
+        let extracted_ids: Vec<LayerId> = extracted.layers().iter().map(|l| l.id).collect();
+        if extracted_ids.len() == clipped.len() {
+            for (id, c) in extracted_ids.iter().zip(&clipped) {
+                extracted.update_layer(*id, |l| {
+                    let keys = c.segment.keyframes.iter().cloned().map(|mut k| {
+                        k.start += c.offset;
+                        k
+                    });
+                    l.frames = buzz_scene::LayerTimeline::from_parts(keys.collect(), c.offset + c.segment.length);
+                });
+            }
+        }
         let clip = FrameClip {
             layers: clipped,
             source: (self.doc.uid(), self.doc.scene_key(self.doc.active_scene()), scene.edit_path().to_vec()),
-            scene: scene.extract_frames(&stacked),
+            scene: extracted,
             from: first,
         };
-        let count: usize = clip.layers.iter().flat_map(|c| &c.drawings).map(|(_, objects)| objects.len()).sum();
+        let count: usize = clip.layers.iter().map(|c| distinct_objects(&c.segment)).sum();
         let layers = clip.layers.len();
         let last = spans.iter().map(|(_, _, b)| *b).max().unwrap_or(first);
         self.frame_clipboard = Some(clip);
@@ -15472,21 +15976,36 @@ impl Editor {
         Some((layer, frame))
     }
 
-    /// **Paste Frames** onto the frame selected in the timeline.
+    /// **Paste Frames** onto the cells selected in the timeline — always.
     ///
-    /// As Animate does: the frames go onto **the selected layer, at the
+    /// As Animate does: the frames go onto **the selected layers, at the
     /// selected frame** — the top-left cell of the frame selection, else the
-    /// selected layer at the playhead. Several copied layers go onto that
-    /// layer and the ones below it, stacked as they were copied; a layer with
-    /// no row left below it gets a new one at the bottom. It used to put them
-    /// back on the layers they were cut from whatever was selected, so a cut
-    /// frame could not be moved to another layer.
+    /// selected layer at the playhead — whatever timeline, scene or document
+    /// they were copied from. Pasted into another pose of a character, they
+    /// used to arrive as new layers on top instead (user 2026-12-18: "the
+    /// frames did not get pasted on the selected frames, they got pasted on new
+    /// layers"); [`Self::paste_frames_as_layers`] is now only for a timeline
+    /// with no layer that holds frames.
+    ///
+    /// Copied layer `i` of `n` goes to the `i`-th selected row when exactly `n`
+    /// are selected, else to the row its place in the copy gives it, counted
+    /// down from the topmost selected row. Pasted in **another** timeline whose
+    /// rows are the same parts, each goes to the row of its own name instead
+    /// (poses stack their layers in different orders). One with no row left
+    /// gets a new layer just below the one before it (see
+    /// [`paste_destinations`]). Symbols the frames use come along when this
+    /// document lacks them.
     ///
     /// The copied frames *replace* the frames there, each copied drawing a
     /// keyframe, and nothing else is keyed: it used to insert them and key
     /// the frame after so what was there resumed, which left a keyframe the
     /// user had not asked for after every paste. The objects are given fresh ids, so pasting twice gives two drawings
-    /// rather than one shared between two frames.
+    /// rather than one shared between two frames. One undo step.
+    ///
+    /// **One frame or a range selected, the paste is on those frames** (user
+    /// 2026-12-18): on the selected rows the old keyframes up to the end of
+    /// the range go too, the last pasted drawing holding to it. Frames copied
+    /// longer than the range run on past it.
     fn paste_frames(&mut self) {
         if self.shadow_selected && self.doc.scene().shadow_layer().enabled {
             self.paste_shadow_keys();
@@ -15496,76 +16015,151 @@ impl Editor {
             self.status = Some("There are no frames on the clipboard".into());
             return;
         };
-        let target = self.paste_target();
-        // **Somewhere else** — another symbol, the main timeline, another
-        // document: the symbols they use may not be here, so they arrive as
-        // new layers. So do they when there is no layer to paste onto.
-        let here = (self.doc.uid(), self.doc.scene_key(self.doc.active_scene()), self.doc.scene().edit_path().to_vec());
-        let Some((target, frame)) = target.filter(|_| clip.source == here) else {
-            let frame = target.map_or(self.current_frame, |(_, f)| f);
-            self.paste_frames_as_layers(&clip, frame);
+        // With no layer that holds frames there is nothing to paste onto.
+        let Some((target, frame)) = self.paste_target() else {
+            self.paste_frames_as_layers(&clip, self.current_frame);
             return;
         };
-        let clipboard = clip.layers;
+        let here = (self.doc.uid(), self.doc.scene_key(self.doc.active_scene()), self.doc.scene().edit_path().to_vec());
+        let elsewhere = clip.source != here;
+        let other_doc = clip.source.0 != self.doc.uid();
+
+        // The rows picked: the frame selection's layers when it holds the
+        // playhead, else the selected layers; only those that hold frames.
+        let rows = frame_rows(self.doc.scene());
+        let playhead = self.current_frame;
+        // The end of the selected range, when there is one to fill.
+        let range_end = self
+            .selection
+            .timeline()
+            .filter(|t| (t.first_frame..=t.last_frame).contains(&playhead))
+            .map(|t| t.last_frame + 1);
+        let picked: Vec<LayerId> = if range_end.is_some() {
+            let mut layers: Vec<LayerId> = Vec::new();
+            for (layer, _) in self.timeline_targets() {
+                if !layers.contains(&layer) {
+                    layers.push(layer);
+                }
+            }
+            layers
+        } else {
+            self.selection.selected_layers().to_vec()
+        };
+        let mut pool: Vec<LayerId> = rows.iter().copied().filter(|r| picked.contains(r)).collect();
+        if pool.is_empty() {
+            pool.push(target);
+        }
+        let first = rows.iter().position(|&r| r == target).unwrap_or(0);
+        let allow_locked = self.workspace.frames_on_locked_layers;
+        let dests = paste_destinations(self.doc.scene(), &clip.layers, &rows, &pool, first, elsewhere);
+        // Nothing to bring in, and no undo step, when every row is locked.
+        {
+            let scene = self.doc.scene();
+            let writable = dests.iter().any(|d| match d {
+                PasteDest::New => true,
+                PasteDest::Row(r) => allow_locked || !scene.layers().is_effectively_locked(*r),
+                PasteDest::Skip => false,
+            });
+            if !writable {
+                self.status = Some(if dests.iter().any(|d| matches!(d, PasteDest::Row(_))) {
+                    "Every layer on the clipboard is locked".into()
+                } else {
+                    "There is no layer to paste onto".to_string()
+                });
+                return;
+            }
+        }
+        let lifted = self.clip_scene_for_here(&clip, other_doc);
+        let merge = other_doc || lifted.library().iter().next().is_some();
 
         let mut pasted = 0usize;
         let mut layers = 0usize;
         let mut locked = 0usize;
         let mut added = 0usize;
-        let allow_locked = self.workspace.frames_on_locked_layers;
-        // **Pasted later, graphics show later frames**: a drawing copied from
-        // frame 100 showing its own 100 and pasted on 500 shows its 500.
-        let shift = i64::from(frame) - i64::from(clip.from);
+        // The layer last pasted onto, for the status line.
+        let mut landed = target;
+        // **Pasted frames show the frame they land on** (user 2026-12-16): each
+        // long graphic shows its landing frame, as Paste does.
+        let mut set = 0usize;
         self.doc.edit("Paste Frames", |scene| {
-            let graphics = scene.graphic_lengths();
-            let mut rows = frame_rows(scene);
-            let first = rows.iter().position(|&r| r == target).unwrap_or(0);
-            for clipped in &clipboard {
-                // Below the bottom layer: a new layer there to take it.
-                while rows.len() <= first + clipped.row {
-                    let n = scene.layers().len() + 1;
-                    let id = scene.add_layer(format!("Layer_{n}"), LayerKind::Normal);
-                    scene.move_layer_to(id, scene.layers().len() - 1, None);
-                    rows.push(id);
-                    added += 1;
+            // Each copied layer's drawings: from the copy directly, or — with
+            // symbols to bring — from the layer of the merged copy at the same
+            // index, which points at the symbols as they are here.
+            let sources: Vec<Option<buzz_scene::LayerTimeline>> = if merge {
+                let before: Vec<LayerId> = scene.layers().iter().map(|l| l.id).collect();
+                scene.merge(&lifted, buzz_scene::ImportTarget::Stage);
+                let arrived: Vec<LayerId> = scene.layers().iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
+                let sources = (0..clip.layers.len())
+                    .map(|i| arrived.get(i).and_then(|id| scene.layers().get(*id)).map(|l| l.frames.clone()))
+                    .collect();
+                for id in arrived {
+                    scene.remove_layer(id);
                 }
-                let layer = rows[first + clipped.row];
+                sources
+            } else {
+                vec![None; clip.layers.len()]
+            };
+            let mut written: Vec<PastedLayer> = Vec::new();
+            // Where the copied layer before this one went, so a new layer goes
+            // just below it.
+            let mut above: Option<LayerId> = None;
+            for (index, (clipped, (dest, merged))) in clip.layers.iter().zip(dests.iter().zip(sources)).enumerate() {
+                let layer = match dest {
+                    PasteDest::Skip => continue,
+                    PasteDest::Row(r) => *r,
+                    PasteDest::New => {
+                        let name = if elsewhere { clipped.name.clone() } else { format!("Layer_{}", scene.layers().len() + 1) };
+                        let id = scene.add_layer(name, LayerKind::Normal);
+                        let below = above.and_then(|o| scene.layer_index(o).map(|i| (i + 1, scene.layers().get(o).and_then(|l| l.parent))));
+                        let (index, folder) = below.unwrap_or_else(|| {
+                            let top = pool.iter().filter_map(|r| scene.layer_index(*r).map(|i| (i, *r))).min();
+                            top.map_or((0, None), |(i, r)| (i, scene.layers().get(r).and_then(|l| l.parent)))
+                        });
+                        scene.move_layer_to(id, index, folder);
+                        added += 1;
+                        id
+                    }
+                };
+                above = Some(layer);
                 if !allow_locked && scene.layers().is_effectively_locked(layer) {
                     locked += 1;
                     continue;
                 }
                 let at = frame + clipped.offset;
-                let end = at + clipped.length;
-                scene.update_layer(layer, |l| {
-                    let f = &mut l.frames;
-                    // Past the layer's end, the layer grows to take them.
-                    if end > f.length() {
-                        f.insert_frame(end - 1);
-                    }
-                    // The copied frames replace the ones there. Nothing after
-                    // them is moved or keyed: the last pasted drawing holds up
-                    // to the next keyframe, as it was copied.
-                    let inside: Vec<u32> = (at + 1..end).filter(|&k| f.is_keyframe(k)).collect();
-                    for k in inside {
-                        f.clear_keyframe(k);
-                    }
-                    for (offset, _) in &clipped.drawings {
-                        f.insert_blank_keyframe(frame + offset);
-                    }
-                });
-                for (offset, objects) in &clipped.drawings {
-                    for object in objects {
-                        let mut copy = (**object).clone();
-                        copy.id = scene.next_object_id();
-                        shifted_first(&mut copy, shift, &graphics);
-                        if scene.add_object_at(layer, frame + offset, copy).is_some() {
-                            pasted += 1;
-                        }
-                    }
+                let copied_end = at + clipped.length;
+                let end = range_end.filter(|_| pool.contains(&layer)).map_or(copied_end, |e| e.max(copied_end));
+                landed = layer;
+                // The copied frames, written whole (tween, ease and colour
+                // with them, user 2026-12-18) and fresh ids.
+                let segment = fresh_segment(scene, clipped, merged.as_ref());
+                // P4: a lead whose first keyframe the paste replaces keeps the
+                // rest its followers measure from, or they would shift on
+                // every other frame.
+                let first_key = scene.layers().get(layer).and_then(|l| l.frames.keyframes().first().map(|k| k.start));
+                if first_key.is_some_and(|s| s >= at && s < end)
+                    && scene.layers().get(layer).is_some_and(|l| l.rest_pose.is_none())
+                    && !scene.layers().followers_of(layer).is_empty()
+                    && let Some(rest) = scene.layers().effective_rest(layer)
+                {
+                    scene.update_layer(layer, |l| l.rest_pose = Some(rest));
                 }
+                scene.update_layer(layer, |l| l.frames.put_span(at, &segment, end));
+                pasted += distinct_objects(&segment);
+                written.push(PastedLayer { index, layer, at, starts: segment.keyframes.iter().map(|k| k.start).collect() });
                 layers += 1;
             }
+            // Pasted in another timeline, each part is drawn where it was
+            // copied.
+            if elsewhere {
+                keep_drawn_place(scene, &clip, &written, true);
+            }
+            for p in &written {
+                for start in &p.starts {
+                    set += show_this_frame(scene, p.layer, p.at + start, &[]);
+                }
+            }
         });
+        self.doc.end_gesture();
 
         if layers == 0 {
             // Nothing was undone here on purpose. The edit changed nothing, so
@@ -15579,65 +16173,104 @@ impl Editor {
             });
             return;
         }
-        let name = self.doc.scene().layers().get(target).map(|l| l.name.clone()).unwrap_or_default();
+        let name = self.doc.scene().layers().get(if layers == 1 { landed } else { target }).map(|l| l.name.clone()).unwrap_or_default();
         self.status = Some(format!(
             "Pasted {pasted} object{} at frame {} on {}{}{}",
             if pasted == 1 { "" } else { "s" },
             frame + 1,
             if layers == 1 { name } else { format!("{layers} layers from {name} down") },
-            if added > 0 { format!(" ({added} new layer(s) added below)") } else { String::new() },
+            if added > 0 { format!(" ({added} new layer(s) added)") } else { String::new() },
             if locked > 0 {
                 format!(" \u{2014} {locked} locked layer(s) skipped")
             } else {
                 String::new()
             }
         ));
+        if set > 0
+            && let Some(status) = &mut self.status
+        {
+            status.push_str(&format!("; {set} symbols set to frame {}", frame + 1));
+        }
     }
 
-    /// **Paste Frames somewhere other than where they were copied**: each
-    /// copied layer arrives as a new layer named like it, on top of the
-    /// timeline being edited, its frames starting at `frame` — with the
-    /// symbols they use, as Paste brings them: one this document already holds
-    /// unchanged is not copied again, one from another document arrives as
-    /// its own. One undo step.
-    fn paste_frames_as_layers(&mut self, clip: &FrameClip, frame: u32) {
+    /// The copied frames as a document of their own, without the symbols this
+    /// timeline already has (user 2026-12-18): in the same document one whose
+    /// id is in the library is used as it is, edited since or not — pasting
+    /// itself edits symbols, so a second copy would be brought each time; from
+    /// another document only an identical one is shared.
+    fn clip_scene_for_here(&self, clip: &FrameClip, other_doc: bool) -> Scene {
         let mut lifted = clip.scene.clone();
+        let mine = self.doc.scene().library();
         let shared: Vec<buzz_scene::SymbolId> = lifted
             .library()
             .iter()
-            .filter(|s| self.doc.scene().library().get(s.id).is_some_and(|mine| **mine == ***s))
+            .filter(|s| mine.get(s.id).is_some_and(|mine| !other_doc || **mine == ***s))
             .map(|s| s.id)
             .collect();
         for id in shared {
             lifted.library_mut().remove(id);
         }
+        lifted
+    }
+
+    /// **Paste Frames onto a timeline with no layer that holds frames**: each
+    /// copied layer arrives as a new layer named like it, on top of the
+    /// timeline being edited, its frames starting at `frame` — with the
+    /// symbols they use, as Paste brings them: one this document already holds
+    /// is not copied again (see [`Self::clip_scene_for_here`]), one from
+    /// another document arrives as its own. One undo step. Anywhere that has a
+    /// layer to paste onto, [`Self::paste_frames`] lands on the selected cells
+    /// instead (user 2026-12-18).
+    fn paste_frames_as_layers(&mut self, clip: &FrameClip, frame: u32) {
+        let lifted = self.clip_scene_for_here(clip, clip.source.0 != self.doc.uid());
         let before: Vec<LayerId> = self.doc.scene().layers().iter().map(|l| l.id).collect();
         let mut arrived: Vec<LayerId> = Vec::new();
-        let shift = i64::from(frame) - i64::from(clip.from);
+        let mut set = 0usize;
         self.doc.edit("Paste Frames", |scene| {
             scene.merge(&lifted, buzz_scene::ImportTarget::Stage);
             arrived = scene.layers().iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
-            let graphics = scene.graphic_lengths();
-            for id in &arrived {
-                scene.update_layer(*id, |l| {
+            // Each new layer holds the copied segment at the landing frame,
+            // with one id per object over its keys so a tween pairs them.
+            let mut pasted: Vec<PastedLayer> = Vec::new();
+            for (index, id) in arrived.iter().enumerate() {
+                let Some(c) = clip.layers.get(index) else {
                     if frame > 0 {
-                        l.frames.delay(frame);
+                        scene.update_layer(*id, |l| l.frames.delay(frame));
                     }
-                    for keyframe in l.frames.keyframes_mut() {
-                        for object in Arc::make_mut(&mut keyframe.objects).iter_mut() {
-                            if object.instance().is_some() {
-                                shifted_first(Arc::make_mut(object), shift, &graphics);
-                            }
-                        }
-                    }
+                    continue;
+                };
+                let merged = scene.layers().get(*id).map(|l| l.frames.clone());
+                let segment = fresh_segment(scene, c, merged.as_ref());
+                let at = frame + c.offset;
+                scene.update_layer(*id, |l| {
+                    let keys = segment.keyframes.iter().cloned().map(|mut k| {
+                        k.start += at;
+                        k
+                    });
+                    l.frames = buzz_scene::LayerTimeline::from_parts(keys.collect(), at + segment.length);
                 });
+                pasted.push(PastedLayer { index, layer: *id, at, starts: segment.keyframes.iter().map(|k| k.start).collect() });
+            }
+            // User 2026-12-18: each part is drawn where it was copied.
+            keep_drawn_place(scene, clip, &pasted, false);
+            for id in &arrived {
+                // Each long graphic shows the frame it landed on (user
+                // 2026-12-16), as Paste does.
+                let starts: Vec<u32> = scene
+                    .layers()
+                    .get(*id)
+                    .map(|l| l.frames.keyframes().iter().map(|k| k.start).collect())
+                    .unwrap_or_default();
+                for at in starts {
+                    set += show_this_frame(scene, *id, at, &[]);
+                }
             }
         });
         self.doc.end_gesture();
         if let Some(top) = arrived.first() {
             self.selection.set_active_layer(Some(*top));
         }
-        let count: usize = clip.layers.iter().flat_map(|c| &c.drawings).map(|(_, objects)| objects.len()).sum();
+        let count: usize = clip.layers.iter().map(|c| distinct_objects(&c.segment)).sum();
         self.status = Some(format!(
             "Pasted {count} object{} at frame {} on {} new layer{}",
             if count == 1 { "" } else { "s" },
@@ -15645,6 +16278,11 @@ impl Editor {
             arrived.len(),
             if arrived.len() == 1 { "" } else { "s" },
         ));
+        if set > 0
+            && let Some(status) = &mut self.status
+        {
+            status.push_str(&format!("; {set} symbols set to frame {}", frame + 1));
+        }
     }
 
     /// **Copy Motion** (`docs/AI_LAYER_RIG_AND_MOTION_COPY_PLAN.md` C1): the
@@ -16031,7 +16669,14 @@ impl Editor {
             let object = scene
                 .layers()
                 .get(layer)
-                .and_then(|l| l.frames.resolved_at(frame).iter().find(|o| o.id == id).cloned())
+                .and_then(|_| {
+                    scene
+                        .layers()
+                        .resolved_at_rigged(layer, frame)
+                        .iter_owned()
+                        .find(|(o, _)| o.id == id)
+                        .map(|(o, _)| o.clone())
+                })
                 .unwrap_or_else(|| (**stored).clone());
             let Some(instance) = object.instance() else {
                 continue;
@@ -17854,25 +18499,84 @@ impl Editor {
     /// means. Object by object would mirror each in place and leave them the
     /// wrong way round.
     fn mirror_selection(&mut self, horizontal: bool) {
-        // About the **transformation point**, which is the selection's centre
-        // until somebody moves it — so this is unchanged for anyone who never
-        // touches the circle, and hinges where they put it for anyone who does.
-        let Some(pivot) = self.pivot() else {
+        // User, 2026-12-16: a flip must land exactly in place, camera on or
+        // off. Two causes made it drift (docs/FLIP_IN_PLACE_PLAN.md):
+        //  1. The axis was `pivot()`, the transformation point; once moved off
+        //     the middle the object shifted by twice that distance. The axis is
+        //     now the centre of what is *drawn* (Rotate and Free Transform
+        //     still use the transformation point).
+        //  2. Mid-tween, `pivot()` read the keyframe's stored copy, not the
+        //     instance as drawn, so the axis came from the tween's start pose.
+        //     A mid-tween playhead is keyed first, so the stored copy is what
+        //     is drawn.
+        let ids = self.selection.ids();
+        if ids.is_empty() {
             self.status = Some("Nothing selected".into());
             return;
-        };
-        let c = pivot.to_vec2();
-        let scale = if horizontal {
-            Affine::scale_non_uniform(-1.0, 1.0)
-        } else {
-            Affine::scale_non_uniform(1.0, -1.0)
-        };
+        }
         let label = if horizontal {
             "Flip Horizontal"
         } else {
             "Flip Vertical"
         };
+        let frame = self.current_frame;
+
+        // Layers of the selection that are inside an active tween here.
+        let scene = self.doc.scene();
+        let mut tweened: Vec<LayerId> = Vec::new();
+        for id in &ids {
+            if let Some((layer, _)) = scene.find_object(*id)
+                && !tweened.contains(&layer)
+                && matches!(
+                    scene.layers().resolved_at_rigged(layer, frame),
+                    buzz_scene::ResolvedFrame::Tweened(_)
+                )
+            {
+                tweened.push(layer);
+            }
+        }
+        // One undo step: the key and the flip share a label, so the history
+        // coalesces them (`History::record`); no `end_gesture` in between —
+        // but one before and one after, so two quick flips in a row (inside
+        // the coalescing window) stay two steps.
+        self.doc.end_gesture();
+        if !tweened.is_empty() {
+            self.doc.edit(label, |scene| {
+                for layer in tweened {
+                    scene.ensure_keyframe(layer, frame);
+                }
+            });
+        }
+
+        // The centre of what is drawn, in document space.
+        let scene = self.doc.scene();
+        let mut union: Option<Rect> = None;
+        for id in &ids {
+            let Some((layer, _)) = scene.find_object(*id) else {
+                continue;
+            };
+            let follows = scene.layers().inherited_transform(layer, frame);
+            let resolved = scene.layers().resolved_at_rigged(layer, frame);
+            for (object, _) in resolved.iter_owned() {
+                if object.id != *id {
+                    continue;
+                }
+                let b = follows.transform_rect_bbox(scene.resolved_bounds(object));
+                union = Some(union.map_or(b, |u: Rect| u.union(b)));
+            }
+        }
+        let Some(union) = union else {
+            self.status = Some("Nothing selected".into());
+            return;
+        };
+        let c = union.center().to_vec2();
+        let scale = if horizontal {
+            Affine::scale_non_uniform(-1.0, 1.0)
+        } else {
+            Affine::scale_non_uniform(1.0, -1.0)
+        };
         self.transform_selection(Affine::translate(c) * scale * Affine::translate(-c), label);
+        self.doc.end_gesture();
     }
 
     /// Modify ▸ Transform ▸ Rotate 90°, about the selection's centre.
@@ -19231,28 +19935,6 @@ fn paste_lights_at(scene: &mut Scene, rig: &buzz_scene::LightRig, at: u32, went:
         lights.enabled = true;
     }
     count
-}
-
-/// **A graphic moved `shift` frames along the timeline shows frames that much
-/// further on** (user 2026-11-20: "on each frame unless I change it, the frame
-/// number of the object shall be matched to the current frame number"): its
-/// first frame moves with it, by its looping mode — a Single Frame instance,
-/// a movie clip (not in `graphics`) and one locked to the root keep theirs.
-fn shifted_first(object: &mut Object, shift: i64, graphics: &std::collections::HashMap<buzz_scene::SymbolId, u32>) {
-    let ObjectKind::Instance(instance) = &mut object.kind else { return };
-    let Some(length) = graphics.get(&instance.symbol).map(|l| i64::from((*l).max(1))) else { return };
-    if shift == 0 || instance.sync_to_root {
-        return;
-    }
-    let first = i64::from(instance.first_frame);
-    let moved = match instance.loop_mode {
-        buzz_scene::LoopMode::SingleFrame => first,
-        buzz_scene::LoopMode::Loop | buzz_scene::LoopMode::LoopWhileShown => (first + shift).rem_euclid(length),
-        buzz_scene::LoopMode::PlayOnce => (first + shift).clamp(0, length - 1),
-        buzz_scene::LoopMode::PlayOnceReverse => (first - shift).clamp(0, length - 1),
-        buzz_scene::LoopMode::LoopReverse => (first - shift).rem_euclid(length),
-    };
-    instance.first_frame = moved as u32;
 }
 
 /// One layer of a Paste Stage: `objects` keyed on `at`, replacing what was
@@ -22033,6 +22715,100 @@ fn object_index(scene: &Scene, layer: LayerId, frame: u32, id: ObjectId) -> Opti
     scene.layers().get(layer)?.objects_at(frame).iter().position(|o| o.id == id)
 }
 
+/// **A line, rubbed.** None when no cutter touches it. Else the path that stays
+/// in the line's own object (empty when nothing is left) and the groups that
+/// became objects of their own. Runs whose ink touches stay together, so lines
+/// fused into one object stay one unless the rub parted them.
+fn rub_line(
+    path: &BezPath,
+    cutters: &[BezPath],
+    reaches: &[BezPath],
+    ink_width: f64,
+    opts: buzz_geom::BooleanOptions,
+) -> Option<(BezPath, Vec<BezPath>)> {
+    // Each subpath alone, so one the rub missed is told from one it cut.
+    let mut runs: Vec<(BezPath, bool)> = Vec::new();
+    for el in path.elements() {
+        if matches!(el, buzz_geom::PathEl::MoveTo(_)) {
+            runs.push((BezPath::new(), false));
+        }
+        if let Some((current, _)) = runs.last_mut() {
+            current.push(*el);
+        }
+    }
+    let mut touched = false;
+    for (cutter, reach) in cutters.iter().zip(reaches) {
+        let mut next: Vec<(BezPath, bool)> = Vec::with_capacity(runs.len());
+        for (run, was_cut) in runs {
+            match buzz_geom::cut_line(&run, cutter, reach) {
+                Some(parts) => {
+                    touched = true;
+                    next.extend(parts.into_iter().map(|p| (p, true)));
+                }
+                None => next.push((run, was_cut)),
+            }
+        }
+        runs = next;
+    }
+    if !touched {
+        return None;
+    }
+    if runs.is_empty() {
+        return Some((BezPath::new(), Vec::new()));
+    }
+
+    let w = ink_width.max(0.01);
+    let inks: Vec<BezPath> = runs
+        .iter()
+        .map(|(p, _)| buzz_geom::outline_stroke(p, buzz_geom::StrokeStyle::new(w), (w / 40.0).max(1e-4)))
+        .collect();
+    let boxes: Vec<Rect> = inks.iter().map(|i| i.bounding_box()).collect();
+    let root = |owner: &[usize], mut i: usize| {
+        while owner[i] != i {
+            i = owner[i];
+        }
+        i
+    };
+    let mut owner: Vec<usize> = (0..runs.len()).collect();
+    for i in 0..runs.len() {
+        for j in 0..i {
+            let (a, b) = (root(&owner, i), root(&owner, j));
+            if a == b || !boxes[i].overlaps(boxes[j]) {
+                continue;
+            }
+            let meet = buzz_geom::boolean(&inks[i], &inks[j], buzz_geom::BoolOp::Intersect, opts.fast());
+            if meet.area().abs() > 1e-9 {
+                owner[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    // The groups in order, each as one path, and whether the rub cut any of it.
+    let mut groups: Vec<(usize, BezPath, bool)> = Vec::new();
+    for (i, (run, was_cut)) in runs.iter().enumerate() {
+        let r = root(&owner, i);
+        match groups.iter_mut().find(|g| g.0 == r) {
+            Some(g) => {
+                g.1.extend(run.iter());
+                g.2 |= *was_cut;
+            }
+            None => groups.push((r, run.clone(), *was_cut)),
+        }
+    }
+    // What the rub missed stays in the original object; if it cut everything,
+    // the first group keeps it.
+    let mut kept = BezPath::new();
+    let mut pieces: Vec<BezPath> = Vec::new();
+    let any_uncut = groups.iter().any(|g| !g.2);
+    for (k, (_, group, was_cut)) in groups.into_iter().enumerate() {
+        if (any_uncut && !was_cut) || (!any_uncut && k == 0) {
+            kept.extend(group.iter());
+        } else {
+            pieces.push(group);
+        }
+    }
+    Some((kept, pieces))
+}
+
 /// Place a shape drawn in Object Drawing mode, flagged so later Merge strokes
 /// leave it alone.
 fn add_drawing_object(
@@ -24197,6 +24973,81 @@ mod tests {
         assert_eq!(starts(&e, sound), vec![0, 11]);
     }
 
+    /// Two layers keyed at 0, 5, 15 and 25, for the Clear Keyframe tests.
+    fn clear_keyframe_setup() -> (Editor, LayerId, LayerId) {
+        let mut e = editor();
+        let a = e.selection.active_layer().expect("a layer");
+        let b = e.doc_add_layer("other", buzz_scene::LayerKind::Normal);
+        e.doc.edit("Setup", |s| {
+            for layer in [a, b] {
+                s.update_layer(layer, |l| {
+                    l.frames.insert_frame(39);
+                    for k in [5, 15, 25] {
+                        l.frames.insert_keyframe(k);
+                    }
+                });
+            }
+        });
+        (e, a, b)
+    }
+
+    fn clear_keyframe_starts(e: &Editor, l: LayerId) -> Vec<u32> {
+        e.scene().layers().get(l).unwrap().frames.keyframes().iter().map(|k| k.start).collect()
+    }
+
+    /// **Clear Keyframe (X) removes only the keyframes selected.**
+    #[test]
+    fn clear_keyframe_removes_only_the_selected_keys_in_the_middle_of_a_selection() {
+        let (mut e, a, _b) = clear_keyframe_setup();
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([a], 10, 20, a, 10));
+        e.run(Command::ClearKeyframe);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 5, 25]);
+    }
+
+    #[test]
+    fn clear_keyframe_over_a_wide_selection_removes_each_key_inside_and_no_other() {
+        let (mut e, a, _b) = clear_keyframe_setup();
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([a], 3, 16, a, 3));
+        e.run(Command::ClearKeyframe);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 25]);
+    }
+
+    #[test]
+    fn clear_keyframe_inside_one_span_removes_that_spans_key_only() {
+        let (mut e, a, _b) = clear_keyframe_setup();
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([a], 7, 9, a, 7));
+        e.run(Command::ClearKeyframe);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 15, 25]);
+    }
+
+    #[test]
+    fn clear_keyframe_at_the_playhead_without_a_selection_removes_the_owning_key_only() {
+        let (mut e, a, _b) = clear_keyframe_setup();
+        e.selection.clear_timeline();
+        e.set_frame(17);
+        e.run(Command::ClearKeyframe);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 5, 25]);
+    }
+
+    #[test]
+    fn clear_keyframe_leaves_unselected_layers_alone() {
+        let (mut e, a, b) = clear_keyframe_setup();
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([a], 3, 16, a, 3));
+        e.run(Command::ClearKeyframe);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 25]);
+        assert_eq!(clear_keyframe_starts(&e, b), vec![0, 5, 15, 25]);
+    }
+
+    #[test]
+    fn clear_keyframe_is_one_undo_step() {
+        let (mut e, a, _b) = clear_keyframe_setup();
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([a], 3, 16, a, 3));
+        e.run(Command::ClearKeyframe);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 25]);
+        e.run(Command::Undo);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 5, 15, 25]);
+    }
+
     /// **A placed picture is selected like an object** — an outline, no dots —
     /// and only once broken apart is it dotted like paint.
     #[test]
@@ -24598,59 +25449,92 @@ mod tests {
         assert_eq!(e.scene().layers().get(made).unwrap().parent, Some(folder), "in the same folder");
     }
 
-    /// **Copy Frames, pasted somewhere else** (⌘⌥C, ⌘⌥V): frames of two layers
-    /// copied on the main timeline and pasted inside a symbol — and then in
-    /// another document — arrive as new layers named like their sources,
-    /// starting at the playhead, with the symbol they use. It used to paste
-    /// nothing anywhere but the timeline it was copied from.
+    /// **Copy Frames pasted into another pose lands on the selected frames**
+    /// (user 2026-12-18: "the frames did not get pasted on the selected
+    /// frames, they got pasted on new layers"). Two poses of one character
+    /// stack the same layers in a different order: the copy of all of pose A's
+    /// layers, pasted on the same number of rows of pose B at a later frame,
+    /// puts each drawing on the layer of its own name, adds no layer and no
+    /// symbol — also pasted a second time. In a new document it lands on its
+    /// layer, adds only the rows it lacks, and the symbol it uses comes along.
     #[test]
-    fn copied_frames_paste_into_another_timeline_as_new_layers() {
+    fn copied_frames_paste_onto_the_selected_rows_of_another_pose() {
+        fn pose(e: &mut Editor, symbol: buzz_scene::SymbolId, names: &[&str], draw: bool) -> Vec<LayerId> {
+            e.doc.edit_view(|scene| {
+                scene.edit_document();
+                scene.enter_symbol(symbol);
+            });
+            let mut ids: Vec<LayerId> = Vec::new();
+            e.doc.edit("Pose", |scene| {
+                // The symbol's own layer is the bottom one; each new layer goes on top.
+                let own = scene.layers().iter().next().unwrap().id;
+                scene.update_layer(own, |l| l.name = names[names.len() - 1].to_string());
+                ids.push(own);
+                for name in names.iter().rev().skip(1) {
+                    ids.push(scene.add_layer(*name, buzz_scene::LayerKind::Normal));
+                }
+            });
+            ids.reverse();
+            if draw {
+                for (k, id) in ids.iter().enumerate() {
+                    e.selection.set_active_layer(Some(*id));
+                    // The layer's place in the pose says how much is on it.
+                    for _ in 0..=k {
+                        e.apply(ToolAction::AddShape { shape: ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE), label: "Draw" });
+                    }
+                }
+            }
+            ids
+        }
+        let on = |e: &Editor, name: &str, frame: u32| -> usize {
+            e.scene().layers().iter().find(|l| l.name == name).map_or(usize::MAX, |l| l.objects_at(frame).len())
+        };
         let mut e = editor();
         e.style.drawing_mode = DrawingMode::ObjectDrawing;
-        let first = e.selection.active_layer().expect("a layer");
-        let second = e.doc_add_layer("Eyes", buzz_scene::LayerKind::Normal);
-        let mut symbol = None;
-        e.doc.edit("Symbol", |scene| symbol = Some(scene.add_symbol("Pupil", buzz_scene::SymbolKind::Graphic, None)));
-        for layer in [first, second] {
-            e.selection.set_active_layer(Some(layer));
-            e.apply(ToolAction::AddShape { shape: ShapeData::filled(square(0.0, 0.0, 20.0), Color::WHITE), label: "Draw" });
-        }
-        let pupil = symbol.expect("a symbol");
-        e.doc.edit("Place", |scene| {
-            scene.add_instance_at(second, 0, pupil, buzz_geom::Affine::IDENTITY);
+        let (mut a, mut b, mut pupil) = (None, None, None);
+        e.doc.edit("Symbols", |scene| {
+            a = Some(scene.add_symbol("PoseA", buzz_scene::SymbolKind::Graphic, None));
+            b = Some(scene.add_symbol("PoseB", buzz_scene::SymbolKind::Graphic, None));
+            pupil = Some(scene.add_symbol("Pupil", buzz_scene::SymbolKind::Graphic, None));
         });
-        // As the timeline stacks them, top first.
-        let names: Vec<String> = e.scene().layers().iter().filter(|l| l.id == first || l.id == second).map(|l| l.name.clone()).collect();
-        e.selection.set_timeline(buzz_ui::TimelineSelection::new([first, second], 0, 0, first, 0));
+        let (a, b, pupil) = (a.unwrap(), b.unwrap(), pupil.unwrap());
+
+        // Pose A: Head (1 drawing), Palm (2, and an instance of Pupil), Thigh (3).
+        let rows_a = pose(&mut e, a, &["Head", "Palm", "Thigh"], true);
+        e.doc.edit("Place", |scene| {
+            scene.add_instance_at(rows_a[1], 0, pupil, buzz_geom::Affine::IDENTITY);
+        });
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new(rows_a.clone(), 0, 0, rows_a[0], 0));
         e.run(Command::CopyFrames);
 
-        // Inside the symbol, at frame 4.
-        e.doc.edit_view(|scene| {
-            scene.enter_symbol(pupil);
-        });
-        e.doc.edit("Long", |scene| {
-            let inner = scene.layers().iter().next().unwrap().id;
-            scene.update_layer(inner, |l| {
-                l.frames.insert_frame(9);
-            });
-        });
-        e.current_frame = 3;
-        let before = e.scene().layers().len();
-        e.run(Command::PasteFrames);
-        assert_eq!(e.scene().layers().len(), before + 2, "two new layers: {:?}", e.status);
-        let arrived: Vec<String> = e.scene().layers().iter().take(2).map(|l| l.name.clone()).collect();
-        assert_eq!(arrived, names, "named like the originals, in their order");
-        let top = e.scene().layers().iter().next().unwrap();
-        assert!(top.objects_at(2).is_empty() && !top.objects_at(3).is_empty(), "from the playhead on");
+        // Pose B: the same layers, stacked differently.
+        let rows_b = pose(&mut e, b, &["Thigh", "Head", "Palm"], false);
+        let symbols = e.scene().library().iter().count();
+        for _ in 0..2 {
+            e.current_frame = 5;
+            e.selection.set_timeline(buzz_ui::TimelineSelection::new(rows_b.clone(), 5, 5, rows_b[0], 5));
+            e.run(Command::PasteFrames);
+            assert_eq!(e.scene().layers().len(), 3, "no layer added: {:?}", e.status);
+            assert_eq!(e.scene().library().iter().count(), symbols, "no symbol added");
+            assert_eq!((on(&e, "Head", 5), on(&e, "Palm", 5), on(&e, "Thigh", 5)), (1, 3, 3), "each on its own layer: {:?}", e.status);
+            assert_eq!((on(&e, "Head", 4), on(&e, "Palm", 4), on(&e, "Thigh", 4)), (0, 0, 0), "from the selected frame on");
+        }
 
-        // Another document altogether, at its first frame: the symbol comes too.
+        // A new document: the first row takes the first copied layer, the other two are added.
         e.doc = buzz_doc::Document::new(buzz_scene::Scene::default());
         e.current_frame = 0;
+        let own = e.scene().layers().iter().next().expect("a layer").id;
+        let own_name = e.scene().layers().get(own).unwrap().name.clone();
+        let before = e.scene().layers().len();
         e.run(Command::PasteFrames);
         let scene = e.scene();
+        assert_eq!(scene.layers().len(), before + 2, "only the missing rows are added: {:?}", e.status);
+        assert_eq!(scene.layers().get(own).unwrap().objects_at(0).len(), 1, "the Head lands on {own_name}");
+        let order: Vec<String> = scene.layers().iter().map(|l| l.name.clone()).collect();
+        assert_eq!(&order[order.len() - 3..], &[own_name, "Palm".to_string(), "Thigh".to_string()], "stacked as copied");
         assert!(scene.library().iter().any(|s| s.name == "Pupil"), "the symbol the frames use came with them");
-        let eyes = scene.layers().iter().find(|l| l.name.starts_with("Eyes")).expect("the Eyes layer");
-        let instance = eyes.objects_at(0).iter().find_map(|o| o.instance().map(|i| i.symbol)).expect("the instance");
+        let palm = scene.layers().iter().find(|l| l.name == "Palm").expect("the Palm layer");
+        let instance = palm.objects_at(0).iter().find_map(|o| o.instance().map(|i| i.symbol)).expect("the instance");
         assert!(scene.library().get(instance).is_some(), "pointing at a symbol this document has");
     }
 

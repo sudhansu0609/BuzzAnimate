@@ -1211,6 +1211,194 @@ pub fn split_disjoint(path: &BezPath) -> Vec<BezPath> {
     pieces
 }
 
+/// A region's outline in straight edges, and those edges with their boxes.
+///
+/// Fine enough for the region's own width (twice its area over its perimeter,
+/// for a rub) rather than by a fixed distance: a rub made zoomed far in, or
+/// brought into a shape drawn at a large scale, can be a hundredth of a unit
+/// across.
+fn straight_outline(region: &BezPath) -> (BezPath, Vec<(Line, kurbo::Rect)>) {
+    let bounds = region.bounding_box();
+    let size = bounds.width().hypot(bounds.height());
+    let perimeter = path_length(region, (size * 1e-3).max(1e-12));
+    let width = if perimeter > 0.0 { 2.0 * region.area().abs() / perimeter } else { 0.0 };
+    let tolerance = (width * 0.01).clamp((size * 1e-7).max(1e-12), (size * 1e-2).max(1e-12));
+    let mut flat = BezPath::new();
+    kurbo::flatten(region.iter(), tolerance, |el| flat.push(el));
+    let edges = flat
+        .segments()
+        .filter_map(|s| match s {
+            PathSeg::Line(l) => Some((l, kurbo::Rect::from_points(l.p0, l.p1))),
+            _ => None,
+        })
+        .collect();
+    (flat, edges)
+}
+
+fn boxes_overlap(a: kurbo::Rect, b: kurbo::Rect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// One stretch of a line between two crossings.
+struct LineSpan {
+    seg: usize,
+    t0: f64,
+    t1: f64,
+    in_region: bool,
+    in_reach: bool,
+}
+
+/// **A line, cut where a region covers it.**
+///
+/// None when `region` does not cover any of the line; else what is left of it,
+/// one open path per run (empty when all of it was covered).
+///
+/// `region` is the rub. `reach` is the rub grown by half the line's width: the
+/// line is drawn with round ends, so it stops at `reach` and its round end meets
+/// the edge of the rub. Only a stretch of `reach` that also meets `region` cuts,
+/// so a rub that grazes the side of a thick line does not cut it through.
+pub fn cut_line(path: &BezPath, region: &BezPath, reach: &BezPath) -> Option<Vec<BezPath>> {
+    let region_box = region.bounding_box();
+    let reach_box = reach.bounding_box();
+    let (region, region_lines) = straight_outline(region);
+    let (reach, reach_lines) = straight_outline(reach);
+
+    let mut out: Vec<BezPath> = Vec::new();
+    let mut any_cut = false;
+    for sub in subpaths(path) {
+        let segs: Vec<PathSeg> = sub.segments().collect();
+        if segs.is_empty() {
+            continue;
+        }
+        let first = match sub.elements().first() {
+            Some(PathEl::MoveTo(p)) => *p,
+            _ => segs[0].start(),
+        };
+        let closed = sub.elements().iter().any(|e| matches!(e, PathEl::ClosePath))
+            || segs.last().is_some_and(|s| (s.end() - first).hypot() < 1e-9);
+
+        // Split every segment at its crossings with the two outlines.
+        let mut spans: Vec<LineSpan> = Vec::new();
+        for (si, seg) in segs.iter().enumerate() {
+            let seg_box = kurbo::ParamCurveExtrema::bounding_box(seg);
+            let mut ts: Vec<f64> = vec![0.0, 1.0];
+            for (line, lbox) in region_lines.iter().chain(reach_lines.iter()) {
+                if !boxes_overlap(seg_box, *lbox) {
+                    continue;
+                }
+                for hit in seg.intersect_line(*line) {
+                    ts.push(hit.segment_t.clamp(0.0, 1.0));
+                }
+            }
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            for pair in ts.windows(2) {
+                let (t0, t1) = (pair[0], pair[1]);
+                if t1 - t0 < 1e-9 {
+                    continue;
+                }
+                let mid = seg.eval((t0 + t1) * 0.5);
+                let in_region = region_box.contains(mid) && region.winding(mid) != 0;
+                let in_reach =
+                    in_region || (reach_box.contains(mid) && reach.winding(mid) != 0);
+                spans.push(LineSpan { seg: si, t0, t1, in_region, in_reach });
+            }
+        }
+        let n = spans.len();
+        if n == 0 {
+            out.push(sub);
+            continue;
+        }
+
+        // Stretches of reach; one that meets the rub itself is cut.
+        let mut group: Vec<Option<usize>> = vec![None; n];
+        let mut groups = 0usize;
+        for i in 0..n {
+            if spans[i].in_reach {
+                if i > 0 && spans[i - 1].in_reach {
+                    group[i] = group[i - 1];
+                } else {
+                    group[i] = Some(groups);
+                    groups += 1;
+                }
+            }
+        }
+        if closed && n > 1 && spans[0].in_reach && spans[n - 1].in_reach && group[0] != group[n - 1] {
+            let last = group[n - 1];
+            let first_group = group[0];
+            for g in group.iter_mut() {
+                if *g == last {
+                    *g = first_group;
+                }
+            }
+        }
+        let mut group_cut = vec![false; groups];
+        for i in 0..n {
+            if let (Some(g), true) = (group[i], spans[i].in_region) {
+                group_cut[g] = true;
+            }
+        }
+        let kept: Vec<bool> = (0..n)
+            .map(|i| !group[i].is_some_and(|g| group_cut[g]))
+            .collect();
+        if kept.iter().all(|k| *k) {
+            out.push(sub);
+            continue;
+        }
+        any_cut = true;
+
+        // Runs of kept spans; in a closed line the end and the start are one run.
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for i in 0..n {
+            if !kept[i] {
+                continue;
+            }
+            if i > 0 && kept[i - 1] {
+                if let Some(run) = runs.last_mut() {
+                    run.push(i);
+                }
+            } else {
+                runs.push(vec![i]);
+            }
+        }
+        if closed && runs.len() > 1 && kept[0] && kept[n - 1] {
+            let head = runs.remove(0);
+            if let Some(tail) = runs.last_mut() {
+                tail.extend(head);
+            }
+        }
+        for run in runs {
+            // Spans of one segment that follow on are not worth a node.
+            let mut parts: Vec<(usize, f64, f64)> = Vec::new();
+            for &i in &run {
+                let span = &spans[i];
+                match parts.last_mut() {
+                    Some(last) if last.0 == span.seg && last.2 == span.t0 => last.2 = span.t1,
+                    _ => parts.push((span.seg, span.t0, span.t1)),
+                }
+            }
+            let mut piece = BezPath::new();
+            for (k, (si, t0, t1)) in parts.into_iter().enumerate() {
+                let seg = &segs[si];
+                if k == 0 {
+                    piece.move_to(seg.eval(t0));
+                }
+                let part = if t0 == 0.0 && t1 == 1.0 { *seg } else { seg.subsegment(t0..t1) };
+                push_seg(&mut piece, part);
+            }
+            out.push(piece);
+        }
+    }
+    if any_cut { Some(out) } else { None }
+}
+
+fn push_seg(path: &mut BezPath, seg: PathSeg) {
+    match seg {
+        PathSeg::Line(l) => path.line_to(l.p1),
+        PathSeg::Quad(q) => path.quad_to(q.p1, q.p2),
+        PathSeg::Cubic(c) => path.curve_to(c.p1, c.p2, c.p3),
+    }
+}
+
 /// **Does this path run the wrong way round?**
 ///
 /// # The bug this exists for

@@ -1313,6 +1313,12 @@ small sizes crisp rather than downsampled from 512.
   fails the build: embedding needs a resource compiler, and a machine without
   one should still get a working editor.
 
+**2026-12-20: the logo is now the clapperboard** with the running figure, chosen
+by the user. The whole set comes from `assets/logo-original.png` through
+`python tools/make-logo.py`; the small sizes leave out the name, then the rays
+and the runner. The two paragraphs below are history, and running the older
+`tools/make-icon*.ps1` would put the old icon back.
+
 **The mark was drawn, and then put back.** An attempt at a program mark — a play
 triangle with the onion-skin ghosts of the frames behind it, on the banner's
 orange-through-blue tile — was drawn on the argument that the character's head

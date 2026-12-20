@@ -52,9 +52,11 @@ echo "== Icon"
 ICONSET="$DIST/BuzzAnimate.iconset"
 rm -rf "$ICONSET" && mkdir -p "$ICONSET"
 for s in 16 32 128 256 512; do
-    sips -z $s $s assets/logo-512.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+    # The small sizes are drawings of their own (tools/make-logo.py), without the name.
+    sips -z $s $s "assets/logo-$s.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
     d=$((s * 2))
-    sips -z $d $d assets/logo-512.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+    from="assets/logo-$d.png"; [ -f "$from" ] || from=assets/logo-512.png
+    sips -z $d $d "$from" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/BuzzAnimate.icns"
 rm -rf "$ICONSET"

@@ -14305,9 +14305,7 @@ impl App {
                             .flat_map(|l| l.objects_at(frame).iter().map(|o| o.id))
                             .filter(|id| !before.contains(id))
                             .collect();
-                        for id in arrived {
-                            crate::editor::start_at_playhead(scene, frame, id);
-                        }
+                        crate::editor::sync_placed(scene, frame, &arrived);
                     }
                     // A Cast character remembers its asset (CAST_POSES_PLAN C2 e2), so
                     // "Save changes to <name>" can write the edited copy back.

@@ -615,6 +615,9 @@ pub struct Editor {
     /// open-that, paste-there works — the whole point of having a clipboard
     /// rather than Duplicate.
     pub clipboard: Option<buzz_scene::Scene>,
+    /// The document `clipboard` was copied from (`doc.uid()`): pasting back
+    /// into it uses its symbols as they are (user 2026-12-19).
+    pub clipboard_doc: Option<u64>,
     /// The New Document dialog: how big, how fast, what colour.
     pub new_document: buzz_ui::NewDocumentState,
     /// Insert > Title Card: the settings of the next card.
@@ -1206,6 +1209,7 @@ impl Editor {
             paste_performance_special_open: false,
             performance_paste_options: PerformancePasteOptions::default(),
             clipboard: None,
+            clipboard_doc: None,
             rig_panel: buzz_ui::RigPanelState::default(),
             templates: buzz_doc::TemplateLibrary::user(),
             new_document: buzz_ui::NewDocumentState::default(),
@@ -11363,9 +11367,15 @@ impl Editor {
         let frame = self.current_frame;
         let mut placed = None;
         self.doc.edit("Place Instance", |scene| {
+            // Partway through a span the frames before keep how they looked, as
+            // Paste does; a short symbol (it will not show this frame) makes no key.
+            let reaches = scene.library().get(symbol).is_some_and(|d| d.kind.follows_parent_timeline() && frame < d.length());
+            if reaches {
+                scene.ensure_keyframe(layer, frame);
+            }
             placed = scene.add_instance_at(layer, frame, symbol, Affine::translate((at.x, at.y)));
             if let Some(id) = placed {
-                start_at_playhead(scene, frame, id);
+                sync_placed(scene, frame, &[id]);
             }
         });
         match placed {
@@ -11419,16 +11429,22 @@ impl Editor {
             // draws sits wherever the symbol puts it — the same box the
             // selection chrome measures, so the drop lands where it looks.
             let mut arrived = Vec::new();
-            let mut union: Option<Rect> = None;
             for layer in scene.layers().iter() {
                 for object in layer.objects_at(frame).iter() {
                     if before.contains(&object.id) {
                         continue;
                     }
                     arrived.push(object.id);
-                    let b = scene.resolved_bounds(object);
-                    union = Some(union.map_or(b, |u: Rect| u.union(b)));
                 }
+            }
+
+            // What lands on frame N shows its own frame N (user 2026-12-19);
+            // done before the box is measured, as another frame can differ.
+            sync_placed(scene, frame, &arrived);
+            let mut union: Option<Rect> = None;
+            for object in scene.layers().iter().flat_map(|l| l.objects_at(frame).iter()).filter(|o| arrived.contains(&o.id)) {
+                let b = scene.resolved_bounds(object);
+                union = Some(union.map_or(b, |u: Rect| u.union(b)));
             }
 
             // Carry the whole of it so its middle lands under the drop.
@@ -13370,10 +13386,23 @@ impl Editor {
             let to = found[1].1;
             let others = self.doc.scene().symbol_usage().get(&from).copied().unwrap_or(1) - 1;
             let mut swapped = false;
+            let frame = self.current_frame;
             self.doc.edit("Swap Symbol", |scene| {
+                // To a longer symbol from one too short for this frame, it shows
+                // this frame (user 2026-12-19); a long old symbol keeps its number.
+                let old_short = scene.library().get(from).is_some_and(|d| d.length() <= frame);
+                let new_length = scene
+                    .library()
+                    .get(to)
+                    .filter(|d| d.kind.follows_parent_timeline() && frame < d.length())
+                    .map(|d| d.length());
+                let elapsed = frame - origin.keyframe_start.min(frame);
                 swapped = scene.update_object_at(origin.keyframe_start, origin.object, |object| {
                     if let ObjectKind::Instance(instance) = &mut object.kind {
                         instance.symbol = to;
+                        if old_short && let Some(length) = new_length {
+                            instance.first_frame = instance.first_frame_showing(frame, elapsed, length);
+                        }
                     }
                 });
             });
@@ -17780,6 +17809,7 @@ impl Editor {
         let lifted = self.doc.scene().extract(self.current_frame, &ids);
         let count = ids.len();
         self.clipboard = Some(lifted);
+        self.clipboard_doc = Some(self.doc.uid());
         self.status = Some(format!(
             "Copied {count} {}",
             if count == 1 { "object" } else { "objects" }
@@ -17823,19 +17853,25 @@ impl Editor {
             .map(|l| l.objects_at(frame).iter().map(|o| o.id).collect())
             .unwrap_or_default();
 
-        // **A symbol this document already holds, unchanged, is not copied
-        // again.** Copy and Paste inside one film is "another of the same
-        // character", as it is in Animate: the pasted instance points at the
-        // symbol it was copied from, so editing the symbol changes both and
-        // the Library does not fill with `walk copy`, `walk copy 2`… A merge
-        // leaves the reference of an instance whose symbol it was not given
-        // as it was. A symbol edited since the copy, or one from another
-        // document, still arrives as its own.
+        // **A symbol this document already holds is not copied again.** Copy
+        // and Paste inside one film is "another of the same character", as it
+        // is in Animate (user 2026-12-19): within the document it was copied
+        // from, a symbol whose id is in the Library under the same name is used
+        // as it is, edited since or not (pasting itself keys the symbols
+        // inside, so a second paste would otherwise bring "Body 2"), as Paste
+        // Frames does. From another document only an identical one is shared.
+        // A merge leaves the reference of an instance whose symbol it was not
+        // given as it was.
         let mut lifted = lifted;
+        let same_doc = self.clipboard_doc == Some(self.doc.uid());
         let shared: Vec<buzz_scene::SymbolId> = lifted
             .library()
             .iter()
-            .filter(|s| scene.library().get(s.id).is_some_and(|mine| **mine == ***s))
+            .filter(|s| {
+                scene.library().get(s.id).is_some_and(|mine| {
+                    if same_doc { mine.name == s.name } else { **mine == ***s }
+                })
+            })
             .map(|s| s.id)
             .collect();
         for id in shared {
@@ -17849,7 +17885,7 @@ impl Editor {
         // keyframe's span it joined that keyframe — appearing from its start
         // and reading that start's number — so the layer is keyed here
         // first, carrying on, so the frames before look as they did.
-        let has_symbols = lifted.layers().iter().any(|l| l.frames.keyframes().iter().any(|k| k.objects.iter().any(|o| o.instance().is_some())));
+        let has_symbols = lifted.layers().iter().any(|l| l.frames.keyframes().iter().any(|k| k.objects.iter().any(|o| holds_symbol(o))));
         self.doc.edit(label, |scene| {
             if has_symbols {
                 scene.ensure_keyframe(layer, frame);
@@ -17937,6 +17973,19 @@ impl Editor {
                     created.push(new_id);
                 }
             }
+            // A copy that shows another frame shows this one (user 2026-12-19).
+            // One that already shows it is left wholly alone: its symbol is
+            // shared with the original, which must not change.
+            let off: Vec<ObjectId> = created
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let Some((layer, object)) = scene.find_object_at(frame, *id) else { return false };
+                    let Some(target) = scene.layers().get(layer) else { return false };
+                    shows_another_frame(scene, object, frame, elapsed_on(target, frame))
+                })
+                .collect();
+            sync_placed(scene, frame, &off);
         });
         self.selection.set(created);
     }
@@ -19847,31 +19896,94 @@ fn show_this_frame(scene: &mut Scene, layer: LayerId, frame: u32, before: &[Obje
     let Some(target) = scene.layers().get(layer) else {
         return 0;
     };
-    let elapsed = elapsed_on(target, frame);
-    let mut sets: Vec<(ObjectId, u32)> = Vec::new();
-    let mut inside: Vec<buzz_scene::SymbolId> = Vec::new();
-    for object in target.objects_at(frame).iter().filter(|o| !before.contains(&o.id)) {
-        let Some(instance) = object.instance() else { continue };
-        let Some(def) = scene.library().get(instance.symbol) else { continue };
+    let ids: Vec<ObjectId> = target.objects_at(frame).iter().filter(|o| !before.contains(&o.id)).map(|o| o.id).collect();
+    sync_placed(scene, frame, &ids)
+}
+
+/// Does `object`, or anything in it when it is a group, show a frame of its
+/// symbol other than `frame`?
+fn shows_another_frame(scene: &Scene, object: &Object, frame: u32, elapsed: u32) -> bool {
+    if let ObjectKind::Group(children) = &object.kind {
+        return children.iter().any(|c| shows_another_frame(scene, c, frame, elapsed));
+    }
+    object
+        .instance()
+        .and_then(|i| scene.library().get(i.symbol).map(|d| i.resolve_frame(d.kind, elapsed, d.length()) != frame))
+        .unwrap_or(false)
+}
+
+/// Is `object` an instance, or a group with one inside?
+fn holds_symbol(object: &Object) -> bool {
+    match &object.kind {
+        ObjectKind::Group(children) => children.iter().any(|c| holds_symbol(c)),
+        _ => object.instance().is_some(),
+    }
+}
+
+/// **Whatever is put on frame N shows its own frame N** (user 2026-12-19: "if
+/// I put a character or an object to a particular frame number it shall
+/// automatically sync its frame number to the root frame number; then if I
+/// want I can change the frame"): each of `ids` standing at `frame` on the
+/// open timeline whose symbol follows the parent timeline and is long enough
+/// to reach `frame` is set to show it, and the symbols inside it in turn. A
+/// symbol too short (a mouth chart, a walk cycle, a flame) keeps its number.
+/// Done once, when the thing is put there; nothing re-syncs it later. How many
+/// were set.
+pub(crate) fn sync_placed(scene: &mut Scene, frame: u32, ids: &[ObjectId]) -> usize {
+    // Each instance in `object`, itself or inside a group, that can show
+    // `frame` and does not: its id and the First Frame that shows it.
+    fn off(scene: &Scene, object: &Object, frame: u32, elapsed: u32, sets: &mut Vec<(ObjectId, u32)>, inside: &mut Vec<buzz_scene::SymbolId>) {
+        if let ObjectKind::Group(children) = &object.kind {
+            for child in children {
+                off(scene, child, frame, elapsed, sets, inside);
+            }
+        }
+        let Some(instance) = object.instance() else { return };
+        let Some(def) = scene.library().get(instance.symbol) else { return };
         if !def.kind.follows_parent_timeline() || instance.sync_to_root || frame >= def.length() {
-            continue;
+            return;
         }
         if instance.resolve_frame(def.kind, elapsed, def.length()) != frame {
             sets.push((object.id, instance.first_frame_showing(frame, elapsed, def.length())));
         }
         inside.push(instance.symbol);
     }
-    let mut changed = sets.len();
-    if !sets.is_empty() {
-        scene.update_layer(layer, |l| {
-            let Some(keyframe) = l.frames.keyframe_at_mut(frame) else { return };
-            let objects = Arc::make_mut(&mut keyframe.objects);
-            for (id, first) in sets {
-                if let Some(object) = objects.iter_mut().find(|o| o.id == id)
+    fn set(object: &mut Arc<Object>, sets: &[(ObjectId, u32)]) {
+        match &object.kind {
+            ObjectKind::Group(_) => {
+                if let ObjectKind::Group(children) = &mut Arc::make_mut(object).kind {
+                    children.iter_mut().for_each(|child| set(child, sets));
+                }
+            }
+            ObjectKind::Instance(_) => {
+                if let Some((_, first)) = sets.iter().find(|(id, _)| *id == object.id)
                     && let ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind
                 {
-                    instance.first_frame = first;
+                    instance.first_frame = *first;
                 }
+            }
+            _ => {}
+        }
+    }
+    let mut changed = 0;
+    let mut layers: Vec<(LayerId, Vec<(ObjectId, u32)>)> = Vec::new();
+    let mut inside: Vec<buzz_scene::SymbolId> = Vec::new();
+    for target in scene.layers().iter() {
+        let elapsed = elapsed_on(target, frame);
+        let mut sets = Vec::new();
+        for object in target.objects_at(frame).iter().filter(|o| ids.contains(&o.id)) {
+            off(scene, object, frame, elapsed, &mut sets, &mut inside);
+        }
+        if !sets.is_empty() {
+            changed += sets.len();
+            layers.push((target.id, sets));
+        }
+    }
+    for (layer, sets) in layers {
+        scene.update_layer(layer, |l| {
+            let Some(keyframe) = l.frames.keyframe_at_mut(frame) else { return };
+            for object in Arc::make_mut(&mut keyframe.objects).iter_mut().filter(|o| ids.contains(&o.id)) {
+                set(object, &sets);
             }
         });
     }
@@ -23690,29 +23802,6 @@ fn resolve_auto_mode(w: u32, h: u32, pixels: &[u8], options: buzz_scene::TraceOp
     }
 }
 
-
-/// **A character placed on frame N starts on its own frame N** — Properties'
-/// First frame set to the playhead, as the F key's script does — so its
-/// lip sync and animation line up with the shot from the moment it lands.
-/// Changed by hand afterwards as ever. Only a Graphic long enough to have
-/// that frame; a short loop (a flame) keeps starting on its first.
-pub(crate) fn start_at_playhead(scene: &mut buzz_scene::Scene, frame: u32, id: ObjectId) {
-    let Some(symbol) = scene
-        .find_object_at(frame, id)
-        .and_then(|(_, o)| o.instance().map(|i| i.symbol))
-        .and_then(|s| scene.library().get(s))
-    else {
-        return;
-    };
-    if symbol.kind != buzz_scene::SymbolKind::Graphic || frame == 0 || frame >= symbol.length() {
-        return;
-    }
-    scene.update_object_at(frame, id, |o| {
-        if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind {
-            i.first_frame = frame;
-        }
-    });
-}
 
 #[cfg(test)]
 #[path = "editor/later_frame_tests.rs"]

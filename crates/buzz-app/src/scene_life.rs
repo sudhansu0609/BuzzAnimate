@@ -511,6 +511,9 @@ pub fn cast_into_shot(scene: &mut Scene, assets: &AssetLibrary, asset: &Asset, l
             }
         });
     }
+    // The parts stand on frame `from`, so they show their own frame `from` (user 2026-12-19).
+    let standing: Vec<_> = placed.all.iter().copied().chain(folder).filter_map(|id| scene.layers().get(id)).flat_map(|l| l.objects_at(from).iter().map(|o| o.id)).collect();
+    crate::editor::sync_placed(scene, from, &standing);
     // The character's own traits, as kept in the Cast.
     if let (Some(folder), Some(traits)) = (folder, load_traits(asset)) {
         scene.update_layer(folder, |l| l.traits = Some(traits));

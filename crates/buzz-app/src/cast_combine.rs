@@ -514,7 +514,10 @@ pub fn addable_poses(scene: &Scene, shown: SymbolId) -> (Vec<(SymbolId, String)>
 pub fn pick_pose(scene: &mut Scene, target: PoseTarget, frame: u32, pose: SymbolId) -> bool {
     match target {
         PoseTarget::Instance(id) => {
+            // The pose shows its own frame `frame` (user 2026-12-19); a walk cycle
+            // too short for it still starts on its first.
             if scene.pick_from_set(frame, id, pose, buzz_scene::SetStart::FromStart) {
+                crate::editor::sync_placed(scene, frame, &[id]);
                 return true;
             }
             // A pose copy outside the set (see `pose_choices`) is switched the
@@ -533,12 +536,16 @@ pub fn pick_pose(scene: &mut Scene, target: PoseTarget, frame: u32, pose: Symbol
                 return false;
             }
             scene.ensure_keyframe_for(frame, id);
-            scene.update_object_at(frame, id, |object| {
+            let switched = scene.update_object_at(frame, id, |object| {
                 if let buzz_scene::ObjectKind::Instance(instance) = &mut object.kind {
                     instance.symbol = pose;
                     instance.first_frame = 0;
                 }
-            })
+            });
+            if switched {
+                crate::editor::sync_placed(scene, frame, &[id]);
+            }
+            switched
         }
         PoseTarget::Lifted(folder) => buzz_act::pose::switch_lifted_pose(scene, folder, frame, pose).is_ok_and(|r| r.changed),
     }

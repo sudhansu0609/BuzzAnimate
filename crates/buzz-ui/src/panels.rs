@@ -2655,6 +2655,28 @@ fn instance_properties(
     }
 
     if edited {
+        // **A swap to a longer symbol shows the frame it is on** (user
+        // 2026-12-19): when First Frame was not itself edited, the old symbol
+        // was too short to have this frame and the new one has it. An old
+        // symbol long enough already carries a number, synced or the user's own.
+        if new_symbol != instance.symbol
+            && new_first_frame == instance.first_frame
+            && symbol_length <= at.frame
+            && let Some(def) = scene.library().get(new_symbol)
+            && def.kind.follows_parent_timeline()
+            && at.frame < def.length()
+        {
+            let elapsed = if at.auto_key {
+                0
+            } else {
+                scene
+                    .layers()
+                    .get(layer)
+                    .and_then(|l| l.frames.keyframe_at(at.frame))
+                    .map_or(at.frame, |k| at.frame - k.start.min(at.frame))
+            };
+            new_first_frame = instance.first_frame_showing(at.frame, elapsed, def.length());
+        }
         scene.update_object_where(at, id, |o| {
             if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind {
                 i.symbol = new_symbol;
@@ -2694,7 +2716,25 @@ fn instance_properties(
         } else {
             buzz_scene::SetStart::SameFrame
         };
-        edited |= scene.pick_from_set(at.frame, id, to, start);
+        let picked_ok = scene.pick_from_set(at.frame, id, to, start);
+        edited |= picked_ok;
+        // Not from the start: a pick from a symbol too short for this frame
+        // into one that has it shows this frame (user 2026-12-19); a long old
+        // symbol keeps its number.
+        if picked_ok
+            && !from_start
+            && symbol_length <= at.frame
+            && let Some(def) = scene.library().get(to)
+            && def.kind.follows_parent_timeline()
+            && at.frame < def.length()
+        {
+            let length = def.length();
+            scene.update_object_at(at.frame, id, |o| {
+                if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind {
+                    i.first_frame = i.first_frame_showing(at.frame, 0, length);
+                }
+            });
+        }
     }
     if let Some(member) = include {
         edited |= scene.library_mut().include_in_set(set_owner, member);

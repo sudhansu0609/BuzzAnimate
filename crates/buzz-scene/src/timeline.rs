@@ -149,13 +149,31 @@ fn carry_graphics_on(
         let shown = instance.resolve_frame(crate::SymbolKind::Graphic, elapsed, length);
         (shown != instance.first_frame).then_some(shown)
     };
-    if objects.iter().any(|o| carried(o).is_some()) {
-        for object in Arc::make_mut(objects).iter_mut() {
-            if let Some(shown) = carried(object)
-                && let crate::ObjectKind::Instance(instance) = &mut Arc::make_mut(object).kind
-            {
-                instance.first_frame = shown;
+    // One inside a group plays on as a loose one does.
+    fn any(object: &Object, carried: &dyn Fn(&Object) -> Option<u32>) -> bool {
+        match &object.kind {
+            crate::ObjectKind::Group(children) => children.iter().any(|c| any(c, carried)),
+            _ => carried(object).is_some(),
+        }
+    }
+    fn carry(object: &mut Arc<Object>, carried: &dyn Fn(&Object) -> Option<u32>) {
+        if !any(object, carried) {
+            return;
+        }
+        let shown = carried(object);
+        match &mut Arc::make_mut(object).kind {
+            crate::ObjectKind::Group(children) => children.iter_mut().for_each(|c| carry(c, carried)),
+            crate::ObjectKind::Instance(instance) => {
+                if let Some(shown) = shown {
+                    instance.first_frame = shown;
+                }
             }
+            _ => {}
+        }
+    }
+    if objects.iter().any(|o| any(o, &carried)) {
+        for object in Arc::make_mut(objects).iter_mut() {
+            carry(object, &carried);
         }
     }
 }

@@ -38,7 +38,7 @@ It has never been opened in real Animate as far as the docs show.
 | X1 | **Fix what X0 found** (opening and structure first). | done 2026-10-23: all four docs re-run in Animate 2024; they open, structure and placement check out. Two small artefacts are still open (see § X1). |
 | X2 | **Tweens:** classic tweens with eases (and custom ease curves where Animate's format allows). Shape tweens if the doc has them. | done 2026-10-23: classic/motion → classic tween with `acceleration`, custom eases, rotate; shape tweens. Animate loads all 54,080 of ep1's; motion doc mid-tween 44–46 dB (was 20). Importer's ease sign fixed. See § X2 |
 | X3 | **Sound:** audio into `bin/` + `DOMSoundItem` in the library, and the layer's sound with sync/loop. The master audio track goes to a sound layer. | done 2026-10-23: sounds go in as files under `LIBRARY/` (not `bin/`: measured, see § X3), frame sync/loop/repeat/in-out/volume; the Master Audio layer arrives as one stream sound layer, guide layers stay silent. Lengths match in Animate. See § X3 |
-| X4 | **Gradients, bitmaps, filters, blend modes, colour effects.** Bitmaps go into `bin/` as `DOMBitmapItem`. | todo |
+| X4 | **Gradients, bitmaps, filters, blend modes, colour effects.** Bitmaps go into `bin/` as `DOMBitmapItem`. | bitmaps and gradients written 2026-12-20 (§ X4), **not yet opened in real Animate**. Filters and blend modes: todo |
 | X5 | **Rigs:** layer-parented rigs already travel; make sure the AI rig's underlay layers and pivots (transformation points) land right. Bone rigs export as layer-parented rigs (preferred) or as per-frame baked keys, never as lost motion. The camera, lights and effects are baked to keys or artwork, and reported. | todo |
 | X6 | **Round trip:** export, open in Animate and save from Animate (JSFL `fl.saveDocument`), then re-import into BuzzAnimate. Structure equal; render PSNR at the floor. Export from the UI and the agent reports what was baked or dropped. | todo |
 
@@ -301,3 +301,30 @@ with its trailing cache whole (X6).
   saved.
 * Order: after the running S1/S2 step of `STYLE_CUT_AND_OUTPAINT_PLAN.md`
   (one implementer at a time), X0 → X1 → … → X6.
+
+## X4 (2026-12-20): pictures and gradients
+
+User: "make sure when exporting to fla file the images are also included that
+were used as background, also the textures copied and filled in."
+
+`alaxmi6.fla` as exported until then held no picture at all. Now
+(`xfl/picture.rs`):
+* **Layout read out of `alaxmi1.fla`, which Animate 2024 saved.** Pixels are
+  `bin/M n 1.dat`. A baseline JPEG goes in as imported plus its frame rect in
+  twips (4 x u32). Anything else is lossless `0x0503`: 24-byte header,
+  premultiplied ARGB, one zlib stream in 2048-byte chunks, zero length last.
+* Only pictures something is drawn with are written; two copies of the same
+  pixels are one library item. Names share the library namespace.
+* An uncut picture filling its rectangle is a `DOMBitmapInstance`. Everything
+  else, and anything in a mask or on a layer with shape tweens, is a shape with
+  a `BitmapFill` (matrix in twips per pixel; one copy = `bitmapIsClipped`,
+  a repeating texture leaves it off).
+* Gradients, linear and radial, on fills and strokes.
+* A picture over 16,383 px wide does not fit the format and is reported.
+
+Checked on a copy of alaxmi6: 17 pictures, 97 uses, all decoded outside our
+own code; 95 uses came back identical through our importer and the other 2 are
+0.1 px off by rounding; the 6 gradients came back; frame 101 renders the same.
+
+Open: open it in real Animate (it was in use by the user at the time);
+filters (frame 2065's wall is brighter without its filter).

@@ -250,6 +250,41 @@ impl BrushStamp {
         StampedArt { shapes, truncated }
     }
 
+    /// **The artwork laid along a stroke** at `size`: copies at the pattern's
+    /// spacing, or, for an art brush, the one copy bent along the whole of it.
+    /// The stage, its preview and the brush strip all lay it with this.
+    pub fn lay_along(
+        &self,
+        spine: &BezPath,
+        size: f64,
+        fit: buzz_geom::PatternFit,
+        budget: &buzz_geom::BrushBudget,
+    ) -> StampedArt {
+        let source = self.source_rect(size);
+        // The placements are in the *scaled* stamp's space; the artwork is held
+        // in unit stamp space, so the size goes on here.
+        let sized = Affine::scale(size);
+        let placed: Vec<Affine> = buzz_geom::stamp_transforms(spine, source, fit, budget)
+            .transforms
+            .iter()
+            .map(|t| *t * sized)
+            .collect();
+        let mut art = self.place_many(&placed);
+        if fit == buzz_geom::PatternFit::Stretch
+            && let Some(bend) = buzz_geom::StrokeBend::new(spine, source)
+        {
+            // Outlines bend; a line keeps the width it has at this size rather
+            // than one stretched with the stroke.
+            for (shape, flat) in art.shapes.iter_mut().zip(self.place(sized)) {
+                shape.path = bend.bend(&flat.path);
+                if let (Some(stroke), Some(own)) = (&mut shape.stroke, &flat.stroke) {
+                    stroke.width = own.width;
+                }
+            }
+        }
+        art
+    }
+
     /// [`Self::place_many`], as art pieces ready to commit.
     pub fn stamp_pieces(&self, transforms: &[Affine]) -> Vec<ArtPiece> {
         self.place_many(transforms)
@@ -301,6 +336,7 @@ fn transformed_shape(shape: &ShapeData, transform: Affine) -> ShapeData {
             width: s.width * scale_factor(transform),
             hairline: s.hairline,
             swatch: None,
+            dash: s.dash,
         }),
         blend: shape.blend,
     }
@@ -550,6 +586,32 @@ mod tests {
             bounds.width() > 1900.0,
             "the merged path should span every stamp: {bounds:?}"
         );
+    }
+
+    /// **A captured art brush bends with the stroke**, every piece of it in its
+    /// place, its outline as thick as its size makes it and not as the stroke
+    /// is long.
+    #[test]
+    fn captured_artwork_is_laid_along_a_curved_stroke() {
+        let mut outlined = ShapeData::filled(Rect::new(0.0, 0.0, 100.0, 10.0).to_path(1e-3), Color::from_rgb8(0xFF, 0, 0));
+        outlined.stroke = Some(crate::StrokeSpec::new(Color::BLACK, 2.0));
+        let stamp = BrushStamp::capture(&[(Affine::IDENTITY, outlined)]).expect("a stamp");
+        // Half a circle, 100 in radius.
+        let points: Vec<kurbo::Point> = (0..=40)
+            .map(|i| {
+                let a = std::f64::consts::PI * f64::from(i) / 40.0;
+                kurbo::Point::new(-100.0 * a.cos(), -100.0 * a.sin())
+            })
+            .collect();
+        let spine = buzz_geom::catmull_rom(&points);
+        let lay = |size| stamp.lay_along(&spine, size, buzz_geom::PatternFit::Stretch, &buzz_geom::BrushBudget::default());
+        let art = lay(20.0);
+        assert_eq!(art.shapes.len(), 1);
+        let bounds = art.shapes[0].path.bounding_box();
+        assert!(bounds.y0 < -98.0 && bounds.y0 > -125.0 && bounds.y1 < 25.0, "over the arch: {bounds:?}");
+        assert!((bounds.center().x).abs() < 2.0, "{bounds:?}");
+        let width = |a: &StampedArt| a.shapes[0].stroke.as_ref().expect("its outline").width;
+        assert!((width(&lay(40.0)) / width(&art) - 2.0).abs() < 1e-6, "twice the size, twice the line");
     }
 
     /// A positioned paint cannot merge — each copy needs its own ramp — so

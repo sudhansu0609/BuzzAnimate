@@ -127,10 +127,13 @@ pub fn target_at_visible(
             if !object.visible || object.locked {
                 continue;
             }
-            let Some(inverse) = invert(object.transform) else {
+            let Some(inverse) = invert(seen(scene, layer.id, frame, object)) else {
                 continue;
             };
             let local = inverse * point;
+            // The reach is the pointer's; the bones are measured in the
+            // object's own units.
+            let tolerance = tolerance * inverse.determinant().abs().sqrt();
 
             match &object.kind {
                 ObjectKind::Armature(rig) if bones_shown => {
@@ -159,7 +162,7 @@ pub fn target_at_visible(
                 // away the skeleton the animator hid.
                 ObjectKind::Armature(_) => continue,
                 _ => {
-                    if artwork.is_none() && object.bounds().contains(point) {
+                    if artwork.is_none() && object.bounds().contains(object.transform * local) {
                         artwork = Some(object.id);
                     }
                 }
@@ -171,6 +174,20 @@ pub fn target_at_visible(
         Some(id) => RigTarget::Artwork(id),
         None => RigTarget::Nothing,
     }
+}
+
+/// **Where an object's own space is seen**: through its layer's parent and
+/// depth, as it is drawn. The pointer, and the bones and handles drawn over the
+/// artwork, are there; the object's transform alone is where it would be with
+/// nothing moved.
+fn seen(scene: &Scene, layer: LayerId, frame: u32, object: &buzz_scene::Object) -> Affine {
+    crate::editor::layer_to_seen(scene, layer, frame, object.transform * Point::ORIGIN) * object.transform
+}
+
+/// From the pointer's space into that of `object` on `frame`.
+fn into_object(scene: &Scene, frame: u32, object: ObjectId) -> Option<Affine> {
+    let (layer, found) = scene.find_object_at(frame, object)?;
+    invert(seen(scene, layer, frame, found))
 }
 
 /// Wrap a shape in an armature, with a first bone from `head` to `tip`.
@@ -192,10 +209,10 @@ pub fn rig_object(
     let inner_id = scene.next_object_id();
     let mut rigged = false;
 
+    let Some(inverse) = into_object(scene, frame, object) else {
+        return false;
+    };
     scene.update_object_at(frame, object, |target| {
-        let Some(inverse) = invert(target.transform) else {
-            return;
-        };
         // Bones are built in the object's own coordinates, so the rig follows
         // its artwork when the object is later moved or scaled.
         let mut armature = Armature::new(inverse * head);
@@ -238,11 +255,11 @@ pub fn add_bone(
     head: Point,
     tip: Point,
 ) {
+    let Some(inverse) = into_object(scene, frame, object) else {
+        return;
+    };
     scene.update_object_at(frame, object, |target| {
         let ObjectKind::Armature(rig) = &mut target.kind else {
-            return;
-        };
-        let Some(inverse) = invert(target.transform) else {
             return;
         };
         let name = format!("Bone {}", rig.armature.len() + 1);
@@ -274,10 +291,10 @@ pub fn add_bone(
 
 /// Pose a bone so its tip follows `target`.
 pub fn pose_bone(scene: &mut Scene, frame: u32, object: ObjectId, bone: usize, target: Point) {
+    let Some(inverse) = into_object(scene, frame, object) else {
+        return;
+    };
     scene.update_object_at(frame, object, |object_ref| {
-        let Some(inverse) = invert(object_ref.transform) else {
-            return;
-        };
         let local = inverse * target;
         let ObjectKind::Armature(rig) = &mut object_ref.kind else {
             return;
@@ -310,10 +327,10 @@ pub fn warp_object(
 
 /// Move a warp handle.
 pub fn move_handle(scene: &mut Scene, frame: u32, object: ObjectId, handle: usize, to: Point) {
+    let Some(inverse) = into_object(scene, frame, object) else {
+        return;
+    };
     scene.update_object_at(frame, object, |target| {
-        let Some(inverse) = invert(target.transform) else {
-            return;
-        };
         let local = inverse * to;
         let ObjectKind::Warp(warp) = &mut target.kind else {
             return;
@@ -326,10 +343,10 @@ pub fn move_handle(scene: &mut Scene, frame: u32, object: ObjectId, handle: usiz
 
 /// Add a handle to warped artwork.
 pub fn add_handle(scene: &mut Scene, frame: u32, object: ObjectId, at: Point) {
+    let Some(inverse) = into_object(scene, frame, object) else {
+        return;
+    };
     scene.update_object_at(frame, object, |target| {
-        let Some(inverse) = invert(target.transform) else {
-            return;
-        };
         let local = inverse * at;
         if let ObjectKind::Warp(warp) = &mut target.kind {
             warp.add_handle(local);
@@ -343,10 +360,11 @@ pub fn stage_segments(scene: &Scene, frame: u32) -> Vec<(ObjectId, Vec<(Point, P
     for layer in scene.layers().drawable_at(frame) {
         for object in layer.objects_at(frame).iter() {
             if let ObjectKind::Armature(rig) = &object.kind {
+                let place = seen(scene, layer.id, frame, object);
                 let segments = rig
                     .segments()
                     .into_iter()
-                    .map(|(head, tip)| (object.transform * head, object.transform * tip))
+                    .map(|(head, tip)| (place * head, place * tip))
                     .collect();
                 out.push((object.id, segments));
             }
@@ -375,7 +393,7 @@ pub fn stage_joint_arcs(
             };
             let armature = &rig.armature;
             let joints = armature.joints();
-            let transform = object.transform;
+            let transform = seen(scene, layer.id, frame, object);
             // A mirrored rig turns the other way on the stage.
             let flipped = transform.determinant() < 0.0;
             let mut arcs = Vec::new();
@@ -413,10 +431,11 @@ pub fn stage_handles(scene: &Scene, frame: u32) -> Vec<(ObjectId, Vec<(Point, bo
     for layer in scene.layers().drawable_at(frame) {
         for object in layer.objects_at(frame).iter() {
             if let ObjectKind::Warp(warp) = &object.kind {
+                let place = seen(scene, layer.id, frame, object);
                 let handles = warp
                     .handles
                     .iter()
-                    .map(|h| (object.transform * h.current, h.is_moved()))
+                    .map(|h| (place * h.current, h.is_moved()))
                     .collect();
                 out.push((object.id, handles));
             }
@@ -1241,7 +1260,7 @@ pub(crate) fn joint_between(scene: &Scene, frame: u32, a: (LayerId, ObjectId), b
         let object = l.frames.resolved_at(frame).iter().find(|o| o.id == id)?.clone();
         let inherited = scene.layers().inherited_transform(layer, frame);
         let bounds = inherited.transform_rect_bbox(scene.resolved_bounds_with(&object, &table));
-        Some((object, invert(inherited)?, crate::editor::elapsed_on(l, frame), bounds))
+        Some((object, invert(inherited)?, crate::editor::Playing::on(l, frame), bounds))
     };
     let (a, b) = (placed(a)?, placed(b)?);
     let cross = a.3.intersect(b.3);
@@ -1256,8 +1275,8 @@ pub(crate) fn joint_between(scene: &Scene, frame: u32, a: (LayerId, ObjectId), b
                 cross.x0 + cross.width() * (column as f64 + 0.5) / STEPS as f64,
                 cross.y0 + cross.height() * (row as f64 + 0.5) / STEPS as f64,
             );
-            let inside = |(object, back, elapsed, _): &(Object, Affine, u32, buzz_geom::Rect)| {
-                crate::editor::object_contains(scene, object, *back * at, 0.0, *elapsed, 0, &table)
+            let inside = |(object, back, playing, _): &(Object, Affine, crate::editor::Playing, buzz_geom::Rect)| {
+                crate::editor::object_contains(scene, object, *back * at, 0.0, *playing, 0, &table)
             };
             if inside(&a) && inside(&b) {
                 sum += at.to_vec2();
@@ -3792,7 +3811,11 @@ fn piece_labels(scene: &Scene, world: &Object, partition: &BonePartition) -> Opt
                 paints.push(LeafPaint { spec: fill.clone(), region: at * shape.path.clone(), parts: Vec::new() });
             }
             if let Some(stroke) = shape.stroke.as_ref().filter(|s| s.width > 0.0 && !s.hairline) {
-                let outline = buzz_geom::outline_stroke(&shape.path, buzz_geom::StrokeStyle::new(stroke.width), 0.05);
+                // Dashed or dotted first, so a bone's weight is set by the
+                // ink that is actually there, not a continuous band standing
+                // in for the gaps.
+                let dashed = stroke.dashed(&shape.path, stroke.width);
+                let outline = buzz_geom::outline_stroke(dashed.as_ref(), buzz_geom::StrokeStyle::new(stroke.width), 0.05);
                 paints.push(LeafPaint {
                     spec: buzz_scene::FillSpec {
                         paint: stroke.paint.clone(),

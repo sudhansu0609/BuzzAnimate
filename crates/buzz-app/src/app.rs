@@ -1618,6 +1618,10 @@ pub struct App {
     /// tool's own gesture (`ToolMachine::last_screen`) already does, this
     /// recovers that motion instead of starting the pan late — I4b of
     /// `docs/INTERACTION_FIXES_PLAN.md`.
+    /// **A drawing tool has the stage**: its press went to the tool on the
+    /// frame the button went down, not when egui decided it was a drag. See
+    /// [`App::live_stage_gesture`].
+    live_stroke: bool,
     pan_last_screen: Option<Point>,
     /// True while the "an export is still running" quit prompt is up.
     ///
@@ -1917,6 +1921,13 @@ pub struct App {
     /// off the UI thread, and what it built lands here to be committed through
     /// one `Document::edit` on the frame that collects it.
     ai_results: std::collections::HashMap<crate::tasks::TaskId, crossbeam_channel::Receiver<AiResult>>,
+    /// The `.fla` exports being written: which task, where to, and what did
+    /// not travel once it is done.
+    fla_exports: Vec<(
+        crate::tasks::TaskId,
+        std::path::PathBuf,
+        crossbeam_channel::Receiver<buzz_export::FlaReport>,
+    )>,
     /// The Trace Bitmap running on a task thread: its task, the job it was
     /// started from (to apply the result against), and where the result comes.
     trace_running: Option<(
@@ -2199,6 +2210,7 @@ impl App {
             numpad_presses: Vec::new(),
             os_pen_last: None,
             pan_last_screen: None,
+            live_stroke: false,
             quit_prompt: false,
             symbol_dialog: None,
             move_stage: None,
@@ -2294,6 +2306,7 @@ impl App {
             script_dialogs: crate::jsfl_dialog::ScriptDialogs::default(),
             loading: std::collections::HashMap::new(),
             ai_results: std::collections::HashMap::new(),
+            fla_exports: Vec::new(),
             trace_running: None,
             split_after_trace: None,
             split_redetect: false,
@@ -4000,6 +4013,38 @@ fn hide_system_cursor(hidden: &mut bool, hide: bool) {
     }
 }
 
+/// The tools whose stroke or shape begins under the press itself. The arrows
+/// keep egui's click-or-drag: a press on an object is often only a click.
+fn draws_from_the_press(tool: ToolId) -> bool {
+    matches!(
+        tool,
+        ToolId::Brush
+            | ToolId::Pencil
+            | ToolId::Eraser
+            | ToolId::Lasso
+            | ToolId::MotionPath
+            | ToolId::Pen
+            | ToolId::Line
+            | ToolId::Rectangle
+            | ToolId::Oval
+            | ToolId::PolyStar
+    )
+}
+
+/// Does a double-click with `tool` open the instance under it, or leave the
+/// symbol? The tools that pick and pose; never one that lays or changes paint.
+fn double_click_navigates(tool: ToolId) -> bool {
+    matches!(
+        tool,
+        ToolId::Selection
+            | ToolId::Subselection
+            | ToolId::FreeTransform
+            | ToolId::GradientTransform
+            | ToolId::Bone
+            | ToolId::AssetWarp
+    )
+}
+
 fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> (Vec<Command>, Vec<String>) {
     let mut out = Vec::new();
     let mut scripts = Vec::new();
@@ -4018,6 +4063,31 @@ fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> (Vec<Command>,
     let was_typing = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(typing_key), typing));
     if typing || was_typing {
         return (out, scripts);
+    }
+
+    // **While a Rectangle is dragged out, Up and Down set its corner radius**
+    // (Animate), not nudge the selection.
+    for (key, by) in [(egui::Key::ArrowUp, 2.0), (egui::Key::ArrowDown, -2.0)] {
+        if editor.machine.is_active()
+            && editor.tool() == ToolId::Rectangle
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
+        {
+            editor.bump_corner_radius(by);
+        }
+    }
+
+    // **An open Pen path owns Enter, Escape and Backspace**: the first two
+    // finish it (and play and cancel nothing), Backspace takes the last anchor
+    // back like Delete.
+    if editor.pen_open() {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)) {
+            out.push(Command::Delete);
+        }
+        let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if enter || escape {
+            editor.finish_pen();
+        }
     }
 
     // **One list: commands, tools and the shelf's scripts, most specific
@@ -4106,6 +4176,16 @@ fn keyboard_commands(ctx: &egui::Context, editor: &mut Editor) -> (Vec<Command>,
         if matches!(target, Bound::Command(Command::SelectTool(_)))
             && shortcut.modifiers.is_none()
             && !plain
+        {
+            continue;
+        }
+        // **`J` is Object Drawing while a tool that draws is in hand**, as in
+        // Animate and as its options say; the Motion Path tool keeps the letter
+        // for the rest of the time, and always if the person chose it.
+        if matches!(target, Bound::Command(Command::SelectTool(ToolId::MotionPath)))
+            && shortcut == egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::J)
+            && editor.has_drawing_mode()
+            && !editor.workspace.keymap.contains_key(&buzz_ui::workspace::command_id(Command::SelectTool(ToolId::MotionPath)))
         {
             continue;
         }
@@ -4983,8 +5063,76 @@ impl App {
                 }
             }
 
-            // Bottom first: `egui` gives each side to whichever panel asks
-            // first, so the order here is the order down the window.
+            // **How wide the columns may actually be drawn.**
+            //
+            // `egui` hands each side to whichever panel asks first and clamps
+            // it to whatever is left, so three columns that together want more
+            // than the window has end up placed over one another — which is
+            // what "the left edge drags over the property panel" is. Fitting
+            // them to the window first means a column that has to give up
+            // space shrinks instead, and gets it back when there is room.
+            let room = ui.available_rect_before_wrap().width();
+            // The boundary under the pointer, if one is being dragged: that
+            // column keeps what it was dragged to and the others give way, so
+            // the edge follows the pointer instead of creeping away from it.
+            let dragging = [
+                (buzz_ui::Dock::Left, "split-left"),
+                (buzz_ui::Dock::Right, "split-right"),
+                (buzz_ui::Dock::RightOuter, "split-right-outer"),
+            ]
+            .into_iter()
+            .find(|(_, id)| ui.ctx().is_being_dragged(egui::Id::new(*id)))
+            .map(|(dock, _)| dock);
+            let columns = workspace.column_widths_dragging(room, dragging);
+            self.dock_room = room;
+
+            // **The right-hand columns first, top to bottom of the window**, as
+            // in Animate: Properties runs down to the bottom edge and the
+            // timeline stops at the stage's right side (user 2026-12-21).
+            // `egui` gives each side to whichever panel asks first.
+            for (dock, id_name, width) in [
+                (
+                    buzz_ui::Dock::RightOuter,
+                    "dock-right-outer",
+                    columns.right_outer,
+                ),
+                (buzz_ui::Dock::Right, "dock-right", columns.right),
+            ] {
+                let sections = workspace.sections(dock);
+                if sections.is_empty() {
+                    continue;
+                }
+                // **The Far Right column as Animate's icon strip.**
+                if dock == buzz_ui::Dock::RightOuter && workspace.icon_strip {
+                    let response = egui::Panel::right(id_name)
+                        .resizable(false)
+                        .exact_size(width)
+                        .show(ui, |ui| self.draw_icon_strip(ui, &workspace, &mut requests));
+                    self.dock_rects
+                        .push((dock, response.response.rect.intersect(window_rect)));
+                    continue;
+                }
+                let response = egui::Panel::right(id_name)
+                    .resizable(false)
+                    .exact_size(width)
+                    .show(ui, |ui| {
+                        self.draw_column(
+                            ui,
+                            dock,
+                            &sections,
+                            &workspace,
+                            &all_fronts,
+                            locked,
+                            &mut requests,
+                            &mut commands,
+                        );
+                    });
+                self.dock_rects
+                    .push((dock, response.response.rect.intersect(window_rect)));
+            }
+
+            // Then the bottom: under the stage (and the tool strip), between
+            // the right-hand columns.
             for section in workspace.sections(buzz_ui::Dock::Bottom) {
                 let height = if section.front == buzz_ui::PanelId::Timeline {
                     workspace.bottom_height
@@ -5048,28 +5196,6 @@ impl App {
                 });
             }
 
-            // **How wide the columns may actually be drawn.**
-            //
-            // `egui` hands each side to whichever panel asks first and clamps
-            // it to whatever is left, so three columns that together want more
-            // than the window has end up placed over one another — which is
-            // what "the left edge drags over the property panel" is. Fitting
-            // them to the window first means a column that has to give up
-            // space shrinks instead, and gets it back when there is room.
-            let room = ui.available_rect_before_wrap().width();
-            // The boundary under the pointer, if one is being dragged: that
-            // column keeps what it was dragged to and the others give way, so
-            // the edge follows the pointer instead of creeping away from it.
-            let dragging = [
-                (buzz_ui::Dock::Left, "split-left"),
-                (buzz_ui::Dock::Right, "split-right"),
-                (buzz_ui::Dock::RightOuter, "split-right-outer"),
-            ]
-            .into_iter()
-            .find(|(_, id)| ui.ctx().is_being_dragged(egui::Id::new(*id)))
-            .map(|(dock, _)| dock);
-            let columns = workspace.column_widths_dragging(room, dragging);
-            self.dock_room = room;
 
             for (dock, id_name, width) in [(buzz_ui::Dock::Left, "dock-left", columns.left)] {
                 let sections = workspace.sections(dock);
@@ -5084,47 +5210,6 @@ impl App {
                     panel = panel.frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(2, 2)));
                 }
                 let response = panel
-                    .show(ui, |ui| {
-                        self.draw_column(
-                            ui,
-                            dock,
-                            &sections,
-                            &workspace,
-                            &all_fronts,
-                            locked,
-                            &mut requests,
-                            &mut commands,
-                        );
-                    });
-                self.dock_rects
-                    .push((dock, response.response.rect.intersect(window_rect)));
-            }
-
-            for (dock, id_name, width) in [
-                (
-                    buzz_ui::Dock::RightOuter,
-                    "dock-right-outer",
-                    columns.right_outer,
-                ),
-                (buzz_ui::Dock::Right, "dock-right", columns.right),
-            ] {
-                let sections = workspace.sections(dock);
-                if sections.is_empty() {
-                    continue;
-                }
-                // **The Far Right column as Animate's icon strip.**
-                if dock == buzz_ui::Dock::RightOuter && workspace.icon_strip {
-                    let response = egui::Panel::right(id_name)
-                        .resizable(false)
-                        .exact_size(width)
-                        .show(ui, |ui| self.draw_icon_strip(ui, &workspace, &mut requests));
-                    self.dock_rects
-                        .push((dock, response.response.rect.intersect(window_rect)));
-                    continue;
-                }
-                let response = egui::Panel::right(id_name)
-                    .resizable(false)
-                    .exact_size(width)
                     .show(ui, |ui| {
                         self.draw_column(
                             ui,
@@ -5336,6 +5421,9 @@ impl App {
                     // rewritten under it.
                     // Nor while the Assistant is running: a hand edit would be
                     // folded into its single `AI:` undo step.
+                    // The shadows the last stage frame drew, for picking and
+                    // outlining while the Shadow row is the selected row.
+                    self.editor.set_shadow_outlines(self.lights.shadow_outlines(), self.lights.shadow_outlines_frame());
                     if self.doc_available() && !self.agent_active() {
                         self.handle_stage_input(ui, area);
                     }
@@ -5978,8 +6066,17 @@ impl App {
             .find_map(|id| scene.find_object(id)?.1.instance().map(|i| i.symbol))
             .filter(|s| scene.library().symbol_set(*s).len() > 1);
         let Some(main) = main else { return };
+        let placed: Vec<buzz_scene::ObjectId> = self.editor.selection.iter().collect();
         self.editor.doc.edit("Place Asset", |scene| {
             crate::cast_combine::normalise_poses(scene, main);
+            // One transformation point for every pose: the middle of the main
+            // pose, in the instance's own space (user 2026-12-21).
+            for id in placed {
+                let Some(local) = scene.find_object(id).filter(|(_, o)| o.pivot.is_none() && o.instance().is_some()).map(|(_, o)| scene.pivot_local_of(o)) else {
+                    continue;
+                };
+                scene.update_object_across(0, u32::MAX, id, |o| o.pivot = Some(local));
+            }
         });
         self.editor.status = Some(format!(
             "Cast {} as one symbol: right-click \u{25b8} Pose (or Option+] / Option+[) switches the pose from the playhead; double-click it to edit a pose's layers",
@@ -9100,9 +9197,10 @@ impl App {
         let shadows = scene.shadow_layer();
         let (locked, keyed) = (shadows.locked, shadows.has_key_at(frame));
         let auto = self.editor.auto_keyframe;
+        let picked = self.editor.picked_shadow();
         let Some(edit) = egui::ScrollArea::vertical()
             .id_salt("shadow-panel")
-            .show(ui, |ui| buzz_ui::shadow_panel::shadow_panel(ui, &entries, locked, keyed, auto, light_name.as_deref()))
+            .show(ui, |ui| buzz_ui::shadow_panel::shadow_panel(ui, &entries, locked, keyed, auto, light_name.as_deref(), picked))
             .inner
         else {
             return;
@@ -12159,10 +12257,10 @@ impl App {
                 buzz_ui::Dock::RightOuter => {
                     handles.push(("split-right-outer", vertical(rect, rect.left()), true, -1.0));
                 }
-                // The timeline runs the full width of the window, and its top
-                // edge therefore also runs under the dock columns. The handle
-                // is kept to the stage's width so it cannot steal the bottom
-                // few points of a column the user is clicking in.
+                // The timeline runs under the left column too, so its top edge
+                // does. The handle is kept to the stage's width so it cannot
+                // steal the bottom few points of a column the user is clicking
+                // in.
                 buzz_ui::Dock::Bottom => {
                     handles.push((
                         "split-bottom",
@@ -12306,6 +12404,11 @@ impl App {
     fn refresh_eyedropper_peek(&mut self, area: egui::Rect, pos: egui::Pos2) {
         let key = (pos, self.editor.doc.scene().revision(), self.editor.current_frame);
         if self.eyedropper_peek.borrow().as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        // Its renderer takes seconds to make the first time. Until then the chip
+        // shows the stored paint (`eyedropper_peek`) and the window goes on.
+        if !self.editor.warm_seen() {
             return;
         }
         let local = buzz_geom::Point::new((pos.x - area.min.x) as f64, (pos.y - area.min.y) as f64);
@@ -13139,6 +13242,7 @@ impl App {
             // own, and this instance switched to it.
             item(ui, Command::DuplicateSymbol, has_instance);
             item(ui, Command::ClearAllKeyframes, has_instance);
+            item(ui, Command::LineUpPoses, has_instance);
             // Pose ▸ for a character (CAST_POSES_PLAN C2): its poses, switched
             // from the playhead on. Shown for **every** symbol instance, not
             // only one whose poses are already linked — a character brought in
@@ -13634,7 +13738,24 @@ impl App {
         // `ToolMachine::pointer_down_at`.
         let stamp = Some(ctx.input(|i| i.time));
 
-        if response.drag_started()
+        // A drawing tool's press, moves and release, from the first pixel.
+        let live = self.live_stage_gesture(&ctx, &response, area, mods, pan_override);
+
+        // **The Pen's rubber band** follows the pointer while no button is down.
+        if !live
+            && self.editor.pen_open()
+            && !ctx.input(|i| i.pointer.any_down())
+            && let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
+            && area.contains(pos)
+        {
+            self.editor.pen_hover(local(pos));
+        }
+
+        if !live
+            && response.drag_started()
+            // Only the main button draws; the middle one pans. The right one
+            // is the menu's, and a right-drag used to paint a stroke.
+            && (pan_override || ctx.input(|i| i.pointer.primary_down()))
             // **Where the press actually landed, not wherever the pointer has
             // since drifted to.** A widget that also senses clicks (this one
             // does — `Sense::click_and_drag()`) only turns `drag_started()`
@@ -13678,7 +13799,8 @@ impl App {
             }
         }
 
-        if response.dragged()
+        if !live
+            && response.dragged()
             && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
         {
             if pan_override {
@@ -13814,7 +13936,7 @@ impl App {
             }
         }
 
-        if response.drag_stopped() {
+        if !live && response.drag_stopped() {
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
                 && !pan_override
             {
@@ -13828,7 +13950,8 @@ impl App {
         }
 
         // A click with no drag still needs to reach the tool.
-        if response.clicked()
+        if !live
+            && response.clicked()
             && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
             && !pan_override
         {
@@ -13836,12 +13959,25 @@ impl App {
             self.editor.pointer_up(local(pos));
         }
 
+        // **A double-click with the Pen finishes the path.** The second click of
+        // it landed on the last anchor, so it left no anchor of its own. Clicks
+        // in a quick run count as a triple the moment two of them were within
+        // 0.6 s, so a double-click straight after placing anchors is one too.
+        if (response.double_clicked() || response.triple_clicked()) && self.editor.tool() == ToolId::Pen {
+            self.editor.finish_pen();
+        }
+
         // **Double-click goes in and out of a symbol**, which is how anybody
         // who has used Animate navigates: double-click an instance to edit it
         // where it stands, double-click past the artwork to come back out.
         // Without it a nested character could only be opened through the
         // Library, one level at a time.
+        //
+        // **Not with a tool that draws or paints**, as in Animate: two quick
+        // dots of the Brush on empty stage inside a character used to throw
+        // the user out of it, and two on a character opened it.
         if response.double_clicked()
+            && double_click_navigates(self.editor.tool())
             && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
             && !pan_override
         {
@@ -13849,8 +13985,128 @@ impl App {
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.editor.machine.cancel();
+            // Escape puts an open Pen path down rather than losing it.
+            if self.editor.pen_open() {
+                self.editor.finish_pen();
+            } else {
+                self.editor.machine.cancel();
+            }
         }
+    }
+
+    /// **A drawing tool's whole gesture, from the pixel the button went down
+    /// on.** Returns whether it dealt with this frame's press, moves or
+    /// release, which the click and drag handling below must then leave alone.
+    ///
+    /// egui only calls a press a *drag* once the pointer has gone 6 points, or
+    /// been held 0.8 s. The tools used to hear nothing before that, so the
+    /// first 6 pixels of every stroke were one straight segment, a stroke
+    /// shorter than that — an eyelash, a tick — came out as a dot, and holding
+    /// the Brush down showed nothing. Animate's ink starts under the press.
+    ///
+    /// The frame's events are walked **in order**, so moves before the press
+    /// are not drawn, moves after the release are not either, and a press with
+    /// its first moves in one frame keeps them all. A pen's position and force
+    /// come as a touch event just before the pointer event made from it.
+    fn live_stage_gesture(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        area: egui::Rect,
+        mods: crate::tools::Mods,
+        pan_override: bool,
+    ) -> bool {
+        use egui::{Event, PointerButton};
+        let pressed_here = !pan_override
+            && draws_from_the_press(self.editor.tool())
+            && response.is_pointer_button_down_on()
+            && ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
+        if !self.live_stroke && !pressed_here {
+            return false;
+        }
+        let local =
+            |p: egui::Pos2| Point::new((p.x - area.min.x) as f64, (p.y - area.min.y) as f64);
+
+        let (events, now, dt, down, latest) = ctx.input(|i| {
+            let events: Vec<Event> = i
+                .events
+                .iter()
+                .filter(|e| {
+                    matches!(e, Event::Touch { .. } | Event::PointerMoved(_))
+                        || matches!(e, Event::PointerButton { button: PointerButton::Primary, .. })
+                })
+                .cloned()
+                .collect();
+            (
+                events,
+                i.time,
+                f64::from(i.unstable_dt),
+                i.pointer.button_down(PointerButton::Primary),
+                i.pointer.latest_pos(),
+            )
+        });
+        // The pressures macOS reported, move for move (`frame_pen_moves`).
+        let move_count = events.iter().filter(|e| matches!(e, Event::PointerMoved(_))).count();
+        let os = self.frame_pen_moves.clone();
+        let os_latest = os.iter().rev().find_map(|f| *f);
+        // Spread over the frame they arrived in: a brush's width is read off
+        // the time between moves. See the arrow tools' path below.
+        let span = dt.clamp(1e-4, 0.25);
+        let steps = events.iter().filter(|e| !matches!(e, Event::Touch { .. })).count().max(1) as f64;
+        let (mut step, mut moved) = (0.0, 0usize);
+        let mut touch: Option<f64> = None;
+        let mut started_now = false;
+        for event in &events {
+            if let Event::Touch { force, .. } = event {
+                touch = force.map(f64::from).or(touch);
+                continue;
+            }
+            step += 1.0;
+            let at = Some(now - span + span * (step / steps));
+            match event {
+                Event::PointerButton { pos, pressed: true, .. } => {
+                    if self.live_stroke || !pressed_here || started_now {
+                        continue;
+                    }
+                    started_now = true;
+                    self.live_stroke = true;
+                    self.pen_pressure = touch.or(self.os_pen_last);
+                    self.editor.pointer_down_at(local(*pos), mods, at, self.pen_pressure);
+                }
+                Event::PointerMoved(pos) => {
+                    let force = touch
+                        .or_else(|| if os.len() == move_count { os[moved] } else { os_latest });
+                    moved += 1;
+                    if !self.live_stroke {
+                        continue;
+                    }
+                    if force.is_some() {
+                        self.pen_pressure = force;
+                    }
+                    self.editor.pointer_move_at(local(*pos), mods, at, force);
+                }
+                Event::PointerButton { pos, pressed: false, .. } => {
+                    if self.live_stroke {
+                        self.live_stroke = false;
+                        self.editor.pointer_up_at(local(*pos), at, self.pen_pressure);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // **A release the window never sent** (let go over another program):
+        // the stroke ends where the pointer was last seen.
+        if self.live_stroke && !down {
+            self.live_stroke = false;
+            match latest {
+                Some(pos) => self.editor.pointer_up_at(local(pos), Some(now), self.pen_pressure),
+                None => self.editor.machine.cancel(),
+            }
+        }
+        if let Some(active) = &mut self.active {
+            active.dragging = self.live_stroke;
+        }
+        true
     }
 
     /// The editor, for the AI agent's executor (`crate::agent`).
@@ -13895,6 +14151,23 @@ impl App {
     }
 
     pub(crate) fn dispatch(&mut self, command: Command) {
+        // **An open Pen path** is finished by any command but those that take an
+        // anchor back (Undo, Delete) or only move the view; those reach the
+        // editor with the path still open.
+        if !matches!(
+            command,
+            Command::Undo
+                | Command::Redo
+                | Command::Delete
+                | Command::ZoomIn
+                | Command::ZoomOut
+                | Command::ZoomActual
+                | Command::ZoomFitInWindow
+                | Command::ZoomShowFrame
+                | Command::ZoomShowAll
+        ) {
+            self.editor.finish_pen();
+        }
         // Master Audio mode's confirm is "choose it again"; anything else in
         // between disarms it, so a stale count is never confirmed.
         if command != Command::ToggleMasterAudioMode {
@@ -15125,8 +15398,8 @@ impl App {
             self.jsfl.precedence_applied = true;
             self.apply_jsfl_precedence();
         }
-        jsfl_menu::publish(ctx, self.jsfl.menu());
-        let pressed = self.jsfl.pressed(ctx);
+        jsfl_menu::publish(ctx, self.jsfl.menu(&self.editor.workspace));
+        let pressed = self.jsfl.pressed(ctx, &self.editor.workspace);
         if self.doc_available() {
             for name in pressed {
                 self.run_jsfl(&name);
@@ -15234,7 +15507,7 @@ impl App {
     fn apply_jsfl_precedence(&mut self) {
         let builtin = self.builtin_chords();
         let mut unbind = Vec::new();
-        for b in &self.jsfl.store.keys {
+        for b in self.jsfl.live_keys(&self.editor.workspace) {
             for (cmd, _, chord) in &builtin {
                 if crate::jsfl_commands::same_chord(chord, &b.chord) {
                     unbind.push(*cmd);
@@ -18673,6 +18946,7 @@ impl App {
                 };
                 self.exports.complete(id, ok, message.clone());
                 self.api.export_finished(id, ok, &message);
+                self.note_fla_export(id, ok);
                 self.editor.status = Some(message);
                 continue;
             }
@@ -21200,31 +21474,70 @@ impl App {
 
     /// Write it, and say what could not come along.
     ///
-    /// On the UI thread rather than a worker: this is XML and a zip, not a
-    /// render, and even a large document is milliseconds. The exports that go
-    /// through `start_export` are frame renders, which is a different order of
-    /// cost entirely.
+    /// On a task thread: with its pictures inside, a film takes seconds to
+    /// write, and the window stood still for all of them (user 2026-12-20).
+    /// The scene is a snapshot, so editing goes on while it writes.
     fn export_fla_to(&mut self, path: std::path::PathBuf) {
-        match buzz_export::export_fla(self.editor.doc.scene(), &path) {
-            Ok(report) => {
-                // **What did not travel is said out loud.** An export that
-                // quietly drops a document's gradients is a trap; the summary
-                // names them, and the Output panel keeps the list.
-                self.editor.status = Some(report.summary());
-                if !report.skipped.is_empty() {
-                    let mut lines = vec![format!("Exported {}", path.display())];
-                    lines.push(String::new());
-                    lines.push("Not carried into the .fla:".to_string());
-                    for what in &report.skipped {
-                        lines.push(format!("  {what}"));
-                    }
-                    self.editor.actions.report(lines, None, report.summary());
-                }
-            }
-            Err(error) => {
-                self.editor.status = Some(format!("Could not export: {error}"));
-            }
+        let name = file_name(&path);
+        if self.fla_exports.iter().any(|(_, going, _)| *going == path) {
+            self.editor.status = Some(format!("{name} is already being written"));
+            return;
         }
+        // Asked before the work, not after it: Animate holds an open `.fla`
+        // locked, and nothing can be written over it until it is closed there.
+        if path.exists()
+            && let Err(error) = std::fs::OpenOptions::new().write(true).open(&path)
+        {
+            self.editor.status =
+                Some(format!("Could not export: {name} is open in another program or write-protected ({error}). Close it there, or choose another name"));
+            return;
+        }
+        let scene = self.editor.doc.scene().clone();
+        let (send, receive) = crossbeam_channel::bounded(1);
+        let to = path.clone();
+        let id = self.tasks.spawn_thread(crate::tasks::TaskKind::Export, name.clone(), move |ctx| {
+            // Beside the target and moved over it at the end, so a stopped or
+            // failed export leaves an older file as it was.
+            let mut part = to.clone().into_os_string();
+            part.push(".part");
+            let part = std::path::PathBuf::from(part);
+            let report = match buzz_export::export_fla(&scene, &part) {
+                Ok(report) => report,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&part);
+                    return crate::tasks::TaskOutcome::Failed(format!("Could not export: {error}"));
+                }
+            };
+            if ctx.cancelled() {
+                let _ = std::fs::remove_file(&part);
+                return crate::tasks::TaskOutcome::Cancelled;
+            }
+            if let Err(error) = std::fs::rename(&part, &to) {
+                let _ = std::fs::remove_file(&part);
+                return crate::tasks::TaskOutcome::Failed(format!("Could not export {}: {error}", file_name(&to)));
+            }
+            let summary = report.summary();
+            let _ = send.send(report);
+            crate::tasks::TaskOutcome::Finished(summary)
+        });
+        self.fla_exports.push((id, path, receive));
+        self.editor.status = Some(format!("Writing {name}\u{2026}"));
+    }
+
+    /// A `.fla` export ended. **What did not travel is said out loud**: an
+    /// export that quietly drops a document's filters is a trap, so the Output
+    /// panel keeps the list.
+    fn note_fla_export(&mut self, id: crate::tasks::TaskId, ok: bool) {
+        let Some(at) = self.fla_exports.iter().position(|(task, _, _)| *task == id) else {
+            return;
+        };
+        let (_, path, receive) = self.fla_exports.remove(at);
+        let Some(report) = receive.try_recv().ok().filter(|r| ok && !r.skipped.is_empty()) else {
+            return;
+        };
+        let mut lines = vec![format!("Exported {}", path.display()), String::new(), "Not carried into the .fla:".to_string()];
+        lines.extend(report.skipped.iter().map(|what| format!("  {what}")));
+        self.editor.actions.report(lines, None, report.summary());
     }
 
     fn open_dialog(&mut self) {
@@ -30086,6 +30399,357 @@ mod idle_tests {
         }
     }
 
+    /// **A drawing tool draws from the pixel the button went down on**,
+    /// through the real window path: egui withholds a drag until the pointer
+    /// has gone 6 points or 0.8 s, and the tools used to wait with it.
+    /// See [`App::live_stage_gesture`].
+    mod drawing_from_the_press_tests {
+        use super::*;
+
+        struct Drive {
+            app: App,
+            ctx: egui::Context,
+            time: f64,
+        }
+
+        impl Drive {
+            fn new(tool: ToolId) -> Self {
+                let mut app = App::new(GpuPreference::Automatic);
+                app.recovery.found.clear();
+                let ctx = egui::Context::default();
+                buzz_ui::theme::apply(&ctx);
+                let mut d = Self { app, ctx, time: 1.0 };
+                d.frame(vec![]);
+                d.frame(vec![]);
+                d.app.editor.set_tool(tool);
+                d.app.editor.camera.set_zoom_percent(100.0);
+                d.frame(vec![]);
+                d
+            }
+
+            fn frame(&mut self, events: Vec<egui::Event>) {
+                self.time += 1.0 / 60.0;
+                let input = egui::RawInput {
+                    events,
+                    time: Some(self.time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
+                    ..Default::default()
+                };
+                let app = &mut self.app;
+                let _ = self.ctx.run_ui(input, |ui| {
+                    app.build_ui(ui);
+                });
+            }
+
+            /// A window point `(x, y)` points from the middle of the stage.
+            fn at(&self, x: f32, y: f32) -> egui::Pos2 {
+                let vp = self.app.editor.camera.viewport;
+                egui::pos2(
+                    self.app.stage_area_min.x + vp.width as f32 / 2.0 + x,
+                    self.app.stage_area_min.y + vp.height as f32 / 2.0 + y,
+                )
+            }
+
+            /// The edit-space point a window point lands on.
+            fn doc(&self, p: egui::Pos2) -> Point {
+                self.app.editor.screen_to_edit(Point::new(
+                    (p.x - self.app.stage_area_min.x) as f64,
+                    (p.y - self.app.stage_area_min.y) as f64,
+                ))
+            }
+
+            fn shapes(&self) -> Vec<buzz_scene::ShapeData> {
+                let frame = self.app.editor.current_frame;
+                self.app
+                    .editor
+                    .scene()
+                    .layers()
+                    .iter()
+                    .flat_map(|l| l.objects_at(frame).iter().cloned().collect::<Vec<_>>())
+                    .filter_map(|o| match &o.kind {
+                        buzz_scene::ObjectKind::Shape(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::default() }
+        }
+        const MAIN: egui::PointerButton = egui::PointerButton::Primary;
+
+        /// Holding the Brush down shows its dot at once, and it is still
+        /// there, as one dot, when it is let go a second later.
+        #[test]
+        fn the_brush_shows_ink_on_the_frame_it_is_pressed() {
+            let mut d = Drive::new(ToolId::Brush);
+            let p = d.at(0.0, 0.0);
+            d.frame(vec![egui::Event::PointerMoved(p)]);
+            assert!(d.app.editor.machine.idle());
+            d.frame(vec![button(p, MAIN, true)]);
+            assert!(!d.app.editor.machine.idle(), "the press had not reached the Brush");
+            assert!(matches!(d.app.editor.preview(), crate::tools::Preview::Artwork(_)));
+            for _ in 0..70 {
+                d.frame(vec![]);
+            }
+            d.frame(vec![button(p, MAIN, false)]);
+            d.frame(vec![]);
+            assert!(d.app.editor.machine.idle());
+            assert_eq!(d.shapes().len(), 1, "one press, one dot");
+        }
+
+        /// A stroke of 5 pixels is a stroke, not a dot: every move is kept.
+        #[test]
+        fn a_stroke_shorter_than_eguis_threshold_keeps_its_shape() {
+            let mut d = Drive::new(ToolId::Pencil);
+            let (a, b, c) = (d.at(0.0, 0.0), d.at(2.5, 3.0), d.at(5.0, 0.0));
+            d.frame(vec![egui::Event::PointerMoved(a)]);
+            d.frame(vec![button(a, MAIN, true)]);
+            d.frame(vec![egui::Event::PointerMoved(b)]);
+            d.frame(vec![egui::Event::PointerMoved(c)]);
+            d.frame(vec![button(c, MAIN, false)]);
+            let shapes = d.shapes();
+            assert_eq!(shapes.len(), 1, "the tick was not drawn");
+            let drawn = buzz_geom::Shape::bounding_box(&shapes[0].path);
+            let want = d.doc(c).x - d.doc(a).x;
+            assert!((drawn.width() - want).abs() < want * 0.2, "{drawn:?} against {want}");
+        }
+
+        /// The bend in the first pixels of a stroke is in the stroke, and a
+        /// press that arrives with its first moves in one frame keeps them —
+        /// but not the moves before the button went down.
+        #[test]
+        fn the_first_pixels_of_a_stroke_are_drawn_as_they_were_made() {
+            let mut d = Drive::new(ToolId::Pencil);
+            // The Pencil smooths by its own setting now, not the Brush's.
+            d.app.editor.style.pencil_mode = buzz_ui::PencilMode::Ink;
+            d.app.editor.style.brush.stabiliser = 0.0;
+            let before = d.at(-80.0, -80.0);
+            let a = d.at(0.0, 0.0);
+            let bend = d.at(0.0, 5.0);
+            let end = d.at(60.0, 5.0);
+            d.frame(vec![
+                egui::Event::PointerMoved(before),
+                egui::Event::PointerMoved(a),
+                button(a, MAIN, true),
+                egui::Event::PointerMoved(d.at(0.0, 2.5)),
+                egui::Event::PointerMoved(bend),
+            ]);
+            for i in 1..=6 {
+                let p = d.at(10.0 * i as f32, 5.0);
+                d.frame(vec![egui::Event::PointerMoved(p)]);
+            }
+            d.frame(vec![button(end, MAIN, false)]);
+            let shapes = d.shapes();
+            assert_eq!(shapes.len(), 1);
+            let drawn = buzz_geom::Shape::bounding_box(&shapes[0].path);
+            let start = d.doc(a);
+            assert!((drawn.x0 - start.x).abs() < 1.5 && (drawn.y0 - start.y).abs() < 1.5, "{drawn:?} from {start:?}");
+            // The path passes the bend rather than cutting the corner.
+            use kurbo::ParamCurveNearest as _;
+            let corner = d.doc(bend);
+            let miss = shapes[0]
+                .path
+                .segments()
+                .map(|s| s.nearest(corner, 1e-3).distance_sq)
+                .fold(f64::INFINITY, f64::min)
+                .sqrt();
+            assert!(miss < 1.5, "the corner was cut by {miss}");
+        }
+
+        /// One drag is one undo step, corner to corner, as it always was.
+        #[test]
+        fn a_dragged_rectangle_lands_where_it_was_dragged_in_one_undo() {
+            let mut d = Drive::new(ToolId::Rectangle);
+            let (a, b) = (d.at(0.0, 0.0), d.at(80.0, 50.0));
+            d.frame(vec![egui::Event::PointerMoved(a)]);
+            d.frame(vec![button(a, MAIN, true)]);
+            for i in 1..=8 {
+                d.frame(vec![egui::Event::PointerMoved(a + (b - a) * (i as f32 / 8.0))]);
+            }
+            d.frame(vec![button(b, MAIN, false)]);
+            d.frame(vec![]);
+            // Merge drawing lays the fill and its outline as two pieces.
+            let shapes = d.shapes();
+            assert!(!shapes.is_empty());
+            let r = shapes
+                .iter()
+                .map(|s| buzz_geom::Shape::bounding_box(&s.path))
+                .reduce(|a, b| a.union(b))
+                .unwrap();
+            let (from, to) = (d.doc(a), d.doc(b));
+            assert!((r.x0 - from.x).abs() < 1e-3 && (r.y1 - to.y).abs() < 1e-3, "{r:?} for {from:?}..{to:?}");
+            d.app.editor.run(Command::Undo);
+            assert!(d.shapes().is_empty());
+        }
+
+        /// The right button is the menu's: dragging it paints nothing.
+        #[test]
+        fn a_right_drag_paints_nothing() {
+            for tool in [ToolId::Brush, ToolId::Rectangle] {
+                let mut d = Drive::new(tool);
+                let (a, b) = (d.at(0.0, 0.0), d.at(80.0, 50.0));
+                let right = egui::PointerButton::Secondary;
+                d.frame(vec![egui::Event::PointerMoved(a)]);
+                d.frame(vec![button(a, right, true)]);
+                for i in 1..=8 {
+                    d.frame(vec![egui::Event::PointerMoved(a + (b - a) * (i as f32 / 8.0))]);
+                }
+                d.frame(vec![button(b, right, false)]);
+                d.frame(vec![]);
+                assert!(d.shapes().is_empty(), "{tool:?} painted with the right button");
+            }
+        }
+
+        /// Two quick Brush dots inside a symbol stay inside it; the arrow's
+        /// double-click on empty stage still leaves.
+        #[test]
+        fn a_double_click_leaves_a_symbol_with_the_arrow_but_not_with_the_brush() {
+            for (tool, leaves) in [(ToolId::Brush, false), (ToolId::Selection, true)] {
+                let mut d = Drive::new(tool);
+                let symbol = {
+                    let mut made = None;
+                    d.app.editor.doc.edit("Seed", |scene| {
+                        made = Some(scene.add_symbol("inside", buzz_scene::SymbolKind::Graphic, None));
+                    });
+                    made.unwrap()
+                };
+                d.app.editor.doc.edit_view(|scene| {
+                    scene.enter_symbol(symbol);
+                });
+                d.frame(vec![]);
+                assert!(d.app.editor.scene().editing_symbol().is_some());
+                let p = d.at(40.0, 40.0);
+                d.frame(vec![egui::Event::PointerMoved(p)]);
+                for _ in 0..2 {
+                    d.frame(vec![button(p, MAIN, true)]);
+                    d.frame(vec![button(p, MAIN, false)]);
+                }
+                d.frame(vec![]);
+                assert_eq!(d.app.editor.scene().editing_symbol().is_none(), leaves, "{tool:?}");
+            }
+        }
+
+        fn key(key: egui::Key) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }
+        }
+
+        /// One quick click: move to it, press, let go.
+        fn click_at(d: &mut Drive, p: egui::Pos2) {
+            d.frame(vec![egui::Event::PointerMoved(p)]);
+            d.frame(vec![button(p, MAIN, true)]);
+            d.frame(vec![button(p, MAIN, false)]);
+        }
+
+        /// **The Pen through the real window**: click, click, double-click
+        /// ends the path. The second click of the double-click lands on the
+        /// anchor the first one made, so the path has the three anchors that
+        /// were clicked and no duplicate, and it is one undo step.
+        #[test]
+        fn j_is_object_drawing_with_a_drawing_tool_and_motion_path_without() {
+            let mut d = Drive::new(ToolId::Pencil);
+            let mode = |d: &Drive| d.app.editor.style.drawing_mode_for(ToolId::Pencil, buzz_ui::BrushKind::Normal);
+            let before = mode(&d);
+            d.frame(vec![key(egui::Key::J)]);
+            d.frame(vec![]);
+            assert_eq!(d.app.editor.tool(), ToolId::Pencil, "the Pencil stays in hand");
+            assert_eq!(mode(&d), before.toggled());
+            d.app.editor.set_tool(ToolId::Selection);
+            d.frame(vec![key(egui::Key::J)]);
+            d.frame(vec![]);
+            assert_eq!(d.app.editor.tool(), ToolId::MotionPath);
+        }
+
+        #[test]
+        fn pen_click_click_double_click_lays_one_three_anchor_path() {
+            let mut d = Drive::new(ToolId::Pen);
+            { let p = d.at(-60.0, -30.0); click_at(&mut d, p); }
+            { let p = d.at(0.0, 40.0); click_at(&mut d, p); }
+            assert!(d.app.editor.pen_open());
+            assert!(d.shapes().is_empty(), "nothing is laid until the path ends");
+            let third = d.at(60.0, -30.0);
+            d.frame(vec![egui::Event::PointerMoved(third)]);
+            for _ in 0..2 {
+                d.frame(vec![button(third, MAIN, true)]);
+                d.frame(vec![button(third, MAIN, false)]);
+            }
+            d.frame(vec![]);
+            assert!(!d.app.editor.pen_open(), "the double-click finished the path");
+            let shapes = d.shapes();
+            assert_eq!(shapes.len(), 1, "one path");
+            assert_eq!(shapes[0].path.elements().len(), 3, "three anchors: {:?}", shapes[0].path);
+            assert!(shapes[0].fill.is_none());
+            d.app.editor.run(Command::Undo);
+            assert!(d.shapes().is_empty(), "one undo step");
+        }
+
+        /// Drag a curve out of the second anchor with the button down, then
+        /// Enter: the path ends (and the film does not start playing).
+        #[test]
+        fn pen_drag_a_curve_then_enter_finishes_it_without_playing() {
+            let mut d = Drive::new(ToolId::Pen);
+            { let p = d.at(-60.0, 0.0); click_at(&mut d, p); }
+            let (a, b) = (d.at(40.0, 0.0), d.at(80.0, 0.0));
+            d.frame(vec![egui::Event::PointerMoved(a)]);
+            d.frame(vec![button(a, MAIN, true)]);
+            for i in 1..=4 {
+                d.frame(vec![egui::Event::PointerMoved(a + (b - a) * (i as f32 / 4.0))]);
+            }
+            d.frame(vec![button(b, MAIN, false)]);
+            assert!(d.app.editor.pen_open());
+            d.frame(vec![key(egui::Key::Enter)]);
+            d.frame(vec![]);
+            assert!(!d.app.editor.pen_open(), "Enter finished the path");
+            assert!(!d.app.editor.playback.playing, "Enter did not start the film");
+            let shapes = d.shapes();
+            assert_eq!(shapes.len(), 1);
+            assert!(
+                shapes[0].path.elements().iter().any(|e| matches!(e, kurbo::PathEl::CurveTo(..))),
+                "the dragged anchor made a curve: {:?}",
+                shapes[0].path
+            );
+        }
+
+        /// Escape puts the open path down rather than losing it.
+        #[test]
+        fn pen_escape_finishes_the_path() {
+            let mut d = Drive::new(ToolId::Pen);
+            { let p = d.at(-60.0, 0.0); click_at(&mut d, p); }
+            { let p = d.at(60.0, 0.0); click_at(&mut d, p); }
+            d.frame(vec![key(egui::Key::Escape)]);
+            d.frame(vec![]);
+            assert!(!d.app.editor.pen_open());
+            assert_eq!(d.shapes().len(), 1);
+        }
+
+        /// Hovering over the stage with a path open moves the rubber band.
+        #[test]
+        fn pen_hover_moves_the_rubber_band() {
+            let mut d = Drive::new(ToolId::Pen);
+            { let p = d.at(-60.0, 0.0); click_at(&mut d, p); }
+            let over = d.at(30.0, 20.0);
+            d.frame(vec![egui::Event::PointerMoved(over)]);
+            d.frame(vec![]);
+            match d.app.editor.preview() {
+                crate::tools::Preview::Pen { rubber: Some(path), .. } => {
+                    let end = match path.elements().last() {
+                        Some(kurbo::PathEl::LineTo(p)) => *p,
+                        other => panic!("{other:?}"),
+                    };
+                    assert!((end - d.doc(over)).hypot() < 1e-6, "{end:?} for {:?}", d.doc(over));
+                }
+                other => panic!("no rubber band: {other:?}"),
+            }
+        }
+    }
+
     /// **I4b: Space-drag, the middle mouse button and the Hand tool track
     /// the pointer 1:1** — through the real window path (`App` + `build_ui`,
     /// egui's own click/drag threshold and event dispatch), at every zoom
@@ -31456,6 +32120,38 @@ mod timeline_splitter_tests {
             app.editor.workspace.bottom_height, start,
             "dragging the edge back up should restore the timeline"
         );
+    }
+
+    /// **As in Animate**: the right-hand column (Properties) runs down to the
+    /// bottom of the window, and the timeline stops at its left edge, under the
+    /// stage — in every workspace that has a right column.
+    #[test]
+    fn properties_run_to_the_bottom_and_the_timeline_stops_beside_them() {
+        for preset in buzz_ui::workspace::WorkspacePreset::ALL {
+            let mut app = App::new(GpuPreference::Automatic);
+            app.editor.workspace = preset.build();
+            let ctx = egui::Context::default();
+            buzz_ui::theme::apply(&ctx);
+            for _ in 0..2 {
+                let _ = ctx.run_ui(input(vec![]), |ui| {
+                    app.build_ui(ui);
+                });
+            }
+            let timeline = timeline(&app);
+            let rights: Vec<egui::Rect> = app
+                .dock_rects
+                .iter()
+                .filter(|(dock, _)| matches!(dock, buzz_ui::Dock::Right | buzz_ui::Dock::RightOuter))
+                .map(|(_, rect)| *rect)
+                .collect();
+            assert!(!rights.is_empty(), "{preset:?} has a right column");
+            for column in rights {
+                assert!(column.bottom() >= 999.0, "{preset:?}: the column ends at {}", column.bottom());
+                assert!(column.top() < timeline.top(), "{preset:?}: it starts above the timeline");
+                assert!(timeline.right() <= column.left() + 0.5, "{preset:?}: timeline {timeline:?}, column {column:?}");
+            }
+            assert!(timeline.bottom() >= 999.0 && timeline.width() > 400.0, "{preset:?}: {timeline:?}");
+        }
     }
 }
 
@@ -33666,7 +34362,13 @@ mod layer_rig_ui_tests {
         });
         app.editor.run(Command::ToggleCamera);
         let before = painted_text(&mut app);
-        assert!(before.iter().any(|t| t == "Shadows"), "the button is there before the layer");
+        // On the timeline's header line, or under its More when the line is
+        // short: the timeline stops at the Properties column (user
+        // 2026-12-21), and what does not fit is kept under More.
+        assert!(
+            before.iter().any(|t| t == "Shadows") || before.iter().any(|t| t == "More"),
+            "the button is there before the layer"
+        );
         assert!(before.iter().any(|t| t == "Shadow"), "new documents start with the Shadow row");
         app.dispatch(Command::ToggleShadowLayer);
         let off = painted_text(&mut app);

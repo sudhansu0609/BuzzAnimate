@@ -39,6 +39,7 @@ mod group_empty;
 pub mod image;
 pub mod index;
 pub mod layer;
+pub mod lineup;
 pub mod looping;
 pub mod merge;
 pub mod modifier;
@@ -109,7 +110,7 @@ pub use merge::{ImportTarget, MergeReport};
 pub use modifier::{Breath, Deform, Modifier, OuterDeform};
 pub use secondary::{ChainBend, PinSide};
 pub use object::{
-    FillSpec, Object, ObjectId, ObjectKind, Paint, PaintBlend, ShapeData, Spatial, StrokeSpec,
+    FillSpec, Object, ObjectId, ObjectKind, Paint, PaintBlend, ShapeData, Spatial, StrokeDash, StrokeSpec,
     TextData, TextRun, Turnaround, TurnaroundView, restyle_runs, shift_runs_for_edit,
 };
 pub use post::{
@@ -379,6 +380,10 @@ pub struct Scene {
     /// Symbol* — and the instance's own transform for one opened from the
     /// stage, which is *Edit in Place*. View state exactly as `editing` is.
     edit_places: Vec<Affine>,
+    /// The frame the enclosing timeline was on when each open symbol was
+    /// entered, one per entry in `editing`, so the levels around the open
+    /// symbol (a head around its eye) are drawn as they stood. View state.
+    edit_frames: Vec<u32>,
     /// Which instance each open symbol was opened from, one per entry in
     /// `editing`: the instance clicked in the parent timeline for *Edit in
     /// Place*, `None` for a symbol opened from the Library. Copy-on-write
@@ -434,6 +439,7 @@ impl Clone for Scene {
             revision: self.revision,
             editing: self.editing.clone(),
             edit_places: self.edit_places.clone(),
+            edit_frames: self.edit_frames.clone(),
             edit_origins: self.edit_origins.clone(),
             edit_shot: self.edit_shot,
             // Shared: see `bounds_cache`.
@@ -622,6 +628,7 @@ impl Default for Scene {
             revision: 0,
             editing: Vec::new(),
             edit_places: Vec::new(),
+            edit_frames: Vec::new(),
             edit_origins: Vec::new(),
             edit_shot: None,
             bounds_cache: Arc::default(),
@@ -673,6 +680,7 @@ impl Scene {
             revision: 0,
             editing: Vec::new(),
             edit_places: Vec::new(),
+            edit_frames: Vec::new(),
             edit_origins: Vec::new(),
             edit_shot: None,
             bounds_cache: Arc::default(),
@@ -763,10 +771,12 @@ impl Scene {
         if let Some(index) = self.editing.iter().position(|s| *s == id) {
             self.editing.truncate(index + 1);
             self.edit_places.truncate(index + 1);
+            self.edit_frames.truncate(index + 1);
             self.edit_origins.truncate(index + 1);
         } else {
             self.editing.push(id);
             self.edit_places.push(place);
+            self.edit_frames.push(0);
             self.edit_origins.push(origin);
         }
         true
@@ -776,6 +786,28 @@ impl Scene {
     /// [`Self::edit_path`]; `None` where it was opened from the Library.
     pub fn edit_origins(&self) -> &[Option<EditOrigin>] {
         &self.edit_origins
+    }
+
+    /// **The levels around the open symbol**, outermost first: each
+    /// enclosing symbol opened in place, with where it sits in the document's
+    /// space and the frame it was on when the next level was entered. Editing
+    /// an eye inside a head inside a character gives the character and the
+    /// head, so the head's other parts can be drawn pale around the eye, as
+    /// Animate does. A level is left out when anything inside it was opened
+    /// from the Library: it does not stand around the open symbol then.
+    pub fn enclosing_levels(&self) -> Vec<(SymbolId, Affine, u32)> {
+        let n = self.editing.len();
+        let mut levels = Vec::new();
+        let mut place = Affine::IDENTITY;
+        for k in 0..n.saturating_sub(1) {
+            place = place * self.edit_places.get(k).copied().unwrap_or(Affine::IDENTITY);
+            let inner_in_place = (k + 1..n).all(|i| self.edit_origins.get(i).is_some_and(Option::is_some));
+            if inner_in_place {
+                let frame = self.edit_frames.get(k + 1).copied().unwrap_or(0);
+                levels.push((self.editing[k], place, frame));
+            }
+        }
+        levels
     }
 
     /// Where the symbol being edited sits, in the document's own space.
@@ -793,6 +825,9 @@ impl Scene {
     /// of the layer it sat on. Ignored deeper in, where the outermost shot
     /// still frames everything.
     pub fn set_edit_shot(&mut self, frame: u32, depth: f64) {
+        if let Some(last) = self.edit_frames.last_mut() {
+            *last = frame;
+        }
         if self.editing.len() == 1 {
             self.edit_shot = Some((frame, depth));
         }
@@ -849,6 +884,7 @@ impl Scene {
     /// Step out one level, towards the main timeline.
     pub fn exit_symbol(&mut self) -> bool {
         self.edit_places.pop();
+        self.edit_frames.pop();
         self.edit_origins.pop();
         let left = self.editing.pop().is_some();
         if self.editing.is_empty() {
@@ -861,6 +897,7 @@ impl Scene {
     pub fn edit_document(&mut self) {
         self.editing.clear();
         self.edit_places.clear();
+        self.edit_frames.clear();
         self.edit_origins.clear();
         self.edit_shot = None;
     }
@@ -3028,7 +3065,7 @@ impl Scene {
                     .map(|s| (s.kind, s.length()))
                     .unwrap_or((SymbolKind::Graphic, 1));
                 let owner = layer.frames.keyframe_start(frame).unwrap_or(0).min(frame);
-                let shown = instance.resolve_frame(kind, frame - owner, length);
+                let shown = instance.frame_shown(kind, frame, frame - owner, length);
                 // Fitted to the new symbol: a loop wraps, anything that holds
                 // its last frame clamps.
                 let loops = target_kind.follows_parent_timeline()
@@ -3041,11 +3078,20 @@ impl Scene {
             }
         };
 
+        // The transformation point it turned about on the pose it leaves: with
+        // none stored it is the centre of what is shown, which another pose
+        // would move. Kept in the instance's own space, which lined-up poses
+        // share (user 2026-12-21).
+        let keep_pivot = (object.pivot.is_none() && self.resolved_bounds(object) != Rect::ZERO).then(|| self.pivot_local_of(object));
+
         self.ensure_keyframe_for(frame, id);
         self.update_object_at(frame, id, |object| {
             if let ObjectKind::Instance(instance) = &mut object.kind {
                 instance.symbol = to;
                 instance.first_frame = first_frame;
+            }
+            if keep_pivot.is_some() {
+                object.pivot = keep_pivot;
             }
         })
     }
@@ -4267,6 +4313,38 @@ fn layer_cues(layer: &Layer, cues: &mut Vec<SoundCue>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// User 2026-12-21: inside an eye opened in a head opened in a character,
+    /// the levels around the eye are the character and the head, each where it
+    /// sits and on the frame it was on when the next level was entered.
+    #[test]
+    fn the_levels_around_an_open_symbol_are_the_ones_it_was_opened_through() {
+        let mut scene = Scene::default();
+        let character = scene.add_symbol("character", SymbolKind::Graphic, None);
+        let head = scene.add_symbol("head", SymbolKind::Graphic, None);
+        let eye = scene.add_symbol("eye", SymbolKind::Graphic, None);
+        let origin = |n: u64| Some(EditOrigin { layer: LayerId(n), keyframe_start: 0, object: ObjectId(n) });
+        assert!(scene.enclosing_levels().is_empty());
+        let a = Affine::translate((100.0, 0.0));
+        let b = Affine::translate((0.0, 50.0));
+        scene.enter_symbol_in_place_from(character, a, origin(1));
+        scene.set_edit_shot(12, 0.0);
+        assert!(scene.enclosing_levels().is_empty(), "one level open: only the stage is around it");
+        scene.enter_symbol_in_place_from(head, b, origin(2));
+        scene.set_edit_shot(3, 0.0);
+        scene.enter_symbol_in_place_from(eye, Affine::IDENTITY, origin(3));
+        scene.set_edit_shot(7, 0.0);
+        assert_eq!(scene.enclosing_levels(), vec![(character, a, 3), (head, a * b, 7)]);
+        // The stage's shot stays the one the outermost level was opened on.
+        assert_eq!(scene.context_frame(0), 12);
+        scene.exit_symbol();
+        assert_eq!(scene.enclosing_levels(), vec![(character, a, 3)]);
+        // Opened from the Library: nothing outside stands around it.
+        scene.enter_symbol_in_place_from(eye, Affine::IDENTITY, None);
+        assert!(scene.enclosing_levels().is_empty());
+        scene.edit_document();
+        assert!(scene.enclosing_levels().is_empty());
+    }
     use buzz_geom::{BezPath, Point, Shape as _};
     use kurbo::Rect as KRect;
 

@@ -17,6 +17,7 @@ use buzz_geom::{Affine, Projection, RenderClip, RenderSplit, Shape as _};
 use buzz_scene::{ColorTransform, LayerKind, Object, ObjectKind, Scene};
 use peniko::Color;
 
+use crate::silhouette::Silhouette;
 use crate::{PathLineStats, SceneBuilder};
 use crate::filters::FilterCache;
 use crate::lighting::LightCache;
@@ -1437,6 +1438,9 @@ fn shadow_memo_default() -> bool {
 /// per layer, unused for [`Self::KEEP_FRAMES`] generations dropped.
 pub struct ShadowMemo {
     entries: std::collections::HashMap<(buzz_scene::LayerId, u64), ShadowEntry>,
+    /// The casters' outlines, thrown but before the camera: what is left of a
+    /// pass when only the camera moves (L9). See [`crate::silhouette`].
+    casts: std::collections::HashMap<u64, CastEntry>,
     frame: u64,
     seq: u64,
     /// Whether the memo is consulted at all. See [`shadow_memo_default`].
@@ -1444,6 +1448,68 @@ pub struct ShadowMemo {
     /// Appended from the memo / encoded afresh (and kept), for tests and the HUD.
     hits: u64,
     misses: u64,
+    /// The Shadow row's shadows this screen frame drew, as they were drawn
+    /// (V3 of `docs/SHADOW_LAYER_V2_PLAN.md`). Cleared by [`Self::begin`].
+    outlines: Vec<ShadowOutline>,
+    /// The frame `outlines` were drawn for: `None` until a frame that is not
+    /// an onion-skin ghost is drawn after `begin`. The window keeps its last
+    /// outlines while the stage shows a frame drawn elsewhere (a background
+    /// encode's stand-in, a frame encoded ahead).
+    outlines_frame: Option<u32>,
+}
+
+/// **Where one Shadow-row shadow was drawn**, recorded by the renderer as it
+/// drew it so the stage can outline, pick and move it without computing the
+/// geometry a second time. `caster` and `thrown` are in the plane of the
+/// object's layer; `plane_to_doc` carries that plane to the document space the
+/// builder works in (past the camera, which is the editor's own view space),
+/// and `quad` is `caster`'s corners through `thrown` and then through it.
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowOutline {
+    /// The object whose [`buzz_scene::ObjectShadow`] settings this shadow uses.
+    pub object: buzz_scene::ObjectId,
+    /// The caster's box, in its plane: left-top, right-top, right-bottom,
+    /// left-bottom corners go to [`Self::quad`] in that order.
+    pub caster: buzz_geom::Rect,
+    /// What lays the caster's box down as the shadow, in its plane.
+    pub thrown: Affine,
+    pub quad: [buzz_geom::Point; 4],
+    /// The plane to document space, when it is a plain affine (a drag can then
+    /// be carried back into the plane).
+    pub plane_to_doc: Option<Affine>,
+    /// The caster's feet, in document space.
+    pub feet: buzz_geom::Point,
+    /// The shadow takes its throw from a light that throws one: its offset,
+    /// scale and skew sit on top of the lamp's, and its angle is not used.
+    pub following_light: bool,
+}
+
+impl ShadowOutline {
+    /// The thrown box's corners in the caster's plane, in [`Self::quad`]'s order.
+    pub fn plane_corners(&self) -> [buzz_geom::Point; 4] {
+        let c = self.caster;
+        [
+            buzz_geom::Point::new(c.x0, c.y0),
+            buzz_geom::Point::new(c.x1, c.y0),
+            buzz_geom::Point::new(c.x1, c.y1),
+            buzz_geom::Point::new(c.x0, c.y1),
+        ]
+        .map(|p| self.thrown * p)
+    }
+
+    /// The caster's feet, in its plane: the bottom of its box, at its middle.
+    pub fn plane_feet(&self) -> buzz_geom::Point {
+        buzz_geom::Point::new((self.caster.x0 + self.caster.x1) * 0.5, self.caster.y1)
+    }
+
+    /// A document-space point carried back into the caster's plane.
+    pub fn to_plane(&self, doc: buzz_geom::Point) -> Option<buzz_geom::Point> {
+        let place = self.plane_to_doc?;
+        if !(place.determinant().abs() > 1e-12) {
+            return None;
+        }
+        Some(place.inverse() * doc)
+    }
 }
 
 struct ShadowEntry {
@@ -1457,6 +1523,26 @@ struct ShadowEntry {
     _identity: Vec<std::sync::Weak<Object>>,
     /// Held for the same reason, for the library identity in the signature.
     _library: buzz_scene::Library,
+}
+
+/// An entry of `ShadowMemo::casts`.
+struct CastEntry {
+    cast: Arc<ThrownCast>,
+    used: u64,
+    /// Held, not read: see [`FxEntry::_identity`].
+    _identity: Vec<std::sync::Weak<Object>>,
+    _library: buzz_scene::Library,
+}
+
+/// What a shadow pass throws, before the camera.
+struct ThrownCast {
+    /// One per caster, in order.
+    throws: Vec<Affine>,
+    /// The union of the thrown boxes, not yet trimmed to what can be seen. (For
+    /// the Shadow row: the box the shadow hangs from.)
+    area: buzz_geom::Rect,
+    /// The outlines, gathered the first time any of it can be seen.
+    silhouettes: std::sync::OnceLock<Vec<Silhouette>>,
 }
 
 impl std::fmt::Debug for ShadowMemo {
@@ -1474,11 +1560,14 @@ impl Default for ShadowMemo {
     fn default() -> Self {
         Self {
             entries: std::collections::HashMap::new(),
+            casts: std::collections::HashMap::new(),
             frame: 0,
             seq: 0,
             enabled: shadow_memo_default(),
             hits: 0,
             misses: 0,
+            outlines: Vec::new(),
+            outlines_frame: None,
         }
     }
 }
@@ -1490,6 +1579,8 @@ impl ShadowMemo {
     const KEEP_FRAMES: u64 = 2;
 
     fn begin(&mut self) {
+        self.outlines.clear();
+        self.outlines_frame = None;
         self.frame = self.frame.wrapping_add(1);
     }
 
@@ -1497,18 +1588,53 @@ impl ShadowMemo {
         let frame = self.frame;
         self.entries
             .retain(|_, entry| frame.saturating_sub(entry.used) < Self::KEEP_FRAMES);
+        self.casts
+            .retain(|_, entry| frame.saturating_sub(entry.used) < Self::KEEP_FRAMES);
     }
 
+    /// What `key` throws, remembered, or made by `make` and kept.
+    fn cast(
+        &mut self,
+        key: &CastKey,
+        library: &buzz_scene::Library,
+        make: impl FnOnce() -> Option<ThrownCast>,
+    ) -> Option<Arc<ThrownCast>> {
+        if let Some(entry) = self.casts.get_mut(&key.hash) {
+            entry.used = self.frame;
+            return Some(Arc::clone(&entry.cast));
+        }
+        let cast = Arc::new(make()?);
+        self.casts.insert(
+            key.hash,
+            CastEntry {
+                cast: Arc::clone(&cast),
+                used: self.frame,
+                _identity: key.identity.clone(),
+                _library: library.clone(),
+            },
+        );
+        Some(cast)
+    }
+
+    /// The layer's remembered pass at `alpha`.
+    ///
+    /// **The tone is not part of what is remembered**: it is one number at the
+    /// head of the fragment, written here. A flickering lamp changes it on every
+    /// frame and nothing else, and while it was in the signature a whole street's
+    /// shadow was built again each time (user 2026-12-20: "why did the latency
+    /// become so high").
     fn get(
         &mut self,
         layer: buzz_scene::LayerId,
         hash: u64,
+        alpha: f32,
     ) -> Option<(Arc<crate::vello::Scene>, u64)> {
         let frame = self.frame;
         match self.entries.get_mut(&(layer, hash)) {
             Some(entry) => {
                 entry.used = frame;
                 self.hits += 1;
+                set_group_alpha(&mut entry.fragment, alpha);
                 Some((Arc::clone(&entry.fragment), entry.lines))
             }
             None => {
@@ -1557,6 +1683,33 @@ impl ShadowMemo {
                 _library: library,
             },
         );
+    }
+}
+
+/// What identifies a [`ThrownCast`]: the artwork and the throw, hashed, with the
+/// `Weak`s that pin every address in the hash.
+struct CastKey {
+    hash: u64,
+    identity: Vec<std::sync::Weak<Object>>,
+}
+
+/// One thing that blocks the light: the object, its stored `Arc` if it has one,
+/// what it inherits, and the context it is drawn in.
+type ShadowCaster<'a> = (&'a Object, Option<&'a Arc<Object>>, Affine, &'a DrawCtx<'a>);
+
+/// Give a remembered shadow pass the tone `alpha`: the alpha of the group it
+/// opens with (`SceneBuilder::push_alpha_group`). A pass that drew nothing has
+/// no group and is left alone.
+fn set_group_alpha(fragment: &mut Arc<crate::vello::Scene>, alpha: f32) {
+    if fragment.encoding().draw_tags.first() != Some(&vello_encoding::DrawTag::BEGIN_CLIP) {
+        return;
+    }
+    // `DrawBeginClip`: the blend mode, then the alpha.
+    let bits = alpha.clamp(0.0, 1.0).to_bits();
+    if fragment.encoding().draw_data.get(1) != Some(&bits)
+        && let Some(tone) = Arc::make_mut(fragment).encoding_mut().draw_data.get_mut(1)
+    {
+        *tone = bits;
     }
 }
 
@@ -1716,7 +1869,12 @@ fn record_leaves(
             if let Some(stroke) = &shape.stroke
                 && stroke.width > 0.0
             {
-                out.push(leaf(chain, shape.path.clone(), Some(stroke.width)));
+                // Dashed or dotted *before* it is remembered, so a leaf
+                // replayed later (`append_silhouette`'s `SilhouetteMemo`
+                // branch) already carries the gaps rather than needing to
+                // know about them again.
+                let path = stroke.dashed(&shape.path, stroke.width).into_owned();
+                out.push(leaf(chain, path, Some(stroke.width)));
             }
             true
         }
@@ -1782,6 +1940,42 @@ fn record_leaves(
     }
 }
 
+/// *Which* artwork this is: the stored `Arc`'s address, or a rig's pose. `None`
+/// for anything fresh, which has no identity to key on.
+fn hash_caster(
+    object: &Object,
+    stored: Option<&Arc<Object>>,
+    h: &mut std::collections::hash_map::DefaultHasher,
+    identity: &mut Vec<std::sync::Weak<Object>>,
+) -> Option<()> {
+    use std::hash::Hash;
+    match stored {
+        Some(arc) => {
+            (Arc::as_ptr(arc) as usize).hash(h);
+            identity.push(Arc::downgrade(arc));
+        }
+        None => match &object.kind {
+            // A rig with no stored object behind it — tweened, or posed
+            // by a modifier — is a fresh object every frame, but its
+            // pose and the artwork it is made of say everything it draws.
+            ObjectKind::Armature(rig) => {
+                2u8.hash(h);
+                rig.pose_fingerprint().hash(h);
+                object.visible.hash(h);
+                for coefficient in object.transform.as_coeffs() {
+                    coefficient.to_bits().hash(h);
+                }
+                for part in &rig.parts {
+                    identity.push(Arc::downgrade(&part.artwork));
+                }
+            }
+            // Anything else fresh has no identity to key on.
+            _ => return None,
+        },
+    }
+    Some(())
+}
+
 /// **What a layer's rim and filter ops depend on**, hashed — or `None` if
 /// something on the layer cannot be identified and the ops must be built and
 /// thrown away.
@@ -1834,30 +2028,7 @@ fn layer_fx_signature(
             },
             None => (object, owner),
         };
-        match stored {
-            Some(arc) => {
-                (Arc::as_ptr(arc) as usize).hash(&mut h);
-                identity.push(Arc::downgrade(arc));
-            }
-            None => match &base.kind {
-                // A rig with no stored object behind it — tweened, or posed
-                // by a modifier — is a fresh object every frame, but its
-                // pose and the artwork it is made of say everything it draws.
-                ObjectKind::Armature(rig) => {
-                    2u8.hash(&mut h);
-                    rig.pose_fingerprint().hash(&mut h);
-                    base.visible.hash(&mut h);
-                    for coefficient in base.transform.as_coeffs() {
-                        coefficient.to_bits().hash(&mut h);
-                    }
-                    for part in &rig.parts {
-                        identity.push(Arc::downgrade(&part.artwork));
-                    }
-                }
-                // Anything else fresh has no identity to key on.
-                _ => return None,
-            },
-        }
+        hash_caster(base, stored, &mut h, &mut identity)?;
         if let Some(eval) = eval {
             for coefficient in eval.prepend.as_coeffs() {
                 coefficient.to_bits().hash(&mut h);
@@ -3235,6 +3406,18 @@ impl DrawCache {
         (self.shadow_memo.hits, self.shadow_memo.misses)
     }
 
+    /// **Every Shadow-row shadow the last screen frame drew**, as it drew them:
+    /// one per object (a later pass of the same frame replaces an earlier one).
+    pub fn shadow_outlines(&self) -> &[ShadowOutline] {
+        &self.shadow_memo.outlines
+    }
+
+    /// The frame [`Self::shadow_outlines`] belong to, if one was drawn since
+    /// `begin`.
+    pub fn shadow_outlines_frame(&self) -> Option<u32> {
+        self.shadow_memo.outlines_frame
+    }
+
     /// **Test reading:** silhouette work, for the lifetime of the cache:
     /// `(shapes the live walk visited, outlines replayed from a part's memo,
     /// parts recorded)`.
@@ -3579,6 +3762,9 @@ pub fn draw_frame_within(
     options: &FrameOptions,
     cache: &mut DrawCache,
 ) {
+    if options.ghost.is_none() {
+        cache.shadow_memo.outlines_frame = Some(frame);
+    }
     draw_layers(
         builder,
         scene,
@@ -4910,7 +5096,6 @@ fn draw_layer(
                 group,
                 &rig_parts,
                 &shadow,
-                key.shadow_strength,
                 alpha,
                 &ctx,
                 placed,
@@ -4962,8 +5147,6 @@ fn draw_layer(
                     layer,
                     &resolved,
                     &shadow,
-                    key.shadow_strength,
-                    alpha,
                     &ctx,
                     builder,
                     cache.detail(),
@@ -4974,13 +5157,17 @@ fn draw_layer(
             };
             let remembered = signature
                 .as_ref()
-                .and_then(|(hash, _)| cache.shadow_memo.get(layer.id, *hash));
+                .and_then(|(hash, _)| cache.shadow_memo.get(layer.id, *hash, alpha));
+            let casters: Vec<ShadowCaster<'_>> = resolved
+                .iter_owned()
+                .map(|(object, owner)| (object, owner, Affine::IDENTITY, &ctx))
+                .collect();
             match (remembered, signature) {
                 (Some((fragment, lines)), _) => {
                     builder.target_scene().append(&fragment, None);
                     builder.lines += lines;
                 }
-                (None, Some((hash, identity))) => {
+                (None, Some((hash, key))) => {
                     // Encoded into a fragment through a builder with the
                     // frame's own view - the same split, clip and output scale,
                     // so its bytes are the ones the frame would have been
@@ -5001,19 +5188,16 @@ fn draw_layer(
                             hold_lines: builder.hold_lines,
             tops: Vec::new(),
                         };
-                        if let Some(cast) =
-                            shadow_group_bounds(builder, &resolved, &shadow, &ctx, &mut cache.bounds)
-                        {
-                            run_shadow_pass(
-                                &mut child,
-                                &resolved,
-                                &shadow,
-                                cast,
-                                alpha,
-                                &ctx,
-                                &mut cache.bounds,
-                            );
-                        }
+                        run_thrown_pass(
+                            &mut child,
+                            scene,
+                            &casters,
+                            false,
+                            &shadow,
+                            alpha,
+                            Some((&mut cache.shadow_memo, &key)),
+                            &mut cache.bounds,
+                        );
                         child.lines
                     };
                     builder.target_scene().append(&fragment, None);
@@ -5023,24 +5207,21 @@ fn draw_layer(
                         hash,
                         Arc::new(fragment),
                         lines,
-                        identity,
+                        key.identity,
                         scene.library().clone(),
                     );
                 }
                 (None, None) => {
-                    if let Some(cast) =
-                        shadow_group_bounds(builder, &resolved, &shadow, &ctx, &mut cache.bounds)
-                    {
-                        run_shadow_pass(
-                            builder,
-                            &resolved,
-                            &shadow,
-                            cast,
-                            alpha,
-                            &ctx,
-                            &mut cache.bounds,
-                        );
-                    }
+                    run_thrown_pass(
+                        builder,
+                        scene,
+                        &casters,
+                        false,
+                        &shadow,
+                        alpha,
+                        None,
+                        &mut cache.bounds,
+                    );
                 }
             }
         }
@@ -5079,7 +5260,7 @@ fn draw_layer(
                     // rig's, from the rig's feet; the others draw none.
                     ShadowRole::Member => {}
                     ShadowRole::Rig(group) => {
-                        draw_rig_object_shadow(builder, layers, group, &state, layer, follows, placed, time, frame, &ctx, &mut cache.bounds, light_throw.as_ref());
+                        draw_rig_object_shadow(builder, layers, group, &state, layer, follows, placed, time, frame, &ctx, &mut cache.bounds, light_throw.as_ref(), &mut cache.shadow_memo, &mut cache.animated);
                     }
                     ShadowRole::Own => {
                         for (object, owner) in resolved.iter_owned() {
@@ -5093,7 +5274,7 @@ fn draw_layer(
                                 continue;
                             }
                             let caster = caster_bounds(object, owner, &ctx, &mut cache.bounds);
-                            draw_object_shadow(builder, &[(object, Affine::IDENTITY, &ctx)], caster, settings, &ctx, light_throw.as_ref());
+                            draw_object_shadow(builder, object.id, &[(object, owner, Affine::IDENTITY, &ctx)], caster, settings, &ctx, light_throw.as_ref(), &mut cache.shadow_memo, &mut cache.animated);
                         }
                     }
                 }
@@ -8333,6 +8514,20 @@ fn append_silhouette(
             }
             if let Some(stroke) = &shape.stroke {
                 if stroke.width > 0.0 {
+                    // Dashed or dotted in the shape's own space, before
+                    // `world` and the breath — same as `path` above started
+                    // from `shape.path`, just from the cut-up version when
+                    // there is one. `Solid` reuses `path` itself, already
+                    // placed and breathed, rather than redoing that work.
+                    let stroke_path = match stroke.dashed(&shape.path, stroke.width) {
+                        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(&path),
+                        std::borrow::Cow::Owned(dashed) => {
+                            let transformed = world * dashed;
+                            std::borrow::Cow::Owned(
+                                breath.map(|b| b.path(&transformed)).unwrap_or(transformed),
+                            )
+                        }
+                    };
                     // **At the width it is drawn**: the path is already placed,
                     // so the pen has to be too — the paint pass scales a stroke
                     // with its placement (`stroke_placement_scale`). Outlined at
@@ -8342,7 +8537,7 @@ fn append_silhouette(
                     // face on the stage while it sat tight inside the character
                     // (2026-12-01).
                     let outline = buzz_geom::outline_stroke(
-                        &path,
+                        stroke_path.as_ref(),
                         buzz_geom::StrokeStyle::new(stroke.width * stroke_placement_scale(world)),
                         0.1,
                     );
@@ -8561,6 +8756,24 @@ fn draw_shape(
     let placed = ctx.breathe(doc * shape.path.clone());
     let path = ctx.project(&placed, builder.tolerance());
 
+    // **The stroke's own path**, dashed or dotted in the shape's own space —
+    // before `doc`, before breathing, before the lens — then carried through
+    // exactly the same two steps as `path` above, so a dashed line still
+    // reads as dashed wherever it lands. `Solid` never builds this: it
+    // borrows `path`, already computed, so nothing extra clones or runs for
+    // the common case. `None` when there is no stroke at all.
+    let stroke_path: Option<std::borrow::Cow<'_, buzz_geom::BezPath>> =
+        shape.stroke.as_ref().map(|stroke| {
+            let dash_width = if stroke.hairline { 1.0 } else { stroke.width };
+            match stroke.dashed(&shape.path, dash_width) {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(&path),
+                std::borrow::Cow::Owned(dashed) => {
+                    let placed = ctx.breathe(doc * dashed);
+                    std::borrow::Cow::Owned(ctx.project(&placed, builder.tolerance()))
+                }
+            }
+        });
+
     // Outline view: draw the silhouette in the layer colour instead of the
     // artwork, which is what the timeline's outline column does.
     if let Some(color) = ctx.tint {
@@ -8733,8 +8946,12 @@ fn draw_shape(
                     // stamp cache (`SymbolInfo::cacheable_content`) — but
                     // applied anyway so this cannot silently drift out of step
                     // with the drawn stroke below. See `DrawCtx::stroke_scale`.
+                    // Dashed in the shape's own space, same as everywhere else,
+                    // before the outline (and then the blur) is built from it.
+                    let dash_width = if stroke.hairline { 1.0 } else { stroke.width };
+                    let dashed_path = stroke.dashed(&shape.path, dash_width);
                     let outline = buzz_geom::outline_stroke(
-                        &shape.path,
+                        dashed_path.as_ref(),
                         buzz_geom::StrokeStyle::new(
                             (stroke.width * ctx.stroke_scale / ctx.lens_pen).max(f64::MIN_POSITIVE),
                         ),
@@ -8951,18 +9168,21 @@ fn draw_shape(
             None => stroke.paint.clone(),
         };
         let paint = ctx.paint(&base);
+        // Dashed or dotted, if the stroke asks for it — see `stroke_path`,
+        // built at the top of this function in the shape's own space.
+        let drawn = stroke_path.as_deref().expect("set above whenever shape.stroke is Some");
         if stroke.hairline {
             // A hairline is one pixel wide at every zoom, so its width is set
             // in screen space rather than document space and it cannot go
             // through the paint path. One pixel of a ramp is one colour anyway.
-            builder.stroke_hairline(&path, paint.color(), 1.0);
+            builder.stroke_hairline(drawn, paint.color(), 1.0);
         } else {
             // **Scaled with its placement**, as Animate draws a
             // `scaleMode="normal"` stroke (every stroke barish1 has): a symbol
             // shrunk to a tenth has outlines a tenth as wide. See
             // [`stroke_placement_scale`].
             builder.stroke_shape_paint(
-                &path,
+                drawn,
                 &paint,
                 stroke.width * stroke_placement_scale(doc) * ctx.stroke_scale,
                 brush_to_doc,
@@ -9584,35 +9804,101 @@ const SHADOW_COPIES: usize = 15;
 /// where `caster` is measured.
 fn draw_object_shadow(
     builder: &mut SceneBuilder<'_>,
-    casters: &[(&Object, Affine, &DrawCtx<'_>)],
+    owner_id: buzz_scene::ObjectId,
+    casters: &[ShadowCaster<'_>],
     caster: buzz_geom::Rect,
     settings: &buzz_scene::ObjectShadow,
     ctx: &DrawCtx<'_>,
     light: Option<&(buzz_light::ShadowThrow, f32)>,
+    memo: &mut ShadowMemo,
+    animated: &mut AnimatedMemo,
 ) {
-    let caster = drawn_bounds(builder, casters).unwrap_or(caster);
     // **Follows the light** (user 2026-12-17): the light's own throw for this
     // caster, then the object's offset/scale/skew about its feet on top
     // (identity by default, so the default is exactly the lamp's), and the
     // light's strength times the object's multiple as darkness.
     let followed = light.filter(|_| settings.follow_light);
-    let thrown = match followed {
-        Some((throw, _)) => {
-            let feet = buzz_geom::Point::new((caster.x0 + caster.x1) * 0.5, caster.y1);
-            let feet = buzz_geom::Affine::translate(feet.to_vec2());
-            feet * settings.adjustment().affine() * feet.inverse() * throw.at(caster)
-        }
-        None => settings.affine_at(caster),
+    let throw = || {
+        let caster = drawn_bounds(builder, casters).unwrap_or(caster);
+        let thrown = match followed {
+            Some((throw, _)) => {
+                let feet = buzz_geom::Point::new((caster.x0 + caster.x1) * 0.5, caster.y1);
+                let feet = buzz_geom::Affine::translate(feet.to_vec2());
+                feet * settings.adjustment().affine() * feet.inverse() * throw.at(caster)
+            }
+            None => settings.affine_at(caster),
+        };
+        Some(ThrownCast {
+            throws: vec![thrown],
+            area: caster,
+            silhouettes: std::sync::OnceLock::new(),
+        })
     };
+    // The outline outlives a camera move, as a lamp's does (L9).
+    let key = memo
+        .enabled
+        .then(|| row_cast_key(ctx.scene, casters, settings, followed.map(|(throw, _)| throw), animated))
+        .flatten();
+    let cast = match &key {
+        Some(key) => memo.cast(key, ctx.scene.library(), throw),
+        None => throw().map(Arc::new),
+    };
+    let Some(cast) = cast else {
+        return;
+    };
+    let (caster, thrown) = (cast.area, cast.throws[0]);
+    // Recorded, not recomputed: what the stage outlines is what is drawn.
+    if caster.width() > 0.0 || caster.height() > 0.0 {
+        let feet = buzz_geom::Point::new((caster.x0 + caster.x1) * 0.5, caster.y1);
+        let corners = [
+            buzz_geom::Point::new(caster.x0, caster.y0),
+            buzz_geom::Point::new(caster.x1, caster.y0),
+            buzz_geom::Point::new(caster.x1, caster.y1),
+            buzz_geom::Point::new(caster.x0, caster.y1),
+        ];
+        let mapped = corners.map(|c| ctx.projection.map_point(thrown * c));
+        if let (Some(a), Some(b), Some(c), Some(d), Some(feet)) =
+            (mapped[0], mapped[1], mapped[2], mapped[3], ctx.projection.map_point(feet))
+        {
+            let outline = ShadowOutline {
+                object: owner_id,
+                caster,
+                thrown,
+                quad: [a, b, c, d],
+                plane_to_doc: ctx.projection.as_affine(),
+                feet,
+                following_light: followed.is_some(),
+            };
+            match memo.outlines.iter_mut().find(|o| o.object == owner_id) {
+                Some(slot) => *slot = outline,
+                None => memo.outlines.push(outline),
+            }
+        }
+    }
     let darkness = match followed {
         Some((_, strength)) => (strength * settings.light_strength).clamp(0.0, 1.0),
         None => settings.darkness.clamp(0.0, 1.0),
     };
-    let mut gathered = Caster::default();
-    for (object, doc, part_ctx) in casters {
-        cast_shadows_within(builder, &mut gathered, object, *doc, thrown, part_ctx, 0);
-    }
-    let Some(silhouette_box) = gathered.screen_bounds() else {
+    let landing = thrown.transform_rect_bbox(caster);
+    let place = ctx
+        .projection
+        .as_affine()
+        .filter(|place| Silhouette::fits(builder, *place, landing));
+    let gathered = match place {
+        Some(place) => RowOutline::Kept(
+            cast.silhouettes
+                .get_or_init(|| vec![gather_silhouette(builder, casters, thrown, landing.center())]),
+            place,
+        ),
+        None => {
+            let mut gathered = Caster::default();
+            for (object, _, doc, part_ctx) in casters {
+                cast_shadows_within(builder, &mut gathered, object, *doc, thrown, part_ctx, 0);
+            }
+            RowOutline::Live(gathered)
+        }
+    };
+    let Some(silhouette_box) = gathered.bounds() else {
         return;
     };
     // The blur is set in document units; the silhouette is already on the
@@ -9628,6 +9914,11 @@ fn draw_object_shadow(
         return;
     }
     let alpha = darkness * if ctx.faded { FADE } else { 1.0 };
+    // Only the shapes the stage can show, however the copies below are moved.
+    let keep = ctx
+        .cull
+        .and_then(|cull| ctx.projection.map_rect_bounds(cull))
+        .unwrap_or_else(|| builder.clip_bounds());
     builder.push_alpha_group(area, alpha);
     let colour = settings.color.with_alpha(1.0);
     if radius > 0.25 {
@@ -9646,13 +9937,40 @@ fn draw_object_shadow(
         }
         for offset in offsets {
             builder.push_alpha_group(area, w);
-            gathered.draw_in(builder, colour, offset);
+            gathered.draw(builder, colour, offset, keep);
             builder.pop_isolation();
         }
     } else {
-        gathered.draw_in(builder, colour, buzz_geom::Vec2::ZERO);
+        gathered.draw(builder, colour, buzz_geom::Vec2::ZERO, keep);
     }
     builder.pop_isolation();
+}
+
+/// A Shadow-row silhouette: kept before the camera with the camera to draw it
+/// under, or gathered through a camera the kept points cannot be drawn by.
+enum RowOutline<'a> {
+    Kept(&'a [Silhouette], Affine),
+    Live(Caster),
+}
+
+impl RowOutline<'_> {
+    fn bounds(&self) -> Option<buzz_geom::Rect> {
+        match self {
+            Self::Kept(kept, place) => kept.iter().filter_map(|s| s.bounds(*place)).reduce(|a, b| a.union(b)),
+            Self::Live(caster) => caster.screen_bounds(),
+        }
+    }
+
+    fn draw(&self, builder: &mut SceneBuilder<'_>, colour: Color, offset: buzz_geom::Vec2, keep: buzz_geom::Rect) {
+        match self {
+            Self::Kept(kept, place) => {
+                for silhouette in *kept {
+                    silhouette.draw(builder, *place, colour, offset, keep);
+                }
+            }
+            Self::Live(caster) => caster.draw_in(builder, colour, offset),
+        }
+    }
 }
 
 /// The Cast character folder `layer` is filed in, if any: the folder whose
@@ -9733,10 +10051,14 @@ fn draw_rig_object_shadow(
     ctx: &DrawCtx<'_>,
     bounds: &mut BoundsCache,
     light: Option<&(buzz_light::ShadowThrow, f32)>,
+    memo: &mut ShadowMemo,
+    animated: &mut AnimatedMemo,
 ) {
     let wanted = |id: &buzz_scene::ObjectId| {
         state.get(id).filter(|s| s.on && (s.darkness > 0.0 || (s.follow_light && light.is_some()))).copied()
     };
+    // The id whose settings are used, for the stage to edit them by.
+    let mut settings_id: Option<buzz_scene::ObjectId> = None;
     // Root first, so its settings win.
     let mut members: Vec<&Arc<buzz_scene::Layer>> = group.members.clone();
     members.sort_by_key(|m| m.id != group.root);
@@ -9751,14 +10073,20 @@ fn draw_rig_object_shadow(
             )
         })
         .collect();
-    let mut settings = parts.iter().flat_map(|(_, resolved, _)| resolved.iter()).find_map(|o| wanted(&o.id));
+    let mut settings = parts
+        .iter()
+        .flat_map(|(_, resolved, _)| resolved.iter())
+        .find_map(|o| wanted(&o.id).inspect(|_| settings_id = Some(o.id)));
     if settings.is_none()
         && let Some(folder) = cast_character_folder(layers, group.root)
     {
         settings = state.iter().find_map(|(id, s)| {
             wanted(id)?;
             let home = layers.iter().find(|l| l.find_object(*id).is_some())?;
-            (cast_character_folder(layers, home.id) == Some(folder)).then_some(*s)
+            (cast_character_folder(layers, home.id) == Some(folder)).then(|| {
+                settings_id = Some(*id);
+                *s
+            })
         });
     }
     // No part has an entry: the default shadow, when the rig's root layer
@@ -9781,7 +10109,7 @@ fn draw_rig_object_shadow(
         return;
     };
     let mut rig_box: Option<buzz_geom::Rect> = None;
-    let mut casters: Vec<(&Object, Affine, &DrawCtx<'_>)> = Vec::new();
+    let mut casters: Vec<ShadowCaster<'_>> = Vec::new();
     for (part_follows, resolved, part_ctx) in &parts {
         for (object, owner) in resolved.iter_owned() {
             let b = caster_bounds(object, owner, part_ctx, bounds);
@@ -9789,57 +10117,76 @@ fn draw_rig_object_shadow(
                 let b = part_follows.transform_rect_bbox(b);
                 rig_box = Some(rig_box.map_or(b, |r| r.union(b)));
             }
-            casters.push((object, *part_follows, part_ctx));
+            casters.push((object, owner, *part_follows, part_ctx));
         }
     }
     let (Some(rig_box), Some((_, _, plane))) = (rig_box, parts.first()) else {
         return;
     };
-    draw_object_shadow(builder, &casters, rig_box, &settings, plane, light);
+    // A default shadow has no entry yet: it is kept under the first object.
+    let Some(owner_id) = settings_id.or_else(|| parts.iter().find_map(|(_, resolved, _)| resolved.iter().next().map(|o| o.id))) else {
+        return;
+    };
+    draw_object_shadow(builder, owner_id, &casters, rig_box, &settings, plane, light, memo, animated);
 }
 
-/// **Where a layer's shadows land**, as the group they are drawn inside.
+/// **Where a pass's shadows land**, as the group they are drawn inside: the
+/// thrown boxes, trimmed to what can be seen, through the lens.
 ///
-/// The union of what the layer actually draws, each caster thrown the way the
-/// light throws *it*, and then through the lens. Every group is a render target, so it is trimmed to
-/// what can be seen: a caster whose shadow falls right off the side of the
-/// frame should not buy a buffer the size of the throw.
-///
-/// **Resolved bounds, not the object's own.** An instance's `bounds` is a
-/// placeholder a few units across — the symbol's real extent lives in the
-/// library — so measuring the layer that way gave a group a hair wide and
-/// clipped every shadow in the document to nothing. `Scene::resolved_bounds`
-/// is memoised across the library, so asking it per object is a lookup.
-///
-/// `None` when the layer draws nothing, or nothing whose shadow can be seen.
-fn shadow_group_bounds(
-    builder: &SceneBuilder<'_>,
-    resolved: &buzz_scene::ResolvedFrame<'_>,
-    shadow: &buzz_light::ShadowThrow,
-    ctx: &DrawCtx<'_>,
-    bounds: &mut BoundsCache,
-) -> Option<buzz_geom::Rect> {
-    let mut area: Option<buzz_geom::Rect> = None;
-    for (object, owner) in resolved.iter_owned() {
-        // Each caster thrown by **its own** affine, and the union of those: a
-        // ground shadow is anchored at the feet of the figure that casts it, so
-        // one box thrown once would be the shadow of the whole layer treated as
-        // a single enormous caster.
-        let b = ground_box(builder, object, owner, Affine::IDENTITY, ctx, bounds);
-        let thrown = shadow.at(b).transform_rect_bbox(b);
-        area = Some(match area {
-            Some(a) => a.union(thrown),
-            None => thrown,
-        });
-    }
-    let mut area = area?;
-    if let Some(cull) = ctx.cull {
-        area = area.intersect(cull);
-    }
+/// Every group is a render target, so a caster whose shadow falls right off the
+/// side of the frame should not buy a buffer the size of the throw. `None` when
+/// none of it can be seen.
+fn shadow_group(area: buzz_geom::Rect, ctx: &DrawCtx<'_>) -> Option<buzz_geom::Rect> {
+    let area = match ctx.cull {
+        Some(cull) => area.intersect(cull),
+        None => area,
+    };
     if !(area.width() > 0.0 && area.height() > 0.0) {
         return None;
     }
     ctx.projection.map_rect_bounds(area)
+}
+
+/// **How every caster is thrown**, and the union of where that puts them.
+///
+/// Each by **its own** affine: a ground shadow is anchored at the feet of the
+/// figure that casts it, so one box thrown once would be the shadow of the whole
+/// layer treated as a single enormous caster. `together` is a layer rig: its
+/// parts are one figure and share one throw, anchored at the rig's feet, as the
+/// same character's armature is.
+///
+/// Measured by what is drawn ([`ground_box`]), not by an instance's placeholder
+/// box, which would clip every shadow in an imported document to nothing.
+fn throw_casters(
+    builder: &SceneBuilder<'_>,
+    casters: &[ShadowCaster<'_>],
+    together: bool,
+    shadow: &buzz_light::ShadowThrow,
+    bounds: &mut BoundsCache,
+) -> Option<ThrownCast> {
+    let mut boxes: Vec<buzz_geom::Rect> = casters
+        .iter()
+        .map(|(object, owner, doc, ctx)| ground_box(builder, object, *owner, *doc, ctx, bounds))
+        .collect();
+    let throws: Vec<Affine> = if together {
+        // A part that draws nothing has no box to add: it would only drag the
+        // rig's middle towards wherever its empty group happens to sit.
+        boxes.retain(|b| !(b.width() <= 0.0 && b.height() <= 0.0));
+        let rig_box = boxes.iter().copied().reduce(|a, b| a.union(b))?;
+        vec![shadow.at(rig_box); casters.len()]
+    } else {
+        boxes.iter().map(|b| shadow.at(*b)).collect()
+    };
+    let area = boxes
+        .iter()
+        .zip(&throws)
+        .map(|(b, thrown)| thrown.transform_rect_bbox(*b))
+        .reduce(|a, b| a.union(b))?;
+    Some(ThrownCast {
+        throws,
+        area,
+        silhouettes: std::sync::OnceLock::new(),
+    })
 }
 
 /// The artwork `layer` shows at `frame`, measured through the library — a
@@ -9866,7 +10213,7 @@ fn ground_box(
     ctx: &DrawCtx<'_>,
     bounds: &mut BoundsCache,
 ) -> buzz_geom::Rect {
-    match drawn_bounds(builder, &[(object, doc, ctx)]) {
+    match drawn_bounds(builder, &[(object, owner, doc, ctx)]) {
         Some(b) => b,
         None => doc.transform_rect_bbox(caster_bounds(object, owner, ctx, bounds)),
     }
@@ -9887,33 +10234,84 @@ fn caster_bounds(
     }
 }
 
-/// **A layer's shadow pass**: the alpha group its shadows are drawn into, every
-/// caster's silhouette thrown by the light inside it, and the group closed.
-/// Shared by the live pass and the one a [`ShadowMemo`] fragment is encoded
-/// with, so the two cannot differ.
-fn run_shadow_pass(
+/// **A shadow pass**: the alpha group the shadows are drawn into, every caster's
+/// silhouette thrown by the light inside it, and the group closed. One layer's
+/// or, with `together`, a whole layer rig's. Shared by the live pass and the one
+/// a [`ShadowMemo`] fragment is encoded with, so the two cannot differ.
+///
+/// With `kept`, the outlines come from the memo: a frame on which only the
+/// camera moved places them again and works nothing out (L9).
+#[allow(clippy::too_many_arguments)]
+fn run_thrown_pass(
     builder: &mut SceneBuilder<'_>,
-    resolved: &buzz_scene::ResolvedFrame<'_>,
+    scene: &Scene,
+    casters: &[ShadowCaster<'_>],
+    together: bool,
     shadow: &buzz_light::ShadowThrow,
-    cast: buzz_geom::Rect,
     alpha: f32,
-    ctx: &DrawCtx<'_>,
+    kept: Option<(&mut ShadowMemo, &CastKey)>,
     bounds: &mut BoundsCache,
 ) {
-    builder.push_alpha_group(cast, alpha);
-    for (object, owner) in resolved.iter_owned() {
-        // **Per caster**, because a shadow on the ground is anchored at the
-        // feet of the thing that casts it - see [`buzz_light::ShadowThrow`]. A
-        // wall shadow answers the same affine whatever it is asked about, so
-        // this costs it nothing.
-        //
-        // Resolved bounds, so a character symbol is measured through the
-        // library rather than by its placeholder box; the memo makes it a
-        // lookup.
-        let thrown = shadow.at(ground_box(builder, object, owner, Affine::IDENTITY, ctx, bounds));
-        cast_shadows(builder, object, Affine::IDENTITY, thrown, ctx);
+    let Some((_, _, _, plane)) = casters.first() else {
+        return;
+    };
+    let cast = match kept {
+        Some((memo, key)) => memo.cast(key, scene.library(), || {
+            throw_casters(builder, casters, together, shadow, bounds)
+        }),
+        None => throw_casters(builder, casters, together, shadow, bounds).map(Arc::new),
+    };
+    let Some(cast) = cast else {
+        return;
+    };
+    let Some(group) = shadow_group(cast.area, plane) else {
+        return;
+    };
+    let place = plane
+        .projection
+        .as_affine()
+        .filter(|place| Silhouette::fits(builder, *place, cast.area));
+    builder.push_alpha_group(group, alpha);
+    match place {
+        Some(place) => {
+            let silhouettes = cast.silhouettes.get_or_init(|| {
+                casters
+                    .iter()
+                    .zip(&cast.throws)
+                    .map(|(caster, thrown)| {
+                        gather_silhouette(builder, std::slice::from_ref(caster), *thrown, cast.area.center())
+                    })
+                    .collect()
+            });
+            for silhouette in silhouettes {
+                silhouette.draw(builder, place, Color::BLACK, buzz_geom::Vec2::ZERO, group);
+            }
+        }
+        // A tilted camera, or a zoom too deep for kept points.
+        None => {
+            for ((object, _, doc, ctx), thrown) in casters.iter().zip(&cast.throws) {
+                cast_shadows(builder, object, *doc, *thrown, ctx);
+            }
+        }
     }
     builder.pop_isolation();
+}
+
+/// The outline `casters` throw together, before the camera.
+fn gather_silhouette(
+    builder: &SceneBuilder<'_>,
+    casters: &[ShadowCaster<'_>],
+    thrown: Affine,
+    origin: buzz_geom::Point,
+) -> Silhouette {
+    let mut caster = Caster {
+        kept: Some(Silhouette::new(origin)),
+        ..Caster::default()
+    };
+    for (object, _, doc, ctx) in casters {
+        cast_shadows_within(builder, &mut caster, object, *doc, thrown, ctx, 0);
+    }
+    caster.kept.unwrap_or_else(|| Silhouette::new(origin))
 }
 
 /// One part of a layer rig as its one shadow sees it (LS): the layer, what it
@@ -9936,7 +10334,6 @@ fn draw_rig_shadow(
     group: &RigShadow<'_>,
     parts: &[RigPart<'_>],
     shadow: &buzz_light::ShadowThrow,
-    strength: f32,
     alpha: f32,
     ctx: &DrawCtx<'_>,
     // The bottom-most part's projection before its own parenting: the plane
@@ -9960,8 +10357,6 @@ fn draw_rig_shadow(
             &ctxs,
             group.depth,
             shadow,
-            strength,
-            alpha,
             builder,
             cache.detail(),
             &mut cache.animated,
@@ -9971,13 +10366,20 @@ fn draw_rig_shadow(
     };
     let remembered = signature
         .as_ref()
-        .and_then(|(hash, _)| cache.shadow_memo.get(group.root, *hash));
+        .and_then(|(hash, _)| cache.shadow_memo.get(group.root, *hash, alpha));
+    let casters: Vec<ShadowCaster<'_>> = parts
+        .iter()
+        .zip(&ctxs)
+        .flat_map(|(part, ctx)| {
+            part.resolved.iter_owned().map(move |(object, owner)| (object, owner, part.follows, ctx))
+        })
+        .collect();
     match (remembered, signature) {
         (Some((fragment, lines)), _) => {
             builder.target_scene().append(&fragment, None);
             builder.lines += lines;
         }
-        (None, Some((hash, identity))) => {
+        (None, Some((hash, key))) => {
             // Encoded through a builder with the frame's own view, as a single
             // layer's pass is; see the shadow pass in `draw_layer`.
             let mut fragment = crate::vello::Scene::new();
@@ -9995,7 +10397,16 @@ fn draw_rig_shadow(
                     hold_lines: builder.hold_lines,
             tops: Vec::new(),
                 };
-                run_rig_shadow_pass(&mut child, parts, &ctxs, shadow, alpha, &mut cache.bounds);
+                run_thrown_pass(
+                    &mut child,
+                    scene,
+                    &casters,
+                    true,
+                    shadow,
+                    alpha,
+                    Some((&mut cache.shadow_memo, &key)),
+                    &mut cache.bounds,
+                );
                 child.lines
             };
             builder.target_scene().append(&fragment, None);
@@ -10005,71 +10416,14 @@ fn draw_rig_shadow(
                 hash,
                 Arc::new(fragment),
                 lines,
-                identity,
+                key.identity,
                 scene.library().clone(),
             );
         }
         (None, None) => {
-            run_rig_shadow_pass(builder, parts, &ctxs, shadow, alpha, &mut cache.bounds);
+            run_thrown_pass(builder, scene, &casters, true, shadow, alpha, None, &mut cache.bounds);
         }
     }
-}
-
-/// **A layer rig's shadow pass**: every part's casters gathered in the plane,
-/// the rig's box round all of them, one throw for that box — so a ground
-/// shadow is anchored at the rig's feet, as the same character's armature
-/// is — and every part's silhouette drawn by it into one alpha group.
-///
-/// A caster that draws nothing (an empty part) has no box to add: it would
-/// only drag the rig's middle towards wherever its empty group happens to sit.
-fn run_rig_shadow_pass(
-    builder: &mut SceneBuilder<'_>,
-    parts: &[RigPart<'_>],
-    ctxs: &[DrawCtx<'_>],
-    shadow: &buzz_light::ShadowThrow,
-    alpha: f32,
-    bounds: &mut BoundsCache,
-) {
-    let Some(plane) = ctxs.first() else {
-        return;
-    };
-    let mut boxes: Vec<buzz_geom::Rect> = Vec::new();
-    for (part, ctx) in parts.iter().zip(ctxs) {
-        for (object, owner) in part.resolved.iter_owned() {
-            let b = ground_box(builder, object, owner, part.follows, ctx, bounds);
-            if b.width() <= 0.0 && b.height() <= 0.0 {
-                continue;
-            }
-            boxes.push(b);
-        }
-    }
-    let Some(rig_box) = boxes.iter().copied().reduce(|a, b| a.union(b)) else {
-        return;
-    };
-    let thrown = shadow.at(rig_box);
-    let Some(mut area) = boxes
-        .iter()
-        .map(|b| thrown.transform_rect_bbox(*b))
-        .reduce(|a, b| a.union(b))
-    else {
-        return;
-    };
-    if let Some(cull) = plane.cull {
-        area = area.intersect(cull);
-    }
-    if !(area.width() > 0.0 && area.height() > 0.0) {
-        return;
-    }
-    let Some(cast) = plane.projection.map_rect_bounds(area) else {
-        return;
-    };
-    builder.push_alpha_group(cast, alpha);
-    for (part, ctx) in parts.iter().zip(ctxs) {
-        for object in part.resolved.iter() {
-            cast_shadows(builder, object, part.follows, thrown, ctx);
-        }
-    }
-    builder.pop_isolation();
 }
 
 /// **What a layer's shadow pass depends on**, hashed - or `None` if something
@@ -10083,8 +10437,8 @@ fn run_rig_shadow_pass(
 /// animated is inside (then the playhead), the layer's filters. On top of it,
 /// everything else the encoding bakes in: the layer and its depth, the throw
 /// (`shadow`, which carries the light's direction, length and adjustment - its
-/// `Debug` form shows every field to the bit), the light's shadow strength and
-/// the group's alpha, the projection's own affine (a camera move changes it),
+/// `Debug` form shows every field to the bit), the projection's own affine (a
+/// camera move changes it; the group's alpha is not here, see [`ShadowMemo::get`]),
 /// the cull, the builder's view (anchor, scale, output transform, device scale,
 /// clip, visible rectangle - all baked into render-space coordinates) and the
 /// lighting detail. The returned `Weak`s pin every address hashed (see
@@ -10095,13 +10449,11 @@ fn shadow_memo_signature(
     layer: &buzz_scene::Layer,
     resolved: &buzz_scene::ResolvedFrame<'_>,
     shadow: &buzz_light::ShadowThrow,
-    strength: f32,
-    alpha: f32,
     ctx: &DrawCtx<'_>,
     builder: &SceneBuilder<'_>,
     detail: LightDetail,
     animated: &mut AnimatedMemo,
-) -> Option<(u64, Vec<std::sync::Weak<Object>>)> {
+) -> Option<(u64, CastKey)> {
     use std::hash::{Hash, Hasher};
 
     // A tilted camera has no affine form; the pass is drawn through it live.
@@ -10121,29 +10473,63 @@ fn shadow_memo_signature(
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
     objects.hash(&mut h);
+    let hash = cast_hash(1, objects, shadow);
     layer.depth.to_bits().hash(&mut h);
     hash_shadow_view(
         &mut h,
         shadow,
-        strength,
-        alpha,
         projection,
         ctx.cull,
         builder,
         detail,
     );
-    Some((h.finish(), identity))
+    Some((h.finish(), CastKey { hash, identity }))
+}
+
+/// What a pass throws, hashed: which kind of pass, the casters and the throw.
+/// No view in it, so it outlives a camera move (L9).
+fn cast_hash(kind: u8, objects: u64, shadow: &buzz_light::ShadowThrow) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (kind, objects).hash(&mut h);
+    format!("{shadow:?}").hash(&mut h);
+    h.finish()
+}
+
+/// What one of the Shadow row's shadows is drawn from, hashed: its casters, its
+/// settings and the light's throw. `None` when a caster cannot be identified.
+fn row_cast_key(
+    scene: &Scene,
+    casters: &[ShadowCaster<'_>],
+    settings: &buzz_scene::ObjectShadow,
+    throw: Option<&buzz_light::ShadowThrow>,
+    animated: &mut AnimatedMemo,
+) -> Option<CastKey> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut identity = Vec::new();
+    3u8.hash(&mut h);
+    scene.library().content_id().hash(&mut h);
+    format!("{settings:?} {throw:?}").hash(&mut h);
+    for (object, owner, doc, ctx) in casters {
+        hash_caster(object, *owner, &mut h, &mut identity)?;
+        for c in doc.as_coeffs() {
+            c.to_bits().hash(&mut h);
+        }
+        if animated.object(scene, object, 0) {
+            (ctx.elapsed, ctx.stage_frame).hash(&mut h);
+        }
+    }
+    Some(CastKey { hash: h.finish(), identity })
 }
 
 /// The half of a shadow pass's signature that is not the casters: the throw,
-/// the tone, the view it is encoded through and the lighting detail. Shared by
+/// the view it is encoded through and the lighting detail. Shared by
 /// [`shadow_memo_signature`] and [`rig_shadow_memo_signature`].
 #[allow(clippy::too_many_arguments)]
 fn hash_shadow_view(
     h: &mut std::collections::hash_map::DefaultHasher,
     shadow: &buzz_light::ShadowThrow,
-    strength: f32,
-    alpha: f32,
     projection: Affine,
     cull: Option<buzz_geom::Rect>,
     builder: &SceneBuilder<'_>,
@@ -10152,8 +10538,6 @@ fn hash_shadow_view(
     use std::hash::Hash;
 
     format!("{shadow:?}").hash(h);
-    strength.to_bits().hash(h);
-    alpha.to_bits().hash(h);
     for c in projection.as_coeffs() {
         c.to_bits().hash(h);
     }
@@ -10192,12 +10576,10 @@ fn rig_shadow_memo_signature(
     ctxs: &[DrawCtx<'_>],
     depth: f64,
     shadow: &buzz_light::ShadowThrow,
-    strength: f32,
-    alpha: f32,
     builder: &SceneBuilder<'_>,
     detail: LightDetail,
     animated: &mut AnimatedMemo,
-) -> Option<(u64, Vec<std::sync::Weak<Object>>)> {
+) -> Option<(u64, CastKey)> {
     use std::hash::{Hash, Hasher};
 
     let plane = ctxs.first()?;
@@ -10224,18 +10606,17 @@ fn rig_shadow_memo_signature(
         }
         identity.extend(held);
     }
+    let hash = cast_hash(2, h.finish(), shadow);
     depth.to_bits().hash(&mut h);
     hash_shadow_view(
         &mut h,
         shadow,
-        strength,
-        alpha,
         projection,
         plane.cull,
         builder,
         detail,
     );
-    Some((h.finish(), identity))
+    Some((h.finish(), CastKey { hash, identity }))
 }
 
 /// **Everything one caster blocks the light with**, gathered before any of it
@@ -10277,6 +10658,8 @@ struct Caster {
     measuring: bool,
     /// The box gathered while `measuring`.
     drawn: Option<buzz_geom::Rect>,
+    /// Gathering before the camera: everything goes here instead.
+    kept: Option<Silhouette>,
 }
 
 impl Caster {
@@ -10309,6 +10692,26 @@ impl Caster {
         // character's shadow breathes with it, which is what makes the shadow
         // read as its own.
         let cast = shadow * ctx.breathe(doc * shape.path.clone());
+        if let Some(kept) = &mut self.kept {
+            // The same three rules as below, stopped short of the camera.
+            if shape.fill.is_some() {
+                kept.fill(&buzz_geom::wound_forward(&cast));
+            }
+            match &shape.stroke {
+                Some(stroke) if stroke.hairline => kept.hairline(cast),
+                Some(stroke) => {
+                    // Dashed or dotted in the shape's own space, before the
+                    // throw; `Solid` reuses `cast` as it always has.
+                    let stroke_cast = match stroke.dashed(&shape.path, stroke.width) {
+                        std::borrow::Cow::Borrowed(_) => cast,
+                        std::borrow::Cow::Owned(dashed) => shadow * ctx.breathe(doc * dashed),
+                    };
+                    kept.stroke(stroke_cast, stroke.width * pen_spread(shadow));
+                }
+                None => {}
+            }
+            return;
+        }
         let drawn = ctx.project(&cast, builder.tolerance());
 
         if shape.fill.is_some() {
@@ -10338,6 +10741,15 @@ impl Caster {
             self.hairlines.push(drawn);
             return;
         }
+        // Dashed or dotted in the shape's own space, before the throw and
+        // the projection; `Solid` reuses `drawn` exactly as before.
+        let drawn = match stroke.dashed(&shape.path, stroke.width) {
+            std::borrow::Cow::Borrowed(_) => drawn,
+            std::borrow::Cow::Owned(dashed) => {
+                let stroke_cast = shadow * ctx.breathe(doc * dashed);
+                ctx.project(&stroke_cast, builder.tolerance())
+            }
+        };
         // **The pen is thrown too.**
         //
         // The path is stroked after it has been projected, the way the
@@ -10353,9 +10765,7 @@ impl Caster {
         // both, and a seam sealed a little wide disappears inside the
         // silhouette while a seam sealed a little narrow is the light thread
         // this exists to remove.
-        let [a, b, c, d, _, _] = shadow.as_coeffs();
-        let spread = a.hypot(b).max(c.hypot(d)).max(1.0);
-        self.strokes.push((drawn, stroke.width * spread));
+        self.strokes.push((drawn, stroke.width * pen_spread(shadow)));
     }
 
     /// Draw what was gathered.
@@ -10418,6 +10828,12 @@ impl Caster {
     }
 }
 
+/// How much a throw widens a pen. See [`Caster::add`].
+fn pen_spread(shadow: Affine) -> f64 {
+    let [a, b, c, d, _, _] = shadow.as_coeffs();
+    a.hypot(b).max(c.hypot(d)).max(1.0)
+}
+
 /// The document-space box of what the casters draw on this frame, or `None`
 /// when nothing is drawn.
 ///
@@ -10429,13 +10845,13 @@ impl Caster {
 /// shadow sees them.
 fn drawn_bounds(
     builder: &SceneBuilder<'_>,
-    casters: &[(&Object, Affine, &DrawCtx<'_>)],
+    casters: &[ShadowCaster<'_>],
 ) -> Option<buzz_geom::Rect> {
     let mut m = Caster {
         measuring: true,
         ..Caster::default()
     };
-    for (object, doc, part_ctx) in casters {
+    for (object, _, doc, part_ctx) in casters {
         cast_shadows_within(builder, &mut m, object, *doc, Affine::IDENTITY, part_ctx, 0);
     }
     m.drawn.filter(|r| r.width() > 0.0 || r.height() > 0.0)
@@ -11266,6 +11682,50 @@ mod symbol_scene {
             cache.symbol_scenes.stamps,
             vello.encoding().n_paths,
         )
+    }
+
+    /// **T7 — Dashes.** A stroke's `dash` has to reach the actual draw, not
+    /// just sit on the model unread, so this goes through the real
+    /// silhouette builder (`append_silhouette`, which every stroke draw and
+    /// cast shadow shares the outlining logic with) rather than re-testing
+    /// `buzz_geom::dash_path` on its own.
+    ///
+    /// Round caps turn the `3w` on / `4w` off pieces [`buzz_geom::dash_path`]
+    /// cuts into something that *reads* as `4w` on / `3w` off, so a dashed
+    /// line's outlined area should land near 4/7 of the same line solid —
+    /// not exactly, since the caps at the two ends of the whole path are not
+    /// part of the repeating pattern, but close, on a path many periods long.
+    #[test]
+    fn a_dashed_strokes_silhouette_covers_roughly_four_sevenths_of_solids() {
+        let mut path = buzz_geom::BezPath::new();
+        path.move_to(Point::new(0.0, 0.0));
+        path.line_to(Point::new(700.0, 0.0));
+        let width = 10.0;
+
+        let area_for = |dash: buzz_scene::StrokeDash| {
+            let shape = ShapeData {
+                path: path.clone(),
+                fill: None,
+                stroke: Some(buzz_scene::StrokeSpec {
+                    dash,
+                    ..buzz_scene::StrokeSpec::new(Color::BLACK, width)
+                }),
+                blend: buzz_scene::PaintBlend::Normal,
+            };
+            let object = Object::shape(ObjectId(1), shape);
+            let mut out = buzz_geom::BezPath::new();
+            append_silhouette(&object, Affine::IDENTITY, None, 0.0, &mut out, 0, None, 0, true, None);
+            out.area().abs()
+        };
+
+        let solid = area_for(buzz_scene::StrokeDash::Solid);
+        let dashed = area_for(buzz_scene::StrokeDash::Dashed);
+        assert!(solid > 0.0, "a solid 700-long, 10-wide stroke must cover something");
+        let ratio = dashed / solid;
+        assert!(
+            (ratio - 4.0 / 7.0).abs() < 0.1,
+            "dashed/solid area ratio {ratio} should be near 4/7 (solid {solid}, dashed {dashed})"
+        );
     }
 
     #[test]
@@ -14325,6 +14785,194 @@ mod symbol_scene {
             vello.encoding().n_paths > 0,
             "must encode artwork and shadow paths for symbol tween"
         );
+    }
+
+    // -- V3 (docs/SHADOW_LAYER_V2_PLAN.md): the outline the renderer records --
+
+    /// Render `scene` at `frame` into 256x256 pixels (document units = pixels)
+    /// and return them with the shadow outlines the draw recorded.
+    fn shadow_draw(
+        gpu: &mut GpuHarness,
+        scene: &Scene,
+        frame: u32,
+        lit: bool,
+    ) -> (Vec<u8>, Vec<ShadowOutline>) {
+        let camera = Camera::new(Point::new(128.0, 128.0), 1.0, Size::new(256.0, 256.0));
+        let mut cache = DrawCache::new();
+        let mut vs = crate::vello::Scene::new();
+        let mut builder = SceneBuilder::new(&mut vs, &camera);
+        cache.begin();
+        draw_frame_within(&mut builder, scene, frame, Affine::IDENTITY, &FrameOptions { lit, ..FrameOptions::default() }, &mut cache);
+        cache.end();
+        let outlines = cache.shadow_outlines().to_vec();
+        (gpu.render_rgba(&vs, 256, 256), outlines)
+    }
+
+    /// The box of pixels that differ, `(x0, y0, x1, y1)` (end exclusive).
+    fn differing_box(a: &[u8], b: &[u8]) -> Option<(i32, i32, i32, i32)> {
+        let mut found: Option<(i32, i32, i32, i32)> = None;
+        for (i, (x, y)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+            if x.iter().zip(y).any(|(p, q)| p.abs_diff(*q) > 6) {
+                let (px, py) = ((i % 256) as i32, (i / 256) as i32);
+                found = Some(match found {
+                    None => (px, py, px + 1, py + 1),
+                    Some((x0, y0, x1, y1)) => (x0.min(px), y0.min(py), x1.max(px + 1), y1.max(py + 1)),
+                });
+            }
+        }
+        found
+    }
+
+    fn quad_box(outline: &ShadowOutline) -> (f64, f64, f64, f64) {
+        let xs = outline.quad.iter().map(|p| p.x);
+        let ys = outline.quad.iter().map(|p| p.y);
+        (
+            xs.clone().fold(f64::INFINITY, f64::min),
+            ys.clone().fold(f64::INFINITY, f64::min),
+            xs.fold(f64::NEG_INFINITY, f64::max),
+            ys.fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+
+    /// The recorded quad's box against the pixels the shadow really changed:
+    /// the shadow lies under its caster, so what differs is the quad minus
+    /// what the caster covers — compared on the sides the caster does not hide.
+    fn assert_matches_drawn(outline: &ShadowOutline, drawn: (i32, i32, i32, i32), what: &str) {
+        let (qx0, qy0, qx1, qy1) = quad_box(outline);
+        let (dx0, dy0, dx1, dy1) = drawn;
+        let tol = 3.0;
+        assert!(
+            (qx0 - f64::from(dx0)).abs() <= tol
+                && (qx1 - f64::from(dx1)).abs() <= tol
+                && (qy1 - f64::from(dy1)).abs() <= tol,
+            "{what}: quad box ({qx0:.1}, {qy0:.1}, {qx1:.1}, {qy1:.1}) vs drawn ({dx0}, {dy0}, {dx1}, {dy1})"
+        );
+        assert!(f64::from(dy0) + tol >= qy0, "{what}: the drawn shadow starts inside the quad ({qy0:.1} vs {dy0})");
+    }
+
+    fn shadow_ground(scene: &mut Scene) {
+        let ground = scene.add_layer("Background", LayerKind::Normal);
+        scene.add_shape(ground, ShapeData::filled(Rect::new(0.0, 0.0, 256.0, 256.0).to_path(1e-9), Color::WHITE));
+    }
+
+    #[test]
+    fn the_recorded_outline_is_where_a_plain_shadow_is_drawn() {
+        let Some(mut gpu) = GpuHarness::new() else {
+            return;
+        };
+        let mut scene = Scene::default();
+        scene.set_frame_count(4);
+        scene.lights_mut().no_character_shadows = true;
+        shadow_ground(&mut scene);
+        let layer = scene.add_layer("Box", LayerKind::Normal);
+        scene
+            .add_object_at(layer, 0, Object::shape(ObjectId(701), ShapeData::filled(Rect::new(100.0, 60.0, 140.0, 120.0).to_path(1e-9), Color::from_rgb8(0x30, 0x60, 0xC0))))
+            .expect("placed");
+        let shadow = buzz_scene::ObjectShadow { angle: 90.0, length: 1.0, softness: 0.0, darkness: 1.0, follow_light: false, ..Default::default() };
+        {
+            let row = scene.shadow_layer_mut();
+            row.enabled = true;
+            row.set_shadow(0, ObjectId(701), shadow, true);
+        }
+        let mut without = scene.clone();
+        without.shadow_layer_mut().enabled = false;
+        let (with_px, outlines) = shadow_draw(&mut gpu, &scene, 0, false);
+        let (without_px, none) = shadow_draw(&mut gpu, &without, 0, false);
+        assert!(none.is_empty(), "no Shadow row, no outline");
+        assert_eq!(outlines.len(), 1);
+        assert_eq!(outlines[0].object, ObjectId(701));
+        assert!(!outlines[0].following_light);
+        let drawn = differing_box(&with_px, &without_px).expect("the shadow changed pixels");
+        assert_matches_drawn(&outlines[0], drawn, "plain shape");
+
+        // The record is what the picture was drawn from: moving the shadow
+        // moves the recorded quad by the same amount.
+        let mut moved = scene.clone();
+        moved.shadow_layer_mut().set_shadow(0, ObjectId(701), buzz_scene::ObjectShadow { offset: buzz_geom::Vec2::new(30.0, 0.0), ..shadow }, true);
+        let (moved_px, moved_outlines) = shadow_draw(&mut gpu, &moved, 0, false);
+        assert!((moved_outlines[0].quad[0].x - outlines[0].quad[0].x - 30.0).abs() < 1e-6);
+        let drawn = differing_box(&moved_px, &without_px).expect("changed pixels");
+        assert_matches_drawn(&moved_outlines[0], drawn, "moved shadow");
+    }
+
+    #[test]
+    fn the_recorded_outline_of_a_layer_rig_is_the_whole_figures_shadow() {
+        let Some(mut gpu) = GpuHarness::new() else {
+            return;
+        };
+        let blue = Color::from_rgb8(0x30, 0x60, 0xC0);
+        let mut scene = Scene::default();
+        scene.set_frame_count(4);
+        scene.lights_mut().no_character_shadows = true;
+        shadow_ground(&mut scene);
+        let folder = scene.add_layer("Ana", LayerKind::Folder);
+        scene.update_layer(folder, |l| l.cast_source = Some("Cast/Show/Ana".into()));
+        let body = scene.add_layer("Body", LayerKind::Normal);
+        let head = scene.add_layer("Head", LayerKind::Normal);
+        for (layer, id, rect) in [
+            (body, 801u64, Rect::new(113.0, 90.0, 143.0, 150.0)),
+            (head, 802u64, Rect::new(118.0, 60.0, 138.0, 88.0)),
+        ] {
+            scene.update_layer(layer, |l| {
+                l.parent = Some(folder);
+                l.cast_source = Some("Cast/Show/Ana|Ana Sit".into());
+            });
+            scene.add_object_at(layer, 0, Object::shape(ObjectId(id), ShapeData::filled(rect.to_path(1e-9), blue))).expect("placed");
+        }
+        scene.update_layer(head, |l| l.follows = Some(body));
+        let shadow = buzz_scene::ObjectShadow { angle: 90.0, length: 1.0, softness: 0.0, darkness: 1.0, follow_light: false, ..Default::default() };
+        {
+            let row = scene.shadow_layer_mut();
+            row.enabled = true;
+            row.set_shadow(0, ObjectId(802), shadow, true);
+        }
+        let mut without = scene.clone();
+        without.shadow_layer_mut().enabled = false;
+        let (with_px, outlines) = shadow_draw(&mut gpu, &scene, 0, false);
+        let (without_px, _) = shadow_draw(&mut gpu, &without, 0, false);
+        assert_eq!(outlines.len(), 1, "one shadow for the whole rig");
+        assert_eq!(outlines[0].object, ObjectId(802), "the part whose settings it uses");
+        let drawn = differing_box(&with_px, &without_px).expect("the shadow changed pixels");
+        assert_matches_drawn(&outlines[0], drawn, "layer rig");
+    }
+
+    #[test]
+    fn the_recorded_outline_of_a_shadow_that_follows_a_light_is_where_it_falls() {
+        let Some(mut gpu) = GpuHarness::new() else {
+            return;
+        };
+        let mut scene = Scene::default();
+        scene.set_frame_count(4);
+        shadow_ground(&mut scene);
+        let layer = scene.add_layer("Box", LayerKind::Normal);
+        scene
+            .add_object_at(layer, 0, Object::shape(ObjectId(711), ShapeData::filled(Rect::new(100.0, 60.0, 130.0, 110.0).to_path(1e-9), Color::from_rgb8(0x30, 0x60, 0xC0))))
+            .expect("placed");
+        scene.add_light(buzz_scene::LightKind::Sun { azimuth: 0.0, elevation: 0.7 });
+        // Followed, and pushed sideways so it parts company with the lamp's own.
+        let shadow = buzz_scene::ObjectShadow {
+            follow_light: true,
+            darkness: 1.0,
+            light_strength: 1.0,
+            offset: buzz_geom::Vec2::new(0.0, 40.0),
+            ..Default::default()
+        };
+        {
+            let row = scene.shadow_layer_mut();
+            row.enabled = true;
+            row.set_shadow(0, ObjectId(711), shadow, true);
+        }
+        let mut without = scene.clone();
+        without.shadow_layer_mut().enabled = false;
+        let (with_px, outlines) = shadow_draw(&mut gpu, &scene, 0, true);
+        let (without_px, _) = shadow_draw(&mut gpu, &without, 0, true);
+        assert_eq!(outlines.len(), 1);
+        assert!(outlines[0].following_light, "the lamp throws it");
+        let drawn = differing_box(&with_px, &without_px).expect("the followed shadow changed pixels");
+        let (qx0, _, qx1, qy1) = quad_box(&outlines[0]);
+        // The box of what differs sits inside the quad's and fills most of it.
+        assert!(f64::from(drawn.0) + 4.0 >= qx0 && f64::from(drawn.2) <= qx1 + 4.0 && f64::from(drawn.3) <= qy1 + 4.0, "drawn {drawn:?} inside quad ({qx0}, {qx1}, {qy1})");
+        assert!(f64::from(drawn.3) + 6.0 >= qy1, "and reaches the quad's far edge: drawn {drawn:?}, quad bottom {qy1}");
     }
 }
 

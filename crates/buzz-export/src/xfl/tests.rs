@@ -89,6 +89,36 @@ fn a_shape_keeps_its_place_and_its_colour() {
     );
 }
 
+/// A stroke's dash/dot style survives the round trip — written as
+/// `DashedStroke`/`DottedStroke` and read back as the same kind — and a Solid
+/// stroke still comes back Solid.
+#[test]
+fn a_strokes_dash_survives_the_round_trip() {
+    for kind in [
+        buzz_scene::StrokeDash::Solid,
+        buzz_scene::StrokeDash::Dashed,
+        buzz_scene::StrokeDash::Dotted,
+    ] {
+        let mut scene = Scene::default();
+        let layer = scene.add_layer("Art", LayerKind::Normal);
+        let mut shape = ShapeData::stroked(square(0.0, 0.0, 60.0), Color::BLACK, 2.0);
+        shape.stroke.as_mut().unwrap().dash = kind;
+        scene.add_shape(layer, shape);
+
+        let (back, _) = round_trip(&scene);
+        let stroke = back
+            .layers()
+            .iter()
+            .flat_map(|l| l.objects_at(0).iter())
+            .find_map(|o| match &o.kind {
+                buzz_scene::ObjectKind::Shape(s) => s.stroke.clone(),
+                _ => None,
+            })
+            .expect("a stroke should have come back");
+        assert_eq!(stroke.dash, kind, "{kind:?} should round-trip through the fla");
+    }
+}
+
 /// Layer names, order and switches.
 #[test]
 fn layers_keep_their_names_and_switches() {
@@ -233,14 +263,15 @@ fn keyframes_and_their_spans_survive() {
     );
 }
 
-/// **What cannot travel is said out loud.** An exporter that quietly drops a
-/// document's gradients is a trap.
+/// **A gradient arrives as a gradient, where it was**: dropped, it left a hole
+/// in every sky painted with one.
 #[test]
-fn what_cannot_travel_is_reported() {
+fn a_gradient_survives() {
     let mut scene = Scene::default();
     let layer = scene.add_layer("Art", LayerKind::Normal);
     let gradient =
         buzz_scene::Gradient::linear(Color::WHITE, Color::BLACK, Rect::new(0.0, 0.0, 50.0, 50.0));
+    let expected = gradient.transform;
     scene.add_shape(
         layer,
         ShapeData {
@@ -255,17 +286,14 @@ fn what_cannot_travel_is_reported() {
         },
     );
 
-    let (_, report) = round_trip(&scene);
-    assert!(
-        report.skipped.iter().any(|s| s.contains("gradient")),
-        "the report should name gradients, got {:?}",
-        report.skipped
-    );
-    assert!(
-        report.summary().contains("not carried"),
-        "and say so in its summary: {}",
-        report.summary()
-    );
+    let (back, report) = round_trip(&scene);
+    assert!(report.skipped.is_empty(), "nothing left behind: {:?}", report.skipped);
+    let drawn = back.stage_layers().iter().next().expect("the layer").objects_at(0)[0].clone();
+    let ObjectKind::Shape(shape) = &drawn.kind else { panic!("a shape") };
+    let buzz_scene::Paint::Gradient(came) = &shape.fill.as_ref().expect("a fill").paint else { panic!("a gradient") };
+    assert_eq!(came.stops().len(), 2);
+    let (a, b) = (came.transform.as_coeffs(), expected.as_coeffs());
+    assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01), "placed at {a:?}, not {b:?}");
 }
 
 /// A symbol whose name would be an illegal file name must not write outside

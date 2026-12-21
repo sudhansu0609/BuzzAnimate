@@ -124,8 +124,8 @@ pub use story_panel::{
     SceneryChoice, SceneryPartChoice, ShotSummary, StoryResponse, StoryState, story_panel,
 };
 pub use style::{
-    CopiedTexture, DrawStyle, DrawingMode, EraserMode, FillKind, PaintMode, StrokeKind, SymmetryMode, SymmetrySettings,
-    ToolDrawingModes,
+    CopiedTexture, DrawStyle, DrawingMode, EraserMode, FillKind, PaintMode, PencilMode, PolyStarStyle, StrokeKind,
+    SymmetryMode, SymmetrySettings, ToolDrawingModes,
 };
 pub use swatch_panel::{SwatchState, swatch_panel};
 pub use tasks_panel::{FinishedRow, TaskAction, TaskRow, TasksView, tasks_panel};

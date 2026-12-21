@@ -25,15 +25,16 @@
 //! Travelling: the stage (size, colour, frame rate), layers with their names,
 //! colours, visibility, locking and folders, **layer parenting**, keyframes
 //! and their spans, classic and shape tweens with their eases, sounds on
-//! keyframes (the clips in the library), shapes with solid fills and strokes,
-//! groups, and symbols with their instances and transforms.
+//! keyframes (the clips in the library), shapes with solid, gradient and picture
+//! fills (see [`picture`]), groups, and symbols with their instances and transforms.
 //!
 //! Not yet travelling, and deliberately named rather than silently dropped —
-//! [`FlaReport::skipped`] carries them out to the user: gradients, bitmaps,
+//! [`FlaReport::skipped`] carries them out to the user:
 //! filters, blend modes, the camera, and rigged or warped artwork. Those are written as their resolved artwork where they have any,
 //! so the picture is right even where the editability is not.
 
 mod edge;
+mod picture;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -42,6 +43,7 @@ use std::path::Path;
 use buzz_geom::Affine;
 use buzz_scene::{Layer, LayerKind, Object, ObjectKind, Scene, Symbol, SymbolKind};
 use peniko::Color;
+use rayon::prelude::*;
 
 /// What came of writing a `.fla`.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -151,6 +153,21 @@ pub fn fla_bytes(scene: &Scene) -> Result<(Vec<u8>, FlaReport), FlaError> {
         zip.write_all(xml.as_bytes())
             .map_err(io("DOMDocument.xml"))?;
 
+        // **The pictures' pixels**, known now that everything drawn with one
+        // has been written. Already compressed, so stored as they are; a few
+        // at a time, as a photograph unpacks to tens of megabytes.
+        paths.pictures.with(|pictures| -> Result<(), FlaError> {
+            let stored = options.compression_method(zip::CompressionMethod::Stored);
+            for (some, batch) in pictures.chunks(4).enumerate() {
+                let files: Vec<_> = batch.par_iter().map(picture::Picture::data).collect();
+                for (n, (picture, file)) in batch.iter().zip(files).enumerate() {
+                    zip.start_file(format!("bin/{}", picture.data_href(some * 4 + n)), stored)?;
+                    zip.write_all(&file.map_err(io("a picture"))?).map_err(io("a picture"))?;
+                }
+            }
+            Ok(())
+        })?;
+
         zip.finish()?;
     }
     Ok((buffer, report))
@@ -227,6 +244,8 @@ struct LibraryPaths {
     /// Each sound's file as it goes into `LIBRARY/`, and its extension; a
     /// sound missing here is one Animate could not take (reported).
     media: BTreeMap<buzz_scene::SoundId, (Vec<u8>, &'static str)>,
+    /// The pictures, filled in as the artwork using them is written.
+    pictures: picture::Pictures,
 }
 
 impl LibraryPaths {
@@ -307,6 +326,7 @@ fn library_paths(scene: &Scene) -> LibraryPaths {
         folders: folders.into_iter().collect(),
         by_sound,
         media,
+        pictures: picture::Pictures::new(taken.into_iter().chain(folders_lower).collect()),
     }
 }
 
@@ -384,8 +404,27 @@ fn document_xml(scene: &Scene, paths: &LibraryPaths, report: &mut FlaReport) -> 
         .iter()
         .filter_map(|sound| Some((sound, paths.sound(sound.id)?, paths.sound_href(sound.id)?)))
         .collect();
-    if !sounds.is_empty() {
+    // Written before the list of pictures, which it fills in.
+    let timeline = timeline_xml(scene, paths, "Scene 1", scene.stage_layers(), report, 4);
+    let pictures = paths.pictures.with(|pictures| {
+        let item = |(index, p): (usize, &picture::Picture)| {
+            format!(
+                "    <DOMBitmapItem name=\"{name}\" itemID=\"{}\"{}{} quality=\"50\" href=\"{name}\" bitmapDataHRef=\"{}\" frameRight=\"{}\" frameBottom=\"{}\"{}/>\n",
+                item_id(name_hash(&p.name)),
+                if p.smooth { " allowSmoothing=\"true\"" } else { "" },
+                if p.is_jpeg() { "" } else { " originalCompressionType=\"lossless\"" },
+                p.data_href(index),
+                p.asset.width * 20,
+                p.asset.height * 20,
+                if p.is_jpeg() { " isJPEG=\"true\"" } else { "" },
+                name = escape(&p.name),
+            )
+        };
+        pictures.iter().enumerate().map(item).collect::<String>()
+    });
+    if !sounds.is_empty() || !pictures.is_empty() {
         out.push_str("  <media>\n");
+        out.push_str(&pictures);
         for (sound, name, href) in sounds {
             let mut attrs = format!(
                 "name=\"{}\" itemID=\"{}\" href=\"{}\"",
@@ -420,14 +459,7 @@ fn document_xml(scene: &Scene, paths: &LibraryPaths, report: &mut FlaReport) -> 
     }
 
     out.push_str("  <timelines>\n");
-    out.push_str(&timeline_xml(
-        scene,
-        paths,
-        "Scene 1",
-        scene.stage_layers(),
-        report,
-        4,
-    ));
+    out.push_str(&timeline);
     out.push_str("  </timelines>\n");
     // Animate writes this even with nothing in it.
     out.push_str("  <scripts/>\n");
@@ -778,13 +810,16 @@ fn frame_xml(
 
     let mut out = format!("{pad}<DOMFrame {attrs}>\n{tweens_xml}{envelope_xml}{pad}  <elements>\n");
     let separate = keeps_shapes_apart(&keyframe.objects);
+    // A shape tween needs shapes at both ends, and a mask is cut by shapes.
+    let shapes_only = matches!(layer.kind, LayerKind::Mask | LayerKind::InverseMask)
+        || layer.frames.keyframes().iter().any(|k| k.tween.kind == buzz_scene::TweenKind::Shape);
     for object in keyframe.objects.iter().map(|o| synced_start(scene, o, at)) {
         if relative == Affine::IDENTITY {
-            out.push_str(&object_xml(scene, paths, &object, separate, report, indent + 4));
+            out.push_str(&object_xml(scene, paths, &object, separate, shapes_only, report, indent + 4));
         } else {
             let mut moved: Object = (*object).clone();
             moved.transform = relative * moved.transform;
-            out.push_str(&object_xml(scene, paths, &moved, separate, report, indent + 4));
+            out.push_str(&object_xml(scene, paths, &moved, separate, shapes_only, report, indent + 4));
         }
     }
     out.push_str(&format!("{pad}  </elements>\n{pad}</DOMFrame>\n"));
@@ -1004,6 +1039,7 @@ fn object_xml(
     paths: &LibraryPaths,
     object: &Object,
     separate: bool,
+    shapes_only: bool,
     report: &mut FlaReport,
     indent: usize,
 ) -> String {
@@ -1013,7 +1049,10 @@ fn object_xml(
     match &object.kind {
         ObjectKind::Shape(shape) => {
             report.objects += 1;
-            shape_xml(shape, object.transform, object.drawing_object || separate, report, indent)
+            if !shapes_only && let Some(picture) = whole_picture_xml(paths, shape, object, indent) {
+                return picture;
+            }
+            shape_xml(paths, shape, object.transform, object.drawing_object || separate, report, indent)
         }
         ObjectKind::Group(children) => {
             report.objects += 1;
@@ -1025,7 +1064,7 @@ fn object_xml(
                 // Animate's DOMGroup has no matrix of its own.
                 let mut moved: Object = (**child).clone();
                 moved.transform = object.transform * moved.transform;
-                out.push_str(&object_xml(scene, paths, &moved, apart, report, indent + 4));
+                out.push_str(&object_xml(scene, paths, &moved, apart, shapes_only, report, indent + 4));
             }
             out.push_str(&format!("{pad}  </members>\n{pad}</DOMGroup>\n"));
             out
@@ -1079,19 +1118,69 @@ fn object_xml(
             for part in rig.posed() {
                 let mut moved: Object = (*part).clone();
                 moved.transform = object.transform * moved.transform;
-                out.push_str(&object_xml(scene, paths, &moved, true, report, indent));
+                out.push_str(&object_xml(scene, paths, &moved, true, shapes_only, report, indent));
             }
             out
         }
         ObjectKind::Warp(warp) => {
             report.skip("warp handles (the warped artwork is written, the handles are not)");
             report.objects += 1;
-            shape_xml(&warp.warped(), object.transform, object.drawing_object || separate, report, indent)
+            shape_xml(paths, &warp.warped(), object.transform, object.drawing_object || separate, report, indent)
         }
     }
 }
 
+/// **A picture nobody has cut**: a rectangle showing the whole of one, as a
+/// background is. It goes out as Animate's own placed bitmap, which can be
+/// picked up, swapped and edited there; `None` for anything else, which is a
+/// shape with a picture fill.
+fn whole_picture_xml(
+    paths: &LibraryPaths,
+    shape: &buzz_scene::ShapeData,
+    object: &Object,
+    indent: usize,
+) -> Option<String> {
+    let buzz_scene::Paint::Image(fill) = &shape.fill.as_ref()?.paint else {
+        return None;
+    };
+    if fill.tile || shape.stroke.is_some() {
+        return None;
+    }
+    let mut corners: Vec<buzz_geom::Point> = Vec::new();
+    for el in shape.path.elements() {
+        match el {
+            kurbo::PathEl::MoveTo(p) if corners.is_empty() => corners.push(*p),
+            kurbo::PathEl::LineTo(p) => corners.push(*p),
+            kurbo::PathEl::ClosePath => {}
+            _ => return None,
+        }
+    }
+    if corners.len() == 5 && corners[0].distance(corners[4]) < 1e-6 {
+        corners.pop();
+    }
+    let size = fill.transform * buzz_geom::Point::new(1.0, 1.0) - fill.transform * buzz_geom::Point::ZERO;
+    let near = size.hypot() * 1e-4;
+    let at = |x: f64, y: f64| {
+        let corner = fill.transform * buzz_geom::Point::new(x, y);
+        corners.iter().position(|p| p.distance(corner) <= near)
+    };
+    let found = [at(0.0, 0.0)?, at(1.0, 0.0)?, at(1.0, 1.0)?, at(0.0, 1.0)?];
+    // Four corners, each met once and in order round the edge.
+    let opposite = found[0].abs_diff(found[2]) == 2 && found[1].abs_diff(found[3]) == 2;
+    if corners.len() != 4 || !opposite {
+        return None;
+    }
+    let name = paths.pictures.name(fill)?;
+    let pad = " ".repeat(indent);
+    Some(format!(
+        "{pad}<DOMBitmapInstance libraryItemName=\"{}\">\n{}{pad}</DOMBitmapInstance>\n",
+        escape(&name),
+        matrix_xml(picture::pixels_to(object.transform, fill), indent + 2),
+    ))
+}
+
 fn shape_xml(
+    paths: &LibraryPaths,
     shape: &buzz_scene::ShapeData,
     transform: Affine,
     drawing_object: bool,
@@ -1106,9 +1195,10 @@ fn shape_xml(
         return String::new();
     };
 
-    let fill = shape.fill.as_ref().and_then(|f| solid(&f.paint, report));
+    let fill = shape.fill.as_ref().and_then(|f| paint_xml(paths, &f.paint, transform, &format!("{pad}      "), report));
     let stroke = shape.stroke.as_ref().and_then(|s| {
-        solid(&s.paint, report).map(|colour| (colour, if s.hairline { 0.1 } else { s.width }))
+        paint_xml(paths, &s.paint, transform, &format!("{pad}          "), report)
+            .map(|paint| (paint, if s.hairline { 0.1 } else { s.width }, s.dash))
     });
     // A fill needs somewhere to be: an open outline is drawn as nothing.
     let fill = fill.filter(|_| edge::is_closed(&path));
@@ -1140,17 +1230,33 @@ fn shape_xml(
 
     let drawing = if drawing_object { " isDrawingObject=\"true\"" } else { "" };
     let mut out = format!("{pad}<DOMShape{drawing}>\n");
-    if let Some((colour, alpha)) = fill {
+    if let Some(paint) = fill {
         out.push_str(&format!(
-            "{pad}  <fills>\n{pad}    <FillStyle index=\"1\">\n{pad}      <SolidColor color=\"{colour}\"{}/>\n{pad}    </FillStyle>\n{pad}  </fills>\n",
-            alpha_attr(alpha)
+            "{pad}  <fills>\n{pad}    <FillStyle index=\"1\">\n{paint}{pad}    </FillStyle>\n{pad}  </fills>\n",
         ));
     }
-    if let Some(((colour, alpha), width)) = stroke {
+    if let Some((paint, width, dash)) = stroke {
+        let open_tag = match dash {
+            buzz_scene::StrokeDash::Solid => format!("<SolidStroke weight=\"{}\">", number(width)),
+            // Pattern as drawn: 3w on / 4w off before round caps, which read
+            // as 4w on / 3w off — `dash1`/`dash2` as the design settled on.
+            buzz_scene::StrokeDash::Dashed => format!(
+                "<DashedStroke weight=\"{}\" dash1=\"{}\" dash2=\"{}\">",
+                number(width),
+                number(4.0 * width),
+                number(3.0 * width)
+            ),
+            buzz_scene::StrokeDash::Dotted => {
+                format!("<DottedStroke weight=\"{}\" dotSpace=\"{}\">", number(width), number(width))
+            }
+        };
+        let close_tag = match dash {
+            buzz_scene::StrokeDash::Solid => "SolidStroke",
+            buzz_scene::StrokeDash::Dashed => "DashedStroke",
+            buzz_scene::StrokeDash::Dotted => "DottedStroke",
+        };
         out.push_str(&format!(
-            "{pad}  <strokes>\n{pad}    <StrokeStyle index=\"1\">\n{pad}      <SolidStroke weight=\"{}\">\n{pad}        <fill>\n{pad}          <SolidColor color=\"{colour}\"{}/>\n{pad}        </fill>\n{pad}      </SolidStroke>\n{pad}    </StrokeStyle>\n{pad}  </strokes>\n",
-            number(width),
-            alpha_attr(alpha)
+            "{pad}  <strokes>\n{pad}    <StrokeStyle index=\"1\">\n{pad}      {open_tag}\n{pad}        <fill>\n{paint}{pad}        </fill>\n{pad}      </{close_tag}>\n{pad}    </StrokeStyle>\n{pad}  </strokes>\n",
         ));
     }
 
@@ -1230,20 +1336,64 @@ fn subpath_count(path: &buzz_geom::BezPath) -> usize {
         .count()
 }
 
-/// A paint as a solid colour, or `None` if it is something a `.fla` cannot
-/// carry — which is noted rather than passed over.
-fn solid(paint: &buzz_scene::Paint, report: &mut FlaReport) -> Option<(String, f32)> {
+/// A paint as the element inside a fill or stroke style, on a shape placed by
+/// `placed`; `None` for something a `.fla` cannot carry yet, which is noted
+/// rather than passed over.
+fn paint_xml(
+    paths: &LibraryPaths,
+    paint: &buzz_scene::Paint,
+    placed: Affine,
+    pad: &str,
+    report: &mut FlaReport,
+) -> Option<String> {
     match paint {
-        buzz_scene::Paint::Solid(colour) => Some((hex(*colour), colour.components[3])),
-        buzz_scene::Paint::Gradient(_) => {
-            report.skip("gradients");
-            None
-        }
-        buzz_scene::Paint::Image(_) => {
-            report.skip("bitmap fills");
-            None
-        }
+        buzz_scene::Paint::Solid(colour) => Some(format!(
+            "{pad}<SolidColor color=\"{}\"{}/>\n",
+            hex(*colour),
+            alpha_attr(colour.components[3])
+        )),
+        buzz_scene::Paint::Gradient(gradient) => Some(gradient_xml(gradient, placed, pad)),
+        buzz_scene::Paint::Image(fill) => match paths.pictures.name(fill) {
+            Some(name) => Some(picture::fill_xml(&name, fill, placed, pad)),
+            None => {
+                report.skip("pictures over 16,383 pixels wide");
+                None
+            }
+        },
     }
+}
+
+/// Half the side of the square a gradient's matrix maps in Animate's files,
+/// in pixels: the square runs from -819.2 to +819.2, ours from -1 to 1.
+const GRADIENT_HALF_BOX: f64 = 819.2;
+
+fn gradient_xml(gradient: &buzz_scene::Gradient, placed: Affine, pad: &str) -> String {
+    let (tag, focal) = match gradient.kind {
+        buzz_scene::GradientKind::Linear => ("LinearGradient", String::new()),
+        buzz_scene::GradientKind::Radial if gradient.focal != 0.0 => {
+            ("RadialGradient", format!(" focalPointRatio=\"{}\"", number(gradient.focal)))
+        }
+        buzz_scene::GradientKind::Radial => ("RadialGradient", String::new()),
+    };
+    let spread = match gradient.spread {
+        buzz_scene::GradientSpread::Pad => "",
+        buzz_scene::GradientSpread::Reflect => " spreadMethod=\"reflect\"",
+        buzz_scene::GradientSpread::Repeat => " spreadMethod=\"repeat\"",
+    };
+    let matrix = placed * gradient.transform * Affine::scale(1.0 / GRADIENT_HALF_BOX);
+    let stops: String = gradient
+        .stops()
+        .iter()
+        .map(|stop| {
+            format!(
+                "{pad}  <GradientEntry color=\"{}\"{} ratio=\"{}\"/>\n",
+                hex(stop.color),
+                alpha_attr(stop.color.components[3]),
+                number(stop.offset),
+            )
+        })
+        .collect();
+    format!("{pad}<{tag}{focal}{spread}>\n{}{stops}{pad}</{tag}>\n", matrix_xml(matrix, pad.len() + 2))
 }
 
 fn alpha_attr(alpha: f32) -> String {

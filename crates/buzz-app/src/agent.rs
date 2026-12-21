@@ -160,7 +160,7 @@ pub fn route(command: Command) -> Route {
         | SmoothSelection | StraightenSelection | CurveSelection | RecogniseShape | FlipHorizontal | FlipVertical
         | RotateClockwise | RotateAnticlockwise | ExtendPart | NewLayer | NewLayerFolder | MoveLayerUp
         | MoveLayerDown | NewReferenceLayer | DeleteLayer | ConvertToSymbol | NewSymbol
-        | EditSymbol | EditDocument | PlaceInstance | DuplicateSymbol | SymbolToAsset
+        | EditSymbol | EditDocument | PlaceInstance | DuplicateSymbol | SymbolToAsset | LineUpPoses
         | DeleteSymbol | NewLibraryFolder | BrushFromSelection | ToggleLayoutLock | ToggleTheme
         | ToggleReduceMotion | ResetWorkspace | SaveWorkspace | AddSun | AddSky | AddLamp
         | AddGloom | AddFire | AddStorm | ToggleLightGizmos | ToggleBoneRig | ToggleBoneMode
@@ -715,6 +715,12 @@ pub(crate) const STYLE_FIELDS: &[&str] = &[
     "hairline",
     "stroke_kind",
     "drawing_mode",
+    "pencil_mode",
+    "pencil_smoothing",
+    "rect_corner_radius",
+    "polystar_star",
+    "polystar_sides",
+    "polystar_point_size",
     "auto_keyframe",
 ];
 
@@ -761,6 +767,17 @@ fn apply_style_field(
         "eraser_mode" => {
             style.eraser_mode = pick_named(&buzz_ui::style::EraserMode::ALL, text()?, key)?
         }
+        "pencil_mode" => {
+            style.pencil_mode = pick_named(&buzz_ui::PencilMode::ALL, text()?, key)?
+        }
+        "pencil_smoothing" => style.pencil_smoothing = number()?.min(1.0),
+        "rect_corner_radius" => style.rect_corner_radius = number()?,
+        "polystar_star" => style.polystar.star = boolean()?,
+        "polystar_sides" => {
+            style.polystar.sides = (number()?.round() as usize)
+                .clamp(buzz_ui::PolyStarStyle::MIN_SIDES, buzz_ui::PolyStarStyle::MAX_SIDES)
+        }
+        "polystar_point_size" => style.polystar.point_size = number()?.min(1.0),
         "stroke_kind" => {
             use buzz_ui::style::StrokeKind::*;
             style.stroke_kind = pick_named(&[Solid, Dashed, Dotted], text()?, key)?
@@ -937,7 +954,7 @@ fn snapshot(app: &App, args: &Value) -> AgentResult {
 /// The tools beyond `command` and `inspect`, with their argument hints.
 pub const AGENT_TOOLS: &[(&str, &str)] = &[
     ("gesture", "{tool: tool id e.g. rectangle|brush|paint_bucket|selection, points: [{x,y,pressure?,t?}] in document coords (one point = click), mods?: {shift,alt,ctrl}}"),
-    ("set_style", "{stroke?: \"#rrggbb\", fill?: \"#rrggbb\", stroke_width?, brush_size?, brush_kind?, effect_brush?, brush_smoothing?, eraser_size?, eraser_mode?, hairline?, stroke_kind?, drawing_mode?, stroke_enabled?, fill_enabled?, auto_keyframe?}"),
+    ("set_style", "{stroke?: \"#rrggbb\", fill?: \"#rrggbb\", stroke_width?, brush_size?, brush_kind?, effect_brush?, brush_smoothing?, eraser_size?, eraser_mode?, hairline?, stroke_kind?, drawing_mode?, pencil_mode?, pencil_smoothing?, rect_corner_radius?, polystar_star?, polystar_sides?, polystar_point_size?, stroke_enabled?, fill_enabled?, auto_keyframe?}"),
     ("script", "{code: JSFL JavaScript, one undo step; returns fl.trace output and errors}"),
     ("snapshot", "{frame?: 0-based frame} -> {png_base64, width, height}, longest side <= 768"),
     ("set_property", "{target: element:<id>|layer:<index|name> (index = inspect timeline \"index\", not \"id\")|frame:<layer>:<frame>|light:<id>|light:rig|camera|document|scene, field, value}; inspect {what:\"properties\", target} lists the fields, values and hints. {target:\"document\", field:\"playhead\", value:<0-based frame>} moves the playhead (frame 24 = 23)"),

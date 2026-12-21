@@ -337,6 +337,12 @@ pub fn build_tools_with(allow_all: bool) -> Vec<ToolSpec> {
                     "hairline": {"type": "boolean"},
                     "stroke_kind": {"type": "string"},
                     "drawing_mode": {"type": "string"},
+                    "pencil_mode": {"type": "string", "description": "straighten, smooth or ink"},
+                    "pencil_smoothing": {"type": "number", "description": "0..1"},
+                    "rect_corner_radius": {"type": "number"},
+                    "polystar_star": {"type": "boolean"},
+                    "polystar_sides": {"type": "number", "description": "3..32"},
+                    "polystar_point_size": {"type": "number", "description": "0..1"},
                     "auto_keyframe": {"type": "boolean"}
                 },
                 "additionalProperties": false

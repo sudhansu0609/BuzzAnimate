@@ -27,6 +27,8 @@ png = "0.18"
 # encoder (Homebrew's, for one): each frame lossless, wrapped in the animation
 # container by hand. Already in the tree through `image`.
 image-webp = "0.2"
+# Pictures inside a .fla: Animate keeps their pixels as a zlib stream.
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"

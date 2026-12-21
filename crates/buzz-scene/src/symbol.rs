@@ -412,6 +412,25 @@ impl SymbolInstance {
         }
     }
 
+    /// Is it locked to the root's frame? Not a loop that plays while shown,
+    /// which keeps its own clock whatever the stage does.
+    pub fn follows_root(&self, kind: SymbolKind) -> bool {
+        self.sync_to_root && !(self.loop_mode == LoopMode::LoopWhileShown && kind.follows_parent_timeline())
+    }
+
+    /// **The frame this instance is showing**, as the stage draws it: the
+    /// root's when it is synced to the root, else counted from where it was
+    /// placed. What every tool that asks "which frame is it on" must use;
+    /// [`Self::resolve_frame`] alone leaves the sync out, so a character synced
+    /// to the root opened on frame 1 (user 2026-12-20).
+    pub fn frame_shown(&self, kind: SymbolKind, stage_frame: u32, elapsed: u32, symbol_length: u32) -> u32 {
+        if self.follows_root(kind) {
+            self.resolve_to_root(stage_frame, symbol_length)
+        } else {
+            self.resolve_frame(kind, elapsed, symbol_length)
+        }
+    }
+
     /// **The first frame that makes this instance show `target`** after it has
     /// been on stage `elapsed` frames — [`Self::resolve_frame`] run backwards,
     /// for each looping mode. What "match the frame number" sets, so a head

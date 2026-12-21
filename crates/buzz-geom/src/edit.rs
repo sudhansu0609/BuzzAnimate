@@ -58,6 +58,67 @@ impl StrokeStyle {
     }
 }
 
+/// A repeating pattern a stroked path can be cut into before it is drawn,
+/// outlined or cast as a shadow. See [`dash_path`].
+///
+/// Its own small enum rather than reusing a type from `buzz-scene` or
+/// `buzz-ui`: this crate sits under both of them, and the whole point of the
+/// pattern being described here, in document-unit lengths, is that neither
+/// of those crates has to be visible from `buzz-geom` for it to work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashPattern {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+/// However many dash/gap pieces [`dash_path`] will ever produce in one call.
+/// Past this, the pattern is widened — not the path shortened — so a very
+/// long, very thin stroke at a heavy zoom cannot stall a frame drawing
+/// hundreds of thousands of tiny pieces.
+const MAX_DASH_PIECES: f64 = 20_000.0;
+
+/// Dash or dot `path` for drawing, in the path's own space, the pattern
+/// scaled to `width` — pass the stroke's own width, or `1.0` for a hairline
+/// (hairline strokes have no width of their own before the device pixel is
+/// known, and this runs before any transform).
+///
+/// All of BuzzAnimate's strokes are drawn with round caps
+/// ([`kurbo::Stroke::new`]'s default), so the *piece* lengths here read as
+/// longer once drawn: dashed pieces are `3w` long with `4w` gaps between them
+/// — which round caps extend into the `4w` on / `3w` off most dash pickers
+/// show; dotted pieces are a sliver, `0.01w` long, every `2w` — which a round
+/// cap turns into a dot `w` wide.
+///
+/// `Solid`, a non-finite or non-positive `width`, and an empty `path` all
+/// return `path` cloned, unchanged. A path shorter than one dash piece is not
+/// lost: [`kurbo::dash`] starts "on", so the whole thing draws as the first
+/// piece. Callers that must not even clone `path` for `Solid` should go
+/// through `buzz_scene::StrokeSpec::dashed` instead, which never calls this
+/// at all in that case.
+pub fn dash_path(path: &BezPath, pattern: DashPattern, width: f64) -> BezPath {
+    if pattern == DashPattern::Solid || !width.is_finite() || width <= 0.0 || path.elements().is_empty() {
+        return path.clone();
+    }
+    let (mut on, mut off) = match pattern {
+        DashPattern::Solid => unreachable!("returned above"),
+        DashPattern::Dashed => (3.0 * width, 4.0 * width),
+        DashPattern::Dotted => (0.01 * width, 2.0 * width - 0.01 * width),
+    };
+    let period = on + off;
+    if period > 0.0 {
+        let length = path_length(path, period / 1000.0);
+        let pieces = length / period;
+        if pieces > MAX_DASH_PIECES {
+            let factor = pieces / MAX_DASH_PIECES;
+            on *= factor;
+            off *= factor;
+        }
+    }
+    kurbo::dash(path.iter(), 0.0, &[on, off]).collect()
+}
+
 /// Convert a stroked path into the filled outline of that stroke.
 ///
 /// Animate: **Convert Lines to Fills**. Once converted the outline can be
@@ -765,6 +826,74 @@ mod tests {
             outline_stroke(&line, StrokeStyle::new(0.0), 0.01)
                 .elements()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn dash_path_solid_or_bad_width_returns_the_path_unchanged() {
+        let mut line = BezPath::new();
+        line.move_to(Point::new(0.0, 0.0));
+        line.line_to(Point::new(100.0, 0.0));
+
+        assert_eq!(dash_path(&line, DashPattern::Solid, 4.0), line);
+        assert_eq!(dash_path(&line, DashPattern::Dashed, 0.0), line);
+        assert_eq!(dash_path(&line, DashPattern::Dashed, -1.0), line);
+        assert_eq!(dash_path(&line, DashPattern::Dashed, f64::NAN), line);
+        assert!(dash_path(&BezPath::new(), DashPattern::Dashed, 4.0).elements().is_empty());
+    }
+
+    /// A 100-long line at width 1: dashed pieces are 3 on / 4 off, a period
+    /// of 7, so roughly 100 / 7 ≈ 14.3 "on" pieces of length 3 — the total
+    /// drawn length should land near `100 * 3/7`.
+    #[test]
+    fn dash_path_counts_and_lengths_land_near_the_pattern() {
+        let mut line = BezPath::new();
+        line.move_to(Point::new(0.0, 0.0));
+        line.line_to(Point::new(100.0, 0.0));
+
+        let dashed = dash_path(&line, DashPattern::Dashed, 1.0);
+        let drawn = path_length(&dashed, 1e-6);
+        let expected = 100.0 * 3.0 / 7.0;
+        assert!(
+            (drawn - expected).abs() < 2.0,
+            "drawn length {drawn} should be near {expected}"
+        );
+
+        let pieces = dashed.segments().count();
+        assert!(pieces > 10 && pieces < 20, "expected ~14 on-pieces, got {pieces}");
+    }
+
+    /// A path shorter than one "on" piece must still show — not vanish into
+    /// its own first gap.
+    #[test]
+    fn dash_path_shows_a_path_shorter_than_one_dash() {
+        let mut line = BezPath::new();
+        line.move_to(Point::new(0.0, 0.0));
+        line.line_to(Point::new(0.5, 0.0));
+
+        let dashed = dash_path(&line, DashPattern::Dashed, 10.0);
+        assert!(!dashed.elements().is_empty(), "a short path must still draw something");
+        assert!((path_length(&dashed, 1e-6) - 0.5).abs() < 1e-6);
+    }
+
+    /// A pathological zoom or a very long thin stroke must not ask for an
+    /// unbounded number of pieces: past the cap the pattern widens instead.
+    #[test]
+    fn dash_path_caps_the_piece_count_on_a_very_long_path() {
+        let mut line = BezPath::new();
+        line.move_to(Point::new(0.0, 0.0));
+        line.line_to(Point::new(1_000_000.0, 0.0));
+
+        let dashed = dash_path(&line, DashPattern::Dotted, 0.01);
+        let period = 2.0 * 0.01;
+        let pieces_if_uncapped = 1_000_000.0 / period;
+        assert!(pieces_if_uncapped > MAX_DASH_PIECES, "the test should need the cap");
+        let actual_pieces = dashed.segments().count();
+        // Each dot is a moveto+lineto pair collapsed to one or two elements;
+        // bound generously rather than pin an exact count.
+        assert!(
+            (actual_pieces as f64) < MAX_DASH_PIECES * 1.5,
+            "piece count {actual_pieces} should have been capped near {MAX_DASH_PIECES}"
         );
     }
 

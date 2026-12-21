@@ -34,7 +34,8 @@ pub enum ShadowEdit {
 /// Draw the panel. `keyed_here`: the Shadow row has a key at the playhead;
 /// `auto_key`: a change keys the playhead. `light`: the name of the real light
 /// throwing a shadow at the playhead, if one does (user 2026-12-17: the row's
-/// shadows follow it).
+/// shadows follow it). `picked`: the shadow picked on the stage; its section is
+/// opened when the pick changes.
 pub fn shadow_panel(
     ui: &mut Ui,
     entries: &[ShadowEntry],
@@ -42,6 +43,7 @@ pub fn shadow_panel(
     keyed_here: bool,
     auto_key: bool,
     light: Option<&str>,
+    picked: Option<ObjectId>,
 ) -> Option<ShadowEdit> {
     let mut edit = None;
     ui.heading("Object Shadows");
@@ -77,7 +79,16 @@ pub fn shadow_panel(
             let mut shadow = entry.shadow.unwrap_or(ObjectShadow { on: entry.default_on, ..ObjectShadow::default() });
             let before = shadow;
             let id = ui.make_persistent_id(("shadow-entry", entry.object.0));
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+            if picked == Some(entry.object) {
+                // Opened once per pick, so it can still be closed by hand.
+                let seen = egui::Id::new("shadow-panel-opened-for");
+                if ui.ctx().data(|d| d.get_temp::<ObjectId>(seen)) != picked {
+                    state.set_open(true);
+                    ui.ctx().data_mut(|d| d.insert_temp(seen, entry.object));
+                }
+            }
+            state
                 .show_header(ui, |ui| {
                     ui.checkbox(&mut shadow.on, "").on_hover_text("This object casts its shadow");
                     ui.label(&entry.name);
@@ -200,7 +211,7 @@ mod tests {
         crate::theme::apply(&ctx);
         let mut out = None;
         let _ = ctx.run_ui(Default::default(), |ui| {
-            out = shadow_panel(ui, entries, locked, false, true, None);
+            out = shadow_panel(ui, entries, locked, false, true, None, None);
         });
         out
     }

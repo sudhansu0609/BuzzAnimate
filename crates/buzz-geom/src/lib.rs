@@ -21,15 +21,15 @@ pub mod warp;
 
 pub use boolean::{BoolOp, BooleanOptions, FillMode, boolean, boolean_many, boolean_parts, union_all};
 pub use brush::{
-    BrushBudget, BrushOutput, BrushProfile, BrushSpine, Conditioning, PatternFit, StampPlan, StrokeSample,
+    BrushBudget, BrushOutput, BrushProfile, BrushSpine, Conditioning, PatternFit, StampPlan, StrokeBend, StrokeSample,
     TaperEnds, TipShape, WidthResponse, catmull_rom, catmull_rom_tense, centreline, fluid_outline,
-    stabilise, stamp_along, stamp_transforms,
+    stabilise, stamp_along, stamp_transforms, straighten_drawing,
 };
 pub use camera::{Camera, RebasedTransform, RenderSplit};
 pub use clip::RenderClip;
 pub use edit::{
-    StrokeStyle, curvier, cut_line, expand_fill, optimize_path, outline_stroke, smooth, smoother, split_disjoint,
-    straighten, straighter, turns_backwards, wound_forward,
+    DashPattern, StrokeStyle, curvier, cut_line, dash_path, expand_fill, optimize_path, outline_stroke, smooth,
+    smoother, split_disjoint, straighten, straighter, turns_backwards, wound_forward,
 };
 pub use hit::{
     Hit, HitPart, HitTarget, NearestPoint, fill_contains, hit_test_all, hit_test_topmost,

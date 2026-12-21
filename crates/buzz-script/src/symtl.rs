@@ -265,7 +265,7 @@ pub(crate) fn install<'js>(
                         .get(layer)
                         .and_then(|l| l.frames.keyframe_start(frame))
                         .unwrap_or(frame);
-                    let shown = inst.resolve_frame(sym.kind, frame.saturating_sub(start), sym.length());
+                    let shown = inst.frame_shown(sym.kind, frame, frame.saturating_sub(start), sym.length());
                     let mut out = Vec::new();
                     for l in sym.layers.drawable_at(shown) {
                         if l.kind.is_mask() || matches!(l.kind, LayerKind::Guide | LayerKind::Folder) {

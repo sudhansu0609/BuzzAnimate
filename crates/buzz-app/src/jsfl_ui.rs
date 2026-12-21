@@ -83,19 +83,39 @@ impl JsflState {
         }
     }
 
+    /// **The keys of this older list that still count**: those of a script the
+    /// Keyboard Shortcuts (`Workspace::script_keys`) say nothing about, on a
+    /// key no script has there. The list was written before number-pad keys
+    /// were told from the top row, so `1` was both an eye's and a hand's; the
+    /// eye's came first and took the key from the hand script the person has on
+    /// it now (user 2026-12-20).
+    pub fn live_keys<'a>(&'a self, workspace: &'a buzz_ui::Workspace) -> impl Iterator<Item = &'a core::KeyBinding> {
+        self.store.keys.iter().filter(move |b| {
+            !workspace.script_keys.iter().any(|(script, chords)| {
+                script.eq_ignore_ascii_case(&b.script)
+                    || chords.iter().any(|c| !c.numpad && core::same_chord(c, &b.chord))
+            })
+        })
+    }
+
     /// The list the Commands menu draws.
-    pub fn menu(&self) -> JsflMenu {
+    pub fn menu(&self, workspace: &buzz_ui::Workspace) -> JsflMenu {
         JsflMenu {
             entries: self
                 .entries
                 .iter()
                 .map(|e| {
-                    let keys: Vec<String> = self
-                        .store
-                        .keys
+                    let keys: Vec<String> = workspace
+                        .script_keys
                         .iter()
-                        .filter(|k| k.script.eq_ignore_ascii_case(&e.name))
-                        .map(|k| k.chord.label())
+                        .filter(|(script, _)| script.eq_ignore_ascii_case(&e.name))
+                        .flat_map(|(_, chords)| chords)
+                        .chain(
+                            self.live_keys(workspace)
+                                .filter(|k| k.script.eq_ignore_ascii_case(&e.name))
+                                .map(|k| &k.chord),
+                        )
+                        .map(KeyChord::label)
                         .collect();
                     JsflMenuEntry {
                         name: e.name.clone(),
@@ -115,14 +135,12 @@ impl JsflState {
 
     /// Which scripts' keys were pressed this frame. Longer chords are tried
     /// first so Ctrl+Alt+8 is not taken for 8.
-    pub fn pressed(&self, ctx: &egui::Context) -> Vec<String> {
+    pub fn pressed(&self, ctx: &egui::Context, workspace: &buzz_ui::Workspace) -> Vec<String> {
         if ctx.memory(|m| m.focused().is_some()) {
             return Vec::new();
         }
         let mut bindings: Vec<_> = self
-            .store
-            .keys
-            .iter()
+            .live_keys(workspace)
             .filter_map(|b| b.chord.to_shortcut().map(|s| (b.script.clone(), s)))
             .collect();
         bindings.sort_by_key(|(_, s)| {
@@ -419,7 +437,7 @@ mod tests {
         let mut s = state(vec![entry("eyeLeft", false, &PathBuf::from("/x")), entry("stub", true, &PathBuf::from("/x"))]);
         s.store.keys.push(bind("eyeleft", "A", true));
         s.store.keys.push(bind("eyeLeft", "B", true));
-        let menu = s.menu();
+        let menu = s.menu(&Default::default());
         assert_eq!(menu.entries.len(), 2);
         let eye = &menu.entries[0];
         assert!(eye.enabled);
@@ -495,7 +513,7 @@ mod tests {
     #[test]
     fn nothing_is_pressed_without_bindings() {
         let s = state(vec![]);
-        assert!(s.pressed(&egui::Context::default()).is_empty());
+        assert!(s.pressed(&egui::Context::default(), &Default::default()).is_empty());
     }
 
     /// A shortcut's chord keeps its modifiers and key name, and turns back into

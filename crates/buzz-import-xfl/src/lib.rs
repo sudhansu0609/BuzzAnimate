@@ -2142,8 +2142,8 @@ const XFL_GRADIENT_HALF_BOX: f64 = 819.2;
 #[derive(Default)]
 struct ShapeStyleTable {
     fills: HashMap<u32, Paint>,
-    /// Index to (paint, weight).
-    strokes: HashMap<u32, (Paint, f64)>,
+    /// Index to (paint, weight, dash).
+    strokes: HashMap<u32, (Paint, f64, buzz_scene::StrokeDash)>,
     /// Which style the elements now arriving belong to.
     ///
     /// `SolidColor` appears under both `FillStyle` and `StrokeStyle`, so the
@@ -2210,9 +2210,13 @@ impl ShapeStyleTable {
                 self.fills.insert(index, paint);
             }
             Some(StyleSlot::Stroke(index)) => {
-                // Keep whatever weight `SolidStroke` already recorded.
-                let width = self.strokes.get(&index).map(|(_, w)| *w).unwrap_or(1.0);
-                self.strokes.insert(index, (paint, width));
+                // Keep whatever weight and dash `SolidStroke` already recorded.
+                let (width, dash) = self
+                    .strokes
+                    .get(&index)
+                    .map(|(_, w, d)| (*w, *d))
+                    .unwrap_or((1.0, buzz_scene::StrokeDash::Solid));
+                self.strokes.insert(index, (paint, width, dash));
             }
             None => {}
         }
@@ -2220,12 +2224,24 @@ impl ShapeStyleTable {
 
     fn set_stroke_width(&mut self, width: f64) {
         if let Some(StyleSlot::Stroke(index)) = self.current {
-            let paint = self
+            let (paint, dash) = self
                 .strokes
                 .get(&index)
-                .map(|(p, _)| p.clone())
-                .unwrap_or(Paint::Solid(Color::BLACK));
-            self.strokes.insert(index, (paint, width));
+                .map(|(p, _, d)| (p.clone(), *d))
+                .unwrap_or((Paint::Solid(Color::BLACK), buzz_scene::StrokeDash::Solid));
+            self.strokes.insert(index, (paint, width, dash));
+        }
+    }
+
+    /// Record the dash/dot style against whichever stroke is being read.
+    fn set_stroke_dash(&mut self, dash: buzz_scene::StrokeDash) {
+        if let Some(StyleSlot::Stroke(index)) = self.current {
+            let (paint, width) = self
+                .strokes
+                .get(&index)
+                .map(|(p, w, _)| (p.clone(), *w))
+                .unwrap_or((Paint::Solid(Color::BLACK), 1.0));
+            self.strokes.insert(index, (paint, width, dash));
         }
     }
 
@@ -2395,8 +2411,9 @@ impl FrameContext {
         };
 
         let mut made = 0usize;
-        let mut push =
-            |path: buzz_geom::BezPath, fill: Option<Paint>, stroke: Option<(Paint, f64)>| {
+        let mut push = |path: buzz_geom::BezPath,
+                        fill: Option<Paint>,
+                        stroke: Option<(Paint, f64, buzz_scene::StrokeDash)>| {
                 if path.elements().is_empty() {
                     return;
                 }
@@ -2409,11 +2426,12 @@ impl FrameContext {
                             rule: buzz_geom::FillMode::NonZero,
                             swatch: None,
                         }),
-                        stroke: stroke.map(|(paint, width)| StrokeSpec {
+                        stroke: stroke.map(|(paint, width, dash)| StrokeSpec {
                             paint,
                             width,
                             hairline: false,
                             swatch: None,
+                            dash,
                         }),
                         // No source format expresses build-up paint, so imported
                         // artwork always composites normally.
@@ -2437,13 +2455,13 @@ impl FrameContext {
         }
 
         for (index, path) in edge::assemble_strokes(&records) {
-            let (paint, width) = self
+            let (paint, width, dash) = self
                 .styles
                 .strokes
                 .get(&index)
                 .cloned()
-                .unwrap_or((Paint::Solid(Color::BLACK), 1.0));
-            push(path, None, Some((paint, width)));
+                .unwrap_or((Paint::Solid(Color::BLACK), 1.0, buzz_scene::StrokeDash::Solid));
+            push(path, None, Some((paint, width, dash)));
         }
 
         // The shape's own placement, when it has one (see `shape_matrix`).
@@ -2574,12 +2592,18 @@ impl FrameContext {
                 self.styles.current = Some(StyleSlot::Stroke(attr_index(attrs)));
                 self.styles.end_gradient();
             }
-            // Every stroke kind carries its weight the same way; the dash and
-            // stipple variants differ only in decoration we cannot draw yet.
+            // Every stroke kind carries its weight the same way. Dashed and
+            // Dotted are drawn as such; the ragged, stipple and hatched
+            // variants still have no decoration we can draw and come in flat.
             "SolidStroke" | "DashedStroke" | "DottedStroke" | "RaggedStroke" | "StippleStroke"
             | "HatchedStroke" => {
                 self.styles.set_stroke_width(attr_f64(attrs, "weight", 1.0));
-                if name != "SolidStroke" {
+                self.styles.set_stroke_dash(match name {
+                    "DashedStroke" => buzz_scene::StrokeDash::Dashed,
+                    "DottedStroke" => buzz_scene::StrokeDash::Dotted,
+                    _ => buzz_scene::StrokeDash::Solid,
+                });
+                if !matches!(name, "SolidStroke" | "DashedStroke" | "DottedStroke") {
                     report.note_unsupported("a decorated stroke, imported as a plain one");
                 }
             }

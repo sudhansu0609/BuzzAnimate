@@ -1517,9 +1517,13 @@ pub fn timeline_panel_with_tools_slot(
     // the thumb in the text colour (light on dark, dark on light), so it has
     // the contrast of the labels around it. Put back after, so nothing nested
     // and no other panel changes.
+    //
+    // **Slim, as Animate's** (user 2026-12-21: "too thick"): back to the
+    // theme's 6 px, the other panels' width; the thumb keeps its light colour,
+    // so slim is not dark again.
     let theme_scroll = ui.spacing().scroll;
-    ui.spacing_mut().scroll.bar_width = 10.0;
-    // Animate Dark takes Animate's own thumb grey (user 2026-12-18), still 10 px.
+    ui.spacing_mut().scroll.bar_width = 6.0;
+    // Animate Dark takes Animate's own thumb grey (user 2026-12-18).
     ui.spacing_mut().scroll.foreground_color = crate::theme::theme() != crate::theme::Theme::Dark;
     // The horizontal bar runs under the frames only, from the first frame
     // column, not under the layer names (which never scroll sideways).
@@ -3366,25 +3370,6 @@ fn shows_shadow_row(scene: &Scene) -> bool {
     scene.edit_path().is_empty() && scene.shadow_layer().enabled
 }
 
-/// The Shadow row's blend between keys: a cool grey-violet, apart from the
-/// camera's blue and a light's amber.
-fn shadow_tween_tint() -> Color32 {
-    if crate::theme::theme().is_dark() {
-        Color32::from_rgb(0x4A, 0x44, 0x5E)
-    } else {
-        Color32::from_rgb(0xDD, 0xD8, 0xEA)
-    }
-}
-
-/// The Shadow row's occupied cells.
-fn shadow_fill() -> Color32 {
-    if crate::theme::theme().is_dark() {
-        Color32::from_rgb(0x3A, 0x37, 0x44)
-    } else {
-        Color32::from_rgb(0xE4, 0xE1, 0xEC)
-    }
-}
-
 /// What one cell of the Shadow row shows, drawn as a layer's frames are: a
 /// key, a blank key (no shadows from there), a span that holds the key before
 /// it and ends on the frame before the next key (or at `end`). With keys, the
@@ -3397,7 +3382,13 @@ fn shadow_cell(layer: &buzz_scene::ShadowLayer, frame: u32, end: u32) -> FrameKi
         Some(key) if key.shadows.values().any(|s| s.on) => FrameKind::Keyframe,
         Some(_) => FrameKind::BlankKeyframe,
         None if frame == 0 => FrameKind::BlankKeyframe,
-        None if keys.is_empty() => FrameKind::Empty,
+        // User 2026-12-21: no keys reads as a fresh layer: the blank key at
+        // frame 1 held to the end of the film.
+        None if keys.is_empty() => match frame {
+            f if f > end => FrameKind::Empty,
+            f if f == end => FrameKind::SpanEnd,
+            _ => FrameKind::Span,
+        },
         None if frame < keys[0].frame => {
             if frame + 1 == keys[0].frame { FrameKind::SpanEnd } else { FrameKind::Span }
         }
@@ -3405,6 +3396,44 @@ fn shadow_cell(layer: &buzz_scene::ShadowLayer, frame: u32, end: u32) -> FrameKi
         None if frame == end || layer.has_key_at(frame + 1) => FrameKind::SpanEnd,
         None => FrameKind::Span,
     }
+}
+
+/// Whether the frame is governed by a blank key (no shadow on), as a layer's
+/// blank span is drawn in the blank colour. Before the first key, and with no
+/// keys, the drawn blank key at frame 1 governs.
+fn shadow_blank(layer: &buzz_scene::ShadowLayer, frame: u32) -> bool {
+    layer
+        .keys()
+        .iter()
+        .rev()
+        .find(|k| k.frame <= frame)
+        .is_none_or(|k| !k.shadows.values().any(|s| s.on))
+}
+
+/// The tween wash on one cell of the Shadow row: only on the run after a key
+/// that was made a tween and has a later key to run to. The tint is a layer's
+/// Classic tween tint, and the arrow sits on the last tweened frame.
+fn shadow_tween_cell(layer: &buzz_scene::ShadowLayer, frame: u32) -> Option<TweenCell> {
+    let keys = layer.keys();
+    let at = keys.partition_point(|k| k.frame <= frame);
+    let from = keys.get(at.checked_sub(1)?)?;
+    let to = keys.get(at)?;
+    if !from.tween {
+        return None;
+    }
+    let (r, g, b) = buzz_scene::TweenKind::Classic.timeline_tint()?;
+    Some(TweenCell {
+        tint: crate::theme::tween_tint(Color32::from_rgb(r, g, b)),
+        complete: true,
+        arrow: frame + 1 == to.frame && frame > from.frame,
+    })
+}
+
+/// What the Shadow row draws for one frame: its kind, whether the blank
+/// colour fills it, and whether a tween wash covers it. Exposed for tests.
+#[cfg(test)]
+pub(crate) fn shadow_cell_look(layer: &buzz_scene::ShadowLayer, frame: u32, end: u32) -> (FrameKind, bool, bool) {
+    (shadow_cell(layer, frame, end), shadow_blank(layer, frame), shadow_tween_cell(layer, frame).is_some())
 }
 
 /// **The Shadow layer's row**, under the Camera's: its keys, its eye and
@@ -3440,43 +3469,39 @@ fn shadow_row(
     let last = layer.last_frame();
     // Held to the end of the film after the last key, as the camera's is.
     let end = last.max(scene.stage_layers().frame_count().saturating_sub(1));
-    let tint = shadow_tween_tint();
     for frame in visible_columns(ui.clip_rect(), grid_left, cell_width, columns) {
         let x = grid_left + frame as f32 * cell_width;
         let cell = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(cell_width, height));
         let kind = shadow_cell(layer, frame, end);
-        // The tween wash only on the run after a key that was made a tween
-        // and has a later key to run to; a plain hold has none.
-        let at = layer.keys().partition_point(|k| k.frame <= frame);
-        let tweened = at.checked_sub(1).is_some_and(|i| layer.keys()[i].tween) && at < layer.keys().len();
-        let tween = tweened.then_some(TweenCell { tint, complete: true, arrow: true });
         draw_frame_cell(
             &painter,
             cell,
             frame,
             kind,
-            tween,
-            false,
+            shadow_tween_cell(layer, frame),
+            shadow_blank(layer, frame),
             selected_here.is_some_and(|(a, b)| (a..=b).contains(&frame))
                 || (selected_here.is_none() && frame == state.current_frame),
             None,
-            Some(shadow_fill()),
-            !layer.keys().is_empty() && frame == end,
+            None,
+            frame == end,
         );
     }
 
     let names = ui.painter_at(name_row.intersect(ui.clip_rect()));
     names.rect_filled(name_row, 0.0, if state.shadow_selected { Palette::row_selected() } else { names_bg() });
-    if !state.shadow_selected {
-        let [r, g, b, _] = shadow_fill().to_array();
-        names.rect_filled(name_row, 0.0, Color32::from_rgba_unmultiplied(r, g, b, 56));
-    }
     names.with_clip_rect(name_area(name_row).intersect(name_row)).text(
-        egui::pos2(name_row.min.x + 4.0, name_row.center().y),
+        egui::pos2(name_row.min.x + DISCLOSURE_WIDTH + 2.0, name_row.center().y),
         Align2::LEFT_CENTER,
         "Shadow",
         FontId::proportional(11.0),
-        if layer.hidden { Palette::text_dim() } else { Palette::text() },
+        // As a layer's name: the ink made for the selected row's blue.
+        match (state.shadow_selected, layer.hidden) {
+            (true, false) => Palette::accent_text(),
+            (true, true) => Palette::accent_text().gamma_multiply(0.6),
+            (false, false) => Palette::text(),
+            (false, true) => Palette::text_dim(),
+        },
     );
     let hover = ui.ctx().input(|i| i.pointer.hover_pos());
     let switches = switch_columns(name_row);
@@ -3588,15 +3613,22 @@ fn shadow_row(
                 }
             }
         }
+        // User 2026-12-21: "support all actions like other layers" — the
+        // layer frame menu's order, minus what means nothing for shadows
+        // (Mood, Select All Layers at This Frame, Shape Tween).
+        for command in [crate::Command::CutFrames, crate::Command::CopyFrames, crate::Command::PasteFrames] {
+            let button = egui::Button::new(command.label()).shortcut_text(crate::command::shortcut_text(ui.ctx(), command));
+            if ui.add(button).clicked() {
+                out.command = Some(command);
+                ui.close();
+            }
+        }
+        ui.separator();
         frame_action_items(ui, out);
         ui.separator();
-        for command in [
-            crate::Command::CutFrames,
-            crate::Command::CopyFrames,
-            crate::Command::PasteFrames,
-            crate::Command::ClearFrames,
-        ] {
-            if ui.button(command.label()).clicked() {
+        for command in [crate::Command::ClearFrames, crate::Command::ReverseFrames, crate::Command::SelectAllFrames] {
+            let button = egui::Button::new(command.label()).shortcut_text(crate::command::shortcut_text(ui.ctx(), command));
+            if ui.add(button).clicked() {
                 out.command = Some(command);
                 ui.close();
             }
@@ -6014,6 +6046,49 @@ mod tests {
         assert_eq!(camera_cell(scene.camera(), 39, end), FrameKind::SpanEnd);
         assert_eq!(camera_cell(scene.camera(), 40, end), FrameKind::Empty);
     }
+    /// **The Shadow row is drawn as a layer is** (user 2026-12-21): no keys is
+    /// the blank key at frame 1 held to the end; a shadow key is a keyframe
+    /// in paper, not blank; a blank key and its hold are blank; a tweened key
+    /// washes to the next key.
+    #[test]
+    fn the_shadow_row_is_drawn_like_a_layer() {
+        use buzz_scene::{ObjectId, ObjectShadow, ShadowKey, ShadowLayer};
+        let mut layer = ShadowLayer::default();
+        let end = 9;
+        assert_eq!(shadow_cell_look(&layer, 0, end), (FrameKind::BlankKeyframe, true, false));
+        assert_eq!(shadow_cell_look(&layer, 4, end), (FrameKind::Span, true, false), "held");
+        assert_eq!(shadow_cell_look(&layer, 9, end), (FrameKind::SpanEnd, true, false), "to the film's end");
+        assert_eq!(shadow_cell_look(&layer, 10, end).0, FrameKind::Empty);
+
+        let on = |frame: u32, tween: bool| {
+            let mut key = ShadowKey::new(frame);
+            key.shadows.insert(ObjectId(1), ObjectShadow { on: true, ..Default::default() });
+            key.tween = tween;
+            key
+        };
+        layer.set_key(on(3, false));
+        assert_eq!(shadow_cell_look(&layer, 0, end), (FrameKind::BlankKeyframe, true, false));
+        assert_eq!(shadow_cell_look(&layer, 2, end), (FrameKind::SpanEnd, true, false), "blank before the first key");
+        assert_eq!(shadow_cell_look(&layer, 3, end), (FrameKind::Keyframe, false, false), "key in paper");
+        assert_eq!(shadow_cell_look(&layer, 6, end), (FrameKind::Span, false, false));
+
+        let mut off = ShadowKey::new(6);
+        off.shadows.insert(ObjectId(1), ObjectShadow { on: false, ..Default::default() });
+        layer.set_key(off);
+        assert_eq!(shadow_cell_look(&layer, 5, end), (FrameKind::SpanEnd, false, false));
+        assert_eq!(shadow_cell_look(&layer, 6, end), (FrameKind::BlankKeyframe, true, false));
+        assert_eq!(shadow_cell_look(&layer, 8, end), (FrameKind::Span, true, false), "blank hold");
+
+        layer.set_key(on(3, true));
+        assert_eq!(shadow_cell_look(&layer, 4, end).2, true, "tween wash between keys");
+        assert_eq!(shadow_cell_look(&layer, 5, end).2, true);
+        assert_eq!(shadow_cell_look(&layer, 7, end).2, false, "none after the last key");
+        let tween = shadow_tween_cell(&layer, 5).unwrap();
+        assert!(tween.arrow, "arrow on the last tweened frame");
+        let (r, g, b) = buzz_scene::TweenKind::Classic.timeline_tint().unwrap();
+        assert_eq!(tween.tint, crate::theme::tween_tint(Color32::from_rgb(r, g, b)), "a layer's classic tint");
+    }
+
     use buzz_geom::Shape as _;
     use buzz_scene::ShapeData;
     use kurbo::Rect;

@@ -235,7 +235,9 @@ use serde::{Deserialize, Serialize};
 /// * **54** — the document carries a **Shadow layer** (`shadow_layer`): each
 ///   stage object's own ground shadow, keyed on its row under the camera's.
 ///   Absent in every older file and in any document that never added it.
-pub const FORMAT_VERSION: u32 = 54;
+/// * **55** — a stroke's `dash` (Solid, Dashed, Dotted). Absent means Solid,
+///   which is every stroke in every older file.
+pub const FORMAT_VERSION: u32 = 55;
 
 /// Anything that can go wrong converting to or from the document model.
 #[derive(Debug, thiserror::Error)]
@@ -1616,6 +1618,10 @@ fn is_normal_blend(blend: &PaintBlend) -> bool {
     *blend == PaintBlend::Normal
 }
 
+fn is_solid_dash(dash: &buzz_scene::StrokeDash) -> bool {
+    *dash == buzz_scene::StrokeDash::Solid
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraDto {
     pub enabled: bool,
@@ -2604,6 +2610,11 @@ pub struct StrokeDto {
     /// every colour picked freehand, which is every colour in every older file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swatch: Option<u64>,
+    /// Solid, dashed or dotted. Version 55; absent means Solid, which is
+    /// every stroke in every older file, and a Solid stroke writes nothing
+    /// here so an old file round-trips byte-identical.
+    #[serde(default, skip_serializing_if = "is_solid_dash")]
+    pub dash: buzz_scene::StrokeDash,
 }
 
 // ---------------------------------------------------------------------------
@@ -2891,6 +2902,7 @@ fn stroke_to_dto(s: &StrokeSpec) -> StrokeDto {
         width: s.width,
         hairline: s.hairline,
         swatch: s.swatch.map(|id| id.0),
+        dash: s.dash,
     }
 }
 
@@ -2908,6 +2920,7 @@ fn stroke_from_dto(
         width: s.width,
         hairline: s.hairline,
         swatch: s.swatch.map(buzz_scene::SwatchId),
+        dash: s.dash,
     })
 }
 
@@ -4182,6 +4195,45 @@ mod tests {
         }
         let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
         assert_eq!(back.shadow_layer(), scene.shadow_layer());
+    }
+
+    /// A Solid stroke writes no `dash` key at all — old files stay
+    /// byte-identical — and Dashed/Dotted round-trip to the same kind.
+    #[test]
+    fn a_strokes_dash_round_trips_and_solid_writes_nothing() {
+        let solid_scene = sample_scene();
+        let solid_json = serde_json::to_string(&DocumentDto::from_scene(&solid_scene)).unwrap();
+        assert!(!solid_json.contains("\"dash\""), "{solid_json}");
+        let back = DocumentDto::from_scene(&solid_scene).to_scene().unwrap();
+        let back_stroke = back.layers().iter().find_map(|l| {
+            l.objects_at(0).iter().find_map(|o| match &o.kind {
+                buzz_scene::ObjectKind::Shape(s) => s.stroke.clone(),
+                _ => None,
+            })
+        });
+        assert_eq!(back_stroke.unwrap().dash, buzz_scene::StrokeDash::Solid);
+
+        for kind in [buzz_scene::StrokeDash::Dashed, buzz_scene::StrokeDash::Dotted] {
+            let mut scene = Scene::empty();
+            let layer = scene.add_layer("Art", LayerKind::Normal);
+            let mut shape = ShapeData::stroked(
+                Rect::new(0.0, 0.0, 50.0, 50.0).to_path(1e-9),
+                Color::BLACK,
+                3.0,
+            );
+            shape.stroke.as_mut().unwrap().dash = kind;
+            scene.add_shape(layer, shape);
+
+            let json = serde_json::to_string(&DocumentDto::from_scene(&scene)).unwrap();
+            assert!(json.contains("\"dash\""), "{kind:?} should write a dash key: {json}");
+
+            let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
+            let back_layer = back.layers().iter().find(|l| l.name == "Art").unwrap();
+            let buzz_scene::ObjectKind::Shape(shape) = &back_layer.objects_at(0)[0].kind else {
+                panic!("expected a shape");
+            };
+            assert_eq!(shape.stroke.as_ref().unwrap().dash, kind);
+        }
     }
 
     #[test]

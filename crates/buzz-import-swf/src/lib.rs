@@ -528,6 +528,8 @@ fn build_shape_symbol(id: CharacterId, paths: &[StyledPath], ids: &mut IdSource)
                     width,
                     hairline: false,
                     swatch: None,
+                    // SWF carries no dash/dot decoration to read.
+                    dash: Default::default(),
                 }),
                 blend: buzz_scene::PaintBlend::Normal,
             };

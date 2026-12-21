@@ -16,7 +16,7 @@ use std::sync::Arc;
 use buzz_geom::{Point, Rect, Vec2};
 use buzz_render::SceneBuilder;
 use buzz_render::document::{
-    DrawCache, FrameOptions, LightDetail, MaskDisplay, draw_frame_within, draw_stage_context,
+    DrawCache, FrameOptions, LightDetail, MaskDisplay, draw_frame_within, draw_stage_context, draw_symbol,
 };
 use buzz_ui::{Metrics, Orientation, Palette};
 use egui::{Align2, Color32, FontId, Sense, Stroke, StrokeKind, Ui};
@@ -418,6 +418,15 @@ fn encode(
         // frame and camera, not the symbol's own playhead.
         let around = scene.context_frame(frame);
         draw_stage_context(&mut builder, scene, around, scene.camera_transform(around), &context, cache);
+        // **And every symbol between the stage and the open one** (user
+        // 2026-12-21: inside an eye, the head's other parts are shown pale).
+        // The stage's own copy of the head can show another pose or frame
+        // than the one opened, so each enclosing level is drawn as it stood
+        // when the next one was entered, in the same shot, under the same veil.
+        for (symbol, place, at) in scene.enclosing_levels() {
+            let level = FrameOptions { place, ..context };
+            draw_symbol(&mut builder, scene, symbol, at, camera, &level, cache);
+        }
 
         // The veil, over everything visible rather than over the stage
         // rectangle: the context runs off the edges of the stage as freely as
@@ -709,6 +718,7 @@ pub fn draw_chrome(ui: &mut Ui, editor: &Editor, area: egui::Rect) -> ChromeResp
     draw_selection(&painter, editor, pointer, to_screen_art, to_screen);
     draw_rigs(&painter, editor, to_screen_art);
     draw_lights(&painter, editor, to_screen_art);
+    draw_shadow_outlines(&painter, editor, to_screen);
     draw_preview(&painter, editor, to_screen_art);
 
     if view.show_rulers {
@@ -1372,6 +1382,36 @@ fn draw_rigs(painter: &egui::Painter, editor: &Editor, to_screen: impl Fn(Point)
 /// consequence rather than the angle.
 ///
 /// A lamp is drawn where it is, inside a ring showing its reach.
+/// **The Shadow row's shadows, outlined** (V3 of `docs/SHADOW_LAYER_V2_PLAN.md`):
+/// each as a thin dashed quad in the selection colour, the picked one solid
+/// with handles. Only while the Shadow row is the selected row, drawn and not
+/// locked, with a tool that can pick them. The quads are the renderer's own
+/// record of what it drew, in the view's document space.
+fn draw_shadow_outlines(painter: &egui::Painter, editor: &Editor, to_screen: impl Fn(Point) -> egui::Pos2) {
+    if !editor.shadow_stage_active() || editor.scene().shadow_layer().locked {
+        return;
+    }
+    let colour = Palette::accent();
+    let picked = editor.picked_shadow();
+    for outline in &editor.shadow_outlines {
+        let mut corners: Vec<egui::Pos2> = outline.quad.iter().map(|p| to_screen(*p)).collect();
+        corners.push(corners[0]);
+        if Some(outline.object) == picked {
+            painter.add(egui::Shape::line(corners, Stroke::new(1.5, colour)));
+            let handles = crate::editor::shadow_handle_points(outline);
+            for (i, at) in handles.iter().enumerate() {
+                let at = to_screen(*at);
+                let size = if i < 4 { 4.0 } else { 3.0 };
+                let rect = egui::Rect::from_center_size(at, egui::vec2(size * 2.0, size * 2.0));
+                painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
+                painter.rect_stroke(rect, 0.0, Stroke::new(1.0, colour), StrokeKind::Middle);
+            }
+        } else {
+            painter.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0, colour), 5.0, 4.0));
+        }
+    }
+}
+
 fn draw_lights(painter: &egui::Painter, editor: &Editor, to_screen: impl Fn(Point) -> egui::Pos2) {
     if !editor.light_panel.gizmos {
         return;
@@ -1691,10 +1731,12 @@ fn draw_preview(painter: &egui::Painter, editor: &Editor, to_screen: impl Fn(Poi
         // Drawn with the transform gizmo, where the circle belongs.
         Preview::Pivot(_) => {}
         Preview::Marquee(rect) => {
-            let r = egui::Rect::from_two_pos(
-                to_screen(Point::new(rect.x0, rect.y0)),
-                to_screen(Point::new(rect.x1, rect.y1)),
-            );
+            // From the corner pressed to the pointer: on a turned view the
+            // rectangle's own corners are not those two.
+            let (from, to) = editor
+                .drag_ends()
+                .unwrap_or((Point::new(rect.x0, rect.y0), Point::new(rect.x1, rect.y1)));
+            let r = egui::Rect::from_two_pos(to_screen(from), to_screen(to));
             painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 168, 255, 30));
             painter.rect_stroke(r, 0.0, stroke, StrokeKind::Outside);
         }
@@ -1716,6 +1758,80 @@ fn draw_preview(painter: &egui::Painter, editor: &Editor, to_screen: impl Fn(Poi
                 let mut outline: Vec<egui::Pos2> = moved.to_vec();
                 outline.push(moved[0]);
                 painter.add(egui::Shape::line(outline, stroke));
+            }
+        }
+        // **The Pen's path so far**, in its real stroke, with the rubber band
+        // to the pointer, the anchors as squares, the last anchor's handles
+        // and a ring on the first anchor when a press would close the path.
+        Preview::Pen { shape, rubber, anchors, handles, ring } => {
+            let tolerance = 0.25 / editor.camera.zoom.max(f64::MIN_POSITIVE);
+            let line = |path: &kurbo::BezPath| {
+                let mut points: Vec<egui::Pos2> = Vec::new();
+                kurbo::flatten(path.iter(), tolerance, |el| match el {
+                    kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push(to_screen(p)),
+                    _ => {}
+                });
+                points
+            };
+            // `path`, cut at every `MoveTo` — what dashing leaves the Pen's
+            // path broken into, and what one continuous `egui::Shape::line`
+            // would otherwise draw straight across, erasing the gaps.
+            let subpaths = |path: &kurbo::BezPath| -> Vec<kurbo::BezPath> {
+                let mut runs: Vec<kurbo::BezPath> = Vec::new();
+                for el in path.elements() {
+                    if matches!(el, kurbo::PathEl::MoveTo(_)) {
+                        runs.push(kurbo::BezPath::new());
+                    }
+                    if let Some(current) = runs.last_mut() {
+                        current.push(*el);
+                    }
+                }
+                runs
+            };
+            if anchors.len() >= 2
+                && let Some(ink) = &shape.stroke
+            {
+                let colour = match &ink.paint {
+                    buzz_scene::Paint::Solid(c) => {
+                        let [r, g, b, a] = c.to_rgba8().to_u8_array();
+                        Color32::from_rgba_unmultiplied(r, g, b, a)
+                    }
+                    _ => Palette::selection(),
+                };
+                let width = if ink.hairline {
+                    1.0
+                } else {
+                    ((ink.width * editor.camera.zoom) as f32).max(1.0)
+                };
+                // Preview and commit dash the same way: the same `dashed`
+                // helper the document render path and `AddShape` go through.
+                let dash_width = if ink.hairline { 1.0 } else { ink.width };
+                let dashed = ink.dashed(&shape.path, dash_width);
+                for sub in subpaths(dashed.as_ref()) {
+                    let points = line(&sub);
+                    if points.len() >= 2 {
+                        painter.add(egui::Shape::line(points, Stroke::new(width, colour)));
+                    }
+                }
+            }
+            if let Some(rubber) = rubber {
+                let points = line(&rubber);
+                if points.len() >= 2 {
+                    painter.add(egui::Shape::line(points, stroke));
+                }
+            }
+            for (anchor, handle) in &handles {
+                let (a, h) = (to_screen(*anchor), to_screen(*handle));
+                painter.line_segment([a, h], stroke);
+                painter.circle_filled(h, 3.0, Palette::selection());
+            }
+            for anchor in &anchors {
+                let r = egui::Rect::from_center_size(to_screen(*anchor), egui::vec2(6.0, 6.0));
+                painter.rect_filled(r, 0.0, Color32::WHITE);
+                painter.rect_stroke(r, 0.0, stroke, StrokeKind::Outside);
+            }
+            if let Some(first) = ring {
+                painter.circle_stroke(to_screen(first), 7.0, stroke);
             }
         }
         Preview::Shape(path) | Preview::Stroke { path, .. } => {

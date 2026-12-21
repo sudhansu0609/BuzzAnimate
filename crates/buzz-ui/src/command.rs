@@ -286,6 +286,10 @@ pub enum Command {
     DuplicateSymbol,
     /// Keep the selected library symbol in the Assets library.
     SymbolToAsset,
+    /// **Line Up Poses**: every pose of the selected instance's set (every set
+    /// when nothing is selected) at the owner's height and on its feet, with
+    /// every frame already animated looking the same (user 2026-12-21).
+    LineUpPoses,
     /// **Clear All Keyframes…** in a symbol or character: every layer keeps
     /// one keyframe (the chosen pose) and the rest become normal frames.
     ClearAllKeyframes,
@@ -905,6 +909,7 @@ command_table! {
             DuplicateSymbol => "duplicate_symbol",
             SymbolToAsset => "symbol_to_asset",
             ClearAllKeyframes => "clear_symbol_keyframes",
+            LineUpPoses => "line_up_poses",
             NextPose => "next_pose",
             PreviousPose => "previous_pose",
             DeleteSymbol => "delete_symbol",
@@ -1387,6 +1392,7 @@ impl Command {
             DuplicateSymbol => "Duplicate Symbol",
             SymbolToAsset => "Keep Symbol as Asset",
             ClearAllKeyframes => "Clear All Keyframes\u{2026}",
+            LineUpPoses => "Line Up Poses",
             NextPose => "Next Pose",
             PreviousPose => "Previous Pose",
             DeleteSymbol => "Delete Symbol",
@@ -1683,7 +1689,7 @@ impl Command {
             EditSymbol => sc(ctrl, Key::E),
             EditDocument => sc(ctrl, Key::F4),
             PlaceInstance => None,
-            DuplicateSymbol | SymbolToAsset | ClearAllKeyframes => None,
+            DuplicateSymbol | SymbolToAsset | ClearAllKeyframes | LineUpPoses => None,
             // Beside the bracket keys' own stroke weight: Option steps the
             // character instead. Animate binds neither.
             NextPose => sc(Modifiers::ALT, Key::CloseBracket),
@@ -2069,6 +2075,7 @@ pub fn palette_commands() -> Vec<Command> {
         DuplicateSymbol,
         SymbolToAsset,
         ClearAllKeyframes,
+        LineUpPoses,
         NextPose,
         PreviousPose,
         DeleteSymbol,
@@ -2376,6 +2383,7 @@ mod tests {
             DuplicateSymbol,
             SymbolToAsset,
             ClearAllKeyframes,
+            LineUpPoses,
             NextPose,
             PreviousPose,
             DeleteSymbol,
@@ -2544,7 +2552,7 @@ mod tests {
         }
         assert_eq!(
             Command::unit_commands().len() + Command::data_command_hints().len(),
-            266
+            267
         );
     }
 

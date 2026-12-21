@@ -49,6 +49,8 @@ a number changed by hand stays.
 | P5 | Pose switch; Properties set pick and Symbol swap; Swap Symbol under Protect | done | pose: long 30 and 60, walk cycle from 0, frames before unchanged. Properties and Swap Symbol: by reading only |
 | P6 | Paste twice in one film uses the one symbol | done | Library stays [Head, Body] over 4 pastes; alaxmi6 597 -> 597 |
 | P7 | Added in review: characters inside a **group**. `sync_placed` goes into groups; Paste keys the layer for a group too (it showed on the earlier frames); a new keyframe carries a grouped symbol on (`carry_graphics_on` in `timeline.rs`: it jumped back to its first frame) | done | group pasted at 40: 40, original 47, not at 20 |
+| P8 | 2026-12-20, `instance_properties` in `panels.rs`. "radhe Back" on 1952 was never a placing bug: it has **Sync to root** on, so the stage showed 1952 while First frame printed the unused 1. Properties now shows the frame it is on (and "Shows N of L"); a First frame set by hand turns the sync off; turning the sync off stays on the frame shown. Also: an edit of anything in Properties no longer writes the old First Frame over a key Auto Keyframe has just made, which sent the character to an earlier frame | done, installed 2026-12-20 20:08 | alaxmi6 copy through the real panel, old code against new: 1 -> 1952; sync off 1 -> 1952; auto key at 1801 first 1814 -> 1950 |
+| P9 | 2026-12-20: going inside a character synced to the root opened it on frame 1. One rule now, `SymbolInstance::frame_shown` (`symbol.rs`): the root's frame when synced, else counted from the key. Used by double-click, Edit Symbol (which also took the earliest key's pose, not the one at the playhead), Clear Keys, Break Apart (and scripts'), set picks, posing from outside, Copy Performance, Extend Part, look-at, Properties; clicking and the eyedropper carry the sync down as the renderer does (`Playing`). Not changed: a mask layer holding a synced symbol (`mask_shapes`), asset measuring | done, installed 2026-12-20 20:41 | alaxmi6 copy at 1952: opens on 1952 both ways, the head inside on 1952, back out on 1952; a synced character is hit exactly where it is drawn (0 of 14400 points off; the old rule 2586). app 1319, ui 445, scene 721, script 107, 0 failed |
 | PV | Opus: probe every route, existing suites, alaxmi6 copy | done | app 1319, ui 445, scene 721, act 187, doc 259, script 107, render 119, 0 failed (app run 5 threads at a time: at full width beside the open app the graphics card ran out of memory). A hand-set number stays. alaxmi6 copy: radhe's poses at 1945, pastes at 2500 and 3100 |
 | PI | Release build installed | done | build of 2026-12-19 23:54 |
 
@@ -94,4 +96,6 @@ Update the comment there.
 - Paste Motion, Pose and Performance copy timing on purpose.
 - Scripts and the AI that name a frame themselves.
 - A group drawn *inside* a symbol: `match_frames_inside` does not look into it.
-- Films already saved: alaxmi6 frame 1952 "radhe Back" still reads First Frame 1.
+- Films already saved keep their numbers. In alaxmi6 six keys show a later frame
+  than the root: palmTree2 377, 388, 477, 484 (+24) and Layer_1 1294, 1665
+  (+149). Moved frames or the user's own timing: not known, so not changed.

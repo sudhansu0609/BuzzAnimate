@@ -22,6 +22,8 @@ use peniko::Color;
 use crate::tools::{Mods, Preview, ToolAction, ToolContext, ToolMachine, TransformBox};
 
 mod shape_edit;
+mod shadow_stage;
+pub use shadow_stage::{SHADOW_FOLLOWS_LIGHT, shadow_handle_points};
 pub use shape_edit::ShapeGrip;
 
 /// **How close a click must come to count as hitting artwork**, in screen
@@ -445,6 +447,12 @@ pub struct Editor {
     /// ([`Self::seen_color_at`]). `Err` once one could not be made — the
     /// picker then reads the artwork's paint instead.
     seen: Option<Result<SeenSampler, ()>>,
+    /// The box a release is picking with, when the view is turned. Set for that
+    /// one action. See [`TurnedBox`].
+    turned_box: Option<TurnedBox>,
+    /// That renderer on its way, being made on a thread of its own
+    /// ([`Self::warm_seen`]): making it takes seconds.
+    seen_coming: Option<std::sync::mpsc::Receiver<Result<SeenSampler, ()>>>,
     /// The level of detail the stage was last drawn at (its lighting and
     /// shadows), set by the window after each stage draw, so the colour
     /// picker reads the stage at the same level: a busy frame the stage draws
@@ -740,6 +748,17 @@ pub struct Editor {
     /// (what is under the pointer, and is it a raw shape?) that the tool
     /// machine cannot ask. See `shape_edit`.
     shape_gesture: Option<shape_edit::ShapeGesture>,
+    /// **The shadow picked on the stage** while the Shadow row is the selected
+    /// row (V3 of `docs/SHADOW_LAYER_V2_PLAN.md`); Properties ▸ Object Shadows
+    /// opens its section.
+    pub picked_shadow: Option<ObjectId>,
+    /// The shadows the renderer drew in the last stage frame, taken by
+    /// [`Editor::set_shadow_outlines`].
+    pub shadow_outlines: Vec<buzz_render::document::ShadowOutline>,
+    /// The frame `shadow_outlines` were drawn for.
+    pub shadow_outlines_frame: Option<u32>,
+    /// A press, its drags and release on a shadow. See `shadow_stage`.
+    shadow_gesture: Option<shadow_stage::ShadowGesture>,
     /// **An Alt-drag of the selection**, from its press until the pointer
     /// comes up: Animate drags a *copy*, leaving the original where it was.
     ///
@@ -1171,6 +1190,8 @@ impl Editor {
             doc,
             camera,
             seen: None,
+            seen_coming: None,
+            turned_box: None,
             stage_detail: None,
             selection,
             tool_style: style.clone(),
@@ -1240,6 +1261,10 @@ impl Editor {
             workspace,
             light_gesture: None,
             shape_gesture: None,
+            picked_shadow: None,
+            shadow_outlines: Vec::new(),
+            shadow_outlines_frame: None,
+            shadow_gesture: None,
             alt_copy: None,
             gizmo_click: None,
             drag_moved: Vec2::ZERO,
@@ -1418,6 +1443,12 @@ impl Editor {
         true
     }
 
+    /// Does the tool in hand draw, merging or keeping apart what it draws?
+    pub fn has_drawing_mode(&self) -> bool {
+        let mut slots = self.style.drawing_modes;
+        slots.slot_mut(self.tool(), self.style.brush.kind).is_some()
+    }
+
     /// **`J`: flip the current tool's Merge/Object Drawing**, as in Animate.
     /// The Brush flips only its current kind. Tools that do not draw ignore it.
     pub fn toggle_drawing_mode(&mut self) {
@@ -1494,7 +1525,8 @@ impl Editor {
                 let scene = self.doc.scene();
                 let frame = self.current_frame;
                 scene.find_object_at(frame, *id).or_else(|| scene.find_object(*id)).map(|(layer, object)| {
-                    scene.layers().inherited_transform(layer, frame) * scene.pivot_of(object)
+                    let at = scene.pivot_of(object);
+                    layer_to_seen(scene, layer, frame, at) * at
                 })
             }
             many => {
@@ -1527,8 +1559,7 @@ impl Editor {
                     let at = scene
                         .find_object_at(frame, id)
                         .or_else(|| scene.find_object(id))
-                        .and_then(|(layer, _)| invert(scene.layers().inherited_transform(layer, frame)))
-                        .map_or(at, |back| back * at);
+                        .map_or(at, |(layer, _)| seen_to_layer(scene, layer, frame, at) * at);
                     scene.set_pivot_at(frame, id, at);
                 });
             }
@@ -1643,6 +1674,8 @@ impl Editor {
     /// "per-document caches... reset on switch" requirement in D2
     /// (docs/DOCUMENTS_PLAN.md).
     pub fn swap_document(&mut self, doc: Document, view: DocView) -> (Document, DocView) {
+        // An open Pen path belongs to the document it was drawn in.
+        self.finish_pen();
         let old_view = DocView {
             camera: std::mem::replace(&mut self.camera, view.camera),
             selection: std::mem::replace(&mut self.selection, view.selection),
@@ -1775,6 +1808,10 @@ impl Editor {
     /// F6. Clamping to the current length would make the document impossible
     /// to lengthen. The bound is only there to stop an absurd value.
     pub fn set_frame(&mut self, frame: u32) {
+        // A frame change puts an open Pen path down on the frame it was drawn on.
+        if frame.min(MAX_FRAME) != self.current_frame {
+            self.finish_pen();
+        }
         self.current_frame = frame.min(MAX_FRAME);
         self.prune_selection();
     }
@@ -2738,6 +2775,10 @@ impl Editor {
     pub fn set_tool(&mut self, tool: ToolId) {
         if tool.is_ready() {
             let changed = self.machine.tool() != tool;
+            // An open Pen path is put down before the tool goes.
+            if changed {
+                self.finish_pen();
+            }
             self.machine.set_tool(tool);
             // **Bring the tool's settings to the front.**
             //
@@ -2769,6 +2810,103 @@ impl Editor {
         }
     }
 
+    /// Is a Pen path open, with anchors laid and not yet finished?
+    pub fn pen_open(&self) -> bool {
+        self.machine.pen_open()
+    }
+
+    /// **Finish the Pen's open path**: two anchors or more are added to the
+    /// layer as one shape and one undo step, fewer are dropped. The Pen
+    /// does this for Enter, Escape, a double-click, another tool, a frame,
+    /// scene, symbol or document change, saving, and any command but Undo,
+    /// Redo, Delete and the zoom ones. Does nothing with no path open.
+    pub fn finish_pen(&mut self) {
+        if !self.machine.pen_open() {
+            // A press still held with nothing laid is nothing to finish.
+            return;
+        }
+        let action = self.machine.pen_finish(&self.style);
+        self.apply(action);
+        self.doc.end_gesture();
+    }
+
+    /// **Take the Pen's last anchor back** (Undo, Delete, Backspace with a
+    /// path open). The document is left alone. Returns whether there was a
+    /// path.
+    pub fn pen_pop_anchor(&mut self) -> bool {
+        self.machine.pen_pop()
+    }
+
+    /// **The Pen on the selected shape, with no path open**: a click on one of
+    /// its segments adds an anchor there without changing the curve, a click on
+    /// one of its anchors takes that anchor out (the path closes up round the
+    /// gap). Anywhere else the press starts a new path, and this says no.
+    fn pen_edits_selected_shape(&mut self, screen: Point) -> bool {
+        if self.machine.tool() != ToolId::Pen || self.machine.pen_open() {
+            return false;
+        }
+        let Some((id, _, shape)) = self.subselected_shape() else {
+            return false;
+        };
+        // Where the shape is seen: through its layer's parent and depth.
+        let Some(back) = self.seen_transform(id).and_then(invert) else {
+            return false;
+        };
+        let local = back * self.screen_to_edit(screen);
+        // The reach is in the shape's own units: through the inverse's scale.
+        let reach = crate::tools::ANCHOR_GRAB_PX / self.tool_zoom.max(f64::MIN_POSITIVE)
+            * back.determinant().abs().sqrt();
+        let (label, path) = if let Some(anchor) = buzz_geom::nearest_anchor(&shape.path, local, reach) {
+            // A path left with fewer than two anchors is no path: it stays.
+            match buzz_geom::delete_anchors(&shape.path, &[anchor.element]) {
+                Some(path) => ("Delete Anchor", path),
+                None => return true,
+            }
+        } else if let Some(hit) = buzz_geom::nearest_segment(&shape.path, local)
+            .filter(|hit| hit.distance <= reach)
+        {
+            let mut path = shape.path.clone();
+            if buzz_geom::split_segment(&mut path, hit.element, hit.t).is_none() {
+                return false;
+            }
+            ("Add Anchor", path)
+        } else {
+            return false;
+        };
+        let at = self.edit_at();
+        self.doc.edit(label, |scene| {
+            update_shape(scene, at, id, |s| s.path = path.clone());
+        });
+        // Element indices have shifted; no anchor is selected now.
+        self.anchor_selection = Some((id, Vec::new()));
+        self.doc.end_gesture();
+        true
+    }
+
+    /// The pointer moved over the stage with no button down: with a Pen path
+    /// open, where its rubber band now ends.
+    pub fn pen_hover(&mut self, screen: Point) {
+        if self.machine.tool() != ToolId::Pen || !self.machine.pen_open() {
+            return;
+        }
+        self.refresh_tool_style(screen);
+        let doc = self.snap_for_tool(self.screen_to_edit(screen));
+        self.machine.pen_hover(doc);
+    }
+
+    /// **Up and Down while a Rectangle is dragged out** raise and lower its
+    /// corner radius, as in Animate. Returns whether it took the key.
+    pub fn bump_corner_radius(&mut self, by: f64) -> bool {
+        if self.machine.tool() != ToolId::Rectangle || !self.machine.is_active() {
+            return false;
+        }
+        let radius = (self.style.rect_corner_radius + by).clamp(0.0, 2000.0);
+        self.style.rect_corner_radius = radius;
+        self.tool_style.rect_corner_radius = radius;
+        self.status = Some(format!("Corner radius {radius:.0}"));
+        true
+    }
+
     fn tool_context(&self) -> ToolContext<'_> {
         ToolContext {
             style: &self.tool_style,
@@ -2790,11 +2928,22 @@ impl Editor {
             return None;
         }
         let id = self.selection.iter().next()?;
-        let (_, object) = self.doc.scene().find_object(id)?;
+        // The playhead's copy: a shape carried on by F6 keeps its id, and an
+        // earlier keyframe's outline is not the one on screen.
+        let (_, object) = self.doc.scene().find_object_at(self.current_frame, id)?;
         let ObjectKind::Shape(shape) = &object.kind else {
             return None;
         };
         Some((id, object, shape))
+    }
+
+    /// **Where an object's own space is drawn**, in the space the pointer works
+    /// in: its transform, and the parenting and depth of its layer.
+    fn seen_transform(&self, id: ObjectId) -> Option<Affine> {
+        let scene = self.doc.scene();
+        let (layer, object) = scene.find_object_at(self.current_frame, id)?;
+        let near = object.transform * Point::ORIGIN;
+        Some(layer_to_seen(scene, layer, self.current_frame, near) * object.transform)
     }
 
     /// Which of the selected shape's anchors are selected, as element indices.
@@ -2833,7 +2982,10 @@ impl Editor {
     /// same transform [`Self::selected_anchors`] uses, so a handle is drawn and
     /// grabbed where its anchor is.
     fn handles_of(&self, elements: &[usize]) -> Vec<buzz_geom::Handle> {
-        let Some((_, object, shape)) = self.subselected_shape() else {
+        let Some((id, _, shape)) = self.subselected_shape() else {
+            return Vec::new();
+        };
+        let Some(seen) = self.seen_transform(id) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -2862,8 +3014,8 @@ impl Editor {
                     out.push(buzz_geom::Handle {
                         element,
                         side,
-                        point: object.transform * point,
-                        anchor: object.transform * anchor,
+                        point: seen * point,
+                        anchor: seen * anchor,
                         smooth,
                     });
                 }
@@ -2892,26 +3044,20 @@ impl Editor {
     /// Empty unless exactly one shape is selected, matching Animate: the
     /// Subselection tool edits one path at a time.
     pub fn selected_anchors(&self) -> Vec<buzz_geom::Anchor> {
-        if self.selection.len() != 1 {
-            return Vec::new();
-        }
-        let Some(id) = self.selection.iter().next() else {
+        let Some((id, _, shape)) = self.subselected_shape() else {
             return Vec::new();
         };
-        let Some((_, object)) = self.doc.scene().find_object(id) else {
-            return Vec::new();
-        };
-        let ObjectKind::Shape(shape) = &object.kind else {
+        let Some(seen) = self.seen_transform(id) else {
             return Vec::new();
         };
 
-        // Reported in world space so hit-testing can compare against the
+        // Reported where it is drawn so hit-testing can compare against the
         // pointer without the caller knowing about the object's transform.
         buzz_geom::anchors(&shape.path)
             .into_iter()
             .map(|a| buzz_geom::Anchor {
                 element: a.element,
-                point: object.transform * a.point,
+                point: seen * a.point,
             })
             .collect()
     }
@@ -2930,7 +3076,8 @@ impl Editor {
             return None;
         }
         let id = self.selection.iter().next()?;
-        let (_, object) = self.doc.scene().find_object(id)?;
+        let (_, object) = self.doc.scene().find_object_at(self.current_frame, id)?;
+        let seen = self.seen_transform(id)?;
         let ObjectKind::Shape(shape) = &object.kind else {
             return None;
         };
@@ -2948,10 +3095,10 @@ impl Editor {
         };
         Some((
             buzz_scene::GradientHandles {
-                center: object.transform * local.center,
-                end: object.transform * local.end,
-                width: object.transform * local.width,
-                focus: object.transform * local.focus,
+                center: seen * local.center,
+                end: seen * local.end,
+                width: seen * local.width,
+                focus: seen * local.focus,
             },
             kind,
         ))
@@ -2967,19 +3114,12 @@ impl Editor {
         let Some(id) = self.selection.iter().next() else {
             return;
         };
-        let Some((_, object)) = self.doc.scene().find_object(id) else {
-            return;
-        };
         // A shape scaled to nothing has no inverse, and there would be no
         // sensible place to put the grip anyway.
-        let det = {
-            let c = object.transform.as_coeffs();
-            c[0] * c[3] - c[1] * c[2]
-        };
-        if det.abs() <= f64::MIN_POSITIVE {
+        let Some(back) = self.seen_transform(id).and_then(invert) else {
             return;
-        }
-        let local = object.transform.inverse() * to;
+        };
+        let local = back * to;
         let at = self.edit_at();
 
         self.doc.edit("Gradient Transform", |scene| {
@@ -3049,7 +3189,7 @@ impl Editor {
             ToolId::Rectangle | ToolId::Oval | ToolId::PolyStar | ToolId::Line | ToolId::Pen
         ) {
             let stroke = self.style.stroke_for_new_shape();
-            let strokes = stroke.is_some_and(|(_, width, hairline)| hairline || width > 0.0);
+            let strokes = stroke.is_some_and(|(_, width, hairline, _)| hairline || width > 0.0);
             let fills = self.style.fill_enabled
                 && !matches!(self.tool(), ToolId::Line | ToolId::Pen);
             return strokes || fills;
@@ -3071,7 +3211,20 @@ impl Editor {
 
     /// Document-space tolerance equivalent to a few screen pixels.
     pub(crate) fn pick_tolerance(&self) -> f64 {
-        PICK_TOLERANCE_PX / self.camera.zoom.max(f64::MIN_POSITIVE)
+        PICK_TOLERANCE_PX / self.edit_zoom()
+    }
+
+    /// **Screen pixels to one unit of the open timeline**: the view's zoom and
+    /// the size a symbol opened on the stage is drawn at. With the zoom alone, a
+    /// few pixels' reach inside a character shown at a third of its size was a
+    /// pixel and a half, and its edges could hardly be caught.
+    pub(crate) fn edit_zoom(&self) -> f64 {
+        let place = self
+            .edit_to_stage()
+            .as_affine()
+            .map_or(1.0, |a| a.determinant().abs().sqrt());
+        let zoom = self.camera.zoom * place;
+        if zoom.is_finite() && zoom > 0.0 { zoom } else { self.camera.zoom.max(f64::MIN_POSITIVE) }
     }
 
     // -- pointer input ------------------------------------------------------
@@ -3243,6 +3396,12 @@ impl Editor {
         pressure: Option<f64>,
     ) {
         self.refresh_tool_style(screen);
+        // **The Shadow row selected**: a press picks and grabs a shadow, and
+        // nothing else (no marquee of objects).
+        if self.shadow_stage_active() {
+            self.shadow_pointer_down(screen);
+            return;
+        }
         // A fresh press starts with no copy in hand, whatever became of the
         // last gesture (a release outside the window never arrives).
         self.alt_copy = None;
@@ -3250,6 +3409,9 @@ impl Editor {
         // Capture the visible circle before snapping or picking artwork under
         // it. A pivot can be outside its selection or over another object.
         self.machine.set_pivot_snapping(self.view.snap.any());
+        if self.pen_edits_selected_shape(screen) {
+            return;
+        }
         if self.pointer_on_pivot(screen) && let Some(pivot) = self.pivot() {
             let reach = self.transform_grab_at(screen);
             self.machine.begin_pivot_drag_in(self.screen_to_edit(screen), screen, pivot, self.selection_box(), reach);
@@ -3494,6 +3656,10 @@ impl Editor {
         pressure: Option<f64>,
     ) {
         self.refresh_tool_style(screen);
+        if self.shadow_gesture.is_some() {
+            self.shadow_pointer_move(screen, mods);
+            return;
+        }
         if self.rig_gesture.is_some() {
             // Unsnapped, for the same reason: an IK target that jumped to the
             // nearest edge would make posing feel like it was fighting back.
@@ -3546,6 +3712,10 @@ impl Editor {
     /// A pointer release the window has timed. See [`Self::pointer_move_at`].
     pub fn pointer_up_at(&mut self, screen: Point, time: Option<f64>, pressure: Option<f64>) {
         self.refresh_tool_style(screen);
+        if self.shadow_gesture.is_some() {
+            self.shadow_pointer_up();
+            return;
+        }
         if self.rig_gesture.is_some() {
             self.finish_rig_gesture(self.screen_to_edit(screen));
             self.doc.end_gesture();
@@ -3598,6 +3768,10 @@ impl Editor {
             gradient,
         };
         let gizmo_click = self.gizmo_click.take().filter(|(_, at)| (*at - screen).hypot() < CLICK_SLOP_PX);
+        let turned = self
+            .machine
+            .drag_ends()
+            .and_then(|(from, _)| self.turned_box_between(from, doc));
         let action = match self.machine.pointer_up_at(doc, screen, &ctx, time, pressure) {
             // **A click picks what is under the pointer**, not what snapping
             // pulled the pointer onto. Free Transform and Subselection snap (a
@@ -3607,10 +3781,23 @@ impl Editor {
             // behind it, and only the Selection tool, which does not snap,
             // chose what was clicked.
             ToolAction::PickAt { additive, .. } => ToolAction::PickAt { point: raw, additive },
+            // **Anchors swept on a turned view** are those inside the box shown.
+            ToolAction::SelectAnchors { mode, .. }
+                if turned.is_some() && self.machine.tool() == ToolId::Subselection =>
+            {
+                anchors_swept(&anchors, &turned, mode == crate::tools::AnchorSelect::Add, doc)
+            }
+            ToolAction::PickInRect { additive, .. }
+                if turned.is_some() && self.machine.tool() == ToolId::Subselection =>
+            {
+                anchors_swept(&anchors, &turned, additive, doc)
+            }
             action => action,
         };
 
+        self.turned_box = turned;
         self.apply(action);
+        self.turned_box = None;
         if let Some((id, _)) = gizmo_click {
             // A click, not a drag: the part under it, as the arrow picks it.
             self.selection.set(vec![id]);
@@ -3745,41 +3932,26 @@ impl Editor {
             ToolId::Brush | ToolId::Pencil | ToolId::Eraser | ToolId::Lasso | ToolId::Selection => {
                 point
             }
-            // **Free Transform's handles follow the pointer exactly** (user
-            // 2026-11-25: "scale and rotation, skew, squash shall all work
-            // smooth"). Snapping pulled the pointer onto the edges of nearby
-            // artwork — the part being transformed among them — so a turn
-            // inside a character jumped 14° on a 5° move and then stuck, and a
-            // corner or side handle lagged off the pointer. Animate snaps a
-            // move, not a scale, turn or skew; so does this.
-            ToolId::FreeTransform if self.free_transform_handle_drag(point) => point,
+            // **Free Transform follows the pointer exactly** (user 2026-11-25:
+            // "scale and rotation, skew, squash shall all work smooth").
+            // Snapping pulled the pointer onto the edges of nearby artwork —
+            // the part being transformed among them — so a turn inside a
+            // character jumped 14° on a 5° move and then stuck. The same pull
+            // made a *move* with it stick and then jump, which the arrow was
+            // freed from; they move alike, as they do in Animate.
+            ToolId::FreeTransform => point,
+            // **A click that takes what is under it, and a box on the view,
+            // place nothing.** Pulled onto a nearby edge, the bucket filled the
+            // neighbour of what was clicked and the Zoom box was not the one
+            // dragged.
+            ToolId::PaintBucket
+            | ToolId::InkBottle
+            | ToolId::Eyedropper
+            | ToolId::MagicWand
+            | ToolId::Zoom
+            | ToolId::Hand => point,
             _ => self.snap(point),
         }
-    }
-
-    /// Is the pointer at `at` scaling, turning or skewing with Free Transform —
-    /// a drag already doing so, or a press on a handle, the ring or an edge
-    /// that is about to (in Rotate Mode, anywhere on the selection)?
-    fn free_transform_handle_drag(&self, at: Point) -> bool {
-        if self.machine.transforming() {
-            return true;
-        }
-        if !self.machine.idle() {
-            return false;
-        }
-        let ctx = ToolContext {
-            style: &self.tool_style,
-            zoom: self.tool_zoom,
-            selection_bounds: self.selection_bounds_drawn(),
-            selection_box: self.selection_box(),
-            anchors: &[],
-            selected_anchors: &[],
-            handles: &[],
-            pivot: self.pivot(),
-            gradient: None,
-        };
-        self.machine.press_on_gizmo(at, &ctx)
-            || self.machine.rotate_only() && ctx.selection_box.is_some_and(|b| b.contains(at))
     }
 
     /// Snap a document point using the current view settings.
@@ -3799,13 +3971,26 @@ impl Editor {
             point.y + reach,
         );
         let frame = self.current_frame;
-        let edges: Vec<Rect> = self
-            .doc
-            .scene()
+        let scene = self.doc.scene();
+        // **Never onto the shape being reshaped**: its edge is where the dragged
+        // point is, so each move was pulled back to the last one and the point
+        // stuck, then jumped.
+        let reshaped = match self.machine.tool() {
+            ToolId::Subselection | ToolId::GradientTransform => self.selection.ids(),
+            _ => Vec::new(),
+        };
+        let reshaped = reshaped.as_slice();
+        let edges: Vec<Rect> = scene
             .layers()
             .drawable_at(frame)
-            .flat_map(|l| l.objects_at(frame).iter())
-            .map(|o| o.bounds())
+            .flat_map(|l| {
+                // Where it is drawn: through its layer's parent and depth.
+                let place = layer_to_seen(scene, l.id, frame, Point::ORIGIN);
+                l.objects_at(frame)
+                    .iter()
+                    .filter(move |o| !reshaped.contains(&o.id))
+                    .map(move |o| place.transform_rect_bbox(o.bounds()))
+            })
             .filter(|b| b.overlaps(around))
             .take(256)
             .collect();
@@ -3827,10 +4012,10 @@ impl Editor {
         label: &'static str,
         edit: impl Fn(&mut buzz_geom::BezPath, Affine),
     ) {
-        let Some((id, object, _)) = self.subselected_shape() else {
+        let Some((id, _, _)) = self.subselected_shape() else {
             return;
         };
-        let Some(back) = invert(object.transform) else {
+        let Some(back) = self.seen_transform(id).and_then(invert) else {
             return;
         };
         let at = self.edit_at();
@@ -4111,7 +4296,7 @@ impl Editor {
             ToolAction::ApplyStroke { point } => {
                 let tolerance = self.pick_tolerance();
                 let stroke = self.style.stroke_for_new_shape();
-                if let (Some(id), Some((color, width, hairline))) =
+                if let (Some(id), Some((color, width, hairline, stroke_kind))) =
                     (self.object_at(point, tolerance), stroke)
                 {
                     let at = self.edit_at();
@@ -4122,6 +4307,7 @@ impl Editor {
                                 width,
                                 hairline,
                                 swatch: None,
+                                dash: stroke_kind.into(),
                             })
                         });
                     });
@@ -4183,6 +4369,26 @@ impl Editor {
                 self.camera.zoom_by_at(factor, at_screen);
             }
 
+            // The dragged box, as it sits on the stage, fills the view.
+            ToolAction::ZoomBox { rect } => {
+                let to_stage = self.edit_to_stage();
+                let corners = [
+                    Point::new(rect.x0, rect.y0),
+                    Point::new(rect.x1, rect.y0),
+                    Point::new(rect.x1, rect.y1),
+                    Point::new(rect.x0, rect.y1),
+                ]
+                .map(|c| to_stage.map_point(c));
+                if let [Some(a), Some(b), Some(c), Some(d)] = corners {
+                    let bounds = match self.turned_box.map(|t| (to_stage.map_point(t.ends.0), to_stage.map_point(t.ends.1))) {
+                        // The box on screen, not the turned one round it.
+                        Some((Some(from), Some(to))) => Rect::from_points(from, to),
+                        _ => Rect::from_points(a, c).union_pt(b).union_pt(d),
+                    };
+                    self.camera.fit_to_rect(bounds, 1.0);
+                }
+            }
+
             ToolAction::Deselect => self.selection.clear(),
 
             ToolAction::SetTransformPoint { at } => self.set_pivot(at),
@@ -4205,7 +4411,7 @@ impl Editor {
     /// and floods everything else.
     fn shape_has_fill(&self, id: ObjectId) -> bool {
         matches!(
-            self.doc.scene().find_object(id),
+            self.doc.scene().find_object_at(self.current_frame, id),
             Some((_, o)) if matches!(&o.kind, ObjectKind::Shape(s) if s.fill.is_some())
         )
     }
@@ -4346,7 +4552,7 @@ impl Editor {
         let frame = self.current_frame;
         let hit = self.object_at(point, 0.0).filter(|id| self.shape_has_fill(*id));
         let outlined = hit.filter(|id| {
-            matches!(self.doc.scene().find_object(*id), Some((_, o)) if matches!(&o.kind, ObjectKind::Shape(s) if s.stroke.is_some()))
+            matches!(self.doc.scene().find_object_at(self.current_frame, *id), Some((_, o)) if matches!(&o.kind, ObjectKind::Shape(s) if s.stroke.is_some()))
         });
         if let Some(id) = outlined {
             self.doc.edit("Clear Fill", |scene| {
@@ -4433,7 +4639,7 @@ impl Editor {
         }
         let change = Affine::rotate((now.1 - then.1).to_radians()) * Affine::scale(now.0 / then.0);
         let textured = |e: &Self, id: &ObjectId| {
-            matches!(e.doc.scene().find_object(*id), Some((_, o)) if matches!(&o.kind, ObjectKind::Shape(s) if matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Image(_)))))
+            matches!(e.doc.scene().find_object_at(e.current_frame, *id), Some((_, o)) if matches!(&o.kind, ObjectKind::Shape(s) if matches!(s.fill.as_ref().map(|f| &f.paint), Some(Paint::Image(_)))))
         };
         let selected: Vec<ObjectId> = self.selection.ids().into_iter().filter(|id| textured(self, id)).collect();
         let targets: Vec<ObjectId> = if selected.is_empty() {
@@ -4571,6 +4777,8 @@ impl Editor {
         let frame = self.current_frame;
         let auto = self.auto_keyframe;
         let mut created: Option<ObjectId> = None;
+        let near = shape.path.bounding_box().center();
+        let to = seen_to_layer(self.doc.scene(), layer, frame, near);
 
         self.doc.edit(label, |scene| {
             // Auto Keyframe applies to *drawing* as much as to changing what is
@@ -4583,9 +4791,9 @@ impl Editor {
             // rotation of the drawn shape about the stage centre.
             for t in &mirrors {
                 let copy = mirror_shape(&shape, *t);
-                lay_shape(scene, layer, frame, merge, copy);
+                lay_shape(scene, layer, frame, merge, carry_shape(copy, to));
             }
-            created = lay_shape(scene, layer, frame, merge, shape);
+            created = lay_shape(scene, layer, frame, merge, carry_shape(shape, to));
         });
 
         // Animate leaves a freshly drawn shape selected in object-drawing mode
@@ -4647,9 +4855,11 @@ impl Editor {
 
         let mirrors = self.symmetry_mirrors();
         let mut copies: Vec<ShapeData> = mirrors.iter().map(|t| mirror_shape(&shape, *t)).collect();
+        let to = seen_to_layer(self.doc.scene(), layer, frame, shape.path.bounding_box().center());
         copies.push(shape);
         let copies: Vec<ShapeData> = copies
             .into_iter()
+            .map(|s| carry_shape(s, to))
             .filter_map(|s| {
                 clip_for_paint_mode(self.doc.scene(), layer, frame, mode, target, &selected, s)
             })
@@ -4753,12 +4963,13 @@ impl Editor {
         let frame = self.current_frame;
         let auto = self.auto_keyframe;
         let mut created: Option<ObjectId> = None;
+        let to = seen_to_layer(self.doc.scene(), layer, frame, at);
         self.doc.edit("Text", |scene| {
             ensure_keyframe_for_drawing(scene, layer, frame, auto);
             created = scene.add_shape_at(layer, frame, ShapeData::filled(path.clone(), color));
             if let Some(id) = created {
                 scene.update_object_at(frame, id, |o| {
-                    o.transform = Affine::translate(at.to_vec2());
+                    o.transform = to * Affine::translate(at.to_vec2());
                     o.text = Some(data.clone());
                 });
             }
@@ -5066,8 +5277,8 @@ impl Editor {
             .ids()
             .into_iter()
             .filter_map(|id| {
-                let (layer, _) = scene.find_object(id)?;
-                let follows = scene.layers().inherited_transform(layer, frame);
+                let (layer, object) = scene.find_object(id)?;
+                let follows = layer_to_seen(scene, layer, frame, object.transform * Point::ORIGIN);
                 let local = match invert(follows) {
                     Some(back) => back * transform * follows,
                     // A parent collapsed to nothing cannot be undone; the
@@ -5197,6 +5408,9 @@ impl Editor {
                 None => vec![(frame, at)],
             };
             for (frame, at) in stops {
+                // The rub is where the user sees it; the shapes are where the
+                // layer keeps them, so each is taken as it is *drawn*.
+                let drawn = seen_to_layer(scene, layer, frame, path.bounding_box().center()).inverse();
                 let ids: Vec<(ObjectId, Affine)> = scene
                     .layers()
                     .get(layer)
@@ -5218,7 +5432,8 @@ impl Editor {
                     })
                     .unwrap_or_default();
 
-                for (id, transform) in ids {
+                for (id, stored) in ids {
+                    let transform = drawn * stored;
                     // **Into the shape's own coordinates.** The rub is traced in
                     // edit space but a shape's path is stored under its transform,
                     // so a moved or scaled shape was cut by a rub moved and scaled
@@ -5345,7 +5560,7 @@ impl Editor {
                                 },
                             );
                             if let Some(offcut) = offcut {
-                                scene.update_object_at(frame, offcut, |o| o.transform = transform);
+                                scene.update_object_at(frame, offcut, |o| o.transform = stored);
                             }
                         }
                     }
@@ -5462,7 +5677,6 @@ impl Editor {
             // against the pose its symbol shows on frame 30, not the one on
             // screen (frame 6 of the symbol), so the click landed on empty
             // artwork and nothing was selected.
-            let elapsed = elapsed_on(layer, frame);
             for object in layer.objects_at(frame) {
                 if !object.visible || object.locked {
                     continue;
@@ -5476,7 +5690,7 @@ impl Editor {
                     // Edge-on: nothing on screen to click.
                     None => continue,
                 };
-                if object_contains(scene, object, local, local_tolerance, elapsed, 0, table) {
+                if object_contains(scene, object, local, local_tolerance, Playing::on(layer, frame), 0, table) {
                     hits.push((object.id, layer.alpha as f32 * object_opacity(object)));
                 }
             }
@@ -5504,9 +5718,7 @@ impl Editor {
     /// tip, at the zoom and turn it is shown at, and that pixel is the colour.
     /// `None` when no GPU renderer could be made here.
     pub fn seen_color_at(&mut self, screen: Point) -> Option<Color> {
-        if self.seen.is_none() {
-            self.seen = Some(SeenSampler::new().map_err(|e| tracing::warn!("the colour picker cannot read the stage ({e:#}); it reads the artwork's paint")));
-        }
+        self.wait_for_seen();
         let Some(Ok(mut sampler)) = self.seen.take() else {
             self.seen = Some(Err(()));
             return None;
@@ -5526,13 +5738,48 @@ impl Editor {
         picked
     }
 
+    /// **Start the colour picker's renderer without waiting for it**, and say
+    /// whether it is ready. Made on the spot it stopped the whole window for two
+    /// to six seconds the first time the pointer crossed the stage with the
+    /// Eyedropper in hand.
+    pub fn warm_seen(&mut self) -> bool {
+        if self.seen.is_some() {
+            return true;
+        }
+        match &self.seen_coming {
+            Some(coming) => match coming.try_recv() {
+                Ok(made) => self.seen = Some(made),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.seen = Some(Err(())),
+            },
+            None => {
+                let (send, coming) = std::sync::mpsc::channel();
+                let started = std::thread::Builder::new().name("colour picker".into()).spawn(move || {
+                    let _ = send.send(SeenSampler::made());
+                });
+                if started.is_ok() {
+                    self.seen_coming = Some(coming);
+                }
+                return false;
+            }
+        }
+        self.seen_coming = None;
+        true
+    }
+
+    /// The renderer, waited for if it is on its way, made here if it is not.
+    fn wait_for_seen(&mut self) {
+        if self.seen.is_none() {
+            let coming = self.seen_coming.take().and_then(|coming| coming.recv().ok());
+            self.seen = Some(coming.unwrap_or_else(SeenSampler::made));
+        }
+    }
+
     /// **The stage as seen through `camera`**, `width` by `height` pixels:
     /// drawn once more through its own encode, as [`Self::seen_color_at`]
     /// does for one pixel. `None` when no GPU renderer could be made here.
     pub fn seen_frame(&mut self, camera: Camera, width: u32, height: u32) -> Option<buzz_export::Frame> {
-        if self.seen.is_none() {
-            self.seen = Some(SeenSampler::new().map_err(|e| tracing::warn!("the stage cannot be read back ({e:#})")));
-        }
+        self.wait_for_seen();
         let Some(Ok(mut sampler)) = self.seen.take() else {
             self.seen = Some(Err(()));
             return None;
@@ -5690,7 +5937,6 @@ impl Editor {
                 Some(back) => back * local,
                 None => local,
             };
-            let elapsed = elapsed_on(layer, frame);
             for object in layer.objects_at(frame) {
                 if !object.visible || (object.locked && !locked) {
                     continue;
@@ -5699,7 +5945,7 @@ impl Editor {
                     continue;
                 };
                 if let Some(paint) =
-                    sampled_paint(scene, object, local, tolerance, elapsed, 0, &table)
+                    sampled_paint(scene, object, local, tolerance, Playing::on(layer, frame), 0, &table)
                 {
                     hit = Some(paint);
                 }
@@ -6270,7 +6516,7 @@ impl Editor {
     /// of those, so the caller can treat the double-click as it always did.
     fn connected_pieces(&self, id: ObjectId) -> Option<Vec<ObjectId>> {
         let scene = self.doc.scene();
-        let (_, object) = scene.find_object(id)?;
+        let (_, object) = scene.find_object_at(self.current_frame, id)?;
         let ObjectKind::Shape(seed) = &object.kind else {
             return None;
         };
@@ -6369,9 +6615,7 @@ impl Editor {
         true
     }
 
-    /// Objects that the `rect` overlaps, matching Animate's marquee — a shape
-    /// counts as soon as any of it enters the box, not only when it is fully
-    /// inside it.
+    /// Objects wholly inside the `rect`, as Animate's marquee takes them.
     ///
     /// Sweeps every frame Edit Multiple Frames is showing, so a marquee round
     /// a whole scene picks up all of it — which is the gesture the mode exists
@@ -6388,7 +6632,29 @@ impl Editor {
         out
     }
 
-    /// Objects the `rect` overlaps on one particular frame.
+    /// The corners of the box being dragged out: the press, and the pointer.
+    pub fn drag_ends(&self) -> Option<(Point, Point)> {
+        self.machine.drag_ends()
+    }
+
+    /// The box from `from` to `to` as it is on screen, if the view is turned and
+    /// it is more than a click.
+    fn turned_box_between(&self, from: Point, to: Point) -> Option<TurnedBox> {
+        let place = self.edit_to_stage().as_affine()?;
+        let at = |p: Point| self.camera.doc_to_screen(place * p);
+        let (o, x, y) = (at(Point::ORIGIN), at(Point::new(1.0, 0.0)), at(Point::new(0.0, 1.0)));
+        let to_screen = Affine::new([x.x - o.x, x.y - o.y, y.x - o.x, y.y - o.y, o.x, o.y]);
+        let [a, b, c, d, ..] = to_screen.as_coeffs();
+        // Square to the screen, mirrored or not: the rectangle is the box.
+        if b.abs().max(c.abs()) <= 1e-6 * a.abs().max(d.abs()) {
+            return None;
+        }
+        let on_screen = Rect::from_points(to_screen * from, to_screen * to);
+        (on_screen.width().hypot(on_screen.height()) > CLICK_SLOP_PX)
+            .then_some(TurnedBox { to_screen, on_screen, ends: (from, to) })
+    }
+
+    /// Objects wholly inside the `rect` on one particular frame.
     fn objects_in_frame(&self, rect: Rect, frame: u32) -> Vec<ObjectId> {
         let scene = self.doc.scene();
         // Resolved through the library, for the reason `Scene::symbol_bounds`
@@ -6422,7 +6688,21 @@ impl Editor {
                     continue;
                 }
                 let bounds = scene.resolved_bounds_with(object, &table);
-                if in_layer.contains_rect(bounds) {
+                let held = match &self.turned_box {
+                    Some(turned) => {
+                        let seen = layer_to_seen(scene, layer.id, frame, bounds.center());
+                        [
+                            Point::new(bounds.x0, bounds.y0),
+                            Point::new(bounds.x1, bounds.y0),
+                            Point::new(bounds.x1, bounds.y1),
+                            Point::new(bounds.x0, bounds.y1),
+                        ]
+                        .iter()
+                        .all(|p| turned.holds(seen * *p))
+                    }
+                    None => in_layer.contains_rect(bounds),
+                };
+                if held {
                     out.push(object.id);
                 }
             }
@@ -6496,7 +6776,10 @@ impl Editor {
         // object stacked on top. See `fusable_paint`.
         let merge = self.style.drawing_mode_for(ToolId::Brush, buzz_ui::BrushKind::Raster)
             == buzz_ui::DrawingMode::MergeShape;
-        let fuse = merge
+        let area = canvas.area();
+        let to = seen_to_layer(self.doc.scene(), layer, frame, area.center());
+        // Pixels can only be fused where the layer draws them square and at size.
+        let fuse = (merge && to == Affine::IDENTITY)
             .then(|| self.fusable_paint(layer, frame, canvas, brush))
             .flatten();
 
@@ -6561,9 +6844,9 @@ impl Editor {
                 }
             };
             for t in &mirrors {
-                place(scene, mirror_shape(&shape, *t));
+                place(scene, carry_shape(mirror_shape(&shape, *t), to));
             }
-            painted = place(scene, shape);
+            painted = place(scene, carry_shape(shape, to));
         });
         self.doc.end_gesture();
         match painted {
@@ -6717,10 +7000,12 @@ impl Editor {
             // watching stays the selected one — the rule `add_shape`
             // follows, and the reason an effect brush under a mirror still
             // leaves you holding the piece you drew.
+            let to = seen_to_layer(scene, layer, frame, middle_of(&shapes));
             for t in &mirrors {
-                let copies = shapes.iter().map(|s| mirror_shape(s, *t)).collect();
+                let copies = shapes.iter().map(|s| carry_shape(mirror_shape(s, *t), to)).collect();
                 place(scene, layer, frame, copies);
             }
+            let shapes = shapes.into_iter().map(|s| carry_shape(s, to)).collect();
             created = place(scene, layer, frame, shapes);
         });
         self.doc.end_gesture();
@@ -6775,6 +7060,9 @@ impl Editor {
                 }
             });
 
+            // One place for the whole cycle, the frame it was drawn on: from
+            // there it travels with the layer's parent like any other artwork.
+            let mut to: Option<Affine> = None;
             for (i, pieces) in frames.into_iter().enumerate() {
                 if pieces.is_empty() {
                     continue;
@@ -6796,10 +7084,12 @@ impl Editor {
                 // Every frame of the cycle is mirrored, not just the first:
                 // a wave drawn under a mirror has to loop on both sides or the
                 // two halves drift apart as it plays.
+                let to = *to.get_or_insert_with(|| seen_to_layer(scene, layer, start, middle_of(&shapes)));
                 for t in &mirrors {
-                    let copies = shapes.iter().map(|s| mirror_shape(s, *t)).collect();
+                    let copies = shapes.iter().map(|s| carry_shape(mirror_shape(s, *t), to)).collect();
                     place_artwork(scene, layer, frame, copies);
                 }
+                let shapes = shapes.into_iter().map(|s| carry_shape(s, to)).collect();
                 let placed = place_artwork(scene, layer, frame, shapes);
                 // The first frame's drawing is the one selected afterwards:
                 // it is the frame the user was looking at while drawing.
@@ -6925,7 +7215,7 @@ impl Editor {
         let mut taken = Vec::new();
         self.doc.edit(label, |scene| {
             for (layer, id, region) in cuts {
-                let Some(object) = scene.find_object(id).map(|(_, o)| Arc::clone(o)) else {
+                let Some(object) = scene.find_object_at(frame, id).map(|(_, o)| Arc::clone(o)) else {
                     continue;
                 };
                 let ObjectKind::Shape(shape) = &object.kind else {
@@ -7016,7 +7306,7 @@ impl Editor {
             }
             return;
         };
-        let Some((layer, object)) = scene.find_object(id).map(|(l, o)| (l, o.clone())) else {
+        let Some((layer, object)) = scene.find_object_at(frame, id).map(|(l, o)| (l, o.clone())) else {
             return;
         };
 
@@ -7076,6 +7366,19 @@ impl Editor {
 
     pub fn run(&mut self, command: Command) {
         use Command::*;
+        // **An open Pen path**: Undo and Delete take its last anchor back and
+        // touch nothing else; Redo and the zoom commands leave it be; anything
+        // else finishes it first.
+        if self.machine.pen_open() {
+            match command {
+                Undo | Delete => {
+                    self.machine.pen_pop();
+                    return;
+                }
+                Redo | ZoomIn | ZoomOut | ZoomActual | ZoomFitInWindow | ZoomShowFrame | ZoomShowAll => {}
+                _ => self.finish_pen(),
+            }
+        }
         match command {
             New => {
                 // **Ask, rather than assume.** A document's size and rate are
@@ -7161,6 +7464,10 @@ impl Editor {
                     self.light_frames = None;
                     return;
                 }
+                // **A shadow picked on the stage: Delete switches it off.**
+                if self.shadow_delete_picked() {
+                    return;
+                }
                 // **The Shadow row selected: Delete clears the keys in the
                 // picked run**, like Clear Keyframe — it deletes no stage objects.
                 if self.shadow_selected && self.doc.scene().shadow_layer().enabled {
@@ -7226,6 +7533,14 @@ impl Editor {
             // either.
             // Every frame of every layer — folders hold no frames of their
             // own — and what is on the current frame, as in Animate.
+            SelectAllFrames if self.shadow_selected => {
+                // User 2026-12-21: on the Shadow row, the whole row, not
+                // every layer.
+                let scene = self.doc.scene();
+                let end = scene.shadow_layer().last_frame().max(scene.stage_layers().frame_count().saturating_sub(1));
+                self.shadow_frames = Some((0, end));
+                self.current_frame = 0;
+            }
             SelectAllFrames => {
                 let scene = self.doc.scene();
                 let layers: Vec<LayerId> = scene
@@ -7246,6 +7561,8 @@ impl Editor {
                     self.light_row_selected = false;
                 }
             }
+            // A shadow picked on the stage: the arrows move its offset.
+            Nudge { x, y } if self.shadow_nudge(x, y) => {}
             Nudge { .. } if self.machine.rotate_only() => {
                 self.status =
                     Some("Rotate Mode is on \u{2014} Shift+Q to move the selection".into());
@@ -7932,6 +8249,7 @@ impl Editor {
             DeleteSymbol => self.delete_library_symbol(),
             SymbolToAsset => self.keep_symbol_as_asset(),
             ClearAllKeyframes => self.open_clear_keys_dialog(),
+            LineUpPoses => self.line_up_poses(),
             NextPose => self.step_pose(1),
             PreviousPose => self.step_pose(-1),
             NewLibraryFolder => self.new_library_folder(),
@@ -8273,7 +8591,7 @@ impl Editor {
             return false;
         }
 
-        let tolerance = crate::rigging::GRAB_PX / self.camera.zoom.max(f64::MIN_POSITIVE);
+        let tolerance = crate::rigging::GRAB_PX / self.edit_zoom();
         let rig = self.workspace.rig;
         // BM: bones are found only by the Bone tool (and only while shown) —
         // with any other tool the armature is just an object.
@@ -8776,7 +9094,7 @@ impl Editor {
     pub fn drop_library_media(&mut self, media: buzz_ui::library_panel::LibraryMedia, screen: Point) {
         match media {
             buzz_ui::library_panel::LibraryMedia::Picture(id) => {
-                let at = self.camera.screen_to_doc(screen);
+                let at = self.screen_to_edit(screen);
                 self.place_library_image(id, Some(at));
             }
             buzz_ui::library_panel::LibraryMedia::Sound(id) => self.place_library_sound(id),
@@ -8813,7 +9131,10 @@ impl Editor {
         };
 
         let stage = self.doc.scene().stage().size;
-        let centre = at.unwrap_or(self.camera.center);
+        let centre = match at {
+            Some(at) => seen_to_layer(self.doc.scene(), layer, self.current_frame, at) * at,
+            None => self.camera.center,
+        };
         let frame = self.current_frame;
         let (w, h) = (asset.width as f64, asset.height as f64);
         let fit = if fit_to_stage { (stage.width / w).min(stage.height / h).min(1.0) } else { 1.0 };
@@ -10536,6 +10857,38 @@ impl Editor {
         self.actions.report(outcome.trace, outcome.error, summary);
     }
 
+    /// **Line Up Poses** (user 2026-12-21): the set of the selected instance,
+    /// or every set in the document with nothing selected, at the owner's
+    /// height and on its feet, every frame already animated looking the same.
+    /// One undo step, and none when the sets are already lined up.
+    fn line_up_poses(&mut self) {
+        let frame = self.current_frame;
+        let scene = self.doc.scene();
+        let owner = self.selection.iter().find_map(|id| {
+            let (layer, object) = scene.find_object(id)?;
+            let here = scene.layers().get(layer)?.frames.objects_at(frame).iter().find(|o| o.id == id).cloned();
+            let shown = here.as_ref().unwrap_or(object).instance()?.symbol;
+            scene.library().symbol_set(shown).first().copied()
+        });
+        // Measured on a copy first: nothing moving means no undo step.
+        let mut probe = scene.clone();
+        let moved = match owner {
+            Some(owner) => buzz_scene::lineup::line_up_set(&mut probe, owner),
+            None => buzz_scene::lineup::line_up_all_sets(&mut probe),
+        };
+        if moved.is_empty() {
+            self.status = Some("The poses are already lined up".into());
+            return;
+        }
+        self.doc.edit("Line Up Poses", |scene| {
+            match owner {
+                Some(owner) => buzz_scene::lineup::line_up_set(scene, owner),
+                None => buzz_scene::lineup::line_up_all_sets(scene),
+            };
+        });
+        self.status = Some(format!("Lined up {} pose{}", moved.len(), if moved.len() == 1 { "" } else { "s" }));
+    }
+
     /// **Next / Previous Pose**: turn the selected character to the pose
     /// `step` along its linked poses (wrapping round) from the playhead on —
     /// what right-click ▸ Pose ▸ does, one key press at a time.
@@ -10800,6 +11153,8 @@ impl Editor {
     /// panel, the timeline's layer column and the Layer Depth view — so all
     /// three agree about what a click does.
     pub fn select_layer(&mut self, layer: LayerId) {
+        // An open Pen path belongs to the layer it was begun on.
+        self.finish_pen();
         self.selection
             .select_layer(self.doc.scene(), layer, self.current_frame);
     }
@@ -10811,6 +11166,7 @@ impl Editor {
 
     /// Select multiple layers at once and select their artwork on the current frame.
     pub fn select_layers(&mut self, layers: &[LayerId]) {
+        self.finish_pen();
         self.selection
             .select_layers(self.doc.scene(), layers, self.current_frame);
     }
@@ -10834,6 +11190,7 @@ impl Editor {
         if index == self.doc.active_scene() {
             return;
         }
+        self.finish_pen();
         self.doc.switch_scene(index);
         self.selection.clear();
         self.camera_selected = false;
@@ -10938,7 +11295,7 @@ impl Editor {
         // outline.
         let mut parts: Vec<(buzz_geom::Affine, ShapeData)> = Vec::new();
         for id in self.selection.iter() {
-            let Some((_, object)) = self.doc.scene().find_object(id) else {
+            let Some((_, object)) = self.doc.scene().find_object_at(self.current_frame, id) else {
                 continue;
             };
             object.flatten(buzz_geom::Affine::IDENTITY, &mut parts);
@@ -11186,12 +11543,13 @@ impl Editor {
                     None => &**object,
                 };
                 let instance = object.instance()?;
+                // Depth is not in it: `set_edit_shot` below carries that.
                 let follows = scene.layers().inherited_transform(layer, frame);
                 // The inner frame showing at this playhead, so the symbol
                 // opens on the pose that was double-clicked.
                 let inner = scene.library().get(instance.symbol).map(|symbol| {
                     let elapsed = scene.layers().get(layer).map(|l| elapsed_on(l, frame)).unwrap_or(0);
-                    instance.resolve_frame(symbol.kind, elapsed, symbol.length())
+                    instance.frame_shown(symbol.kind, frame, elapsed, symbol.length())
                 });
                 // Which instance was clicked, in which keyframe, so a
                 // protected edit can fork the symbol for this keyframe alone.
@@ -11253,7 +11611,9 @@ impl Editor {
             .selection
             .iter()
             .next()
-            .and_then(|id| self.doc.scene().find_object(id))
+            // The copy at the playhead: an earlier keyframe may hold another
+            // pose of the same character under the same id.
+            .and_then(|id| self.doc.scene().find_object_at(self.current_frame, id))
             .and_then(|(_, o)| o.instance())
             .map(|i| i.symbol);
 
@@ -11278,7 +11638,7 @@ impl Editor {
                     let instance = object.instance()?;
                     let symbol = scene.library().get(instance.symbol)?;
                     let elapsed = scene.layers().get(layer).map(|l| elapsed_on(l, frame)).unwrap_or(0);
-                    Some(instance.resolve_frame(symbol.kind, elapsed, symbol.length()))
+                    Some(instance.frame_shown(symbol.kind, frame, elapsed, symbol.length()))
                 });
         }
         let mut entered = false;
@@ -11335,7 +11695,7 @@ impl Editor {
                 return;
             }
         };
-        let at = self.camera.screen_to_doc(screen);
+        let at = self.screen_to_edit(screen);
         let stage = self.doc.scene().stage().size;
         let (w, h) = (asset.width as f64, asset.height as f64);
         let fit = (stage.width / w).min(stage.height / h).min(1.0);
@@ -11351,7 +11711,9 @@ impl Editor {
     }
 
     pub fn place_symbol_at(&mut self, symbol: buzz_scene::SymbolId, screen: Point) {
-        let at = self.camera.screen_to_doc(screen);
+        // Where the pointer is on the open timeline: through the document's
+        // camera and the place of a symbol opened on the stage.
+        let at = self.screen_to_edit(screen);
         self.place_symbol(symbol, at);
     }
 
@@ -11373,9 +11735,14 @@ impl Editor {
             if reaches {
                 scene.ensure_keyframe(layer, frame);
             }
-            placed = scene.add_instance_at(layer, frame, symbol, Affine::translate((at.x, at.y)));
+            let there = seen_to_layer(scene, layer, frame, at) * at;
+            placed = scene.add_instance_at(layer, frame, symbol, Affine::translate((there.x, there.y)));
             if let Some(id) = placed {
                 sync_placed(scene, frame, &[id]);
+                // The registration point is not the artwork: put the artwork's
+                // middle, as the stage shows it, under the pointer (user 2026-12-21).
+                let here = EditAt::exact(frame);
+                land_under(scene, here, frame, &[id], at);
             }
         });
         match placed {
@@ -11397,7 +11764,7 @@ impl Editor {
     /// point it was let go over — all inside the one "Place Asset" step, so a
     /// single undo removes it cleanly.
     pub fn place_asset_at(&mut self, asset: &buzz_doc::Asset, screen: Point) {
-        let at = self.camera.screen_to_doc(screen);
+        let at = self.screen_to_edit(screen);
         let frame = self.current_frame;
         let edit_at = self.edit_at();
         let library = self.assets.clone();
@@ -11441,24 +11808,10 @@ impl Editor {
             // What lands on frame N shows its own frame N (user 2026-12-19);
             // done before the box is measured, as another frame can differ.
             sync_placed(scene, frame, &arrived);
-            let mut union: Option<Rect> = None;
-            for object in scene.layers().iter().flat_map(|l| l.objects_at(frame).iter()).filter(|o| arrived.contains(&o.id)) {
-                let b = scene.resolved_bounds(object);
-                union = Some(union.map_or(b, |u: Rect| u.union(b)));
-            }
 
-            // Carry the whole of it so its middle lands under the drop.
-            if let Some(u) = union {
-                let delta = at - u.center();
-                if delta.hypot() > 0.0 {
-                    for id in &arrived {
-                        update_object(scene, edit_at, *id, |o| {
-                            o.transform = Affine::translate((delta.x, delta.y)) * o.transform;
-                        });
-                    }
-                    carry_rest_poses(scene, frame, &arrived, delta);
-                }
-            }
+            // Carry the whole of it so its middle lands under the drop, as
+            // the stage shows it (layer parenting, depth, camera; user 2026-12-21).
+            land_under(scene, edit_at, frame, &arrived, at);
 
             outcome = Some(Ok((report, arrived)));
         });
@@ -11687,6 +12040,8 @@ impl Editor {
             let owner = scene.library().symbol_set(id).first().copied();
             if let Some(owner) = owner {
                 scene.library_mut().include_in_set(owner, new_id);
+                // Same artwork, so nothing moves; kept lined up all the same (user 2026-12-21).
+                buzz_scene::lineup::line_up_set(scene, owner);
             }
             if let Some(object) = instance {
                 scene.update_object_at(frame, object, |o| {
@@ -12524,7 +12879,7 @@ impl Editor {
             let instance = object.instance().filter(|i| i.symbol == symbol)?;
             let def = scene.library().get(instance.symbol)?;
             let elapsed = scene.layers().get(layer).map(|l| elapsed_on(l, frame)).unwrap_or(0);
-            Some(instance.resolve_frame(def.kind, elapsed, def.length()))
+            Some(instance.frame_shown(def.kind, frame, elapsed, def.length()))
         })
     }
 
@@ -13538,7 +13893,7 @@ impl Editor {
         let scene = self.doc.scene();
         let mut found: Option<Color> = None;
         for id in self.selection.iter() {
-            let (_, object) = scene.find_object(id)?;
+            let (_, object) = scene.find_object_at(self.current_frame, id)?;
             let ObjectKind::Shape(shape) = &object.kind else {
                 continue;
             };
@@ -13626,7 +13981,7 @@ impl Editor {
         let scene = self.doc.scene();
         let mut found: Option<(buzz_scene::TextureRecipe, f64, f64)> = None;
         for id in self.selection.iter() {
-            let Some((_, object)) = scene.find_object(id) else {
+            let Some((_, object)) = scene.find_object_at(self.current_frame, id) else {
                 continue;
             };
             let ObjectKind::Shape(shape) = &object.kind else {
@@ -13673,7 +14028,7 @@ impl Editor {
             let scene = self.doc.scene();
             self.selection
                 .iter()
-                .filter_map(|id| match scene.find_object(id) {
+                .filter_map(|id| match scene.find_object_at(self.current_frame, id) {
                     Some((_, o)) => match &o.kind {
                         ObjectKind::Shape(s) => {
                             let bb = s.path.bounding_box();
@@ -14001,7 +14356,7 @@ impl Editor {
             let scene = self.doc.scene();
             self.selection
                 .iter()
-                .filter_map(|id| match scene.find_object(id) {
+                .filter_map(|id| match scene.find_object_at(self.current_frame, id) {
                     Some((_, o)) => match &o.kind {
                         ObjectKind::Shape(s) => Some((id, s.path.bounding_box())),
                         _ => None,
@@ -14246,6 +14601,7 @@ impl Editor {
                 | FrameOp::InsertBlankKeyframe
                 | FrameOp::ClearKeyframe
                 | FrameOp::ClearFrames
+                | FrameOp::ReverseFrames
         ) {
             return false;
         }
@@ -14338,6 +14694,38 @@ impl Editor {
                     scene.shadow_layer_mut().set_key(key);
                 }
             }
+            FrameOp::ReverseFrames => {
+                // User 2026-12-21: the run turned round as a layer's is — what
+                // is *shown* on each frame, not the keys' own frames. A key
+                // holds until the next, so a key governing frames [k, e) lands
+                // at first + last + 1 - e. What held into the run from before
+                // it counts as a key at `first`, and the frame after the run
+                // is pinned to what it showed, so nothing outside changes.
+                let layer = scene.shadow_layer();
+                let governing = |f: u32| layer.keys().iter().rev().find(|k| k.frame <= f).cloned();
+                let mut run: Vec<buzz_scene::ShadowKey> =
+                    layer.keys().iter().filter(|k| (first..=last).contains(&k.frame)).cloned().collect();
+                if !run.first().is_some_and(|k| k.frame == first)
+                    && let Some(held) = governing(first)
+                {
+                    run.insert(0, buzz_scene::ShadowKey { frame: first, ..held });
+                }
+                let after = (!layer.has_key_at(last + 1)).then(|| governing(last)).flatten();
+                if first < last && run.len() > 1 {
+                    for key in &run {
+                        scene.shadow_layer_mut().remove_key(key.frame);
+                    }
+                    if let Some(held) = after {
+                        scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { frame: last + 1, ..held });
+                    }
+                    let ends: Vec<u32> = run.iter().skip(1).map(|k| k.frame).chain([last + 1]).collect();
+                    for (key, end) in run.into_iter().zip(ends) {
+                        let frame = first + last + 1 - end;
+                        scene.shadow_layer_mut().set_key(buzz_scene::ShadowKey { frame, ..key });
+                    }
+                    changed = true;
+                }
+            }
             _ => {}
         });
         if count > 1 {
@@ -14356,6 +14744,8 @@ impl Editor {
             (FrameOp::ClearKeyframe | FrameOp::ClearFrames, false) => format!("The Shadow row has no keyframe at {frames}"),
             (FrameOp::InsertFrame, true) => format!("{count} frame{} inserted on the Shadow row at frame {}", if count == 1 { "" } else { "s" }, first + 1),
             (FrameOp::RemoveFrame, true) => format!("Removed {frames} from the Shadow row"),
+            (FrameOp::ReverseFrames, true) => format!("Reversed the Shadow keyframes at {frames}"),
+            (FrameOp::ReverseFrames, false) => "Pick two or more frames with a Shadow keyframe to reverse".into(),
             (_, true) => "Shadow keyframes moved".into(),
             (_, false) => "No shadow keyframes after the playhead".into(),
         });
@@ -14801,42 +15191,25 @@ impl Editor {
             kept_sound = before - targets.len();
         }
         // **Clear Keyframe removes only the keyframes selected**
-        // (docs/CLEAR_KEYFRAME_SELECTION_PLAN.md C1). Per layer, decided once
-        // from the timeline as it is now: the keyframes that start on a
-        // selected frame; else, if the selection lies in one span, that
-        // span's keyframe. Clearing frame by frame let each removal hand the
-        // next frames to an earlier, unselected keyframe.
+        // (docs/CLEAR_KEYFRAME_SELECTION_PLAN.md C1, C3), decided once from
+        // the timeline as it is now: the keyframes that start on a selected
+        // frame. A layer with none among them is left alone, however many
+        // others have one. Only a single cell picked with no keyframe on it
+        // stands for the span it is in, and clears that span's keyframe.
         if matches!(op, FrameOp::ClearKeyframe) {
+            let one_cell = self.picked_timeline_cells().len() == 1;
             let scene = self.doc.scene();
-            let mut chosen: Vec<(LayerId, u32)> = Vec::new();
-            let mut i = 0;
-            while i < targets.len() {
-                let layer = targets[i].0;
-                let mut j = i;
-                while j < targets.len() && targets[j].0 == layer {
-                    j += 1;
-                }
-                let frames: Vec<u32> = targets[i..j].iter().map(|(_, f)| *f).collect();
-                match scene.layers().get(layer) {
-                    Some(l) => {
-                        let starts: Vec<u32> = frames.iter().copied().filter(|f| l.frames.is_keyframe(*f)).collect();
-                        if !starts.is_empty() {
-                            chosen.extend(starts.into_iter().map(|f| (layer, f)));
-                        } else {
-                            let mut owners: Vec<Option<u32>> = frames.iter().map(|f| l.frames.keyframe_start(*f)).collect();
-                            owners.dedup();
-                            if owners.len() == 1 && owners[0].is_some() {
-                                chosen.push((layer, frames[0]));
-                            }
-                        }
-                    }
-                    None => chosen.extend(frames.into_iter().map(|f| (layer, f))),
-                }
-                i = j;
+            let mut chosen: Vec<(LayerId, u32)> = targets
+                .iter()
+                .copied()
+                .filter(|(layer, frame)| scene.layers().get(*layer).is_some_and(|l| l.frames.is_keyframe(*frame)))
+                .collect();
+            if chosen.is_empty() && one_cell {
+                chosen = targets;
             }
             targets = chosen;
             if targets.is_empty() {
-                self.status = Some(format!("{}: no keyframe selected", op.label()));
+                self.status = Some(format!("{}: no keyframe in the selected frames", op.label()));
                 return;
             }
         }
@@ -16720,7 +17093,7 @@ impl Editor {
                 continue;
             };
             let place = scene.layers().inherited_transform(layer, frame) * object.transform;
-            let inner = instance.resolve_frame(symbol.kind, elapsed_on(l, frame), symbol.length());
+            let inner = instance.frame_shown(symbol.kind, frame, elapsed_on(l, frame), symbol.length());
             let origin = l.frames.keyframe_start(frame).map(|keyframe_start| buzz_scene::EditOrigin {
                 layer,
                 keyframe_start,
@@ -18391,7 +18764,7 @@ impl Editor {
                             .get(layer)
                             .map(|l| elapsed_on(l, at.frame))
                             .unwrap_or(0);
-                        let inner = instance.resolve_frame(symbol.kind, elapsed, symbol.length());
+                        let inner = instance.frame_shown(symbol.kind, at.frame, elapsed, symbol.length());
                         let color = instance.color;
 
                         let mut promoted_children: Vec<Object> = Vec::new();
@@ -18501,8 +18874,12 @@ impl Editor {
                         return;
                     };
                     let width = if stroke.hairline { 1.0 } else { stroke.width };
+                    // Dashed or dotted first, so Convert Lines to Fills on a
+                    // dashed line makes the shape of the dashes, not one
+                    // continuous band standing in for them.
+                    let dashed = stroke.dashed(&s.path, width);
                     let outline = buzz_geom::outline_stroke(
-                        &s.path,
+                        dashed.as_ref(),
                         buzz_geom::StrokeStyle::new(width.max(0.01)),
                         (width / 40.0).max(1e-4),
                     );
@@ -18687,7 +19064,7 @@ impl Editor {
         }
         let mut not_pictures = 0usize;
         for id in &ids {
-            let Some((_, object)) = self.doc.scene().find_object(*id) else {
+            let Some((_, object)) = self.doc.scene().find_object_at(self.current_frame, *id) else {
                 continue;
             };
             let ObjectKind::Shape(shape) = &object.kind else {
@@ -18737,7 +19114,7 @@ impl Editor {
     /// leaves the wizard as it was.
     fn preload_ai_character_from_selection(&mut self) {
         let picked = self.selection.ids().into_iter().find_map(|id| {
-            let (_, object) = self.doc.scene().find_object(id)?;
+            let (_, object) = self.doc.scene().find_object_at(self.current_frame, id)?;
             let ObjectKind::Shape(shape) = &object.kind else { return None };
             let Some(buzz_scene::Paint::Image(fill)) = shape.fill.as_ref().map(|f| &f.paint) else {
                 return None;
@@ -18809,7 +19186,7 @@ impl Editor {
         let mut items: Vec<TraceJobItem> = Vec::new();
         let mut not_pictures = 0usize;
         for id in &ids {
-            let Some((layer, object)) = self.doc.scene().find_object(*id) else {
+            let Some((layer, object)) = self.doc.scene().find_object_at(self.current_frame, *id) else {
                 continue;
             };
             let ObjectKind::Shape(shape) = &object.kind else {
@@ -19186,7 +19563,7 @@ impl Editor {
                 .collect();
             // The symbol frame this instance shows here, which is the one extended.
             let elapsed = layers.get(*layer_id).map(|l| elapsed_on(l, frame)).unwrap_or(0);
-            let shown = instance.resolve_frame(symbol.kind, elapsed, symbol.length());
+            let shown = instance.frame_shown(symbol.kind, frame, elapsed, symbol.length());
             jobs.push((symbol.id, shown, shapes));
         }
 
@@ -19592,6 +19969,46 @@ fn object_opacity(object: &Object) -> f32 {
     match &object.kind {
         buzz_scene::ObjectKind::Instance(instance) => instance.color.multiply[3].clamp(0.0, 1.0),
         _ => 1.0,
+    }
+}
+
+/// **Put the middle of `ids` exactly at `at`**, as the stage shows it.
+///
+/// `at` is in edit space (what the pointer works in). Each object is measured
+/// by `resolved_bounds` carried through [`layer_to_seen`] — the box the
+/// selection draws — and moved by the same step turned back into its own
+/// layer's space by [`seen_to_layer`], so parented, depth and open-symbol
+/// layers land right too. A second pass takes out what a tilted camera or a
+/// layer that follows another leaves over (user 2026-12-21).
+fn land_under(scene: &mut Scene, edit_at: EditAt, frame: u32, ids: &[ObjectId], at: Point) {
+    for _ in 0..3 {
+        // (id, layer, seen box) of everything that shows something.
+        let mut seen: Vec<(ObjectId, LayerId, Rect)> = Vec::new();
+        for id in ids {
+            let Some((layer, object)) = scene.find_object_at(frame, *id) else { continue };
+            let b = scene.resolved_bounds(object);
+            if b == Rect::ZERO || !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite()) {
+                continue;
+            }
+            let m = layer_to_seen(scene, layer, frame, b.center());
+            seen.push((*id, layer, m.transform_rect_bbox(b)));
+        }
+        let Some(union) = seen.iter().map(|s| s.2).reduce(|a, b| a.union(b)) else { return };
+        let delta = at - union.center();
+        if delta.hypot() < 1e-6 {
+            return;
+        }
+        let mut carried: Vec<LayerId> = Vec::new();
+        for (id, layer, b) in seen {
+            let c = b.center();
+            let to = seen_to_layer(scene, layer, frame, c);
+            let d = to * (c + delta) - to * c;
+            update_object(scene, edit_at, id, |o| o.transform = Affine::translate((d.x, d.y)) * o.transform);
+            if !carried.contains(&layer) {
+                carried.push(layer);
+                carry_rest_poses(scene, frame, &[id], d);
+            }
+        }
     }
 }
 
@@ -20423,18 +20840,52 @@ fn resolved_local_bounds(
     }
 }
 
+/// Where the playhead stands for an object being hit-tested, as the renderer
+/// keeps it: how long its keyframe has been on screen, the stage's own frame,
+/// and whether something above it is synced to the root.
+#[derive(Clone, Copy)]
+pub(crate) struct Playing {
+    elapsed: u32,
+    stage: u32,
+    synced: bool,
+}
+
+impl Playing {
+    /// An object on `layer` of the open timeline, at `frame`.
+    pub(crate) fn on(layer: &buzz_scene::Layer, frame: u32) -> Self {
+        Self { elapsed: elapsed_on(layer, frame), stage: frame, synced: false }
+    }
+
+    /// The frame `instance` shows, and the state its contents play from.
+    fn enter(self, instance: &buzz_scene::SymbolInstance, symbol: &buzz_scene::Symbol) -> (u32, Self) {
+        let own_clock = instance.loop_mode == buzz_scene::LoopMode::LoopWhileShown && symbol.kind.follows_parent_timeline();
+        let synced = !own_clock && (self.synced || instance.sync_to_root);
+        let inner = if synced {
+            instance.resolve_to_root(self.stage, symbol.length())
+        } else {
+            instance.resolve_frame(symbol.kind, self.elapsed, symbol.length())
+        };
+        (inner, Self { synced, ..self })
+    }
+
+    /// The same, for what `layer` holds at `inner`.
+    fn within(self, layer: &buzz_scene::Layer, inner: u32) -> Self {
+        Self { elapsed: elapsed_on(layer, inner), ..self }
+    }
+}
+
 /// Is `point` (in the object's parent space) on `object`'s artwork?
 ///
-/// `elapsed` is how many frames the keyframe holding `object` has been on
-/// screen (`elapsed_on`), not the timeline frame: it is what an instance
-/// resolves its own frame from, exactly as the renderer does, and an
-/// instance's children are tested with their own elapsed count inside it.
+/// `playing` says how long the keyframe holding `object` has been on screen,
+/// not only the timeline frame: it is what an instance resolves its own frame
+/// from, exactly as the renderer does, and an instance's children are tested
+/// with their own count inside it.
 pub(crate) fn object_contains(
     scene: &Scene,
     object: &Object,
     point: Point,
     tolerance: f64,
-    elapsed: u32,
+    playing: Playing,
     depth: usize,
     table: &std::collections::HashMap<buzz_scene::SymbolId, buzz_geom::Rect>,
 ) -> bool {
@@ -20481,7 +20932,7 @@ pub(crate) fn object_contains(
         }
         ObjectKind::Group(children) => children
             .iter()
-            .any(|c| object_contains(scene, c, local, tolerance, elapsed, depth, table)),
+            .any(|c| object_contains(scene, c, local, tolerance, playing, depth, table)),
 
         ObjectKind::Instance(instance) => {
             // Same cycle guard the renderer uses.
@@ -20491,7 +20942,7 @@ pub(crate) fn object_contains(
             let Some(symbol) = scene.library().get(instance.symbol) else {
                 return false;
             };
-            let inner = instance.resolve_frame(symbol.kind, elapsed, symbol.length());
+            let (inner, inside) = playing.enter(instance, symbol);
             // Hit the artwork, not the bounding box: clicking the hole in a
             // ring selects what is behind it, as it does in Animate.
             //
@@ -20513,10 +20964,10 @@ pub(crate) fn object_contains(
                 };
                 // A part nested inside counts from *its* keyframe on this
                 // layer, as the renderer's `inner_elapsed` does.
-                let inner_elapsed = elapsed_on(l, inner);
+                let playing = inside.within(l, inner);
                 l.objects_at(inner)
                     .iter()
-                    .any(|c| object_contains(scene, c, local, tolerance, inner_elapsed, depth + 1, table))
+                    .any(|c| object_contains(scene, c, local, tolerance, playing, depth + 1, table))
             })
         }
 
@@ -20545,7 +20996,7 @@ fn sampled_paint(
     object: &Object,
     point: Point,
     tolerance: f64,
-    frame: u32,
+    playing: Playing,
     depth: usize,
     table: &std::collections::HashMap<buzz_scene::SymbolId, buzz_geom::Rect>,
 ) -> Option<(Color, bool)> {
@@ -20581,7 +21032,7 @@ fn sampled_paint(
             let mut hit = None;
             for child in children {
                 if let Some(paint) =
-                    sampled_paint(scene, child, local, tolerance, frame, depth, table)
+                    sampled_paint(scene, child, local, tolerance, playing, depth, table)
                 {
                     hit = Some(paint);
                 }
@@ -20593,7 +21044,7 @@ fn sampled_paint(
                 return None;
             }
             let symbol = scene.library().get(instance.symbol)?;
-            let inner = instance.resolve_frame(symbol.kind, frame, symbol.length());
+            let (inner, inside) = playing.enter(instance, symbol);
             let mut hit = None;
             for layer in symbol.layers.hittable_from_outside() {
                 // The same reverse trip through the symbol's rigging that
@@ -20604,10 +21055,10 @@ fn sampled_paint(
                     Some(back) => back * local,
                     None => local,
                 };
-                let inner_elapsed = elapsed_on(layer, inner);
+                let playing = inside.within(layer, inner);
                 for child in layer.objects_at(inner) {
                     if let Some(paint) =
-                        sampled_paint(scene, child, local, tolerance, inner_elapsed, depth + 1, table)
+                        sampled_paint(scene, child, local, tolerance, playing, depth + 1, table)
                     {
                         hit = Some(paint);
                     }
@@ -20629,6 +21080,40 @@ pub const COPIED_TEXTURE_STATUS: &str = "Texture copied \u{2014} paint with it u
 /// The most pixels a side a texture copied off the stage is rendered at.
 pub const COPY_TEXTURE_MAX_PX: f64 = 1024.0;
 
+/// What a box dragged with the Subselection tool on a turned view does: the
+/// anchors inside it, or, holding none, the objects.
+fn anchors_swept(anchors: &[buzz_geom::Anchor], turned: &Option<TurnedBox>, add: bool, end: Point) -> ToolAction {
+    let elements: Vec<usize> = anchors
+        .iter()
+        .filter(|a| turned.is_some_and(|t| t.holds(a.point)))
+        .map(|a| a.element)
+        .collect();
+    if elements.is_empty() {
+        let from = turned.map_or(end, |t| t.ends.0);
+        return ToolAction::PickInRect { rect: Rect::from_points(from, end), additive: add };
+    }
+    let mode = if add { crate::tools::AnchorSelect::Add } else { crate::tools::AnchorSelect::Replace };
+    ToolAction::SelectAnchors { elements, mode }
+}
+
+/// **A box dragged out on a turned view**: inside a character drawn at a tilt,
+/// or with the canvas rotated. It is square to the *screen*, so what it holds is
+/// judged there; a rectangle square to the artwork took other things than the
+/// box on screen went round.
+#[derive(Debug, Clone, Copy)]
+struct TurnedBox {
+    /// From the space the tools work in to the screen.
+    to_screen: Affine,
+    on_screen: Rect,
+    ends: (Point, Point),
+}
+
+impl TurnedBox {
+    fn holds(&self, p: Point) -> bool {
+        self.on_screen.contains(self.to_screen * p)
+    }
+}
+
 struct SeenSampler {
     exporter: buzz_export::Exporter,
     cache: buzz_render::document::DrawCache,
@@ -20640,6 +21125,15 @@ impl SeenSampler {
         let mut cache = buzz_render::document::DrawCache::new();
         cache.set_scale(exporter.buffer_scale());
         Ok(Self { exporter, cache })
+    }
+
+    /// One ready to draw: its first render, which sets up its buffers, done.
+    /// `Err` (and a line in the log) when there is no GPU for it; the picker
+    /// then reads the artwork's paint.
+    fn made() -> Result<Self, ()> {
+        let mut made = Self::new().map_err(|e| tracing::warn!("the colour picker cannot read the stage ({e:#}); it reads the artwork's paint"))?;
+        let _ = made.exporter.render_scene(&buzz_render::vello::Scene::new(), 16, 16, Color::WHITE);
+        Ok(made)
     }
 }
 
@@ -20811,6 +21305,72 @@ fn mirror_shape(shape: &ShapeData, t: Affine) -> ShapeData {
         stroke.paint = stroke.paint.transformed(t);
     }
     copy
+}
+
+/// **From where the user sees things to `layer`'s own space at `frame`.**
+///
+/// A layer parented to one that has moved, or set at a depth, is drawn somewhere
+/// other than where its geometry says. The tools work in what is *seen*, so what
+/// they lay down or cut with has to be carried back before it is stored: without
+/// this a stroke on a character's hand landed wherever the arm's movement threw
+/// it. The exact identity for a layer nothing moves, which leaves every ordinary
+/// drawing byte for byte as it was. Under a tilted camera it is the flat
+/// approximation round `near`.
+fn seen_to_layer(scene: &Scene, layer: LayerId, frame: u32, near: Point) -> Affine {
+    let depth = scene.layers().get(layer).map_or(0.0, |l| l.depth);
+    let mut to = Affine::IDENTITY;
+    if depth != 0.0 || scene.camera_has_tilt() {
+        const STEP: f64 = 100.0;
+        let at = |x: f64, y: f64| scene.view_to_layer(frame, depth, near + Vec2::new(x, y));
+        if let (Some(o), Some(x), Some(y)) = (at(0.0, 0.0), at(STEP, 0.0), at(0.0, STEP)) {
+            let (x, y) = ((x - o) / STEP, (y - o) / STEP);
+            to = Affine::new([x.x, x.y, y.x, y.y, o.x, o.y]) * Affine::translate(-near.to_vec2());
+        }
+    }
+    if let Some(back) = invert(scene.layers().inherited_transform(layer, frame)) {
+        to = back * to;
+    }
+    let still = to
+        .as_coeffs()
+        .iter()
+        .zip(Affine::IDENTITY.as_coeffs())
+        .all(|(a, b)| (a - b).abs() < 1e-7);
+    if still || invert(to).is_none() { Affine::IDENTITY } else { to }
+}
+
+/// **From `layer`'s own space to where the user sees it**: the way back from
+/// [`seen_to_layer`]. On the focal plane it is the layer's parenting exactly.
+pub(crate) fn layer_to_seen(scene: &Scene, layer: LayerId, frame: u32, near: Point) -> Affine {
+    let depth = scene.layers().get(layer).map_or(0.0, |l| l.depth);
+    let follows = scene.layers().inherited_transform(layer, frame);
+    if depth == 0.0 && !scene.camera_has_tilt() {
+        return follows;
+    }
+    // `near` is the layer's; the view's own point for it is close enough to
+    // measure a tilt round, and exact without one.
+    seen_to_layer(scene, layer, frame, follows * near).inverse()
+}
+
+/// The middle of everything in `shapes`.
+fn middle_of(shapes: &[ShapeData]) -> Point {
+    shapes
+        .iter()
+        .map(|s| s.path.bounding_box())
+        .reduce(|a, b| a.union(b))
+        .map_or(Point::ORIGIN, |r| r.center())
+}
+
+/// A drawn shape carried by [`seen_to_layer`]: its path, its paint and the width
+/// of its line, so it is drawn exactly as it was previewed.
+fn carry_shape(shape: ShapeData, to: Affine) -> ShapeData {
+    if to == Affine::IDENTITY {
+        return shape;
+    }
+    let mut carried = mirror_shape(&shape, to);
+    if let Some(stroke) = &mut carried.stroke {
+        stroke.width *= to.determinant().abs().sqrt();
+    }
+    carried
 }
 
 /// Invert an affine, or `None` if it is singular.
@@ -21734,7 +22294,7 @@ fn copy_performance_of(
             let (a, b) = (a.min(b), a.max(b));
             let shown = |f: u32| -> Option<(u32, Object)> {
                 let o = layer.frames.resolved_at(f).iter().find(|o| o.id == home.object).cloned()?;
-                let inner = o.instance()?.resolve_frame(def.kind, elapsed_on(layer, f), def.length());
+                let inner = o.instance()?.frame_shown(def.kind, f, elapsed_on(layer, f), def.length());
                 Some((inner, o))
             };
             let mut previous: Option<u32> = None;
@@ -22383,7 +22943,7 @@ fn clip_for_paint_mode(
     use buzz_ui::PaintMode;
     let bb = shape.path.bounding_box();
     let opts = buzz_geom::BooleanOptions::for_shape_size(bb.width().hypot(bb.height()));
-    let shapes_here = || -> Vec<(ObjectId, BezPath, ShapeData)> {
+    let shapes_here = || -> Vec<(ObjectId, Affine, BezPath, ShapeData)> {
         scene
             .layers()
             .get(layer)
@@ -22397,7 +22957,7 @@ fn clip_for_paint_mode(
                             placed
                                 .bounding_box()
                                 .overlaps(bb)
-                                .then(|| (o.id, placed, s.clone()))
+                                .then(|| (o.id, o.transform, placed, s.clone()))
                         }
                         _ => None,
                     })
@@ -22423,10 +22983,19 @@ fn clip_for_paint_mode(
         PaintMode::Fills => {
             let ink: Vec<BezPath> = shapes_here()
                 .into_iter()
-                .filter_map(|(_, placed, s)| {
-                    let width = s.stroke.as_ref()?.width.max(1.0);
+                .filter_map(|(_, transform, placed, s)| {
+                    let stroke = s.stroke.as_ref()?;
+                    let width = stroke.width.max(1.0);
+                    // Dashed or dotted in the shape's own space before it is
+                    // placed, so the brush can paint through a dashed line's
+                    // gaps instead of being walled out by the whole line.
+                    let dash_width = if stroke.hairline { 1.0 } else { stroke.width };
+                    let outline_path = match stroke.dashed(&s.path, dash_width) {
+                        std::borrow::Cow::Borrowed(_) => placed,
+                        std::borrow::Cow::Owned(dashed) => transform * dashed,
+                    };
                     Some(buzz_geom::outline_stroke(
-                        &placed,
+                        &outline_path,
                         buzz_geom::StrokeStyle::new(width),
                         (width / 40.0).max(1e-4),
                     ))
@@ -22437,16 +23006,16 @@ fn clip_for_paint_mode(
         PaintMode::Selection => {
             let fills: Vec<BezPath> = shapes_here()
                 .into_iter()
-                .filter(|(id, _, s)| selected.contains(id) && s.fill.is_some())
-                .map(|(_, placed, _)| placed)
+                .filter(|(id, _, _, s)| selected.contains(id) && s.fill.is_some())
+                .map(|(_, _, placed, _)| placed)
                 .collect();
             clip_to(fills, buzz_geom::BoolOp::Intersect, &shape.path)
         }
         PaintMode::Inside => {
             let fill: Vec<BezPath> = shapes_here()
                 .into_iter()
-                .filter(|(id, _, _)| Some(*id) == target)
-                .map(|(_, placed, _)| placed)
+                .filter(|(id, _, _, _)| Some(*id) == target)
+                .map(|(_, _, placed, _)| placed)
                 .collect();
             clip_to(fill, buzz_geom::BoolOp::Intersect, &shape.path)
         }
@@ -23086,7 +23655,11 @@ fn merge_stroke_into_layer(
     // becomes its own shape. Skipped for the outline of a fill+outline shape,
     // which is coincident with its own fill and must not shave it.
     if cut_fills {
-        cut_fills_along(scene, layer, frame, &ink(&incoming.path, width), opts);
+        // Dashed or dotted first: a gap in the line is not ink, and must not
+        // divide the fill it sits over.
+        let dash_width = if new_stroke.hairline { 1.0 } else { new_stroke.width };
+        let dashed = new_stroke.dashed(&incoming.path, dash_width);
+        cut_fills_along(scene, layer, frame, &ink(dashed.as_ref(), width), opts);
     }
 
     // Lines already on the frame that share this one's ink and could touch it.
@@ -23806,6 +24379,10 @@ fn resolve_auto_mode(w: u32, h: u32, pixels: &[u8], options: buzz_scene::TraceOp
 #[cfg(test)]
 #[path = "editor/later_frame_tests.rs"]
 mod later_frame_tests;
+
+#[cfg(test)]
+#[path = "editor/shadow_stage_tests.rs"]
+mod shadow_stage_tests;
 
 #[cfg(test)]
 mod tests {
@@ -25101,10 +25678,37 @@ mod tests {
         assert_eq!(clear_keyframe_starts(&e, a), vec![0, 25]);
     }
 
+    /// Several frames with no keyframe among them: the keyframe before them
+    /// was not selected, so it stays (user 2026-12-20).
     #[test]
-    fn clear_keyframe_inside_one_span_removes_that_spans_key_only() {
+    fn clear_keyframe_over_frames_without_a_key_leaves_the_key_before_them() {
         let (mut e, a, _b) = clear_keyframe_setup();
         e.selection.set_timeline(buzz_ui::TimelineSelection::new([a], 7, 9, a, 7));
+        e.run(Command::ClearKeyframe);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 5, 15, 25]);
+    }
+
+    /// Frames picked across layers: one with a keyframe among them loses that
+    /// one, and one without keeps the keyframe before them.
+    #[test]
+    fn clear_keyframe_across_layers_leaves_a_layer_with_no_key_in_the_selection() {
+        let (mut e, a, b) = clear_keyframe_setup();
+        e.doc.edit("Setup", |s| {
+            s.update_layer(b, |l| {
+                l.frames.clear_keyframe(15);
+            });
+        });
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([a, b], 14, 16, a, 14));
+        e.run(Command::ClearKeyframe);
+        assert_eq!(clear_keyframe_starts(&e, a), vec![0, 5, 25]);
+        assert_eq!(clear_keyframe_starts(&e, b), vec![0, 5, 25], "its key at 5 is not selected");
+    }
+
+    /// One frame picked inside a span still clears that span's keyframe.
+    #[test]
+    fn clear_keyframe_on_one_frame_inside_a_span_removes_that_spans_key() {
+        let (mut e, a, _b) = clear_keyframe_setup();
+        e.selection.set_timeline(buzz_ui::TimelineSelection::new([a], 8, 8, a, 8));
         e.run(Command::ClearKeyframe);
         assert_eq!(clear_keyframe_starts(&e, a), vec![0, 15, 25]);
     }
@@ -26341,6 +26945,7 @@ mod tests {
                 width: 3.0,
                 hairline: false,
                 swatch: None,
+                dash: Default::default(),
             }),
             blend: buzz_scene::PaintBlend::default(),
         };
@@ -26624,6 +27229,7 @@ mod tests {
                         width: 4.0,
                         hairline: false,
                         swatch: None,
+                        dash: Default::default(),
                     }),
                     blend: buzz_scene::PaintBlend::Normal,
                 },
@@ -29849,15 +30455,12 @@ mod tests {
 
         let placed = e.selection.ids();
         assert_eq!(placed.len(), 1, "the new instance should be selected");
-        // The instance's own origin lands on the drop point, so the artwork
-        // arrives centred there rather than hanging off it by its corner.
-        let centre = e
-            .scene()
-            .find_object(placed[0])
-            .unwrap()
-            .1
-            .bounds()
-            .center();
+        // The artwork's middle (not the registration point) lands on the drop
+        // point (user 2026-12-21).
+        let centre = {
+            let (_, object) = e.scene().find_object(placed[0]).unwrap();
+            e.scene().resolved_bounds(object).center()
+        };
         assert!(
             (centre.x - expected.x).abs() < 2.0 && (centre.y - expected.y).abs() < 2.0,
             "landed centred at {centre:?}, wanted {expected:?}"
@@ -30189,6 +30792,7 @@ mod tests {
                     width: 3.0,
                     hairline: false,
                     swatch: None,
+                    dash: Default::default(),
                 }),
                 blend: buzz_scene::PaintBlend::default(),
             },
@@ -30322,6 +30926,7 @@ mod tests {
                 width: 2.0,
                 hairline: false,
                 swatch: None,
+                dash: Default::default(),
             }),
             blend: buzz_scene::PaintBlend::default(),
         };
@@ -30384,6 +30989,7 @@ mod tests {
                 width: 2.0,
                 hairline: false,
                 swatch: None,
+                dash: Default::default(),
             }),
             blend: buzz_scene::PaintBlend::default(),
         };
@@ -30430,6 +31036,7 @@ mod tests {
                 width: 2.0,
                 hairline: false,
                 swatch: None,
+                dash: Default::default(),
             }),
             blend: buzz_scene::PaintBlend::default(),
         };
@@ -32424,6 +33031,99 @@ mod tests {
         e.run(Command::ToggleShadowLayer);
         assert!(!e.scene().shadow_layer().enabled && !e.shadow_selected);
         assert_eq!(e.scene().shadow_layer().keys().len(), before.keys().len(), "its keys are kept");
+    }
+
+    /// **Every layer frame action works on the Shadow row's keys alone**
+    /// (user 2026-12-21: "support all actions like other layers"): F5,
+    /// Shift+F5, F6, F7, Shift+F6, Clear Frames, Delete, Cut/Copy/Paste,
+    /// Reverse Frames and Select All Frames, with the layers untouched.
+    #[test]
+    fn every_layer_frame_action_works_on_the_shadow_row_keys() {
+        let mut e = editor();
+        let id = draw_square(&mut e, 100.0, 100.0, 50.0, Color::WHITE).expect("a square");
+        e.run(Command::ToggleShadowLayer);
+        assert!(e.shadow_selected);
+        let base = buzz_scene::ObjectShadow { length: 0.2, ..Default::default() };
+        e.doc.edit("keys", |s| {
+            for (f, len) in [(0u32, 0.2), (3, 0.5), (5, 0.9)] {
+                let mut key = buzz_scene::ShadowKey::new(f);
+                key.shadows.insert(id, buzz_scene::ObjectShadow { length: len, ..base });
+                s.shadow_layer_mut().set_key(key);
+            }
+        });
+        let frames = |e: &Editor| e.scene().shadow_layer().keys().iter().map(|k| k.frame).collect::<Vec<_>>();
+        let layers_before = e.scene().layers().clone();
+        let len_at = |e: &Editor, f: u32| e.scene().shadow_layer().shadow_at(f, id).map(|s| s.length);
+
+        // Reverse Frames: 0..=5 turns round, one undo step.
+        e.shadow_frames = Some((0, 5));
+        e.current_frame = 0;
+        // Shown before: 0-2 0.2, 3-4 0.5, 5 0.9. Reversed: 0 0.9, 1-2 0.5,
+        // 3-5 0.2 — and frame 6, after the run, still shows 0.9.
+        e.run(Command::ReverseFrames);
+        let shown = |e: &Editor, f: u32| e.scene().shadow_state_at(f).get(&id).map(|s| s.length);
+        assert_eq!(
+            (0..=6).map(|f| shown(&e, f)).collect::<Vec<_>>(),
+            [0.9, 0.5, 0.5, 0.2, 0.2, 0.2, 0.9].map(Some).to_vec(),
+            "what each frame shows, turned round"
+        );
+        assert_eq!(frames(&e), vec![0, 1, 3, 6]);
+        e.run(Command::Undo);
+        assert_eq!(frames(&e), vec![0, 3, 5], "a single undo step");
+        assert_eq!(len_at(&e, 0), Some(0.2));
+
+        // Select All Frames picks the row's whole run, not every layer.
+        e.shadow_frames = None;
+        e.run(Command::SelectAllFrames);
+        let (a, b) = e.shadow_frames.expect("the row is picked");
+        assert_eq!(a, 0);
+        assert!(b >= 5, "to the end of the film");
+        assert!(e.shadow_selected, "still the Shadow row");
+
+        // F6 / F7 / Shift+F6 / F5 / Shift+F5 on one frame.
+        e.shadow_frames = None;
+        e.current_frame = 8;
+        e.run(Command::InsertKeyframe);
+        assert!(e.scene().shadow_layer().has_key_at(8));
+        e.current_frame = 10;
+        e.run(Command::InsertBlankKeyframe);
+        assert!(e.scene().shadow_layer().has_key_at(10));
+        e.run(Command::ClearKeyframe);
+        assert!(!e.scene().shadow_layer().has_key_at(10));
+        e.current_frame = 4;
+        e.run(Command::InsertFrame);
+        assert!(e.scene().shadow_layer().has_key_at(6) && e.scene().shadow_layer().has_key_at(9), "F5 moved the later keys");
+        e.run(Command::RemoveFrame);
+        assert!(e.scene().shadow_layer().has_key_at(5) && e.scene().shadow_layer().has_key_at(8), "Shift+F5 closed up");
+
+        // Copy, Cut and Paste Frames, Clear Frames, Delete.
+        e.shadow_frames = Some((3, 3));
+        e.current_frame = 3;
+        e.run(Command::CopyFrames);
+        e.shadow_frames = Some((12, 12));
+        e.current_frame = 12;
+        e.run(Command::PasteFrames);
+        assert!(e.scene().shadow_layer().has_key_at(12), "pasted onto the picked frame");
+        e.run(Command::CutFrames);
+        assert!(!e.scene().shadow_layer().has_key_at(12), "cut took it out");
+        e.shadow_frames = Some((3, 3));
+        e.current_frame = 3;
+        e.run(Command::ClearFrames);
+        assert!(!e.scene().shadow_layer().has_key_at(3), "Clear Frames");
+        e.shadow_frames = Some((5, 5));
+        e.current_frame = 5;
+        e.run(Command::Delete);
+        assert!(!e.scene().shadow_layer().has_key_at(5), "Delete clears the picked key");
+
+        assert_eq!(e.scene().layers(), &layers_before, "no layer changed");
+
+        // Locked: Reverse refuses.
+        e.doc.edit("lock", |s| s.shadow_layer_mut().locked = true);
+        let before = e.scene().shadow_layer().clone();
+        e.shadow_frames = Some((0, 8));
+        e.current_frame = 0;
+        e.run(Command::ReverseFrames);
+        assert_eq!(e.scene().shadow_layer(), &before, "locked: nothing changes");
     }
 
     /// **Each of an object's keyframes keeps its own shadow** (user
@@ -35742,7 +36442,7 @@ mod tests {
         let mut e = Editor::default();
         let layer = e.doc_add_layer("Shapes", LayerKind::Normal);
         let mut shape = ShapeData::filled(Rect::new(0.0, 0.0, 50.0, 50.0).to_path(1e-9), Color::from_rgba8(0, 120, 200, 255));
-        shape.stroke = Some(StrokeSpec { paint: Paint::Solid(Color::BLACK), width: 2.0, hairline: false, swatch: None });
+        shape.stroke = Some(StrokeSpec { paint: Paint::Solid(Color::BLACK), width: 2.0, hairline: false, swatch: None, dash: Default::default() });
         let mut id = None;
         e.doc.edit("Draw", |scene| id = scene.add_shape(layer, shape));
         let id = id.unwrap();
@@ -35756,6 +36456,46 @@ mod tests {
         e.style.bucket_clear_once = true;
         assert!(!e.bucket_clear(Point::new(500.0, 500.0)));
         assert!(e.status.as_deref().is_some_and(|s| s.starts_with("Nothing to clear")), "{:?}", e.status);
+    }
+
+    /// T7: changing a selected line's Style, the way `drawn_stroke_properties`
+    /// (Properties ▸ Stroke) does — a plain `update_shape` under the current
+    /// `EditAt`, same as width or hairline — is one undo step.
+    #[test]
+    fn restyling_a_selected_lines_stroke_style_can_be_undone() {
+        let mut e = Editor::default();
+        let layer = e.doc_add_layer("Shapes", LayerKind::Normal);
+        let mut line = BezPath::new();
+        line.move_to(Point::new(0.0, 0.0));
+        line.line_to(Point::new(100.0, 0.0));
+        let shape = ShapeData {
+            path: line,
+            fill: None,
+            stroke: Some(StrokeSpec { paint: Paint::Solid(Color::BLACK), width: 2.0, hairline: false, swatch: None, dash: Default::default() }),
+            blend: buzz_scene::PaintBlend::default(),
+        };
+        let mut id = None;
+        e.doc.edit("Draw", |scene| id = scene.add_shape(layer, shape));
+        let id = id.unwrap();
+
+        let dash_of = |e: &Editor| {
+            let ObjectKind::Shape(s) = &e.doc.scene().find_object(id).unwrap().1.kind else { unreachable!() };
+            s.stroke.as_ref().unwrap().dash
+        };
+        assert_eq!(dash_of(&e), buzz_scene::StrokeDash::Solid);
+
+        let at = e.edit_at();
+        e.doc.edit("Stroke Style", |scene| {
+            update_shape(scene, at, id, |s| {
+                if let Some(stroke) = s.stroke.as_mut() {
+                    stroke.dash = buzz_scene::StrokeDash::Dashed;
+                }
+            });
+        });
+        assert_eq!(dash_of(&e), buzz_scene::StrokeDash::Dashed, "the restyle took");
+
+        e.run(Command::Undo);
+        assert_eq!(dash_of(&e), buzz_scene::StrokeDash::Solid, "undo puts Solid back");
     }
 
     /// **The texture's Size and Rotate** (user 2026-12-10): moved after a
@@ -38023,6 +38763,299 @@ mod tests {
                 .is_active()
         );
     }
+    // -- the release tool audit: Zoom box, rounded Rectangle, Pen -------------
+
+    fn stage_point(e: &Editor, at: Point) -> Point {
+        e.camera.doc_to_screen(at)
+    }
+
+    fn pen_click(e: &mut Editor, at: Point) {
+        let s = stage_point(e, at);
+        e.pointer_down(s, Mods::default());
+        e.pointer_up(s);
+    }
+
+    /// Press at `from`, pull to `to`, let go.
+    fn pen_pull(e: &mut Editor, from: Point, to: Point) {
+        let (a, b) = (stage_point(e, from), stage_point(e, to));
+        e.pointer_down(a, Mods::default());
+        e.pointer_move(b, Mods::default());
+        e.pointer_up(b);
+    }
+
+    fn pen_shapes(e: &Editor) -> Vec<ShapeData> {
+        let frame = e.current_frame;
+        e.scene()
+            .layers()
+            .iter()
+            .flat_map(|l| l.objects_at(frame).iter().cloned().collect::<Vec<_>>())
+            .filter_map(|o| match &o.kind {
+                ObjectKind::Shape(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pen_editor() -> Editor {
+        let mut e = editor();
+        e.style.drawing_mode = DrawingMode::ObjectDrawing;
+        e.set_tool(ToolId::Pen);
+        e
+    }
+
+    fn three_anchors(e: &mut Editor) {
+        for at in [Point::new(100.0, 100.0), Point::new(300.0, 100.0), Point::new(300.0, 300.0)] {
+            pen_click(e, at);
+        }
+    }
+
+    #[test]
+    fn a_zoom_box_centres_the_box_and_fills_the_stage_with_it() {
+        for mods in [Mods::default(), Mods { alt: true, ..Mods::default() }] {
+            let mut e = editor();
+            e.set_tool(ToolId::Zoom);
+            // 200 x 100 on a 1000 x 800 view: five times in, limited by the width.
+            drag_with(&mut e, Point::new(100.0, 100.0), Point::new(300.0, 200.0), mods);
+            assert!((e.camera.zoom - 5.0).abs() < 1e-9, "zoom {}", e.camera.zoom);
+            assert!((e.camera.center - Point::new(200.0, 150.0)).hypot() < 1e-9, "{:?}", e.camera.center);
+            // The box's corners land on the edges of the view.
+            let top_left = e.camera.doc_to_screen(Point::new(100.0, 100.0));
+            assert!(top_left.x.abs() < 1e-6, "{top_left:?}");
+        }
+    }
+
+    #[test]
+    fn a_zoom_click_still_zooms_in_about_the_pointer() {
+        let mut e = editor();
+        e.set_tool(ToolId::Zoom);
+        let before = e.camera.zoom;
+        click_doc(&mut e, Point::new(100.0, 100.0));
+        assert!((e.camera.zoom - before * 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn up_and_down_while_dragging_a_rectangle_change_its_corner_radius() {
+        let mut e = editor();
+        e.set_tool(ToolId::Rectangle);
+        assert!(!e.bump_corner_radius(2.0), "no drag, no radius");
+        let (a, b) = (stage_point(&e, Point::new(100.0, 100.0)), stage_point(&e, Point::new(200.0, 160.0)));
+        e.pointer_down(a, Mods::default());
+        e.pointer_move(b, Mods::default());
+        assert!(e.bump_corner_radius(2.0));
+        assert!(e.bump_corner_radius(2.0));
+        assert_eq!(e.style.rect_corner_radius, 4.0);
+        // The preview already shows it, and the release commits the same.
+        let shown = match e.preview() {
+            Preview::Artwork(shapes) => shapes[0].path.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(shown.elements().iter().any(|el| matches!(el, kurbo::PathEl::CurveTo(..))));
+        e.pointer_up(b);
+        assert!(pen_shapes(&e).iter().any(|s| s.path == shown), "the rounded path landed");
+        // Never below nothing.
+        let (a, b) = (stage_point(&e, Point::new(100.0, 100.0)), stage_point(&e, Point::new(200.0, 160.0)));
+        e.pointer_down(a, Mods::default());
+        e.pointer_move(b, Mods::default());
+        for _ in 0..5 {
+            e.bump_corner_radius(-2.0);
+        }
+        assert_eq!(e.style.rect_corner_radius, 0.0);
+        e.pointer_up(b);
+    }
+
+    #[test]
+    fn leaving_the_pen_commits_the_open_path_once_as_one_undo_step() {
+        let mut e = pen_editor();
+        three_anchors(&mut e);
+        assert!(e.pen_open());
+        assert!(pen_shapes(&e).is_empty(), "nothing is added until it is finished");
+        e.set_tool(ToolId::Selection);
+        assert!(!e.pen_open());
+        assert_eq!(pen_shapes(&e).len(), 1);
+        e.run(Command::Undo);
+        assert!(pen_shapes(&e).is_empty(), "one undo takes the whole path");
+    }
+
+    /// Clicking another layer mid-path puts the path down where it was begun.
+    #[test]
+    fn choosing_another_layer_leaves_the_path_on_the_one_it_was_begun_on() {
+        let mut e = pen_editor();
+        e.run(Command::NewLayer);
+        let begun = e.selection.active_layer().expect("a layer");
+        let other = e.scene().layers().iter().map(|l| l.id).find(|l| *l != begun).expect("another");
+        three_anchors(&mut e);
+        e.select_layer(other);
+        assert!(!e.pen_open());
+        assert_eq!(e.selection.active_layer(), Some(other));
+        let on = |id| e.scene().layers().get(id).map_or(0, |l| l.objects_at(0).len());
+        assert_eq!((on(begun), on(other)), (1, 0));
+    }
+
+    #[test]
+    fn a_frame_change_a_command_or_saving_finishes_the_open_path() {
+        let mut e = pen_editor();
+        three_anchors(&mut e);
+        e.set_frame(4);
+        assert!(!e.pen_open());
+        e.set_frame(0);
+        assert_eq!(pen_shapes(&e).len(), 1, "it lives on the frame it was drawn on");
+
+        let mut e = pen_editor();
+        three_anchors(&mut e);
+        e.run(Command::SelectAll);
+        assert_eq!(pen_shapes(&e).len(), 1);
+
+        let mut e = pen_editor();
+        three_anchors(&mut e);
+        e.run(Command::Save);
+        assert_eq!(pen_shapes(&e).len(), 1, "saving puts the path down first");
+    }
+
+    #[test]
+    fn zooming_leaves_the_open_path_alone() {
+        let mut e = pen_editor();
+        three_anchors(&mut e);
+        for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFitInWindow] {
+            e.run(command);
+            assert!(e.pen_open(), "{command:?} finished the path");
+        }
+        assert!(pen_shapes(&e).is_empty());
+    }
+
+    #[test]
+    fn undo_and_delete_take_back_one_anchor_and_touch_nothing_else() {
+        for command in [Command::Undo, Command::Delete] {
+            let mut e = editor();
+            let square = draw_square(&mut e, 0.0, 0.0, 50.0, Color::WHITE).expect("a square");
+            let undo_before = e.doc.can_undo();
+            e.style.drawing_mode = DrawingMode::ObjectDrawing;
+            e.set_tool(ToolId::Pen);
+            let before = pen_shapes(&e).len();
+            three_anchors(&mut e);
+            for _ in 0..3 {
+                assert!(e.pen_open());
+                e.run(command);
+                assert_eq!(pen_shapes(&e).len(), before, "{command:?} reached the document");
+                assert!(e.scene().find_object(square).is_some());
+            }
+            assert!(!e.pen_open(), "the last anchor put the pen down");
+            assert_eq!(e.doc.can_undo(), undo_before);
+            // With the pen down, Undo is the document's again.
+            e.run(Command::Undo);
+            assert!(e.scene().find_object(square).is_none() || command == Command::Delete);
+        }
+    }
+
+    #[test]
+    fn a_single_anchor_leaves_nothing_behind() {
+        let mut e = pen_editor();
+        let undo_before = e.doc.can_undo();
+        pen_click(&mut e, Point::new(100.0, 100.0));
+        e.set_tool(ToolId::Selection);
+        assert!(pen_shapes(&e).is_empty());
+        assert_eq!(e.doc.can_undo(), undo_before);
+    }
+
+    #[test]
+    fn the_preview_is_the_committed_path() {
+        let mut e = pen_editor();
+        pen_click(&mut e, Point::new(100.0, 100.0));
+        pen_pull(&mut e, Point::new(300.0, 100.0), Point::new(340.0, 100.0));
+        pen_click(&mut e, Point::new(300.0, 300.0));
+        let shown = match e.preview() {
+            Preview::Pen { shape, .. } => shape.path,
+            other => panic!("{other:?}"),
+        };
+        e.finish_pen();
+        let shapes = pen_shapes(&e);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].path, shown);
+        assert!(shapes[0].fill.is_none());
+    }
+
+    #[test]
+    fn closing_the_path_fills_it_and_is_one_undo_step() {
+        let mut e = pen_editor();
+        three_anchors(&mut e);
+        pen_click(&mut e, Point::new(102.0, 101.0));
+        assert!(!e.pen_open(), "the closing press finished it");
+        let shapes = pen_shapes(&e);
+        assert_eq!(shapes.len(), 1);
+        assert!(shapes[0].fill.is_some());
+        assert_eq!(shapes[0].path.elements().last(), Some(&kurbo::PathEl::ClosePath));
+        e.run(Command::Undo);
+        assert!(pen_shapes(&e).is_empty());
+    }
+
+    /// A curved shape to edit: one cubic.
+    fn curved_shape(e: &mut Editor) -> (ObjectId, kurbo::CubicBez) {
+        let cubic = kurbo::CubicBez::new(
+            Point::new(100.0, 200.0),
+            Point::new(150.0, 50.0),
+            Point::new(250.0, 350.0),
+            Point::new(300.0, 200.0),
+        );
+        let mut path = BezPath::new();
+        path.move_to(cubic.p0);
+        path.curve_to(cubic.p1, cubic.p2, cubic.p3);
+        path.line_to(Point::new(400.0, 200.0));
+        e.apply(ToolAction::AddShape {
+            shape: ShapeData {
+                path,
+                fill: None,
+                stroke: Some(StrokeSpec {
+                    paint: Paint::Solid(Color::BLACK),
+                    width: 2.0,
+                    hairline: false,
+                    swatch: None,
+                    dash: Default::default(),
+                }),
+                blend: buzz_scene::PaintBlend::Normal,
+            },
+            label: "Draw",
+        });
+        let id = e.selection.iter().next().expect("the new shape is selected");
+        (id, cubic)
+    }
+
+    #[test]
+    fn the_pen_adds_an_anchor_on_the_selected_shape_without_changing_the_curve() {
+        use kurbo::ParamCurve as _;
+        let mut e = pen_editor();
+        let (id, cubic) = curved_shape(&mut e);
+        let before = buzz_geom::anchors(&pen_shapes(&e)[0].path).len();
+        pen_click(&mut e, cubic.eval(0.4));
+        assert!(!e.pen_open(), "a click on a segment adds an anchor, not a path");
+        let path = pen_shapes(&e)[0].path.clone();
+        assert_eq!(buzz_geom::anchors(&path).len(), before + 1);
+        for i in 0..=20 {
+            let on_curve = cubic.eval(i as f64 / 20.0);
+            let hit = buzz_geom::nearest_segment(&path, on_curve).expect("a segment");
+            assert!(hit.distance < 1e-6, "the curve moved by {} at {i}", hit.distance);
+        }
+        assert!(e.scene().find_object(id).is_some());
+        e.run(Command::Undo);
+        assert_eq!(buzz_geom::anchors(&pen_shapes(&e)[0].path).len(), before, "one undo step");
+    }
+
+    #[test]
+    fn the_pen_takes_an_anchor_out_of_the_selected_shape_by_clicking_it() {
+        let mut e = pen_editor();
+        let (_, cubic) = curved_shape(&mut e);
+        let before = buzz_geom::anchors(&pen_shapes(&e)[0].path).len();
+        pen_click(&mut e, cubic.p3);
+        assert_eq!(buzz_geom::anchors(&pen_shapes(&e)[0].path).len(), before - 1);
+        assert!(!e.pen_open());
+    }
+
+    #[test]
+    fn the_pen_starts_a_new_path_away_from_the_selected_shape() {
+        let mut e = pen_editor();
+        let (_, _) = curved_shape(&mut e);
+        pen_click(&mut e, Point::new(500.0, 500.0));
+        assert!(e.pen_open());
+    }
+
 }
 
 #[cfg(test)]

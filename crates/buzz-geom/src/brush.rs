@@ -1755,6 +1755,19 @@ pub fn stamp_along(
     if source.elements().is_empty() {
         return BrushOutput::plain(BezPath::new());
     }
+    if fit == PatternFit::Stretch {
+        let Some(bend) = StrokeBend::new(path, source.bounding_box()) else {
+            return BrushOutput::plain(BezPath::new());
+        };
+        let bent = bend.bend(source);
+        let truncated = bent.elements().len() > budget.max_elements;
+        return BrushOutput {
+            path: if truncated { truncate(bent, budget.max_elements) } else { bent },
+            stamps: 1,
+            spacing_widened: false,
+            truncated,
+        };
+    }
     let plan = stamp_transforms(path, source.bounding_box(), fit, budget);
     if plan.transforms.is_empty() {
         return BrushOutput::plain(BezPath::new());
@@ -1769,8 +1782,8 @@ pub fn stamp_along(
         }
         append_all(&mut out, &(*transform * source.clone()));
     }
-    // A single stretched stamp is placed whole and then cut, because there is
-    // no next stamp to stop before.
+    // A single stamp is placed whole and then cut, because there is no next
+    // stamp to stop before.
     if plan.transforms.len() == 1 && out.elements().len() > budget.max_elements {
         truncated = true;
         out = truncate(out, budget.max_elements);
@@ -1807,10 +1820,10 @@ pub fn stamp_transforms(
 
     match fit {
         PatternFit::Stretch => {
-            // One stamp covering the whole stroke. Bending the source along
-            // the curve would need a warp; scaling it to the arc length and
-            // orienting it to the overall direction is what an art brush on a
-            // gentle curve looks like, and it is honest about not warping.
+            // One stamp covering the whole stroke, laid straight from its
+            // start. A transform cannot bend; what places the artwork itself
+            // along the curve is [`StrokeBend`], and this is only for what has
+            // no outline to bend (a gradient's or a picture's placement).
             let start = table.point_at(0.0);
             let end = table.point_at(table.total);
             let direction = end - start;
@@ -1826,7 +1839,7 @@ pub fn stamp_transforms(
                     kurbo::Affine::translate(start.to_vec2())
                         * kurbo::Affine::rotate(angle)
                         * kurbo::Affine::scale_non_uniform(scale_x, 1.0)
-                        * kurbo::Affine::translate(-source.origin().to_vec2()),
+                        * kurbo::Affine::translate(-Vec2::new(source.x0, source.center().y)),
                 ],
                 spacing_widened: false,
             }
@@ -1871,6 +1884,196 @@ pub fn stamp_transforms(
             }
         }
     }
+}
+
+/// **Artwork bent along a stroke**, as Animate's art brush lays it: the
+/// source's length runs along the stroke and its middle line lies on it, so a
+/// wavy stroke gives wavy artwork. It used to be one stiff copy, scaled to the
+/// stroke's length and laid straight from its start.
+#[derive(Debug, Clone)]
+pub struct StrokeBend {
+    /// The stroke's point and the direction across it, evenly spaced along it.
+    frames: Vec<(Point, Vec2)>,
+    source: kurbo::Rect,
+    length: f64,
+}
+
+impl StrokeBend {
+    const FRAMES: usize = 512;
+
+    /// `None` for a stroke or a source with no length.
+    pub fn new(path: &BezPath, source: kurbo::Rect) -> Option<Self> {
+        let table = ArcTable::build(path);
+        if !(table.total > 0.0 && source.width() > 0.0 && source.height() > 0.0) {
+            return None;
+        }
+        let last = Self::FRAMES - 1;
+        let frames = (0..Self::FRAMES)
+            .map(|i| {
+                let (point, along) = table.frame_at(table.total * i as f64 / last as f64);
+                let along = along / along.hypot().max(1e-12);
+                (point, Vec2::new(-along.y, along.x))
+            })
+            .collect();
+        Some(Self { frames, source, length: table.total })
+    }
+
+    /// Where a point of the source lands.
+    fn place(&self, p: Point) -> Point {
+        let last = (self.frames.len() - 1) as f64;
+        let at = ((p.x - self.source.x0) / self.source.width()).clamp(0.0, 1.0) * last;
+        let (i, t) = (at.floor().min(last - 1.0), at - at.floor().min(last - 1.0));
+        let ((a, na), (b, nb)) = (self.frames[i as usize], self.frames[i as usize + 1]);
+        let across = na * (1.0 - t) + nb * t;
+        a.lerp(b, t) + across * (p.y - self.source.center().y)
+    }
+
+    /// `path`, in the source's space, laid along the stroke.
+    pub fn bend(&self, path: &BezPath) -> BezPath {
+        // Cut fine enough to follow the stroke: lengths are measured along it.
+        let stretch = self.length / self.source.width();
+        let wide = kurbo::Affine::scale_non_uniform(stretch, 1.0);
+        let cut = crate::warp::subdivide_longer_than(&(wide * path.clone()), (self.length / 64.0).max(0.5), 64);
+        crate::warp::map_points(&cut, |p| self.place(Point::new(p.x / stretch, p.y)))
+    }
+}
+
+/// **A line drawn with the Pencil's Straighten**, put right as Animate does:
+/// between its corners a run that is nearly straight becomes a straight line,
+/// lines meet at sharp corners, real curves stay curves with their wobble
+/// evened out, and an end that all but meets the start is joined to it.
+///
+/// `reach` is how far off straight still counts, in the line's own units.
+pub fn straighten_drawing(line: &BezPath, reach: f64) -> BezPath {
+    let table = ArcTable::build(line);
+    let total = table.total;
+    if !(total > 0.0) {
+        return line.clone();
+    }
+    // Evenly spaced, so "either side of here" is a count of points.
+    const ARM: usize = 6;
+    let arm = (total * 0.05).clamp(6.0, 40.0).min(total / 4.0);
+    let count = ((total / arm * ARM as f64).ceil() as usize).clamp(2 * ARM, 4000);
+    let points: Vec<Point> = (0..=count).map(|i| table.point_at(total * i as f64 / count as f64)).collect();
+    let closed = points[0].distance(points[count]) < (arm * 1.5).min(total * 0.1);
+
+    // **Corners**: where it turns hard, and turns there rather than all along —
+    // half the distance either side of a corner sees the same turn, of a bend
+    // half of it.
+    let turn = |i: usize, arm: usize| {
+        let (a, b) = (points[i] - points[i - arm], points[i + arm] - points[i]);
+        a.cross(b).atan2(a.dot(b)).abs()
+    };
+    let sharp: Vec<f64> = (0..=count)
+        .map(|i| {
+            if i < ARM || i + ARM > count {
+                return 0.0;
+            }
+            let whole = turn(i, ARM);
+            if whole > 0.75 && turn(i, ARM / 2) > whole * 0.85 { whole } else { 0.0 }
+        })
+        .collect();
+    let mut ends = vec![0];
+    for i in ARM..=count.saturating_sub(ARM) {
+        let near = &sharp[i - ARM..=i + ARM];
+        let best = near.iter().fold(0.0f64, |m, v| m.max(*v));
+        if sharp[i] > 0.0 && sharp[i] == best && i - ends[ends.len() - 1] >= ARM {
+            ends.push(i);
+        }
+    }
+    ends.push(count);
+
+    // **Each run**: a straight line fitted through its middle, or a curve.
+    enum Run {
+        Straight(Point, Vec2),
+        Bent(Vec<Point>),
+    }
+    let runs: Vec<Run> = ends
+        .windows(2)
+        .map(|w| {
+            let run = &points[w[0]..=w[1]];
+            let (a, b) = (run[0], run[run.len() - 1]);
+            let chord = b - a;
+            let length = chord.hypot();
+            let off = run.iter().map(|p| (chord.cross(*p - a) / length.max(1e-9)).abs()).fold(0.0, f64::max);
+            if length > 1e-9 && off <= reach.max(length * 0.05) {
+                // Corners are rounded by the hand, so the fit leaves them out.
+                let trim = (run.len() / 8).min(ARM / 2);
+                let inner = &run[trim..run.len() - trim];
+                let middle = inner.iter().map(|p| p.to_vec2()).sum::<Vec2>() / inner.len() as f64;
+                let along = chord / length;
+                let (mut up, mut over) = (0.0, 0.0);
+                for p in inner {
+                    let d = p.to_vec2() - middle;
+                    up += along.cross(d) * along.dot(d);
+                    over += along.dot(d).powi(2);
+                }
+                let tilt = if over > 0.0 { up / over } else { 0.0 };
+                let dir = along + Vec2::new(-along.y, along.x) * tilt;
+                Run::Straight(middle.to_point(), dir / dir.hypot())
+            } else {
+                Run::Bent(gaussian_along(run, arm * 0.6))
+            }
+        })
+        .collect();
+
+    // Where one run hands over to the next: two lines at their crossing, unless
+    // they all but agree; otherwise on the line nearest the drawn corner.
+    let onto = |p: Point, run: &Run| match run {
+        Run::Straight(at, dir) => *at + *dir * dir.dot(p - *at),
+        Run::Bent(_) => p,
+    };
+    let meet = |p: Point, before: &Run, after: &Run| {
+        if let (Run::Straight(a, da), Run::Straight(b, db)) = (before, after) {
+            let cross = da.cross(*db);
+            if cross.abs() > 0.2 {
+                let at = *a + *da * ((*b - *a).cross(*db) / cross);
+                if at.distance(p) <= arm * 2.0 {
+                    return at;
+                }
+            }
+        }
+        onto(onto(p, before), after)
+    };
+    let n = runs.len();
+    let mut joints: Vec<Point> = ends.iter().map(|i| points[*i]).collect();
+    for i in 1..n {
+        joints[i] = meet(points[ends[i]], &runs[i - 1], &runs[i]);
+    }
+    if closed && n > 1 {
+        let at = meet(points[0].midpoint(points[count]), &runs[n - 1], &runs[0]);
+        joints[0] = at;
+        joints[n] = at;
+    } else {
+        joints[0] = onto(joints[0], &runs[0]);
+        joints[n] = if closed { joints[0] } else { onto(joints[n], &runs[n - 1]) };
+    }
+
+    let mut out = BezPath::new();
+    out.move_to(joints[0]);
+    for (i, run) in runs.iter().enumerate() {
+        match run {
+            Run::Straight(..) => out.line_to(joints[i + 1]),
+            Run::Bent(run) => {
+                // Few points, so the curve between them is long and even.
+                let step = (ARM / 2).max(1);
+                let mut few: Vec<Point> = run.iter().copied().step_by(step).collect();
+                if (run.len() - 1) % step != 0 {
+                    few.push(run[run.len() - 1]);
+                }
+                let last = few.len() - 1;
+                few[0] = joints[i];
+                few[last] = joints[i + 1];
+                for el in catmull_rom(&few).elements().iter().skip(1) {
+                    out.push(*el);
+                }
+            }
+        }
+    }
+    if closed {
+        out.close_path();
+    }
+    out
 }
 
 /// Where a stroke's stamps go. See [`stamp_transforms`].
@@ -2846,6 +3049,103 @@ mod tests {
             (bounds.height() - 10.0).abs() < 1.0,
             "and keep its own thickness: {bounds:?}"
         );
+    }
+
+    /// On a curved stroke the artwork curves with it, its middle on the line.
+    #[test]
+    fn an_art_brush_bends_along_the_stroke() {
+        let points: Vec<Point> = (0..=60)
+            .map(|i| {
+                let t = f64::from(i) / 60.0;
+                Point::new(300.0 * t, 80.0 * (t * 9.0).sin())
+            })
+            .collect();
+        let stroke = catmull_rom(&points);
+        let out = stamp_along(&stroke, &unit_square(), PatternFit::Stretch, &BrushBudget::default());
+        // Every edge of it is half the source's height from the stroke.
+        let half = unit_square().bounding_box().height() / 2.0;
+        let mut seen = 0;
+        kurbo::flatten(out.path.iter(), 0.1, |el| {
+            if let kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) = el {
+                let d = stroke.segments().map(|s| kurbo::ParamCurveNearest::nearest(&s, p, 1e-3).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+                assert!(d <= half + 1.0, "{p:?} is {d} from the stroke");
+                seen += 1;
+            }
+        });
+        assert!(seen > 50, "cut finely enough to bend: {seen}");
+        let (stroke, art) = (stroke.bounding_box(), out.path.bounding_box());
+        assert!((art.height() - stroke.height()).abs() < 2.0 * half + 2.0, "{art:?} for {stroke:?}");
+    }
+
+    /// A shaky hand round `corners`, joined by straight runs.
+    fn shaky(corners: &[(f64, f64)]) -> BezPath {
+        let mut points = Vec::new();
+        for w in corners.windows(2) {
+            for i in 0..40 {
+                let t = f64::from(i) / 40.0;
+                let j = points.len() as f64;
+                let off = Vec2::new((j * 1.7).sin() * 1.2 + (j * 0.31).sin(), (j * 2.3).cos() * 1.2 + (j * 0.23).cos());
+                points.push(Point::new(w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t) + off);
+            }
+        }
+        catmull_rom(&points)
+    }
+
+    #[test]
+    fn straightening_a_drawing_gives_straight_sides_and_sharp_corners() {
+        let corners = [(0.0, 0.0), (200.0, 10.0), (150.0, 160.0), (10.0, 90.0), (0.0, 4.0)];
+        let out = straighten_drawing(&shaky(&corners), 3.0);
+        let lines: Vec<Point> = out
+            .elements()
+            .iter()
+            .filter_map(|el| match el {
+                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => Some(*p),
+                kurbo::PathEl::ClosePath => None,
+                other => panic!("a side is still bent: {other:?}"),
+            })
+            .collect();
+        assert_eq!(lines.len(), 5, "four sides: {lines:?}");
+        assert!(matches!(out.elements().last(), Some(kurbo::PathEl::ClosePath)), "joined up");
+        for (p, c) in lines.iter().zip(&corners[..4]) {
+            assert!(p.distance(Point::new(c.0, c.1)) < 6.0, "{p:?} for {c:?}");
+        }
+    }
+
+    #[test]
+    fn straightening_keeps_a_curve_a_curve_and_a_line_one_line() {
+        let wave: Vec<Point> = (0..=120)
+            .map(|i| {
+                let t = f64::from(i) / 120.0;
+                Point::new(400.0 * t + (f64::from(i) * 2.1).sin(), 60.0 * (t * 9.0).sin() + (f64::from(i) * 1.3).cos())
+            })
+            .collect();
+        let out = straighten_drawing(&catmull_rom(&wave), 3.0);
+        assert!(out.elements().iter().any(|el| matches!(el, kurbo::PathEl::CurveTo(..))));
+        for p in &wave {
+            let d = out.segments().map(|s| kurbo::ParamCurveNearest::nearest(&s, *p, 1e-3).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+            assert!(d < 12.0, "{p:?} is {d} from the curve drawn");
+        }
+        // A smooth wave grows no corners, tight at its crests or not, whatever
+        // the hand's wobble.
+        for (cycles, seed) in [(9.0, 0.0), (12.0, 1.0), (12.0, 2.0), (12.0, 3.0), (9.0, 4.0)] {
+            let wave: Vec<Point> = (0..120)
+                .map(|i| {
+                    let (t, j) = (f64::from(i) / 119.0, f64::from(i) + seed * 37.0);
+                    let off = Vec2::new((j * 2.1).sin() + (j * 0.7).sin(), (j * 1.3).cos() + (j * 0.9).sin());
+                    Point::new(300.0 * t, 60.0 * (t * cycles).sin()) + off
+                })
+                .collect();
+            let out = straighten_drawing(&catmull_rom(&gaussian_along(&wave, 4.0)), 3.0);
+            let pieces: Vec<PathSeg> = out.segments().collect();
+            for w in pieces.windows(2) {
+                let (a, b) = (w[0].eval(1.0) - w[0].eval(0.9), w[1].eval(0.1) - w[1].eval(0.0));
+                let turned = a.cross(b).atan2(a.dot(b)).abs();
+                assert!(turned < 0.5, "a corner of {turned} in a wave of {cycles}, seed {seed}");
+            }
+        }
+        assert_eq!(straighten_drawing(&shaky(&[(0.0, 0.0), (300.0, 40.0)]), 3.0).elements().len(), 2);
+        // Nothing to straighten is left as it is.
+        assert!(straighten_drawing(&BezPath::new(), 3.0).elements().is_empty());
     }
 
     // -- budgets ------------------------------------------------------------

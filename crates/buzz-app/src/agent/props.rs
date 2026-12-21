@@ -1662,7 +1662,10 @@ fn set_field(
         ("include_in_set", Op::Set(v)) => {
             let wanted = v.as_str().ok_or("'include_in_set' needs a library symbol name")?;
             let member = by_name(wanted, &includable, "cannot be included in this set")?;
-            scene.library_mut().include_in_set(owner, member);
+            if scene.library_mut().include_in_set(owner, member) {
+                // Lined up at once, the picture kept (user 2026-12-21).
+                buzz_scene::lineup::line_up_set(scene, owner);
+            }
             Ok(Value::Null)
         }
         ("remove_from_set", Op::Set(v)) => {

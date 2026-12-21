@@ -149,7 +149,7 @@ impl Editor {
     fn shape_pieces_at(&self, doc: Point) -> Option<(ShapeGrip, Vec<Piece>)> {
         let scene = self.doc.scene();
         let frame = self.current_frame;
-        let anchor_reach = ANCHOR_GRAB_PX / self.camera.zoom.max(f64::MIN_POSITIVE);
+        let anchor_reach = ANCHOR_GRAB_PX / self.edit_zoom();
         let edge_reach = self.pick_tolerance();
         let reach = anchor_reach.max(edge_reach);
 
@@ -159,7 +159,7 @@ impl Editor {
             .layers()
             .selectable_in_paint_order(scene.stage().sort_by_depth)
         {
-            let follows = scene.layers().inherited_transform(layer.id, frame);
+            let follows = super::layer_to_seen(scene, layer.id, frame, doc);
             for object in layer.objects_at(frame) {
                 if !object.visible || object.locked || !is_raw_shape(object) {
                     continue;
@@ -167,8 +167,8 @@ impl Editor {
                 let ObjectKind::Shape(shape) = &object.kind else {
                     continue;
                 };
-                // The same chain a drawn shape goes through, minus depth: the
-                // path is in the object's space, the pointer in the layer's.
+                // The same chain a drawn shape goes through: the path is in the
+                // object's space, the pointer where the user sees it.
                 let to_edit = follows * object.transform;
                 let Some(back) = invert(to_edit) else {
                     continue;
@@ -316,7 +316,7 @@ impl Editor {
             if !is_raw_shape(object) {
                 return None;
             }
-            let to_edit = scene.layers().inherited_transform(layer, at_frame) * object.transform;
+            let to_edit = super::layer_to_seen(scene, layer, at_frame, object.transform * shape.path.bounding_box().center()) * object.transform;
             invert(to_edit)?;
             pieces.push(Piece {
                 id,

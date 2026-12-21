@@ -218,6 +218,30 @@ impl StrokeKind {
     }
 }
 
+/// `buzz-ui` sees both the panel's own [`StrokeKind`] and `buzz-scene`'s
+/// [`buzz_scene::StrokeDash`] (the object model's copy of the same three
+/// choices, kept apart so neither crate depends on the other for it) — so the
+/// conversion between them lives here.
+impl From<StrokeKind> for buzz_scene::StrokeDash {
+    fn from(kind: StrokeKind) -> Self {
+        match kind {
+            StrokeKind::Solid => Self::Solid,
+            StrokeKind::Dashed => Self::Dashed,
+            StrokeKind::Dotted => Self::Dotted,
+        }
+    }
+}
+
+impl From<buzz_scene::StrokeDash> for StrokeKind {
+    fn from(dash: buzz_scene::StrokeDash) -> Self {
+        match dash {
+            buzz_scene::StrokeDash::Solid => Self::Solid,
+            buzz_scene::StrokeDash::Dashed => Self::Dashed,
+            buzz_scene::StrokeDash::Dotted => Self::Dotted,
+        }
+    }
+}
+
 /// Animate's Color panel "type": what a new fill is painted with.
 ///
 /// Animate's list also has None and Bitmap fill. None is the `fill_enabled`
@@ -380,6 +404,17 @@ pub struct DrawStyle {
     /// Animate's hairline: always one pixel, whatever the zoom.
     pub hairline: bool,
     pub stroke_kind: StrokeKind,
+    /// **How round the Rectangle tool's corners are**, in document units
+    /// (Animate's Rectangle corner radius). 0 is the sharp rectangle; a radius
+    /// larger than half the short side is held to half of it.
+    pub rect_corner_radius: f64,
+    /// What the PolyStar tool draws: a polygon or a star, and how many sides.
+    pub polystar: PolyStarStyle,
+    /// How the Pencil cleans up the line: Straighten, Smooth or Ink.
+    pub pencil_mode: PencilMode,
+    /// How much the Pencil smooths in Straighten and Smooth modes (0 to 1).
+    /// Its own setting: the Pencil used to follow the Brush's smoothing.
+    pub pencil_smoothing: f64,
     pub drawing_mode: DrawingMode,
     /// **Per-tool and per-brush overrides** of [`Self::drawing_mode`]; read
     /// them through [`Self::drawing_mode_for`].
@@ -416,6 +451,79 @@ pub struct DrawStyle {
     pub symmetry: SymmetrySettings,
     /// Recently used colours, most recent first.
     pub swatches: Vec<Color>,
+}
+
+/// **The PolyStar tool's options** — Animate's Polygon / Star style, number of
+/// sides and star point size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolyStarStyle {
+    /// A star (alternating outer and inner points) rather than a polygon.
+    pub star: bool,
+    /// How many sides, or star points: 3 to 32.
+    pub sides: usize,
+    /// The inner radius of a star as a share of the outer one, 0 to 1.
+    pub point_size: f64,
+}
+
+impl PolyStarStyle {
+    pub const MIN_SIDES: usize = 3;
+    pub const MAX_SIDES: usize = 32;
+
+    /// The sides held to what can be drawn.
+    pub fn sides_clamped(&self) -> usize {
+        self.sides.clamp(Self::MIN_SIDES, Self::MAX_SIDES)
+    }
+
+    /// The point size held to 0..=1 (a number that is not one counts as the
+    /// default).
+    pub fn point_size_clamped(&self) -> f64 {
+        if self.point_size.is_finite() {
+            self.point_size.clamp(0.0, 1.0)
+        } else {
+            Self::default().point_size
+        }
+    }
+}
+
+impl Default for PolyStarStyle {
+    fn default() -> Self {
+        // The five-pointed star the tool has always drawn; 0.382 is the
+        // golden-ratio inner radius of a pentagram.
+        Self { star: true, sides: 5, point_size: 0.382 }
+    }
+}
+
+/// **What the Pencil does to the line you draw.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PencilMode {
+    /// Turns near-straight stretches into straight lines, as Animate's
+    /// Straighten pencil does.
+    Straighten,
+    /// Smooths the line into curves (the Pencil's way until now).
+    #[default]
+    Smooth,
+    /// Keeps the line exactly as drawn: no smoothing, no stabiliser.
+    Ink,
+}
+
+impl PencilMode {
+    pub const ALL: [PencilMode; 3] = [Self::Straighten, Self::Smooth, Self::Ink];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Straighten => "Straighten",
+            Self::Smooth => "Smooth",
+            Self::Ink => "Ink",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Straighten => "Straighten near-straight stretches of the line into straight segments.",
+            Self::Smooth => "Smooth the line into curves; the slider says how much.",
+            Self::Ink => "Keep the line exactly as drawn: no smoothing and no stabiliser.",
+        }
+    }
 }
 
 /// **What the eraser is allowed to take.**
@@ -609,6 +717,10 @@ impl Default for DrawStyle {
             eraser_mode: EraserMode::default(),
             hairline: false,
             stroke_kind: StrokeKind::Solid,
+            rect_corner_radius: 0.0,
+            polystar: PolyStarStyle::default(),
+            pencil_mode: PencilMode::default(),
+            pencil_smoothing: 0.5,
             drawing_mode: DrawingMode::default(),
             drawing_modes: ToolDrawingModes::default(),
             brush: crate::brush::BrushSettings::default(),
@@ -656,12 +768,14 @@ impl DrawStyle {
         self.swatches.truncate(24);
     }
 
-    /// Effective stroke for a new shape, if it has one.
-    pub fn stroke_for_new_shape(&self) -> Option<(Color, f64, bool)> {
+    /// Effective stroke for a new shape, if it has one: colour, width,
+    /// hairline and dash/dot style.
+    pub fn stroke_for_new_shape(&self) -> Option<(Color, f64, bool, StrokeKind)> {
         self.stroke_enabled.then_some((
             self.stroke_color,
             self.stroke_width.max(0.0),
             self.hairline,
+            self.stroke_kind,
         ))
     }
 

@@ -86,7 +86,7 @@ fn head_of(scene: &Scene, character: &Object, frame: u32) -> (Affine, Point) {
     let Some(def) = character.instance().and_then(|i| scene.library().get(i.symbol)) else {
         return fallback;
     };
-    let local = character.instance().map_or(frame, |i| i.resolve_frame(def.kind, frame, def.length()));
+    let local = character.instance().map_or(frame, |i| i.frame_shown(def.kind, frame, frame, def.length()));
     for l in def.layers.iter() {
         for o in l.frames.resolved_at(local).iter() {
             let Some(i) = o.instance() else { continue };

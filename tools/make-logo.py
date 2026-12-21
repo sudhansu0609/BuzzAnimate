@@ -2,11 +2,10 @@
 
     python tools/make-logo.py        (needs Pillow, numpy, opencv-python)
 
-Not one drawing reduced, as small copies of it turn to mush:
+Not one drawing reduced, as the name cannot be read in a small copy:
   256 px and up  the whole logo, with the name
-  64 and 128     the clapperboard alone, filling the tile
-  40 and 48      the same without the three rays, larger
-  32 and below   the runner goes too and the play triangle takes the screen
+  40 to 128      the B mark alone, filling the tile
+  32 and below   the same without the three rays, larger
                  (the title bar draws the 32 at 18 points)
 
 Writes assets/logo-*.png, the same files in docs/images, and assets/buzzanimate.ico.
@@ -45,52 +44,43 @@ full = full.crop(TILE).resize((1024, 1024), Image.LANCZOS)
 outline = full.getchannel("A")
 
 
-def without(image, *boxes):
-    """The picture with these boxes painted over by what is around them."""
-    mask = np.zeros((H, W), "uint8")
-    for x0, y0, x1, y1 in boxes:
-        mask[y0:y1, x0:x1] = 255
-    out = cv2.inpaint(np.asarray(image).copy(), mask, 5, cv2.INPAINT_TELEA)
-    soft = cv2.GaussianBlur(out, (0, 0), 14)
-    out[mask > 0] = soft[mask > 0]
-    return Image.fromarray(out)
+# The mark: what is lighter than the orange, above the name. Its largest piece is
+# the B; the other three are the rays.
+NAME_TOP = 665
+light = np.clip((np.asarray(src)[..., 1].astype(float) - 95) / 30, 0, 1)
+light[NAME_TOP:] = 0
+light[~inside] = 0
+_, pieces, stats, _ = cv2.connectedComponentsWithStats((light > 0.02).astype("uint8"))
+order = 1 + np.argsort(-stats[1:, cv2.CC_STAT_AREA])
+B, RAYS = order[:1], order[1:4]
+
+# A clean tile in the logo's own orange, to set the mark on.
+t = np.linspace(0, 1, 1024)[:, None, None]
+ground = np.array([255.0, 92, 0]) * (1 - t) + np.array([246.0, 72, 0]) * t
+ground = Image.fromarray(np.broadcast_to(ground, (1024, 1024, 3)).round().astype("uint8"))
 
 
-def tile(image, cx, cy, side):
-    """A square of the picture, cut to the tile's own rounded outline."""
-    x, y = round(cx - side / 2), round(cy - side / 2)
-    out = image.crop((x, y, x + side, y + side)).resize((1024, 1024), Image.LANCZOS).convert("RGBA")
+def mark_tile(keep, fill):
+    """The chosen pieces of the mark, centred on the tile, `fill` of its width."""
+    alpha = np.where(np.isin(pieces, keep), light, 0)
+    ys, xs = np.where(alpha > 0)
+    mark = src.copy()
+    mark.putalpha(Image.fromarray((alpha * 255).astype("uint8")))
+    mark = mark.crop((xs.min() - 2, ys.min() - 2, xs.max() + 3, ys.max() + 3))
+    k = fill * 1024 / max(mark.size)
+    mark = mark.resize((round(mark.width * k), round(mark.height * k)), Image.LANCZOS)
+    out = ground.convert("RGBA")
+    out.alpha_composite(mark, ((1024 - mark.width) // 2, (1024 - mark.height) // 2))
     out.putalpha(outline)
     return out
 
 
-NAME = (125, 850, 1130, 1090)
-RAYS = (918, 285, 1040, 500)
-board = without(src, NAME)
-board_bare = without(src, NAME, RAYS)
-
-# The smallest: the screen filled in with its own brown, one big play triangle.
-tiny = board_bare.copy()
-screen = Image.new("L", (W * 2, H * 2), 0)
-ImageDraw.Draw(screen).rounded_rectangle((425 * 2, 455 * 2, 780 * 2, 762 * 2), 30, fill=255)
-screen = screen.resize((W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(6))
-tiny.paste((122, 38, 0), (0, 0), screen)
-play = Image.new("L", (W, H), 0)
-d = ImageDraw.Draw(play)
-tri = [(520, 505), (520, 705), (715, 605)]
-d.polygon(tri, fill=255)
-d.line(tri + tri[:2], fill=255, width=36, joint="curve")
-for x, y in tri:
-    d.ellipse((x - 18, y - 18, x + 18, y + 18), fill=255)
-tiny.paste((255, 250, 238), (0, 0), play)
-
-with_rays = tile(board, 662, 508, 860)
-bare = tile(board_bare, 600, 508, 740)
-tiny = tile(tiny, 600, 508, 700)
+with_rays = mark_tile([*B, *RAYS], 0.74)
+bare = mark_tile(B, 0.78)
 
 
 def at(size):
-    art = full if size >= 256 else with_rays if size >= 64 else bare if size > 32 else tiny
+    art = full if size >= 256 else with_rays if size > 32 else bare
     return art.resize((size, size), Image.LANCZOS)
 
 

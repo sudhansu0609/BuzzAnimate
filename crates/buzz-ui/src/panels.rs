@@ -893,6 +893,7 @@ pub fn build_menus(ui: &mut MenuUi<'_>, state: &MenuState<'_>) -> Vec<Command> {
                 // The selected instance's symbol, else the Library's.
                 item(ui, Command::DuplicateSymbol, true, &mut raised);
                 item(ui, Command::ClearAllKeyframes, true, &mut raised);
+                item(ui, Command::LineUpPoses, true, &mut raised);
             });
             // Animate's Modify ▸ Timeline: layer housekeeping (L2).
             ui.menu_button("Timeline", |ui| {
@@ -2215,7 +2216,20 @@ fn instance_properties(
 
     // Collected first, applied after the widgets, so the scene is not borrowed
     // while the panel is drawn.
-    let mut new_first_frame = instance.first_frame;
+    let elapsed = at.frame
+        - scene
+            .layers()
+            .get(layer)
+            .and_then(|l| l.frames.keyframe_at(at.frame))
+            .map_or(0, |k| k.start.min(at.frame));
+    // **Synced to the root, it shows the root's frame whatever First Frame
+    // says**, so that is the number to show (user 2026-12-20: a character on
+    // frame 1952 read First frame 1). A single frame, and a loop that runs
+    // while shown, go by First Frame even then, as the stage draws them.
+    let follows_root = instance.follows_root(symbol_kind) && instance.loop_mode != LoopMode::SingleFrame;
+    let shows = instance.frame_shown(symbol_kind, at.frame, elapsed, symbol_length);
+    let first_shown = if follows_root { shows } else { instance.first_frame };
+    let mut new_first_frame = first_shown;
     let mut new_loop = instance.loop_mode;
     let mut new_color = instance.color;
     let mut new_symbol = instance.symbol;
@@ -2605,7 +2619,7 @@ fn instance_properties(
         );
 
         property_row(ui, "Frames", None, |ui| {
-            ui.label(RichText::new(format!("{symbol_length}")).weak());
+            ui.label(RichText::new(format!("Shows {} of {symbol_length}", shows + 1)).weak());
         });
 
         // **Sync to root.** Lock this instance — and everything nested in
@@ -2655,32 +2669,43 @@ fn instance_properties(
     }
 
     if edited {
+        // A frame chosen by hand is the one it shows: it stops following the
+        // root, unless it holds that single frame.
+        if follows_root && new_first_frame != first_shown && new_loop != LoopMode::SingleFrame {
+            new_sync_to_root = false;
+        }
         // **A swap to a longer symbol shows the frame it is on** (user
         // 2026-12-19): when First Frame was not itself edited, the old symbol
         // was too short to have this frame and the new one has it. An old
         // symbol long enough already carries a number, synced or the user's own.
         if new_symbol != instance.symbol
-            && new_first_frame == instance.first_frame
+            && new_first_frame == first_shown
             && symbol_length <= at.frame
             && let Some(def) = scene.library().get(new_symbol)
             && def.kind.follows_parent_timeline()
             && at.frame < def.length()
         {
-            let elapsed = if at.auto_key {
-                0
-            } else {
-                scene
-                    .layers()
-                    .get(layer)
-                    .and_then(|l| l.frames.keyframe_at(at.frame))
-                    .map_or(at.frame, |k| at.frame - k.start.min(at.frame))
-            };
+            let elapsed = if at.auto_key { 0 } else { elapsed };
             new_first_frame = instance.first_frame_showing(at.frame, elapsed, def.length());
         }
+        // **Sync turned off: it stays on the frame it was showing**, rather than
+        // jumping to a First Frame left from before it was synced.
+        let unsynced = follows_root && !new_sync_to_root && new_first_frame == first_shown;
+        if unsynced {
+            let elapsed = if at.auto_key { 0 } else { elapsed };
+            new_first_frame = instance.first_frame_showing(shows, elapsed, symbol_length);
+        }
+        // First Frame is written only when it was changed. Auto Keyframe makes
+        // the key at the playhead first, carrying the symbol on from the frame
+        // it had reached; writing the old number back over that sent the
+        // character to an earlier frame whenever its colour was changed.
+        let set_first = unsynced || new_first_frame != first_shown;
         scene.update_object_where(at, id, |o| {
             if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind {
                 i.symbol = new_symbol;
-                i.first_frame = new_first_frame;
+                if set_first {
+                    i.first_frame = new_first_frame;
+                }
                 i.loop_mode = new_loop;
                 i.color = new_color;
                 i.sync_to_root = new_sync_to_root;
@@ -2695,7 +2720,8 @@ fn instance_properties(
             .get(new_symbol)
             .map(|s| s.length())
             .unwrap_or(1);
-        if new_first_frame >= length {
+        let past = |i: &buzz_scene::SymbolInstance| i.first_frame >= length;
+        if scene.find_object_at(at.frame, id).and_then(|(_, o)| o.instance()).is_some_and(past) {
             scene.update_object_where(at, id, |o| {
                 if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind {
                     i.first_frame = length.saturating_sub(1);
@@ -2737,7 +2763,13 @@ fn instance_properties(
         }
     }
     if let Some(member) = include {
-        edited |= scene.library_mut().include_in_set(set_owner, member);
+        let added = scene.library_mut().include_in_set(set_owner, member);
+        // A new pose joins at the character's height and on its feet, the
+        // frames already animated unchanged (user 2026-12-21).
+        if added {
+            buzz_scene::lineup::line_up_set(scene, set_owner);
+        }
+        edited |= added;
     }
     if let Some(member) = remove {
         edited |= scene.library_mut().remove_from_set(set_owner, member);
@@ -3006,6 +3038,71 @@ fn eraser_properties(ui: &mut Ui, style: &mut DrawStyle) {
     );
 }
 
+/// **The Pencil's mode and smoothing** — Straighten, Smooth or Ink, as Animate's
+/// Pencil has them. Its own: it used to follow the Brush's smoothing, and
+/// nothing here said so.
+fn pencil_properties(ui: &mut Ui, style: &mut DrawStyle) {
+    egui::Grid::new("pencil-props").num_columns(2).show(ui, |ui| {
+        ui.label("Mode");
+        egui::ComboBox::from_id_salt("pencil-mode")
+            .selected_text(style.pencil_mode.label())
+            .show_ui(ui, |ui| {
+                for mode in crate::PencilMode::ALL {
+                    ui.selectable_value(&mut style.pencil_mode, mode, mode.label())
+                        .on_hover_text(mode.description());
+                }
+            })
+            .response
+            .on_hover_text(style.pencil_mode.description());
+        ui.end_row();
+
+        if style.pencil_mode != crate::PencilMode::Ink {
+            ui.label("Smoothing");
+            ui.add(egui::Slider::new(&mut style.pencil_smoothing, 0.0..=1.0))
+                .on_hover_text("How much the line is smoothed (Straighten: how crooked still counts as straight).");
+            ui.end_row();
+        }
+    });
+}
+
+/// **The Rectangle's corner radius, and the PolyStar's polygon or star**, sides
+/// and point size — Animate's options for those two tools.
+fn shape_properties(ui: &mut Ui, tool: ToolId, style: &mut DrawStyle) {
+    egui::Grid::new("shape-props").num_columns(2).show(ui, |ui| {
+        if tool == ToolId::Rectangle {
+            ui.label("Corner radius");
+            ui.add(
+                egui::Slider::new(&mut style.rect_corner_radius, 0.0..=500.0)
+                    .suffix(" px"),
+            )
+            .on_hover_text("Round the corners; held to half the short side. Up and Down arrows change it while dragging.");
+            ui.end_row();
+        } else {
+            ui.label("Style");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut style.polystar.star, false, "Polygon");
+                ui.selectable_value(&mut style.polystar.star, true, "Star");
+            });
+            ui.end_row();
+
+            ui.label("Sides");
+            ui.add(egui::Slider::new(
+                &mut style.polystar.sides,
+                crate::PolyStarStyle::MIN_SIDES..=crate::PolyStarStyle::MAX_SIDES,
+            ))
+            .on_hover_text("How many sides, or star points.");
+            ui.end_row();
+
+            if style.polystar.star {
+                ui.label("Point size");
+                ui.add(egui::Slider::new(&mut style.polystar.point_size, 0.0..=1.0))
+                    .on_hover_text("How deep the star's points are: the inner radius as a share of the outer.");
+                ui.end_row();
+            }
+        }
+    });
+}
+
 /// Paint Bucket settings: the gap size the fill will bridge.
 fn bucket_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
     // **What it paints with, where the tool is.**
@@ -3170,6 +3267,10 @@ pub fn tool_options_panel(
         // Ink Bottle does.
         ToolId::Line | ToolId::Pencil | ToolId::Pen => {
             stroke_paint_properties(ui, scene, style, "line");
+            if tool == ToolId::Pencil {
+                ui.add_space(6.0);
+                pencil_properties(ui, style);
+            }
         }
         // **Everything that lays a fill gets to choose it here.** A shape tool
         // is about to draw a filled shape; asking what colour in another panel
@@ -3183,6 +3284,10 @@ pub fn tool_options_panel(
             stroke_paint_controls(ui, scene, style, "shape");
             ui.add_space(6.0);
             fill_paint_properties(ui, scene, style, "shape");
+            if matches!(tool, ToolId::Rectangle | ToolId::PolyStar) {
+                ui.add_space(6.0);
+                shape_properties(ui, tool, style);
+            }
         }
         ToolId::Bone => bone_properties(ui, rig),
         ToolId::Hand => hand_properties(ui, pan_speed),
@@ -3789,20 +3894,7 @@ fn brush_pattern_preview(ui: &mut Ui, style: &DrawStyle) {
         && let Some(stamp) = style.brush.pattern_stamp()
     {
         let size = style.brush.size.max(1.0);
-        let plan = buzz_geom::stamp_transforms(
-            &spine,
-            stamp.source_rect(size),
-            style.brush.fit(),
-            &budget,
-        );
-        // The placements are in the scaled stamp's space; the artwork itself
-        // is in unit stamp space, so the size goes on here.
-        let placed: Vec<buzz_geom::Affine> = plan
-            .transforms
-            .iter()
-            .map(|t| *t * buzz_geom::Affine::scale(size))
-            .collect();
-        for shape in stamp.place_many(&placed).shapes {
+        for shape in stamp.lay_along(&spine, size, style.brush.fit(), &budget).shapes {
             // egui's painter has no gradient or bitmap brush, so a piece's one
             // standing colour is what the strip can show. It is enough to
             // judge spacing, size and *which brush this is*, which is what the
@@ -4693,7 +4785,7 @@ fn drawn_stroke_properties(
     at: EditAt,
 ) -> bool {
     let mut brushes: Vec<(buzz_scene::ObjectId, buzz_geom::BrushProfile)> = Vec::new();
-    let mut lines: Vec<(buzz_scene::ObjectId, f64, bool)> = Vec::new();
+    let mut lines: Vec<(buzz_scene::ObjectId, f64, bool, buzz_scene::StrokeDash)> = Vec::new();
     for id in selection.iter() {
         let Some((_, object)) = scene.find_object(id) else {
             continue;
@@ -4703,7 +4795,7 @@ fn drawn_stroke_properties(
         } else if let buzz_scene::ObjectKind::Shape(s) = &object.kind
             && let Some(stroke) = &s.stroke
         {
-            lines.push((id, stroke.width, stroke.hairline));
+            lines.push((id, stroke.width, stroke.hairline, stroke.dash));
         }
     }
     if brushes.is_empty() && lines.is_empty() {
@@ -4798,8 +4890,8 @@ fn drawn_stroke_properties(
             }
         }
 
-        if let Some(&(_, first_width, first_hairline)) = lines.first() {
-            let (mut width, mut hairline) = (first_width, first_hairline);
+        if let Some(&(_, first_width, first_hairline, first_dash)) = lines.first() {
+            let (mut width, mut hairline, mut dash) = (first_width, first_hairline, first_dash);
             property_row(ui, "Line width", Some("Width of the selected lines"), |ui| {
                 ui.add_enabled(
                     !hairline,
@@ -4809,8 +4901,19 @@ fn drawn_stroke_properties(
             property_row(ui, "Hairline", None, |ui| {
                 ui.checkbox(&mut hairline, "");
             });
-            if width != first_width || hairline != first_hairline {
-                for (id, _, _) in &lines {
+            property_row(ui, "Style", None, |ui| {
+                let mut kind: StrokeKind = dash.into();
+                egui::ComboBox::from_id_salt("drawn-stroke-kind")
+                    .selected_text(kind.label())
+                    .show_ui(ui, |ui| {
+                        for k in [StrokeKind::Solid, StrokeKind::Dashed, StrokeKind::Dotted] {
+                            ui.selectable_value(&mut kind, k, k.label());
+                        }
+                    });
+                dash = kind.into();
+            });
+            if width != first_width || hairline != first_hairline || dash != first_dash {
+                for (id, _, _, _) in &lines {
                     scene.update_object_where(at, *id, |o| {
                         if let buzz_scene::ObjectKind::Shape(s) = &mut o.kind
                             && let Some(stroke) = s.stroke.as_mut()
@@ -4819,6 +4922,9 @@ fn drawn_stroke_properties(
                                 stroke.width = width;
                             }
                             stroke.hairline = hairline;
+                            if dash != first_dash {
+                                stroke.dash = dash;
+                            }
                         }
                     });
                 }

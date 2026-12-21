@@ -217,6 +217,18 @@ impl FillSpec {
     }
 }
 
+/// How a stroke is cut up as it is drawn, outlined or cast as a shadow —
+/// Animate's Style list on the Stroke panel (Solid, Dashed, Dotted; Ragged,
+/// Stipple and Hatched are not offered here). See [`StrokeSpec::dashed`] for
+/// where this actually does anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StrokeDash {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
 /// How a shape's outline is painted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrokeSpec {
@@ -227,6 +239,8 @@ pub struct StrokeSpec {
     pub hairline: bool,
     /// The palette colour this stroke came from. See [`FillSpec::swatch`].
     pub swatch: Option<crate::SwatchId>,
+    /// Solid, dashed or dotted. See [`Self::dashed`].
+    pub dash: StrokeDash,
 }
 
 impl StrokeSpec {
@@ -236,6 +250,7 @@ impl StrokeSpec {
             width,
             hairline: false,
             swatch: None,
+            dash: StrokeDash::default(),
         }
     }
 
@@ -246,6 +261,7 @@ impl StrokeSpec {
             width,
             hairline: false,
             swatch: Some(swatch),
+            dash: StrokeDash::default(),
         }
     }
 
@@ -255,6 +271,7 @@ impl StrokeSpec {
             width,
             hairline: false,
             swatch: None,
+            dash: StrokeDash::default(),
         }
     }
 
@@ -264,12 +281,33 @@ impl StrokeSpec {
             width: 0.0,
             hairline: true,
             swatch: None,
+            dash: StrokeDash::default(),
         }
     }
 
     /// The one colour this stroke stands for. See [`Paint::color`].
     pub fn color(&self) -> Color {
         self.paint.color()
+    }
+
+    /// `path`, cut into dashes or dots if [`Self::dash`] asks for one, scaled
+    /// to `width` — the caller's own width (pass `1.0` for a hairline, which
+    /// has no width of its own before the device pixel is known). Everywhere
+    /// a stroke is drawn, outlined or cast as a shadow should dash through
+    /// here, in the shape's own space, before any transform.
+    ///
+    /// `Solid` borrows `path` unchanged — nothing clones or changes for the
+    /// common case, which is every stroke before this existed.
+    pub fn dashed<'a>(&self, path: &'a BezPath, width: f64) -> std::borrow::Cow<'a, BezPath> {
+        match self.dash {
+            StrokeDash::Solid => std::borrow::Cow::Borrowed(path),
+            StrokeDash::Dashed => {
+                std::borrow::Cow::Owned(buzz_geom::dash_path(path, buzz_geom::DashPattern::Dashed, width))
+            }
+            StrokeDash::Dotted => {
+                std::borrow::Cow::Owned(buzz_geom::dash_path(path, buzz_geom::DashPattern::Dotted, width))
+            }
+        }
     }
 }
 
@@ -1313,6 +1351,36 @@ mod tests {
             "a width-4 stroke should add 2 each side, got {}",
             stroked.bounds().width()
         );
+    }
+
+    #[test]
+    fn solid_dash_borrows_the_path_unchanged() {
+        let stroke = StrokeSpec::new(Color::BLACK, 4.0);
+        let path = square(0.0, 0.0, 10.0);
+        let dashed = stroke.dashed(&path, stroke.width);
+        assert!(matches!(dashed, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(dashed.as_ref(), &path);
+    }
+
+    #[test]
+    fn dashed_and_dotted_cut_the_path_up() {
+        let path = {
+            let mut p = BezPath::new();
+            p.move_to(kurbo::Point::new(0.0, 0.0));
+            p.line_to(kurbo::Point::new(100.0, 0.0));
+            p
+        };
+        let mut dashed = StrokeSpec::new(Color::BLACK, 1.0);
+        dashed.dash = StrokeDash::Dashed;
+        let dashed_path = dashed.dashed(&path, dashed.width);
+        assert!(matches!(dashed_path, std::borrow::Cow::Owned(_)));
+        assert!(dashed_path.segments().count() > 1, "a dashed line should be cut into several pieces");
+
+        let mut dotted = StrokeSpec::new(Color::BLACK, 1.0);
+        dotted.dash = StrokeDash::Dotted;
+        let dotted_path = dotted.dashed(&path, dotted.width);
+        assert!(matches!(dotted_path, std::borrow::Cow::Owned(_)));
+        assert!(dotted_path.segments().count() > 1, "a dotted line should be cut into several pieces");
     }
 
     /// The behaviour build-up exists for: two translucent strokes at 0.2 and

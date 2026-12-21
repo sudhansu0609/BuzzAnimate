@@ -155,6 +155,9 @@ pub enum ToolAction {
     MoveCamera { delta_screen: Vec2 },
     /// Zoom about a screen point.
     ZoomView { factor: f64, at_screen: Point },
+    /// **Zoom so a dragged box fills the stage** (Animate's Zoom tool dragged),
+    /// the box in edit space like every other action.
+    ZoomBox { rect: Rect },
     /// Clear the selection.
     Deselect,
     /// Put the transformation point here — Animate's white circle, dragged.
@@ -261,6 +264,18 @@ pub enum Preview {
     /// The point only *moves* when the drag ends — it is one edit, not one per
     /// pixel — so without this the circle sat still under a moving pointer and
     /// the gesture looked as though it had not taken.
+    /// **The Pen's path so far**, laid down in its real stroke as the release of
+    /// a finishing click would commit it, with what the stage draws over it:
+    /// the rubber-band segment to the pointer, the anchors, the handles of the
+    /// last anchor and a ring on the first when a press would close the path.
+    Pen {
+        shape: ShapeData,
+        rubber: Option<BezPath>,
+        anchors: Vec<Point>,
+        /// (anchor, handle end) pairs of the last anchor's handles.
+        handles: Vec<(Point, Point)>,
+        ring: Option<Point>,
+    },
     Pivot(Point),
 }
 
@@ -492,6 +507,14 @@ enum Gesture {
         current: Point,
         dragged: bool,
     },
+    /// A Pen press: placing an anchor, or closing or reshaping the open path.
+    Pen {
+        origin: Point,
+        origin_screen: Point,
+        what: PenPress,
+        mods: Mods,
+        dragged: bool,
+    },
     /// Alt-dragging out of a corner anchor: pulling its handles out.
     Pull {
         element: usize,
@@ -501,6 +524,36 @@ enum Gesture {
         current: Point,
         dragged: bool,
     },
+}
+
+/// What a Pen press is doing to the open path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PenPress {
+    /// A new anchor was placed; dragging pulls its handles out.
+    New,
+    /// The press is on the first anchor: it closes the path on release.
+    Close,
+    /// The press is on the last anchor: it lost its outgoing handle, and
+    /// dragging pulls a new one.
+    Last,
+}
+
+/// One anchor of the Pen's path, in edit space, with the handles on either
+/// side of it (a handle is the point itself, not an offset).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PenAnchor {
+    at: Point,
+    incoming: Option<Point>,
+    outgoing: Option<Point>,
+}
+
+/// The path the Pen is laying down, kept **between** gestures: a click adds
+/// an anchor and the path stays open until it is finished.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct PenPath {
+    anchors: Vec<PenAnchor>,
+    /// Where the pointer is, for the rubber-band segment.
+    hover: Option<Point>,
 }
 
 /// A rotation in progress: the point it turns about, and how far it has gone.
@@ -579,6 +632,8 @@ pub struct ToolMachine {
     /// Where the last Brush or Pencil stroke ended, for Shift-click to draw a
     /// straight stroke on from. Forgotten when the tool changes.
     last_stroke_end: Option<Point>,
+    /// The Pen's open path, if one is being laid down.
+    pen: Option<PenPath>,
 }
 
 /// A drag shorter than this is a click, not a drag.
@@ -602,6 +657,7 @@ impl ToolMachine {
             last_pivot_click: None,
             snap_pivot: true,
             last_stroke_end: None,
+            pen: None,
         }
     }
 
@@ -664,6 +720,8 @@ impl ToolMachine {
     pub fn set_tool(&mut self, tool: ToolId) {
         if tool != self.tool {
             self.last_stroke_end = None;
+            // The editor has put the open path down before it changes tools.
+            self.pen = None;
         }
         self.tool = tool;
         self.gesture = Gesture::Idle;
@@ -673,9 +731,53 @@ impl ToolMachine {
         !matches!(self.gesture, Gesture::Idle)
     }
 
-    /// Abandon the current gesture, as Escape does.
+    /// Abandon the current gesture, as Escape does. An open Pen path is not
+    /// lost with it: Escape finishes that (`Editor::finish_pen`).
     pub fn cancel(&mut self) {
         self.gesture = Gesture::Idle;
+    }
+
+    /// Is there an open Pen path (one anchor or more)?
+    pub(crate) fn pen_open(&self) -> bool {
+        self.pen.as_ref().is_some_and(|p| !p.anchors.is_empty())
+    }
+
+    /// The pointer is over the stage with no button down: where the rubber
+    /// band ends.
+    pub(crate) fn pen_hover(&mut self, doc: Point) {
+        if let Some(pen) = &mut self.pen {
+            pen.hover = Some(doc);
+        }
+    }
+
+    /// **Take the last anchor back** (Undo, Delete, Backspace while a path is
+    /// open). Nothing left puts the pen down. Returns whether there was a
+    /// path to take it from.
+    pub(crate) fn pen_pop(&mut self) -> bool {
+        let Some(pen) = &mut self.pen else {
+            return false;
+        };
+        pen.anchors.pop();
+        if pen.anchors.is_empty() {
+            self.pen = None;
+        }
+        if matches!(self.gesture, Gesture::Pen { .. }) {
+            self.gesture = Gesture::Idle;
+        }
+        true
+    }
+
+    /// **Finish the open path** — as Enter, Escape, a double-click, another
+    /// tool or any command does: an open path of two anchors or more is
+    /// handed over to be added, one with fewer is dropped.
+    pub(crate) fn pen_finish(&mut self, style: &DrawStyle) -> ToolAction {
+        if matches!(self.gesture, Gesture::Pen { .. }) {
+            self.gesture = Gesture::Idle;
+        }
+        match self.pen.take() {
+            Some(pen) => pen_commit(pen.anchors, false, style),
+            None => ToolAction::None,
+        }
     }
 
     pub(crate) fn begin_pivot_drag(&mut self, doc: Point, screen: Point, pivot: Point) {
@@ -716,10 +818,14 @@ impl ToolMachine {
         matches!(self.gesture, Gesture::Pivot { .. })
     }
 
-    /// Is a Free Transform drag **scaling, turning or skewing** the selection
-    /// (rather than moving it)? Decided when the drag began.
-    pub(crate) fn transforming(&self) -> bool {
-        matches!(self.gesture, Gesture::Dragging { transforming: Some(_), .. })
+    /// **The corner a box being dragged out began at, and the one the pointer
+    /// holds.** A `Rect` cannot say which of its diagonals was dragged, and on
+    /// a turned view the box on screen hangs on that.
+    pub(crate) fn drag_ends(&self) -> Option<(Point, Point)> {
+        match &self.gesture {
+            Gesture::Dragging { origin, current, moving: false, .. } => Some((*origin, *current)),
+            _ => None,
+        }
     }
 
     /// No gesture under way: the next pointer event is a press.
@@ -795,6 +901,10 @@ impl ToolMachine {
                 self.begin_pivot_drag_in(doc, screen, pivot, Some(frame), grab);
                 return ToolAction::None;
             }
+        }
+        if self.tool == ToolId::Pen {
+            self.pen_press(doc, screen, mods, ctx);
+            return ToolAction::None;
         }
         match self.tool {
             ToolId::Pencil
@@ -929,6 +1039,69 @@ impl ToolMachine {
             }
         }
         ToolAction::None
+    }
+
+    /// **A Pen press** — Animate's pen: on empty stage it places an anchor
+    /// (Shift holds it to 45 degrees from the last); on the first anchor of a
+    /// path of two or more it closes the path; on the last anchor it takes
+    /// that anchor's outgoing handle away. A drag from any of them then pulls
+    /// handles out (`pen_drag`).
+    fn pen_press(&mut self, doc: Point, screen: Point, mods: Mods, ctx: &ToolContext<'_>) {
+        let grab = ANCHOR_GRAB_PX / ctx.zoom.max(f64::MIN_POSITIVE);
+        let pen = self.pen.get_or_insert_with(PenPath::default);
+        let count = pen.anchors.len();
+        let near = |p: Point| (p - doc).hypot() <= grab;
+        let (at, what) = if count >= 2 && near(pen.anchors[0].at) {
+            (pen.anchors[0].at, PenPress::Close)
+        } else if count >= 1 && near(pen.anchors[count - 1].at) {
+            let last = &mut pen.anchors[count - 1];
+            last.outgoing = None;
+            (last.at, PenPress::Last)
+        } else {
+            let at = match pen.anchors.last() {
+                Some(prev) if mods.shift => prev.at + along_45(doc - prev.at),
+                _ => doc,
+            };
+            pen.anchors.push(PenAnchor { at, incoming: None, outgoing: None });
+            (at, PenPress::New)
+        };
+        pen.hover = Some(at);
+        self.gesture = Gesture::Pen {
+            origin: at,
+            origin_screen: screen,
+            what,
+            mods,
+            dragged: false,
+        };
+    }
+
+    /// **Pull the handles of the anchor a Pen press is on** to the pointer: a
+    /// new anchor gets the outgoing handle there and the incoming one at its
+    /// mirror (Alt: the outgoing one alone); the last anchor gets a new
+    /// outgoing handle; the closing press shapes the closing curve, as the
+    /// incoming handle of the first anchor. Shift holds the handle to 45
+    /// degrees from its anchor.
+    fn pen_drag(&mut self, origin: Point, what: PenPress, doc: Point, mods: Mods) {
+        let Some(pen) = &mut self.pen else {
+            return;
+        };
+        let handle = if mods.shift { origin + along_45(doc - origin) } else { doc };
+        let mirror = Point::new(2.0 * origin.x - handle.x, 2.0 * origin.y - handle.y);
+        let index = match what {
+            PenPress::Close => 0,
+            _ => pen.anchors.len().saturating_sub(1),
+        };
+        let Some(anchor) = pen.anchors.get_mut(index) else {
+            return;
+        };
+        match what {
+            PenPress::New => {
+                anchor.outgoing = Some(handle);
+                anchor.incoming = (!mods.alt).then_some(mirror);
+            }
+            PenPress::Last => anchor.outgoing = Some(handle),
+            PenPress::Close => anchor.incoming = Some(mirror),
+        }
     }
 
     /// Does a press at `at` begin a move of the selection?
@@ -1165,6 +1338,22 @@ impl ToolMachine {
                     to: *anchor_at + (doc - *origin),
                 }
             }
+            Gesture::Pen {
+                origin,
+                origin_screen,
+                what,
+                mods: held,
+                dragged,
+            } => {
+                if !*dragged && (screen - *origin_screen).hypot() <= CLICK_SLOP_PX {
+                    return ToolAction::None;
+                }
+                *dragged = true;
+                *held = mods;
+                let (origin, what) = (*origin, *what);
+                self.pen_drag(origin, what, doc, mods);
+                ToolAction::None
+            }
             Gesture::Freehand {
                 samples,
                 mods: pressed,
@@ -1372,6 +1561,27 @@ impl ToolMachine {
                     }
                 }
             }
+            Gesture::Pen {
+                origin,
+                what,
+                mods,
+                dragged,
+                ..
+            } => {
+                // Where the pointer let go is the last step of a drag.
+                if dragged {
+                    self.pen_drag(origin, what, doc, mods);
+                }
+                // Only the closing press ends the path on release; the others
+                // leave it open for the next click.
+                if what != PenPress::Close {
+                    return ToolAction::None;
+                }
+                match self.pen.take() {
+                    Some(pen) => pen_commit(pen.anchors, true, ctx.style),
+                    None => ToolAction::None,
+                }
+            }
             Gesture::Freehand {
                 mut samples,
                 mods,
@@ -1434,13 +1644,15 @@ impl ToolMachine {
     fn is_shape_tool(&self) -> bool {
         matches!(
             self.tool,
-            ToolId::Rectangle | ToolId::Oval | ToolId::PolyStar | ToolId::Line | ToolId::Pen
+            ToolId::Rectangle | ToolId::Oval | ToolId::PolyStar | ToolId::Line
         )
     }
 
     /// The current preview, for drawing feedback on the stage.
     pub fn preview(&self, ctx: &ToolContext<'_>) -> Preview {
         match &self.gesture {
+            Gesture::Idle if self.tool == ToolId::Pen => self.pen_preview(ctx),
+            Gesture::Pen { .. } => self.pen_preview(ctx),
             Gesture::Idle => Preview::None,
             Gesture::Pivot { current, .. } => Preview::Pivot(*current),
             // The path itself is reshaped as the pointer moves and the stage
@@ -1569,8 +1781,7 @@ impl ToolMachine {
                 ToolId::Rectangle
                 | ToolId::Oval
                 | ToolId::PolyStar
-                | ToolId::Line
-                | ToolId::Pen => match build_shape_path(self.tool, *origin, *current, *mods) {
+                | ToolId::Line => match build_shape_path(self.tool, *origin, *current, *mods, ctx.style) {
                     // **The shape previews as itself** — its fill, its stroke
                     // colour and its real stroke width — built by the same
                     // function the release commits, so nothing changes when
@@ -1648,6 +1859,42 @@ impl ToolMachine {
                 }
                 _ => Preview::None,
             },
+        }
+    }
+
+    /// **The Pen's path so far**, built by the function that commits it, with
+    /// the rubber band to the pointer and the marks the stage draws over it.
+    fn pen_preview(&self, ctx: &ToolContext<'_>) -> Preview {
+        let Some(pen) = self.pen.as_ref().filter(|p| !p.anchors.is_empty()) else {
+            return Preview::None;
+        };
+        let Some(shape) = pen_shape(&pen.anchors, false, ctx.style) else {
+            return Preview::None;
+        };
+        let last = pen.anchors[pen.anchors.len() - 1];
+        let resting = matches!(self.gesture, Gesture::Idle);
+        let rubber = pen.hover.filter(|_| resting).and_then(|to| {
+            let next = PenAnchor { at: to, incoming: None, outgoing: None };
+            let mut path = BezPath::new();
+            path.move_to(last.at);
+            pen_segment(&mut path, &last, &next);
+            Some(path)
+        });
+        let grab = ANCHOR_GRAB_PX / ctx.zoom.max(f64::MIN_POSITIVE);
+        let ring = (pen.anchors.len() >= 2)
+            .then(|| pen.anchors[0].at)
+            .filter(|first| resting && pen.hover.is_some_and(|h| (h - *first).hypot() <= grab));
+        let handles = [last.incoming, last.outgoing]
+            .into_iter()
+            .flatten()
+            .map(|h| (last.at, h))
+            .collect();
+        Preview::Pen {
+            shape,
+            rubber,
+            anchors: pen.anchors.iter().map(|a| a.at).collect(),
+            handles,
+            ring,
         }
     }
 
@@ -1975,11 +2222,11 @@ impl ToolMachine {
 
             // Text places where you click — the editor shapes the glyphs.
             ToolId::Text => ToolAction::PlaceText { at: end },
-            ToolId::Rectangle | ToolId::Oval | ToolId::PolyStar | ToolId::Line | ToolId::Pen => {
+            ToolId::Rectangle | ToolId::Oval | ToolId::PolyStar | ToolId::Line => {
                 if was_click {
                     return ToolAction::None;
                 }
-                let Some(path) = build_shape_path(self.tool, origin, end, mods) else {
+                let Some(path) = build_shape_path(self.tool, origin, end, mods, ctx.style) else {
                     return ToolAction::None;
                 };
                 ToolAction::AddShape {
@@ -2014,7 +2261,11 @@ impl ToolMachine {
                         at_screen: self.last_screen,
                     }
                 } else {
-                    ToolAction::None
+                    // A drag zooms so its box fills the stage; Alt makes no
+                    // difference, as in Animate.
+                    ToolAction::ZoomBox {
+                        rect: Rect::from_points(origin, end),
+                    }
                 }
             }
 
@@ -2029,7 +2280,12 @@ impl ToolMachine {
 /// fill and stroke. One function for the preview and the release, so the
 /// shape being dragged out is the one that lands.
 fn new_shape_data(tool: ToolId, path: BezPath, style: &DrawStyle) -> ShapeData {
-    let filled = tool != ToolId::Line && tool != ToolId::Pen;
+    shape_along(path, tool != ToolId::Line, style)
+}
+
+/// A shape along `path` in the current stroke, and the current fill when
+/// `filled`.
+fn shape_along(path: BezPath, filled: bool, style: &DrawStyle) -> ShapeData {
     // The shape's own extent is what a gradient fill is laid
     // across, so it has to be measured before the shape is built.
     let bounds = buzz_geom::Shape::bounding_box(&path);
@@ -2046,14 +2302,90 @@ fn new_shape_data(tool: ToolId, path: BezPath, style: &DrawStyle) -> ShapeData {
         blend: buzz_scene::PaintBlend::Normal,
         stroke: style
             .stroke_for_new_shape()
-            .map(|(color, width, hairline)| buzz_scene::StrokeSpec {
+            .map(|(color, width, hairline, stroke_kind)| buzz_scene::StrokeSpec {
                 paint: buzz_scene::Paint::Solid(color),
                 width,
                 hairline,
                 swatch: None,
+                dash: stroke_kind.into(),
             }),
     }
 }
+
+/// One segment of the Pen's path, from `from` to `to`: straight when neither
+/// has a handle on it, a cubic otherwise. The path is already at `from`.
+fn pen_segment(path: &mut BezPath, from: &PenAnchor, to: &PenAnchor) {
+    if from.outgoing.is_none() && to.incoming.is_none() {
+        path.line_to(to.at);
+    } else {
+        path.curve_to(
+            from.outgoing.unwrap_or(from.at),
+            to.incoming.unwrap_or(to.at),
+            to.at,
+        );
+    }
+}
+
+/// **The Pen's path** through `anchors`, closed back to the first or not. One
+/// function for the preview and the commit.
+fn pen_path(anchors: &[PenAnchor], closed: bool) -> BezPath {
+    let mut path = BezPath::new();
+    let Some(first) = anchors.first() else {
+        return path;
+    };
+    path.move_to(first.at);
+    for pair in anchors.windows(2) {
+        pen_segment(&mut path, &pair[0], &pair[1]);
+    }
+    if closed {
+        let last = &anchors[anchors.len() - 1];
+        // A straight closing side is `close_path` alone.
+        if last.outgoing.is_some() || first.incoming.is_some() {
+            pen_segment(&mut path, last, first);
+        }
+        path.close_path();
+    }
+    path
+}
+
+/// The shape the Pen lays down along `anchors`: the stroke as set, and **the
+/// fill only when it is closed**. With neither stroke nor fill on it strokes
+/// anyway, as the Pencil does, so a path is never lost without a word.
+fn pen_shape(anchors: &[PenAnchor], closed: bool, style: &DrawStyle) -> Option<ShapeData> {
+    if anchors.is_empty() {
+        return None;
+    }
+    let mut shape = shape_along(pen_path(anchors, closed), closed, style);
+    if shape.stroke.is_none() && shape.fill.is_none() {
+        shape.stroke = Some(buzz_scene::StrokeSpec {
+            paint: buzz_scene::Paint::Solid(Color::BLACK),
+            width: 1.0,
+            hairline: false,
+            swatch: None,
+            dash: style.stroke_kind.into(),
+        });
+    }
+    Some(shape)
+}
+
+/// Hand the finished Pen path over to be added — or nothing, when fewer than
+/// two anchors are left. A last anchor on top of the one before it (the second
+/// click of a double-click) is not an anchor of its own.
+fn pen_commit(mut anchors: Vec<PenAnchor>, closed: bool, style: &DrawStyle) -> ToolAction {
+    while anchors.len() >= 2 && (anchors[anchors.len() - 1].at - anchors[anchors.len() - 2].at).hypot() < 1e-9 {
+        anchors.pop();
+    }
+    if anchors.len() < 2 {
+        return ToolAction::None;
+    }
+    match pen_shape(&anchors, closed, style) {
+        Some(shape) => ToolAction::AddShape { shape, label: PEN_LABEL },
+        None => ToolAction::None,
+    }
+}
+
+/// The undo label of a finished Pen path.
+const PEN_LABEL: &str = "Draw Path";
 
 /// Does `shape` put any paint down? A stroke of zero width does not.
 fn shape_paints(shape: &ShapeData) -> bool {
@@ -2070,7 +2402,6 @@ fn shape_label(tool: ToolId) -> &'static str {
         ToolId::Oval => "Draw Oval",
         ToolId::PolyStar => "Draw PolyStar",
         ToolId::Line => "Draw Line",
-        ToolId::Pen => "Draw Path",
         _ => "Draw",
     }
 }
@@ -2080,6 +2411,24 @@ fn brush_width(tool: ToolId, style: &DrawStyle) -> f64 {
         // Animate's brush is much fatter than the pencil at the same setting.
         ToolId::Brush => style.brush.size.max(2.0),
         _ => style.stroke_width.max(0.1),
+    }
+}
+
+/// **How the Pencil cleans its samples up.** Its own smoothing, not the
+/// Brush's: Ink keeps the line as drawn, with no smoothing and no stabiliser.
+fn pencil_conditioning(style: &DrawStyle, finished: bool) -> buzz_geom::Conditioning {
+    let brush = style.brush.conditioning();
+    match style.pencil_mode {
+        buzz_ui::PencilMode::Ink => buzz_geom::Conditioning {
+            smoothing: 0.0,
+            stabiliser: 0.0,
+            finished,
+        },
+        _ => buzz_geom::Conditioning {
+            smoothing: style.pencil_smoothing.clamp(0.0, 1.0),
+            stabiliser: brush.stabiliser,
+            finished,
+        },
     }
 }
 
@@ -2103,21 +2452,30 @@ fn pencil_shape(
     if samples.len() < 2 {
         return None;
     }
-    let (color, width, hairline) = style
+    let (color, width, hairline, stroke_kind) = style
         .stroke_for_new_shape()
-        .unwrap_or((Color::BLACK, 1.0, false));
-    let conditioning = buzz_geom::Conditioning {
-        finished,
-        ..style.brush.conditioning()
-    };
+        .unwrap_or((Color::BLACK, 1.0, false, style.stroke_kind));
+    let conditioning = pencil_conditioning(style, finished);
+    let mut path = centreline_of(samples, conditioning);
+    // **Put right when the pen lifts**, as in Animate: while it is down the line
+    // is the one being drawn. A square or an oval becomes one; otherwise nearly
+    // straight runs become lines, meeting at corners. The more it smooths, the
+    // more counts as straight.
+    if finished && style.pencil_mode == buzz_ui::PencilMode::Straighten {
+        path = match buzz_geom::recognise(&path, buzz_geom::recognise::Tolerance::Normal) {
+            Some((shape, kind)) if kind != buzz_geom::Recognised::Line => shape,
+            _ => buzz_geom::straighten_drawing(&path, 1.0 + 6.0 * style.pencil_smoothing.clamp(0.0, 1.0)),
+        };
+    }
     Some(ShapeData {
-        path: centreline_of(samples, conditioning),
+        path,
         fill: None,
         stroke: Some(buzz_scene::StrokeSpec {
             paint: buzz_scene::Paint::Solid(color),
             width,
             hairline,
             swatch: None,
+            dash: stroke_kind.into(),
         }),
         blend: buzz_scene::PaintBlend::Normal,
     })
@@ -2455,25 +2813,15 @@ fn build_stamped_artwork(
     // Conditioned first, so stamps follow the smoothed curve rather than the
     // jitter of the raw pointer — as the outline path does.
     let conditioned = buzz_geom::brush::condition(samples, style.brush.conditioning(), budget);
-    let placements: Vec<buzz_geom::Affine> = if conditioned.len() < 2 {
+    if conditioned.len() < 2 {
         // A tap lays down a single stamp, which is what a stamp tool should
         // do — and what the outline path already does.
-        match conditioned.first() {
-            Some(sample) => vec![buzz_scene::stamp::tap_transform(sample.point, size)],
-            None => return Vec::new(),
-        }
-    } else {
-        let spine = buzz_geom::centreline(&conditioned);
-        buzz_geom::stamp_transforms(&spine, stamp.source_rect(size), style.brush.fit(), budget)
-            .transforms
-            .iter()
-            // The placements are in the *scaled* stamp's space; the artwork
-            // is held in unit stamp space, so the size goes on here.
-            .map(|t| *t * buzz_geom::Affine::scale(size))
-            .collect()
-    };
-
-    stamp.place_many(&placements).shapes
+        return match conditioned.first() {
+            Some(sample) => stamp.place_many(&[buzz_scene::stamp::tap_transform(sample.point, size)]).shapes,
+            None => Vec::new(),
+        };
+    }
+    stamp.lay_along(&buzz_geom::centreline(&conditioned), size, style.brush.fit(), budget).shapes
 }
 
 /// Art pieces as drawable shapes, for the preview.
@@ -2496,8 +2844,35 @@ fn contains(rect: Rect, p: Point) -> bool {
 /// Build the path for a drag-created shape.
 ///
 /// Shift constrains: squares, circles, and lines to 45° steps — all Animate
-/// behaviours a user will reach for without thinking.
-fn build_shape_path(tool: ToolId, origin: Point, end: Point, mods: Mods) -> Option<BezPath> {
+/// behaviours a user will reach for without thinking. Alt grows the Rectangle,
+/// Oval and Line from the press point as their centre. The PolyStar's press is
+/// its centre and the pointer one vertex: the distance is the radius and the
+/// angle turns the shape (Shift holds it to 45° steps).
+///
+/// The preview and the release both call this, so the shape dragged out is the
+/// shape that lands.
+fn build_shape_path(
+    tool: ToolId,
+    origin: Point,
+    end: Point,
+    mods: Mods,
+    style: &DrawStyle,
+) -> Option<BezPath> {
+    if tool == ToolId::PolyStar {
+        let d = end - origin;
+        let radius = d.hypot();
+        if !(radius > 0.0) {
+            return None;
+        }
+        let mut angle = d.y.atan2(d.x);
+        if mods.shift {
+            let step = std::f64::consts::FRAC_PI_4;
+            angle = (angle / step).round() * step;
+        }
+        return Some(polystar_path(origin, radius, angle, &style.polystar));
+    }
+
+    let mut origin = origin;
     let mut end = end;
 
     if mods.shift {
@@ -2508,7 +2883,7 @@ fn build_shape_path(tool: ToolId, origin: Point, end: Point, mods: Mods) -> Opti
                 let size = dx.abs().max(dy.abs());
                 end = Point::new(origin.x + size * dx.signum(), origin.y + size * dy.signum());
             }
-            ToolId::Line | ToolId::Pen => {
+            ToolId::Line => {
                 let d = end - origin;
                 let angle = d.y.atan2(d.x);
                 let step = std::f64::consts::FRAC_PI_4;
@@ -2523,13 +2898,20 @@ fn build_shape_path(tool: ToolId, origin: Point, end: Point, mods: Mods) -> Opti
         }
     }
 
+    // **Alt draws from the centre**: the press is the middle, so the far
+    // corner is the pointer's mirror through it. Done after Shift, so a square
+    // or a 45-degree line grows evenly both ways.
+    if mods.alt && matches!(tool, ToolId::Rectangle | ToolId::Oval | ToolId::Line) {
+        origin = Point::new(2.0 * origin.x - end.x, 2.0 * origin.y - end.y);
+    }
+
     let rect = Rect::from_points(origin, end);
     if rect.width() <= 0.0 && rect.height() <= 0.0 {
         return None;
     }
 
     Some(match tool {
-        ToolId::Rectangle => rect.to_path(1e-6),
+        ToolId::Rectangle => rounded_rect_path(rect, style.rect_corner_radius),
         ToolId::Oval => {
             if mods.shift {
                 Circle::new(rect.center(), rect.width().min(rect.height()) / 2.0).to_path(1e-3)
@@ -2542,30 +2924,40 @@ fn build_shape_path(tool: ToolId, origin: Point, end: Point, mods: Mods) -> Opti
                 .to_path(1e-3)
             }
         }
-        ToolId::PolyStar => star_path(rect.center(), rect.width().min(rect.height()) / 2.0, 5),
-        ToolId::Line | ToolId::Pen => Line::new(origin, end).to_path(1e-6),
+        ToolId::Line => Line::new(origin, end).to_path(1e-6),
         _ => return None,
     })
 }
 
-/// A five-pointed star, Animate's PolyStar default.
-fn star_path(center: Point, radius: f64, points: usize) -> BezPath {
-    let mut path = BezPath::new();
-    let points = points.max(3);
-    let inner = radius * 0.382; // The golden-ratio inner radius of a pentagram.
-    let step = std::f64::consts::PI / points as f64;
-    // Start at the top.
-    let mut angle = -std::f64::consts::FRAC_PI_2;
+/// A rectangle with its corners rounded to `radius`, held to half the short
+/// side. A radius of nothing is the plain rectangle, path for path.
+fn rounded_rect_path(rect: Rect, radius: f64) -> BezPath {
+    let radius = radius.min(rect.width().min(rect.height()) / 2.0);
+    if radius > 0.0 {
+        kurbo::RoundedRect::from_rect(rect, radius).to_path(1e-3)
+    } else {
+        rect.to_path(1e-6)
+    }
+}
 
-    for i in 0..(points * 2) {
-        let r = if i % 2 == 0 { radius } else { inner };
-        let p = Point::new(center.x + r * angle.cos(), center.y + r * angle.sin());
+/// **A polygon or a star**, its first vertex at `angle` from `center` — what
+/// the PolyStar tool lays down. A star alternates the outer radius with an
+/// inner one of `point_size` times it; a polygon is the outer vertices alone.
+fn polystar_path(center: Point, radius: f64, angle: f64, how: &buzz_ui::PolyStarStyle) -> BezPath {
+    let sides = how.sides_clamped();
+    let inner = radius * how.point_size_clamped();
+    let count = if how.star { sides * 2 } else { sides };
+    let step = std::f64::consts::TAU / count as f64;
+    let mut path = BezPath::new();
+    for i in 0..count {
+        let r = if how.star && i % 2 == 1 { inner } else { radius };
+        let a = angle + step * i as f64;
+        let p = Point::new(center.x + r * a.cos(), center.y + r * a.sin());
         if i == 0 {
             path.move_to(p);
         } else {
             path.line_to(p);
         }
-        angle += step;
     }
     path.close_path();
     path
@@ -4089,6 +4481,7 @@ mod tests {
                 shift: true,
                 ..Default::default()
             },
+            &DrawStyle::default(),
         )
         .unwrap();
         let bb = path.bounding_box();
@@ -4109,6 +4502,7 @@ mod tests {
                 shift: true,
                 ..Default::default()
             },
+            &DrawStyle::default(),
         )
         .unwrap();
         let bb = path.bounding_box();
@@ -4962,6 +5356,32 @@ mod tests {
         }
     }
 
+    /// T7: a line drawn with `stroke_kind` Dashed previews *and* commits a
+    /// stroke whose `dash` is `Dashed`, and the two are the same shape.
+    #[test]
+    fn a_dashed_line_previews_and_commits_the_same_dashed_stroke() {
+        let mut style = DrawStyle::default();
+        style.stroke_enabled = true;
+        style.stroke_width = 4.0;
+        style.hairline = false;
+        style.stroke_kind = buzz_ui::StrokeKind::Dashed;
+        let c = ctx(&style);
+        let mut m = ToolMachine::new(ToolId::Line);
+        m.pointer_down(Point::new(0.0, 0.0), Point::ORIGIN, Mods::default(), &c);
+        m.pointer_move(Point::new(80.0, 0.0), Point::ORIGIN, Mods::default());
+        let Preview::Artwork(previewed) = m.preview(&c) else {
+            panic!("the Line tool previewed only an outline");
+        };
+        assert_eq!(
+            previewed[0].stroke.as_ref().map(|s| s.dash),
+            Some(buzz_scene::StrokeDash::Dashed)
+        );
+        match m.pointer_up(Point::new(80.0, 0.0), Point::ORIGIN, &c) {
+            ToolAction::AddShape { shape, .. } => assert_eq!(shape, previewed[0]),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn escape_cancels_a_gesture_without_creating_anything() {
         let style = DrawStyle::default();
@@ -5000,7 +5420,7 @@ mod tests {
 
     #[test]
     fn a_star_is_closed_and_has_the_right_number_of_points() {
-        let star = star_path(Point::new(0.0, 0.0), 50.0, 5);
+        let star = polystar_path(Point::new(0.0, 0.0), 50.0, -std::f64::consts::FRAC_PI_2, &buzz_ui::PolyStarStyle::default());
         let lines = star
             .elements()
             .iter()
@@ -5911,5 +6331,632 @@ mod transform_preview_tests {
             m.pointer_up(to, to, &ctx),
             ToolAction::PickInRect { .. }
         ));
+    }
+}
+
+/// The release tool audit (`docs/RELEASE_TOOL_AUDIT_PLAN.md`): the Zoom box,
+/// Alt and corner radius, PolyStar, the Pencil's modes and the Pen.
+#[cfg(test)]
+mod release_tool_tests {
+    use super::*;
+
+    fn ctx(style: &DrawStyle) -> ToolContext<'_> {
+        ToolContext {
+            style,
+            zoom: 1.0,
+            selection_bounds: None,
+            selection_box: None,
+            anchors: &[],
+            selected_anchors: &[],
+            handles: &[],
+            pivot: None,
+            gradient: None,
+        }
+    }
+
+    fn alt() -> Mods {
+        Mods { alt: true, ..Mods::default() }
+    }
+
+    fn shift() -> Mods {
+        Mods { shift: true, ..Mods::default() }
+    }
+
+    fn p(x: f64, y: f64) -> Point {
+        Point::new(x, y)
+    }
+
+    /// Press, one move and release, with `mods` held throughout.
+    fn drag_with(m: &mut ToolMachine, style: &DrawStyle, from: Point, to: Point, mods: Mods) -> ToolAction {
+        m.pointer_down(from, from, mods, &ctx(style));
+        m.pointer_move(to, to, mods);
+        m.pointer_up(to, to, &ctx(style))
+    }
+
+    fn corners(path: &BezPath) -> Vec<Point> {
+        path.elements()
+            .iter()
+            .filter_map(|e| match e {
+                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => Some(*p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn added(action: ToolAction) -> ShapeData {
+        match action {
+            ToolAction::AddShape { shape, .. } => shape,
+            other => panic!("expected a shape, got {other:?}"),
+        }
+    }
+
+    // -- T4: the Zoom box ----------------------------------------------------
+
+    #[test]
+    fn a_zoom_drag_hands_over_its_box_and_a_click_still_zooms() {
+        let style = DrawStyle::default();
+        for mods in [Mods::default(), alt()] {
+            let mut m = ToolMachine::new(ToolId::Zoom);
+            // Dragged from the lower right to the upper left, to be sure the
+            // box is the right way round.
+            match drag_with(&mut m, &style, p(300.0, 200.0), p(100.0, 100.0), mods) {
+                ToolAction::ZoomBox { rect } => assert_eq!(rect, Rect::new(100.0, 100.0, 300.0, 200.0)),
+                other => panic!("a drag should zoom to its box, got {other:?}"),
+            }
+        }
+        // Inside the click slop it is a click: zoom in, Alt zooms out.
+        let mut m = ToolMachine::new(ToolId::Zoom);
+        assert!(matches!(
+            drag_with(&mut m, &style, p(10.0, 10.0), p(11.0, 10.0), Mods::default()),
+            ToolAction::ZoomView { factor, .. } if factor > 1.0
+        ));
+        let mut m = ToolMachine::new(ToolId::Zoom);
+        assert!(matches!(
+            drag_with(&mut m, &style, p(10.0, 10.0), p(11.0, 10.0), alt()),
+            ToolAction::ZoomView { factor, .. } if factor < 1.0
+        ));
+    }
+
+    // -- T6: Alt from the centre, corner radius -------------------------------
+
+    #[test]
+    fn alt_grows_a_rectangle_an_oval_and_a_line_from_the_press_point() {
+        let style = DrawStyle::default();
+        let (centre, end) = (p(100.0, 100.0), p(130.0, 120.0));
+        for tool in [ToolId::Rectangle, ToolId::Oval] {
+            let path = build_shape_path(tool, centre, end, alt(), &style).unwrap();
+            let bb = path.bounding_box();
+            assert_eq!(bb, Rect::new(70.0, 80.0, 130.0, 120.0), "{tool:?}");
+            assert!((bb.center() - centre).hypot() < 1e-9);
+        }
+        let line = build_shape_path(ToolId::Line, centre, end, alt(), &style).unwrap();
+        assert_eq!(corners(&line), vec![p(70.0, 80.0), p(130.0, 120.0)]);
+        // Without Alt the press is a corner, as it was.
+        let plain = build_shape_path(ToolId::Rectangle, centre, end, Mods::default(), &style).unwrap();
+        assert_eq!(plain.bounding_box(), Rect::new(100.0, 100.0, 130.0, 120.0));
+    }
+
+    #[test]
+    fn alt_with_shift_grows_a_square_and_a_45_degree_line_from_the_centre() {
+        let style = DrawStyle::default();
+        let both = Mods { shift: true, alt: true, ctrl: false };
+        let square = build_shape_path(ToolId::Rectangle, p(100.0, 100.0), p(130.0, 110.0), both, &style).unwrap();
+        assert_eq!(square.bounding_box(), Rect::new(70.0, 70.0, 130.0, 130.0));
+        let circle = build_shape_path(ToolId::Oval, p(100.0, 100.0), p(130.0, 110.0), both, &style).unwrap();
+        let bb = circle.bounding_box();
+        assert!((bb.width() - 60.0).abs() < 0.1 && (bb.height() - 60.0).abs() < 0.1, "{bb:?}");
+        assert!((bb.center() - p(100.0, 100.0)).hypot() < 0.1);
+        // Nearly level, so it is held level — and grows both ways.
+        let line = build_shape_path(ToolId::Line, p(0.0, 0.0), p(100.0, 12.0), both, &style).unwrap();
+        let ends = corners(&line);
+        assert!(ends[0].y.abs() < 1e-9 && ends[1].y.abs() < 1e-9, "{ends:?}");
+        assert!((ends[0].x + ends[1].x).abs() < 1e-9, "the press is the middle: {ends:?}");
+    }
+
+    #[test]
+    fn a_rounded_rectangle_is_clamped_and_radius_nothing_is_the_plain_path() {
+        let rect = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let mut style = DrawStyle::default();
+        // Radius 0 (the default) is exactly the path the tool always made.
+        let plain = build_shape_path(ToolId::Rectangle, p(0.0, 0.0), p(40.0, 20.0), Mods::default(), &style).unwrap();
+        assert_eq!(plain, rect.to_path(1e-6));
+        style.rect_corner_radius = -5.0;
+        let negative = build_shape_path(ToolId::Rectangle, p(0.0, 0.0), p(40.0, 20.0), Mods::default(), &style).unwrap();
+        assert_eq!(negative, plain);
+
+        style.rect_corner_radius = 6.0;
+        let round = build_shape_path(ToolId::Rectangle, p(0.0, 0.0), p(40.0, 20.0), Mods::default(), &style).unwrap();
+        assert_eq!(round.bounding_box(), rect);
+        assert!(round.area().abs() < plain.area().abs(), "the corners are cut");
+        assert!(round.elements().iter().any(|e| matches!(e, kurbo::PathEl::CurveTo(..))));
+
+        // A radius past half the short side is held to half of it.
+        style.rect_corner_radius = 500.0;
+        let huge = build_shape_path(ToolId::Rectangle, p(0.0, 0.0), p(40.0, 20.0), Mods::default(), &style).unwrap();
+        style.rect_corner_radius = 10.0;
+        let half = build_shape_path(ToolId::Rectangle, p(0.0, 0.0), p(40.0, 20.0), Mods::default(), &style).unwrap();
+        assert_eq!(huge, half);
+    }
+
+    #[test]
+    fn a_rounded_rectangle_previews_what_it_commits() {
+        let mut style = DrawStyle::default();
+        style.rect_corner_radius = 8.0;
+        let mut m = ToolMachine::new(ToolId::Rectangle);
+        m.pointer_down(p(50.0, 50.0), p(50.0, 50.0), alt(), &ctx(&style));
+        m.pointer_move(p(90.0, 80.0), p(90.0, 80.0), alt());
+        let shown = match m.preview(&ctx(&style)) {
+            Preview::Artwork(shapes) => shapes,
+            other => panic!("{other:?}"),
+        };
+        let shape = added(m.pointer_up(p(90.0, 80.0), p(90.0, 80.0), &ctx(&style)));
+        assert_eq!(shown[0].path, shape.path);
+        assert_eq!(shape.path.bounding_box(), Rect::new(10.0, 20.0, 90.0, 80.0));
+    }
+
+    // -- T5: PolyStar ----------------------------------------------------------
+
+    fn polystar(sides: usize, star: bool, point_size: f64) -> DrawStyle {
+        let mut style = DrawStyle::default();
+        style.polystar = buzz_ui::PolyStarStyle { star, sides, point_size };
+        style
+    }
+
+    #[test]
+    fn a_polygon_has_as_many_corners_as_it_has_sides() {
+        for sides in 3..=9 {
+            let style = polystar(sides, false, 0.5);
+            let path = build_shape_path(ToolId::PolyStar, p(0.0, 0.0), p(40.0, 0.0), Mods::default(), &style).unwrap();
+            let vertices = corners(&path);
+            assert_eq!(vertices.len(), sides);
+            for v in &vertices {
+                assert!((v.to_vec2().hypot() - 40.0).abs() < 1e-9, "every corner is a radius out");
+            }
+            assert!(path.elements().iter().any(|e| matches!(e, kurbo::PathEl::ClosePath)));
+        }
+    }
+
+    #[test]
+    fn a_star_alternates_the_outer_radius_with_the_point_size() {
+        let style = polystar(6, true, 0.25);
+        let path = build_shape_path(ToolId::PolyStar, p(10.0, 10.0), p(10.0, 50.0), Mods::default(), &style).unwrap();
+        let vertices = corners(&path);
+        assert_eq!(vertices.len(), 12, "six points make twelve vertices");
+        for (i, v) in vertices.iter().enumerate() {
+            let want = if i % 2 == 0 { 40.0 } else { 10.0 };
+            assert!(((*v - p(10.0, 10.0)).hypot() - want).abs() < 1e-9, "vertex {i} is {want} out");
+        }
+        // The default is the five-pointed star the tool has always drawn.
+        let default = build_shape_path(ToolId::PolyStar, p(0.0, 0.0), p(0.0, -50.0), Mods::default(), &DrawStyle::default()).unwrap();
+        let v = corners(&default);
+        assert_eq!(v.len(), 10);
+        assert!((v[1].to_vec2().hypot() - 50.0 * 0.382).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_polystar_is_drawn_from_its_centre_and_turns_with_the_pointer() {
+        let style = DrawStyle::default();
+        let (centre, pointer) = (p(100.0, 100.0), p(100.0 + 30.0, 100.0 + 40.0));
+        let path = build_shape_path(ToolId::PolyStar, centre, pointer, Mods::default(), &style).unwrap();
+        // The radius is the distance and the first vertex is under the pointer.
+        let first = corners(&path)[0];
+        assert!((first - pointer).hypot() < 1e-9, "{first:?}");
+        // Shift holds the turn to 45 degree steps, the radius kept.
+        let held = build_shape_path(ToolId::PolyStar, centre, p(100.0 + 50.0, 100.0 + 8.0), shift(), &style).unwrap();
+        let first = corners(&held)[0];
+        let radius = (p(50.0, 8.0).to_vec2()).hypot();
+        assert!((first - p(100.0 + radius, 100.0)).hypot() < 1e-9, "{first:?}");
+        // No distance, no shape.
+        assert!(build_shape_path(ToolId::PolyStar, centre, centre, Mods::default(), &style).is_none());
+    }
+
+    #[test]
+    fn the_polystar_counts_and_point_size_are_clamped() {
+        let count = |sides: usize| {
+            let style = polystar(sides, false, 0.5);
+            corners(&build_shape_path(ToolId::PolyStar, p(0.0, 0.0), p(20.0, 0.0), Mods::default(), &style).unwrap()).len()
+        };
+        assert_eq!(count(1), 3);
+        assert_eq!(count(0), 3);
+        assert_eq!(count(100), 32);
+        // Point size past the ends is held to them.
+        let deep = polystar(5, true, 7.0);
+        let v = corners(&build_shape_path(ToolId::PolyStar, p(0.0, 0.0), p(20.0, 0.0), Mods::default(), &deep).unwrap());
+        assert!((v[1].to_vec2().hypot() - 20.0).abs() < 1e-9, "one is as deep as the points go");
+        let flat = polystar(5, true, -3.0);
+        let v = corners(&build_shape_path(ToolId::PolyStar, p(0.0, 0.0), p(20.0, 0.0), Mods::default(), &flat).unwrap());
+        assert!(v[1].to_vec2().hypot() < 1e-9);
+        let nan = polystar(5, true, f64::NAN);
+        assert!(build_shape_path(ToolId::PolyStar, p(0.0, 0.0), p(20.0, 0.0), Mods::default(), &nan).is_some());
+    }
+
+    #[test]
+    fn a_dragged_polystar_previews_what_it_commits() {
+        let style = polystar(4, false, 0.5);
+        let mut m = ToolMachine::new(ToolId::PolyStar);
+        m.pointer_down(p(60.0, 60.0), p(60.0, 60.0), Mods::default(), &ctx(&style));
+        m.pointer_move(p(90.0, 60.0), p(90.0, 60.0), Mods::default());
+        let shown = match m.preview(&ctx(&style)) {
+            Preview::Artwork(shapes) => shapes,
+            other => panic!("{other:?}"),
+        };
+        let shape = added(m.pointer_up(p(90.0, 60.0), p(90.0, 60.0), &ctx(&style)));
+        assert_eq!(shown[0].path, shape.path);
+        // A four-sided one with a vertex on the pointer is a diamond round the press.
+        assert!((shape.path.bounding_box().center() - p(60.0, 60.0)).hypot() < 1e-9);
+    }
+
+    // -- T8: the Pencil's modes ------------------------------------------------
+
+    /// A level line with a little wobble.
+    fn wobble() -> Vec<buzz_geom::StrokeSample> {
+        (0..40)
+            .map(|i| {
+                let x = i as f64 * 8.0;
+                let y = if i % 2 == 0 { 0.6 } else { -0.6 };
+                buzz_geom::StrokeSample::with_pressure(p(x, y), 1.0, i as f64 * 0.01)
+            })
+            .collect()
+    }
+
+    fn pencil_path(style: &DrawStyle) -> BezPath {
+        pencil_shape(&wobble(), style, true).expect("a pencil line").path
+    }
+
+    fn curves(path: &BezPath) -> usize {
+        path.elements()
+            .iter()
+            .filter(|e| matches!(e, kurbo::PathEl::CurveTo(..) | kurbo::PathEl::QuadTo(..)))
+            .count()
+    }
+
+    #[test]
+    fn the_pencil_modes_straighten_smooth_and_ink() {
+        let mut style = DrawStyle::default();
+        style.pencil_mode = buzz_ui::PencilMode::Smooth;
+        let smooth = pencil_path(&style);
+        assert!(curves(&smooth) > 0, "Smooth leaves curves");
+
+        style.pencil_mode = buzz_ui::PencilMode::Straighten;
+        let straight = pencil_path(&style);
+        assert_eq!(curves(&straight), 0, "Straighten leaves only straight lines");
+        assert!(straight.elements().len() >= 2);
+
+        // Ink is the line as drawn: no smoothing and no stabiliser, whatever
+        // the Brush has set.
+        style.pencil_mode = buzz_ui::PencilMode::Ink;
+        style.brush.stabiliser = 0.9;
+        style.brush.smoothing = 0.9;
+        let ink = pencil_path(&style);
+        let mut none = DrawStyle::default();
+        none.pencil_smoothing = 0.0;
+        assert_eq!(ink, pencil_path(&none), "Ink is Smooth at nothing");
+        assert_ne!(ink, smooth);
+    }
+
+    #[test]
+    fn the_pencil_has_its_own_smoothing_and_ignores_the_brushs() {
+        let mut a = DrawStyle::default();
+        let mut b = DrawStyle::default();
+        a.brush.smoothing = 0.0;
+        b.brush.smoothing = 1.0;
+        assert_eq!(pencil_path(&a), pencil_path(&b), "the Brush's smoothing does not reach the Pencil");
+        a.pencil_smoothing = 0.0;
+        b.pencil_smoothing = 1.0;
+        assert_ne!(pencil_path(&a), pencil_path(&b), "the Pencil's own does");
+    }
+
+    #[test]
+    fn the_default_pencil_is_what_it_always_was() {
+        let style = DrawStyle::default();
+        assert_eq!(style.pencil_mode, buzz_ui::PencilMode::Smooth);
+        let was = buzz_geom::Conditioning { finished: true, ..style.brush.conditioning() };
+        assert_eq!(pencil_conditioning(&style, true), was);
+    }
+
+    // -- T1: the Pen -----------------------------------------------------------
+
+    fn click(m: &mut ToolMachine, style: &DrawStyle, at: Point, mods: Mods) {
+        m.pointer_down(at, at, mods, &ctx(style));
+        m.pointer_up(at, at, &ctx(style));
+    }
+
+    fn finish(m: &mut ToolMachine, style: &DrawStyle) -> ShapeData {
+        added(m.pen_finish(style))
+    }
+
+    fn pen() -> (ToolMachine, DrawStyle) {
+        (ToolMachine::new(ToolId::Pen), DrawStyle::default())
+    }
+
+    #[test]
+    fn pen_clicks_lay_corners_joined_by_straight_lines() {
+        let (mut m, style) = pen();
+        for at in [p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)] {
+            click(&mut m, &style, at, Mods::default());
+        }
+        assert!(m.pen_open());
+        let shape = finish(&mut m, &style);
+        assert_eq!(
+            shape.path.elements(),
+            &[
+                kurbo::PathEl::MoveTo(p(0.0, 0.0)),
+                kurbo::PathEl::LineTo(p(100.0, 0.0)),
+                kurbo::PathEl::LineTo(p(100.0, 100.0)),
+            ]
+        );
+        assert!(shape.fill.is_none(), "an open path never fills");
+        assert!(shape.stroke.is_some());
+        assert!(!m.pen_open());
+    }
+
+    #[test]
+    fn dragging_from_a_pen_click_pulls_symmetric_handles() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        drag_with(&mut m, &style, p(100.0, 0.0), p(130.0, 0.0), Mods::default());
+        click(&mut m, &style, p(200.0, 50.0), Mods::default());
+        let shape = finish(&mut m, &style);
+        assert_eq!(
+            shape.path.elements(),
+            &[
+                kurbo::PathEl::MoveTo(p(0.0, 0.0)),
+                kurbo::PathEl::CurveTo(p(0.0, 0.0), p(70.0, 0.0), p(100.0, 0.0)),
+                kurbo::PathEl::CurveTo(p(130.0, 0.0), p(200.0, 50.0), p(200.0, 50.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pen_click_that_wobbles_a_pixel_or_two_is_still_a_corner() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        drag_with(&mut m, &style, p(100.0, 0.0), p(102.0, 1.0), Mods::default());
+        let shape = finish(&mut m, &style);
+        assert_eq!(shape.path.elements().len(), 2);
+        assert!(matches!(shape.path.elements()[1], kurbo::PathEl::LineTo(_)));
+    }
+
+    #[test]
+    fn alt_while_dragging_moves_the_outgoing_handle_only() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        drag_with(&mut m, &style, p(100.0, 0.0), p(130.0, 0.0), alt());
+        click(&mut m, &style, p(200.0, 50.0), Mods::default());
+        let shape = finish(&mut m, &style);
+        assert_eq!(
+            shape.path.elements(),
+            &[
+                kurbo::PathEl::MoveTo(p(0.0, 0.0)),
+                kurbo::PathEl::LineTo(p(100.0, 0.0)),
+                kurbo::PathEl::CurveTo(p(130.0, 0.0), p(200.0, 50.0), p(200.0, 50.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn shift_holds_a_pen_anchor_and_its_handle_to_45_degrees() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        // Nearly level: held level, the length along it kept.
+        click(&mut m, &style, p(100.0, 13.0), shift());
+        drag_with(&mut m, &style, p(100.0, 100.0), p(140.0, 110.0), shift());
+        let shape = finish(&mut m, &style);
+        let els = shape.path.elements();
+        assert_eq!(els[1], kurbo::PathEl::LineTo(p(100.0, 0.0)));
+        // The third anchor is held 45 degrees from the second (straight down),
+        // and its handle level from the anchor: out to (140, 100), back to (60, 100).
+        assert_eq!(els[2], kurbo::PathEl::CurveTo(p(100.0, 0.0), p(60.0, 100.0), p(100.0, 100.0)));
+    }
+
+    #[test]
+    fn a_closing_press_on_the_first_anchor_ends_the_path_with_a_fill() {
+        let (mut m, style) = pen();
+        for at in [p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)] {
+            click(&mut m, &style, at, Mods::default());
+        }
+        let shape = added({
+            let at = p(3.0, 2.0);
+            m.pointer_down(at, at, Mods::default(), &ctx(&style));
+            m.pointer_up(at, at, &ctx(&style))
+        });
+        assert!(shape.fill.is_some(), "a closed path is filled");
+        assert!(shape.stroke.is_some());
+        assert_eq!(shape.path.elements().last(), Some(&kurbo::PathEl::ClosePath));
+        assert_eq!(shape.path.elements().len(), 4);
+        assert!(!m.pen_open());
+    }
+
+    #[test]
+    fn dragging_from_the_closing_press_shapes_the_closing_curve() {
+        let (mut m, style) = pen();
+        for at in [p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)] {
+            click(&mut m, &style, at, Mods::default());
+        }
+        let shape = added(drag_with(&mut m, &style, p(0.0, 0.0), p(-30.0, 0.0), Mods::default()));
+        let els = shape.path.elements();
+        assert_eq!(els[3], kurbo::PathEl::CurveTo(p(100.0, 100.0), p(30.0, 0.0), p(0.0, 0.0)));
+        assert_eq!(els[4], kurbo::PathEl::ClosePath);
+    }
+
+    #[test]
+    fn two_anchors_cannot_be_closed_on_one() {
+        // With one anchor placed, a press on it is the last-anchor press, not
+        // a close.
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        assert!(matches!(
+            {
+                m.pointer_down(p(0.0, 0.0), p(0.0, 0.0), Mods::default(), &ctx(&style));
+                m.pointer_up(p(0.0, 0.0), p(0.0, 0.0), &ctx(&style))
+            },
+            ToolAction::None
+        ));
+        assert!(m.pen_open());
+    }
+
+    #[test]
+    fn pressing_the_last_anchor_makes_it_a_corner_and_dragging_pulls_a_new_handle() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        drag_with(&mut m, &style, p(100.0, 0.0), p(130.0, 0.0), Mods::default());
+        // Back on the anchor just made: its outgoing handle goes.
+        click(&mut m, &style, p(101.0, 1.0), Mods::default());
+        click(&mut m, &style, p(200.0, 50.0), Mods::default());
+        let shape = finish(&mut m, &style);
+        let els = shape.path.elements();
+        assert_eq!(els.len(), 3, "no new anchor was laid on the last one: {els:?}");
+        assert_eq!(els[1], kurbo::PathEl::CurveTo(p(0.0, 0.0), p(70.0, 0.0), p(100.0, 0.0)));
+        assert_eq!(els[2], kurbo::PathEl::LineTo(p(200.0, 50.0)));
+
+        // And a drag from the last anchor pulls a new outgoing handle only.
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        drag_with(&mut m, &style, p(100.0, 0.0), p(130.0, 0.0), Mods::default());
+        drag_with(&mut m, &style, p(100.0, 0.0), p(100.0, 40.0), Mods::default());
+        click(&mut m, &style, p(200.0, 50.0), Mods::default());
+        let els = finish(&mut m, &style).path.elements().to_vec();
+        assert_eq!(els[1], kurbo::PathEl::CurveTo(p(0.0, 0.0), p(70.0, 0.0), p(100.0, 0.0)), "the incoming handle stays");
+        assert_eq!(els[2], kurbo::PathEl::CurveTo(p(100.0, 40.0), p(200.0, 50.0), p(200.0, 50.0)));
+    }
+
+    #[test]
+    fn the_second_click_of_a_double_click_leaves_no_duplicate_anchor() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        click(&mut m, &style, p(100.0, 0.0), Mods::default());
+        click(&mut m, &style, p(100.0, 0.0), Mods::default());
+        let shape = finish(&mut m, &style);
+        assert_eq!(shape.path.elements().len(), 2, "two anchors");
+    }
+
+    #[test]
+    fn fewer_than_two_anchors_leave_nothing() {
+        let (mut m, style) = pen();
+        assert_eq!(m.pen_finish(&style), ToolAction::None);
+        click(&mut m, &style, p(5.0, 5.0), Mods::default());
+        assert!(m.pen_open());
+        assert_eq!(m.pen_finish(&style), ToolAction::None);
+        assert!(!m.pen_open());
+    }
+
+    #[test]
+    fn taking_anchors_back_one_at_a_time_puts_the_pen_down() {
+        let (mut m, style) = pen();
+        for at in [p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)] {
+            click(&mut m, &style, at, Mods::default());
+        }
+        assert!(m.pen_pop());
+        assert!(m.pen_open());
+        assert_eq!(finish_shape_len(&mut m, &style), 2);
+        // Nothing left: the pen is down, and there is nothing to take back.
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        assert!(m.pen_pop());
+        assert!(!m.pen_open());
+        assert!(!m.pen_pop());
+    }
+
+    fn finish_shape_len(m: &mut ToolMachine, style: &DrawStyle) -> usize {
+        finish(m, style).path.elements().len()
+    }
+
+    #[test]
+    fn escape_cancelling_a_gesture_does_not_lose_the_open_path() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        click(&mut m, &style, p(50.0, 0.0), Mods::default());
+        m.cancel();
+        assert!(m.pen_open(), "cancel leaves the path to Editor::finish_pen");
+        // And leaving the tool is the editor's to commit before it happens;
+        // the machine then starts afresh.
+        m.set_tool(ToolId::Selection);
+        assert!(!m.pen_open());
+    }
+
+    #[test]
+    fn a_path_with_no_stroke_and_no_fill_still_shows_a_line() {
+        let (mut m, mut style) = pen();
+        style.stroke_enabled = false;
+        style.fill_enabled = false;
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        click(&mut m, &style, p(50.0, 0.0), Mods::default());
+        let shape = finish(&mut m, &style);
+        assert!(shape.stroke.is_some() && shape.fill.is_none());
+        // With only a fill on, an open path is still stroked, never filled.
+        let (mut m, mut style) = pen();
+        style.stroke_enabled = false;
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        click(&mut m, &style, p(50.0, 0.0), Mods::default());
+        let shape = finish(&mut m, &style);
+        assert!(shape.stroke.is_some() && shape.fill.is_none());
+    }
+
+    #[test]
+    fn the_pen_preview_is_the_path_that_will_be_committed() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        drag_with(&mut m, &style, p(100.0, 0.0), p(130.0, 0.0), Mods::default());
+        click(&mut m, &style, p(200.0, 50.0), Mods::default());
+        m.pen_hover(p(250.0, 90.0));
+        let Preview::Pen { shape, rubber, anchors, handles, ring } = m.preview(&ctx(&style)) else {
+            panic!("no pen preview");
+        };
+        assert_eq!(anchors, vec![p(0.0, 0.0), p(100.0, 0.0), p(200.0, 50.0)]);
+        assert!(handles.is_empty(), "the last anchor is a corner");
+        assert!(ring.is_none());
+        // The rubber band runs from the last anchor to the pointer.
+        let rubber = rubber.expect("a rubber band");
+        assert_eq!(corners(&rubber), vec![p(200.0, 50.0), p(250.0, 90.0)]);
+        // And the path shown is the one finishing now would add.
+        assert_eq!(shape.path, finish(&mut m, &style).path);
+    }
+
+    #[test]
+    fn the_pen_shows_the_last_anchors_handles_and_a_ring_where_a_press_would_close() {
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        click(&mut m, &style, p(100.0, 0.0), Mods::default());
+        m.pen_hover(p(3.0, 2.0));
+        let Preview::Pen { ring, .. } = m.preview(&ctx(&style)) else { panic!() };
+        assert_eq!(ring, Some(p(0.0, 0.0)));
+        // A third anchor, pulled out while the button is down: the handles show.
+        m.pointer_down(p(100.0, 100.0), p(100.0, 100.0), Mods::default(), &ctx(&style));
+        m.pointer_move(p(130.0, 100.0), p(130.0, 100.0), Mods::default());
+        let Preview::Pen { handles, rubber, .. } = m.preview(&ctx(&style)) else { panic!() };
+        assert_eq!(handles.len(), 2);
+        assert!(rubber.is_none(), "no rubber band while a handle is being pulled");
+        // A first-anchor ring needs two anchors: with one there is nothing to close.
+        let (mut m, style) = pen();
+        click(&mut m, &style, p(0.0, 0.0), Mods::default());
+        m.pen_hover(p(1.0, 1.0));
+        let Preview::Pen { ring, .. } = m.preview(&ctx(&style)) else { panic!() };
+        assert!(ring.is_none());
+    }
+
+    #[test]
+    fn the_pens_reach_for_an_anchor_is_in_screen_pixels() {
+        // Zoomed in four times, an anchor 3 units away is 12 pixels away: a new
+        // anchor, not a close.
+        let (mut m, style) = pen();
+        let zoomed = |style| ToolContext { zoom: 4.0, ..ctx(style) };
+        for at in [p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)] {
+            m.pointer_down(at, at, Mods::default(), &zoomed(&style));
+            m.pointer_up(at, at, &zoomed(&style));
+        }
+        let at = p(3.0, 0.0);
+        m.pointer_down(at, at, Mods::default(), &zoomed(&style));
+        assert_eq!(m.pointer_up(at, at, &zoomed(&style)), ToolAction::None);
+        assert!(m.pen_open());
+    }
+
+    #[test]
+    fn the_pen_no_longer_draws_a_line_by_dragging_it_out() {
+        // The old Pen laid one straight line for a drag; now a drag is the
+        // first handle of an anchor and nothing is added until it is finished.
+        let (mut m, style) = pen();
+        assert_eq!(drag_with(&mut m, &style, p(0.0, 0.0), p(80.0, 0.0), Mods::default()), ToolAction::None);
+        assert!(m.pen_open());
+        assert!(build_shape_path(ToolId::Pen, p(0.0, 0.0), p(80.0, 0.0), Mods::default(), &style).is_none());
     }
 }

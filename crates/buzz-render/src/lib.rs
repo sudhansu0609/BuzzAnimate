@@ -15,6 +15,7 @@
 pub mod adapter;
 pub mod compositor;
 pub mod document;
+mod silhouette;
 pub mod filters;
 pub mod lighting;
 mod smooth_image;

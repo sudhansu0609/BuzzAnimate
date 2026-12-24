@@ -245,6 +245,15 @@ const POOL_SPEED: f64 = 400.0;
 /// drawn width. See [`BrushProfile::viscosity`].
 const MAX_POOL: f64 = 0.6;
 
+/// How many brush widths long a point would be at a [`BrushProfile::taper`] of
+/// `1.0`: the default `0.12` is about two and a half widths, the most, `0.5`,
+/// ten.
+const TAPER_WIDTHS: f64 = 20.0;
+
+/// A tapered stroke that never went further than this from where it began, in
+/// document units, is a tap by a hand that trembled, and paints the tap's dot.
+const TREMBLE: f64 = 2.0;
+
 /// How a brush turns a stroke into artwork.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushProfile {
@@ -259,8 +268,8 @@ pub struct BrushProfile {
     /// How far the ink is dragged behind the pointer. See
     /// [`Conditioning::stabiliser`].
     pub stabiliser: f64,
-    /// How much of the stroke, as a fraction of its length, tapers to a point.
-    /// `0.0` gives round caps instead.
+    /// How long the points at the ends are, `0.0`–`0.5`, against the brush's own
+    /// width. `0.0` gives round caps instead. See [`Self::taper_length`].
     pub taper: f64,
     /// Which ends [`Self::taper`] applies to.
     pub taper_ends: TaperEnds,
@@ -346,6 +355,17 @@ impl BrushProfile {
             stabiliser: self.stabiliser,
             finished: true,
         }
+    }
+
+    /// How long the point at a tapered end is, in document units: a multiple of
+    /// the brush's own width, set by [`Self::taper`].
+    ///
+    /// **Never a share of the stroke's length**, which it was until 2026-12-24.
+    /// A stroke still being drawn has no length yet, so every pixel added to it
+    /// stretched the point at its *start*, and ink already on the paper went
+    /// slimmer while the hand moved on.
+    pub fn taper_length(&self) -> f64 {
+        self.taper.clamp(0.0, 0.5) * TAPER_WIDTHS * self.width.max(0.0)
     }
 
     fn tapers_start(&self) -> bool {
@@ -1058,8 +1078,8 @@ pub struct Conditioning {
     pub smoothing: f64,
     /// `0.0` is off; higher drags the ink further behind the pointer.
     pub stabiliser: f64,
-    /// **Has the pointer lifted?** Only a finished stroke has its stabilised
-    /// tail eased back onto the pointer — see [`stabilise`]. While the stroke
+    /// **Has the pointer lifted?** Only a finished stroke has the stretch from
+    /// its stabilised ink to the pointer added — see [`stabilise`]. While the stroke
     /// is still being drawn the ink stays behind the pen, so what is already
     /// on the paper does not crawl back towards the jitter on every move.
     pub finished: bool,
@@ -1132,20 +1152,21 @@ pub fn condition(
 ///
 /// Lag means the ink is behind the pointer when the button comes up, so a
 /// stabilised stroke would stop short of where it was released — by more the
-/// heavier the setting. The tail is therefore eased back onto the true samples
-/// over the last stretch of the stroke, so the ink arrives exactly where the
-/// pointer let go. That is the catch-up every stabiliser does when you stop
-/// moving, and it is the reason this cannot simply be a lag.
+/// heavier the setting. The stretch still missing is therefore **added** when
+/// the pointer lifts ([`catch_up`]), so the ink arrives exactly where the
+/// pointer let go. What was already drawn is not touched: the catch-up used to
+/// bend the last quarter of the stroke onto the raw samples instead, and the
+/// line changed shape as the pen came up (user 2026-12-24).
 pub fn stabilise(samples: &[StrokeSample], strength: f64) -> Vec<StrokeSample> {
     stabilise_live(samples, strength, true)
 }
 
 /// [`stabilise`], for a stroke that may still be in progress.
 ///
-/// With `finished` false the catch-up is left out: the tail would otherwise be
-/// eased onto the raw pointer on every move and then pulled away again by the
-/// next one, so the end of a live stroke wriggled with exactly the jitter the
-/// stabiliser exists to hide. The catch-up belongs to the moment the pen lifts.
+/// With `finished` false the catch-up is left out: ink would otherwise reach for
+/// the raw pointer on every move and be taken back by the next one, so the end
+/// of a live stroke wriggled with exactly the jitter the stabiliser exists to
+/// hide. The catch-up belongs to the moment the pen lifts.
 pub fn stabilise_live(samples: &[StrokeSample], strength: f64, finished: bool) -> Vec<StrokeSample> {
     let strength = strength.clamp(0.0, 1.0);
     if strength <= 0.0 || samples.len() < 3 {
@@ -1167,25 +1188,48 @@ pub fn stabilise_live(samples: &[StrokeSample], strength: f64, finished: bool) -
         return out;
     }
 
-    // Ease the tail back onto the real samples, so the stroke ends where the
-    // pointer was released rather than however far behind the lag left it.
-    // Over a stretch rather than in one step: a single jump to the true end
-    // would put a corner on the end of every stabilised stroke.
-    let n = out.len();
-    let tail = ((n as f64 * 0.25) as usize).clamp(2, 24).min(n - 1);
-    for k in 0..tail {
-        let i = n - tail + k;
-        // Smoothstep, so the ink rejoins the pointer without a crease where
-        // the catch-up begins.
-        let t = (k + 1) as f64 / tail as f64;
-        let eased = t * t * (3.0 - 2.0 * t);
-        out[i].point = out[i]
-            .point
-            .to_vec2()
-            .lerp(samples[i].point.to_vec2(), eased)
-            .to_point();
-    }
+    catch_up(&mut out, samples);
     out
+}
+
+/// **Add the ink from where the stabiliser had got to, to the pointer.** One
+/// curve that leaves the way the ink was going and arrives at the pointer,
+/// drawn at the pace of the stroke's last stretch, so a width that answers to
+/// speed carries straight on. See [`stabilise`].
+fn catch_up(ink: &mut Vec<StrokeSample>, samples: &[StrokeSample]) {
+    let (Some(&from), Some(&to)) = (ink.last(), samples.last()) else {
+        return;
+    };
+    let gap = to.point - from.point;
+    let reach = gap.hypot();
+    if reach < 1e-9 {
+        return;
+    }
+
+    // The last stretch drawn: which way the ink was heading, and how fast.
+    let back = ink[ink.len().saturating_sub(12)..].to_vec();
+    let travelled: f64 = back.windows(2).map(|w| (w[1].point - w[0].point).hypot()).sum();
+    let took = from.time - back[0].time;
+    let heading = from.point - ink[ink.len().saturating_sub(4)].point;
+    let heading = if heading.hypot() > 1e-9 { heading / heading.hypot() } else { gap / reach };
+
+    let steps = ((back.len() - 1) as f64 * reach / travelled.max(1e-9)).ceil().clamp(4.0, 32.0) as usize;
+    // At the stroke's own pace, and never so slowly that the added stretch
+    // reads as a hand that stopped there and let the paint pool.
+    let seconds = if travelled > 1e-9 && took > 0.0 { (reach * took / travelled).min(0.25) } else { 0.1 };
+
+    for k in 1..=steps {
+        let t = k as f64 / steps as f64;
+        let (t2, t3) = (t * t, t * t * t);
+        // Hermite: out along the ink's own heading, in along the straight way
+        // to the pointer.
+        let at = from.point + gap * (3.0 * t2 - 2.0 * t3) + heading * (reach * (t3 - 2.0 * t2 + t)) + gap * (t3 - t2);
+        ink.push(StrokeSample {
+            point: if k == steps { to.point } else { at },
+            pressure: to.pressure,
+            time: from.time + seconds * t,
+        });
+    }
 }
 
 /// Drop samples that are too close to the one before to carry information.
@@ -1390,6 +1434,16 @@ pub fn fluid_outline_live(
         return BrushOutput::plain(BezPath::new());
     }
 
+    // A tap that trembled: between two points it would be a sliver, or nothing.
+    if profile.tapers_start() || profile.tapers_end() {
+        let first = conditioned[0];
+        let reach = conditioned.iter().map(|s| (s.point - first.point).hypot()).fold(0.0, f64::max);
+        if reach <= TREMBLE.min(profile.width / 2.0) {
+            let pressure = conditioned.iter().map(|s| s.pressure).fold(0.0, f64::max);
+            return BrushOutput::plain(tap_shape(first.point, profile.width_at(pressure, 0.0), profile.tip));
+        }
+    }
+
     let widths = widths_along(&conditioned, profile);
     let normals = normals_along(&conditioned);
 
@@ -1531,7 +1585,7 @@ fn widths_along(samples: &[StrokeSample], profile: &BrushProfile) -> Vec<f64> {
 
         // Taper whichever ends the profile asks for, towards a point.
         if profile.taper > 0.0 && total > 0.0 {
-            let taper_length = (profile.taper.clamp(0.0, 0.5)) * total;
+            let taper_length = profile.taper_length();
             if taper_length > 0.0 {
                 let from_start = distances[i];
                 let from_end = total - distances[i];
@@ -2348,6 +2402,149 @@ mod tests {
                 late[i].point
             );
         }
+    }
+
+    /// A hand-drawn curve at a changing pace, for the tests about a stroke
+    /// that is still growing.
+    fn by_hand(count: usize) -> Vec<StrokeSample> {
+        let (mut x, mut time) = (0.0, 0.0);
+        (0..count)
+            .map(|i| {
+                let t = i as f64;
+                x += 2.5 + 2.0 * (t * 0.05).sin();
+                time += 0.008;
+                StrokeSample::with_pressure(
+                    Point::new(x, 60.0 * (x * 0.012).sin() + (t * 1.7).sin()),
+                    0.6 + 0.3 * (t * 0.09).sin(),
+                    time,
+                )
+            })
+            .collect()
+    }
+
+    /// Every setting that shapes an outlined stroke, the user's own first.
+    fn brushes_to_try() -> Vec<BrushProfile> {
+        let own = BrushProfile {
+            width: 2.5,
+            response: WidthResponse::Uniform,
+            smoothing: 0.5,
+            stabiliser: 1.0,
+            taper: 0.12,
+            viscosity: 0.65,
+            ..BrushProfile::default()
+        };
+        let mut out = vec![own];
+        for response in [
+            WidthResponse::Uniform,
+            WidthResponse::Pressure { low: 0.0, high: 1.0 },
+            WidthResponse::Speed { reference_speed: 900.0 },
+        ] {
+            for (smoothing, stabiliser, viscosity) in
+                [(0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.5, 0.5, 0.65), (1.0, 1.0, 0.0)]
+            {
+                for (width, taper) in [(12.0, 0.12), (6.0, 0.5), (12.0, 0.0)] {
+                    out.push(BrushProfile { width, response, smoothing, stabiliser, taper, viscosity, ..own });
+                }
+            }
+        }
+        out
+    }
+
+    /// How far the ink of `early` has moved in `late`, leaving out what is
+    /// within `tip` of the end `early` was drawn to: the furthest any point of
+    /// its outline now sits from the later outline.
+    fn ink_moved(early: &BezPath, late: &BezPath, end: Point, tip: f64) -> f64 {
+        let flat = |path: &BezPath| {
+            let mut points: Vec<Point> = Vec::new();
+            kurbo::flatten(path.iter(), 0.01, |el| match el {
+                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push(p),
+                _ => {}
+            });
+            points
+        };
+        let late = flat(late);
+        flat(early)
+            .into_iter()
+            .filter(|p| (*p - end).hypot() > tip)
+            .map(|p| {
+                late.windows(2)
+                    .map(|w| {
+                        let along = w[1] - w[0];
+                        let t = ((p - w[0]).dot(along) / along.hypot2().max(1e-12)).clamp(0.0, 1.0);
+                        (p - (w[0] + along * t)).hypot()
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// **A stroke keeps the shape it was drawn with** (user 2026-12-24: "when
+    /// I draw they seem thicker but in half a second when I move ahead they
+    /// become slightly slimmer"). Behind the tip of the brush, nothing already
+    /// drawn may move or change width: not while the stroke grows, and not
+    /// when the pointer lifts.
+    #[test]
+    fn ink_already_drawn_never_changes() {
+        let samples = by_hand(400);
+        let budget = BrushBudget::default();
+        for profile in brushes_to_try() {
+            // The brush's own tip: its point, and the few samples the
+            // smoothing has not seen the far side of yet.
+            let tip = profile.taper_length() + profile.width * 2.0 + 25.0;
+            let whole = fluid_outline(&samples, &profile, &budget).path;
+            for drawn in [60, 120, 200, 320, 400] {
+                let so_far = &samples[..drawn];
+                let live = fluid_outline_live(so_far, &profile, &budget, false).path;
+                let end = condition(so_far, Conditioning { finished: false, ..profile.conditioning() }, &budget)
+                    .last()
+                    .unwrap()
+                    .point;
+                let lifted = fluid_outline(so_far, &profile, &budget).path;
+                for (what, later) in [("drawing on", &whole), ("lifting", &lifted)] {
+                    let moved = ink_moved(&live, later, end, tip);
+                    assert!(moved < 0.02, "{what} moved ink drawn by sample {drawn} by {moved:.3}: {profile:?}");
+                }
+            }
+        }
+    }
+
+    /// Lifting the pointer adds the stretch from the ink to the pointer and
+    /// leaves every stabilised point where it was.
+    #[test]
+    fn catching_up_only_adds_to_a_stabilised_stroke() {
+        let samples = by_hand(150);
+        for strength in [0.3, 0.6, 1.0] {
+            let live = stabilise_live(&samples, strength, false);
+            let lifted = stabilise(&samples, strength);
+            assert_eq!(&lifted[..live.len()], &live[..], "at {strength}");
+            assert_eq!(lifted.last().unwrap().point, samples.last().unwrap().point);
+            // No longer a leap than the lag it makes up, and never backwards
+            // in time, which a speed-driven width reads.
+            assert!(lifted.windows(2).all(|w| w[1].time >= w[0].time));
+            let gap = (samples.last().unwrap().point - live.last().unwrap().point).hypot();
+            let added: f64 = lifted[live.len() - 1..].windows(2).map(|w| (w[1].point - w[0].point).hypot()).sum();
+            assert!(added < gap * 1.6, "{added:.1} of ink to close a gap of {gap:.1}");
+        }
+    }
+
+    /// The Taper setting still means something at every value: more of it is a
+    /// longer point, and it grows with the brush rather than with the stroke.
+    #[test]
+    fn the_point_is_as_long_as_the_brush_says() {
+        let at = |taper: f64, width: f64| BrushProfile { taper, width, ..BrushProfile::default() }.taper_length();
+        assert_eq!(at(0.0, 10.0), 0.0);
+        assert!(at(0.5, 10.0) > at(0.12, 10.0) && at(0.12, 10.0) > at(0.05, 10.0));
+        assert!((at(0.12, 20.0) - 2.0 * at(0.12, 10.0)).abs() < 1e-9);
+    }
+
+    /// A pen tap that trembles by a pixel is still a dot the size of the
+    /// brush, not a sliver between two tapers.
+    #[test]
+    fn a_trembling_tap_is_still_a_dot() {
+        let samples = drag(Point::ZERO, Point::new(1.0, 0.0), 4);
+        let profile = BrushProfile { width: 10.0, response: WidthResponse::Uniform, ..BrushProfile::default() };
+        let b = fluid_outline(&samples, &profile, &BrushBudget::default()).path.bounding_box();
+        assert!((b.width() - 10.0).abs() < 0.1 && (b.height() - 10.0).abs() < 0.1, "{b:?}");
     }
 
     /// Off is off: a stabiliser at zero must hand back exactly what it was

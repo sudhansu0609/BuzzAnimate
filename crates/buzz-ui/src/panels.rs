@@ -3148,6 +3148,16 @@ fn eraser_properties(ui: &mut Ui, style: &mut DrawStyle) {
     egui::Grid::new("eraser-props")
         .num_columns(2)
         .show(ui, |ui| {
+            ui.label("Faucet");
+            ui.checkbox(&mut style.eraser_faucet, "").on_hover_text(
+                "Click a line or a fill to take it away whole. A line goes as far as its \
+                 next corner or crossing.",
+            );
+            ui.end_row();
+            if style.eraser_faucet {
+                return;
+            }
+
             // **What it is allowed to take.** Animate's eraser modes, and the
             // reason they exist: tidying line art over flat colour with an eraser
             // that takes everything means one slip costs the colour too.
@@ -3187,8 +3197,12 @@ fn eraser_properties(ui: &mut Ui, style: &mut DrawStyle) {
         });
     ui.label(
         RichText::new(
-            "Rubbing through a shape cuts it in two: each piece becomes a shape of \
-             its own, so they can be moved apart.",
+            if style.eraser_faucet {
+                "Double-click the Eraser in the toolbar to clear the whole stage."
+            } else {
+                "Rubbing through a shape cuts it in two: each piece becomes a shape of \
+                 its own. Double-click the Eraser in the toolbar to clear the whole stage."
+            },
         )
         .small()
         .weak(),
@@ -3504,6 +3518,7 @@ pub fn reset_tool_settings(tool: ToolId, style: &mut DrawStyle) {
             style.eraser_size = d.eraser_size;
             style.eraser_zoom_size = d.eraser_zoom_size;
             style.eraser_mode = d.eraser_mode;
+            style.eraser_faucet = d.eraser_faucet;
         }
         ToolId::PaintBucket => {
             style.gap_size = d.gap_size;
@@ -3983,7 +3998,7 @@ fn brush_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
 
             ui.label("Taper");
             ui.add(egui::Slider::new(&mut style.brush.taper, 0.0..=0.5))
-                .on_hover_text("How much of the stroke narrows to a point");
+                .on_hover_text("How long the pointed ends are, against the brush's own size");
             ui.end_row();
 
             if style.brush.taper > 0.0 {
@@ -5145,7 +5160,7 @@ fn drawn_stroke_properties(
             property_row(ui, "Smoothing", Some("How much the stroke's line is evened out"), |ui| {
                 ui.add(egui::Slider::new(&mut profile.smoothing, 0.0..=1.0));
             });
-            property_row(ui, "Taper", Some("How much of the stroke narrows to a point"), |ui| {
+            property_row(ui, "Taper", Some("How long the pointed ends are, against the brush's own size"), |ui| {
                 ui.add(egui::Slider::new(&mut profile.taper, 0.0..=0.5));
             });
             if profile.taper > 0.0 {

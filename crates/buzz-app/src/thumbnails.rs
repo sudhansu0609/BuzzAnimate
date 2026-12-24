@@ -459,7 +459,7 @@ impl AssetThumbnails {
         for (path, loaded) in read {
             self.requested.remove(&path);
             match loaded {
-                Ok(scene) => match self.draw(gpu, egui_renderer, vello, &scene, cache) {
+                Ok((scene, frame)) => match self.draw(gpu, egui_renderer, vello, &scene, frame, cache) {
                     Some(entry) => {
                         self.entries.insert(path, entry);
                     }
@@ -503,9 +503,10 @@ impl AssetThumbnails {
         egui_renderer: &mut egui_wgpu::Renderer,
         vello: &mut vello::Scene,
         scene: &Scene,
+        frame: u32,
         cache: &mut buzz_render::document::DrawCache,
     ) -> Option<AssetEntry> {
-        let bounds = scene_bounds(scene)?;
+        let bounds = scene_bounds_at(scene, frame)?;
         if !(bounds.width().is_finite() && bounds.height().is_finite()) {
             return None;
         }
@@ -520,7 +521,7 @@ impl AssetThumbnails {
         buzz_render::document::draw_frame_within(
             &mut builder,
             scene,
-            0,
+            frame,
             buzz_geom::Affine::IDENTITY,
             &buzz_render::document::FrameOptions::default(),
             cache,
@@ -564,10 +565,11 @@ impl AssetThumbnails {
 }
 
 /// The thread that reads asset files for [`AssetThumbnails`]: paths in, parsed
-/// scenes out, one at a time. It ends when the thumbnails are dropped.
+/// scenes and the frame to picture them at out, one at a time. It ends when the
+/// thumbnails are dropped.
 struct AssetReader {
     ask: std::sync::mpsc::Sender<std::path::PathBuf>,
-    answers: std::sync::mpsc::Receiver<(std::path::PathBuf, Result<Scene, buzz_doc::DocError>)>,
+    answers: std::sync::mpsc::Receiver<(std::path::PathBuf, Result<(Scene, u32), buzz_doc::DocError>)>,
 }
 
 impl AssetReader {
@@ -576,7 +578,7 @@ impl AssetReader {
         let (answer, answers) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("asset-thumbnails".into()).spawn(move || {
             for path in asked {
-                let loaded = buzz_doc::format::load(&path);
+                let loaded = buzz_doc::format::load(&path).map(showing_something);
                 if answer.send((path, loaded)).is_err() {
                     break;
                 }
@@ -589,19 +591,107 @@ impl AssetReader {
     }
 }
 
+/// **An asset and the frame to picture it at**: the first, or, for one that
+/// fades in or starts on a blank keyframe, the first keyframe with something to
+/// see. A river that faded in was an empty square in the panel (2026-12-24).
+pub fn showing_something(mut scene: Scene) -> (Scene, u32) {
+    if shows_at(&scene, 0) {
+        return (scene, 0);
+    }
+    let mut starts: Vec<u32> = scene
+        .layers()
+        .iter()
+        .chain(scene.library().iter().flat_map(|s| s.layers.iter()))
+        .flat_map(|l| l.frames.keyframes().iter().map(|k| k.start))
+        .filter(|&f| f > 0)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let Some(&last) = starts.last() else { return (scene, 0) };
+    // An asset is mostly one stage frame holding a symbol: held for as long as
+    // the symbol plays, it plays.
+    let still = scene.clone();
+    for id in scene.layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+        scene.update_layer(id, |l| {
+            if l.frames.length() <= last {
+                l.frames.insert_frame(last);
+            }
+        });
+    }
+    match starts.into_iter().find(|&f| shows_at(&scene, f)) {
+        Some(frame) => (scene, frame),
+        None => (still, 0),
+    }
+}
+
+/// Is there anything to see on `frame`: artwork that is there, shown, and not
+/// faded to nothing?
+fn shows_at(scene: &Scene, frame: u32) -> bool {
+    layers_show(scene, scene.layers(), frame, 0)
+}
+
+fn layers_show(scene: &Scene, layers: &buzz_scene::LayerStack, frame: u32, depth: u32) -> bool {
+    layers.drawable_at(frame).any(|layer| {
+        let since = layer.frames.keyframe_at(frame).map_or(0, |k| k.start);
+        layer.objects_at(frame).iter().any(|o| object_shows(scene, o, frame, frame.saturating_sub(since), depth))
+    })
+}
+
+fn object_shows(scene: &Scene, object: &buzz_scene::Object, frame: u32, elapsed: u32, depth: u32) -> bool {
+    use buzz_scene::ObjectKind;
+    if !object.visible {
+        return false;
+    }
+    match &object.kind {
+        ObjectKind::Group(children) => children.iter().any(|c| object_shows(scene, c, frame, elapsed, depth)),
+        ObjectKind::Instance(copy) => {
+            if copy.color.multiply[3] <= 0.0 && copy.color.add[3] <= 0.0 {
+                return false;
+            }
+            let Some(symbol) = scene.library().get(copy.symbol) else { return false };
+            // Past any real nesting, take it that there is something.
+            depth > 32
+                || layers_show(
+                    scene,
+                    &symbol.layers,
+                    copy.frame_shown(symbol.kind, frame, elapsed, symbol.length()),
+                    depth + 1,
+                )
+        }
+        ObjectKind::Shape(shape) => {
+            shape.fill.as_ref().is_some_and(|f| paint_shows(&f.paint)) || shape.stroke.as_ref().is_some_and(|s| paint_shows(&s.paint))
+        }
+        _ => true,
+    }
+}
+
+/// Not a colour that is wholly clear, as a shape that fades in starts with.
+fn paint_shows(paint: &buzz_scene::Paint) -> bool {
+    let solid = |c: peniko::Color| c.components[3] > 0.0;
+    match paint {
+        buzz_scene::Paint::Solid(c) => solid(*c),
+        buzz_scene::Paint::Gradient(g) => g.stops().iter().any(|s| solid(s.color)),
+        buzz_scene::Paint::Image(_) => true,
+    }
+}
+
 /// Everything an asset's first frame covers, resolved through its own library.
 ///
 /// `None` when there is nothing on it — no picture to draw, rather than an
 /// error.
 pub(crate) fn scene_bounds(scene: &Scene) -> Option<Rect> {
+    scene_bounds_at(scene, 0)
+}
+
+fn scene_bounds_at(scene: &Scene, frame: u32) -> Option<Rect> {
     let table = scene.symbol_bounds_table();
-    let layers: Vec<_> = scene.layers().drawable_at(0).collect();
+    let layers: Vec<_> = scene.layers().drawable_at(frame).collect();
     layers
         .into_iter()
         .flat_map(|layer| {
-            let follows = scene.layers().inherited_transform(layer.id, 0);
+            let follows = scene.layers().inherited_transform(layer.id, frame);
             layer
-                .objects_at(0)
+                .objects_at(frame)
                 .iter()
                 .filter(|o| o.visible)
                 .map(move |o| (follows, o))
@@ -689,6 +779,72 @@ mod tests {
         assert!(thumbs.wanted.is_empty());
         assert!(thumbs.requested.is_empty());
         assert!(!thumbs.pending());
+    }
+
+    /// An asset that fades in is pictured where it can be seen; one that shows
+    /// from the start at its first frame, untouched; an empty one stays empty.
+    #[test]
+    fn an_asset_that_fades_in_is_pictured_once_it_shows() {
+        use buzz_scene::symbol::ColorTransform;
+        let asset = |alphas: &[(u32, f32)]| {
+            let mut scene = Scene::default();
+            let art = scene.add_symbol("art", buzz_scene::SymbolKind::Graphic, None);
+            let river = scene.add_symbol("river", buzz_scene::SymbolKind::Graphic, None);
+            let shape = buzz_scene::ShapeData::filled(
+                buzz_geom::Shape::to_path(&rect(0.0, 0.0, 50.0, 20.0), 0.1),
+                peniko::Color::BLACK,
+            );
+            let (a, b, c) = (scene.next_object_id(), scene.next_object_id(), scene.next_object_id());
+            scene.library_mut().update(art, |s| {
+                let layer = s.layers.iter().next().map(|l| l.id).expect("a new symbol has a layer");
+                s.layers.update(layer, |l| {
+                    l.frames.objects_at_mut(0).expect("frame 1").push(std::sync::Arc::new(buzz_scene::Object::shape(a, shape)));
+                });
+            });
+            scene.library_mut().update(river, |s| {
+                let layer = s.layers.iter().next().map(|l| l.id).expect("a new symbol has a layer");
+                s.layers.update(layer, |l| {
+                    for &(frame, alpha) in alphas {
+                        if frame > 0 {
+                            l.frames.insert_blank_keyframe(frame);
+                        }
+                        let mut o = buzz_scene::Object::instance_of(b, art);
+                        if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind {
+                            i.color = ColorTransform::alpha(alpha);
+                        }
+                        l.frames.objects_at_mut(frame).expect("the keyframe").push(std::sync::Arc::new(o));
+                    }
+                });
+            });
+            let layer = scene.add_layer("Layer_1", buzz_scene::LayerKind::Normal);
+            scene.add_object(layer, buzz_scene::Object::instance_of(c, river));
+            scene
+        };
+        let (scene, frame) = showing_something(asset(&[(0, 0.0), (11, 0.6), (40, 1.0)]));
+        assert_eq!(frame, 11);
+        assert!(scene_bounds_at(&scene, frame).is_some(), "still on the stage at frame 12");
+
+        let (scene, frame) = showing_something(asset(&[(0, 0.5), (11, 1.0)]));
+        assert_eq!((frame, scene.frame_count()), (0, asset(&[(0, 0.5)]).frame_count()));
+        assert_eq!(showing_something(asset(&[(0, 0.0)])).1, 0);
+    }
+
+    /// The same for a drawing whose own colour fades in, as a river's did: its
+    /// first keyframe is filled with a wholly clear white.
+    #[test]
+    fn a_shape_that_fades_in_is_pictured_once_it_shows() {
+        let mut scene = Scene::default();
+        let layer = scene.add_layer("Layer_1", buzz_scene::LayerKind::Normal);
+        let ids = [scene.next_object_id(), scene.next_object_id()];
+        scene.update_layer(layer, |l| {
+            l.frames.insert_blank_keyframe(11);
+            for ((frame, alpha), id) in [(0, 0), (11, 255)].into_iter().zip(ids) {
+                let path = buzz_geom::Shape::to_path(&rect(0.0, 0.0, 50.0, 20.0), 0.1);
+                let shape = buzz_scene::ShapeData::filled(path, peniko::Color::from_rgba8(255, 255, 255, alpha));
+                l.frames.objects_at_mut(frame).expect("the keyframe").push(std::sync::Arc::new(buzz_scene::Object::shape(id, shape)));
+            }
+        });
+        assert_eq!(showing_something(scene).1, 11);
     }
 
     /// Whatever the artwork's shape, the whole of it lands inside the box.

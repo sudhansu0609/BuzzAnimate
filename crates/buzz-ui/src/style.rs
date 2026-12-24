@@ -402,8 +402,11 @@ pub struct DrawStyle {
     /// this field is only the switch.
     pub eraser_zoom_size: bool,
     /// **What the eraser is allowed to take** — Animate's Erase Normal, Erase
-    /// Fills, Erase Lines and Erase Selected Fills.
+    /// Fills, Erase Lines, Erase Selected Fills and Erase Inside.
     pub eraser_mode: EraserMode,
+    /// **Animate's Faucet**: a click takes away the whole piece of line, or the
+    /// whole fill, it lands on, instead of rubbing.
+    pub eraser_faucet: bool,
     /// Animate's hairline: always one pixel, whatever the zoom.
     pub hairline: bool,
     pub stroke_kind: StrokeKind,
@@ -552,10 +555,12 @@ pub enum EraserMode {
     /// Only the fills of shapes that are **selected**, so the rub cannot stray
     /// onto the drawing beside the one being worked on.
     SelectedFills,
+    /// Only the fill the rub **began on**. Begun on empty stage, nothing.
+    Inside,
 }
 
 impl EraserMode {
-    pub const ALL: [EraserMode; 4] = [Self::Normal, Self::Fills, Self::Lines, Self::SelectedFills];
+    pub const ALL: [EraserMode; 5] = [Self::Normal, Self::Fills, Self::Lines, Self::SelectedFills, Self::Inside];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -563,6 +568,7 @@ impl EraserMode {
             Self::Fills => "Fills",
             Self::Lines => "Lines",
             Self::SelectedFills => "Selected fills",
+            Self::Inside => "Inside",
         }
     }
 
@@ -575,19 +581,25 @@ impl EraserMode {
                 "Rub through the fills of selected shapes only, so the rub cannot \
                  stray onto the drawing beside the one being worked on."
             }
+            Self::Inside => {
+                "Rub only the fill the drag starts on. Started on an empty part of \
+                 the stage, nothing is rubbed out."
+            }
         }
     }
 
-    /// Does a shape with this fill and stroke fall to this eraser?
+    /// Does a shape with this fill and stroke fall to this eraser? `begun_on`:
+    /// the rub began on it.
     ///
     /// The one place the rule lives, so the tool options and the eraser itself
     /// cannot describe two different behaviours.
-    pub fn takes(self, has_fill: bool, has_stroke: bool, selected: bool) -> bool {
+    pub fn takes(self, has_fill: bool, has_stroke: bool, selected: bool, begun_on: bool) -> bool {
         match self {
             Self::Normal => true,
             Self::Fills => has_fill,
             Self::Lines => has_stroke && !has_fill,
             Self::SelectedFills => selected && has_fill,
+            Self::Inside => begun_on && has_fill,
         }
     }
 }
@@ -723,6 +735,7 @@ impl Default for DrawStyle {
             eraser_size: 16.0,
             eraser_zoom_size: true,
             eraser_mode: EraserMode::default(),
+            eraser_faucet: false,
             hairline: false,
             stroke_kind: StrokeKind::Solid,
             stroke_ends: Default::default(),

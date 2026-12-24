@@ -1525,6 +1525,141 @@ pub fn cut_line(path: &BezPath, region: &BezPath, reach: &BezPath) -> Option<Vec
     if any_cut { Some(out) } else { None }
 }
 
+/// **A line without the piece of it at `at`** — what Animate's Faucet takes
+/// with one click. A piece runs from one corner, crossing or end of the line to
+/// the next, so one side of a rectangle goes and the other three stay, and a
+/// line drawn across another goes as far as the crossing.
+///
+/// `others` are lines of other objects that divide this one where they cross or
+/// touch it; `reach` is how near counts as touching. `None` when `path` has no
+/// line in it; empty when the piece was all there was.
+pub fn without_piece_at(path: &BezPath, at: Point, others: &[BezPath], reach: f64) -> Option<BezPath> {
+    /// A turn sharper than this, between two segments, is a corner.
+    const CORNER_DEGREES: f64 = 20.0;
+    let subs: Vec<Vec<PathSeg>> = subpaths(path).iter().map(|s| s.segments().collect()).collect();
+    let mut nearest: Option<(f64, usize, f64)> = None;
+    for (k, segs) in subs.iter().enumerate() {
+        for (i, seg) in segs.iter().enumerate() {
+            let hit = kurbo::ParamCurveNearest::nearest(seg, at, 1e-6);
+            if nearest.is_none_or(|(d, _, _)| hit.distance_sq < d) {
+                nearest = Some((hit.distance_sq, k, i as f64 + hit.t));
+            }
+        }
+    }
+    let (_, which, clicked) = nearest?;
+    let segs = &subs[which];
+    let n = segs.len();
+    let closed = (segs[n - 1].end() - segs[0].start()).hypot() < 1e-9;
+
+    // Where the line is divided, as segment number plus how far along it.
+    let mut breaks: Vec<f64> = Vec::new();
+    let turns = |a: &PathSeg, b: &PathSeg| {
+        let (a, b) = (a.eval(1.0) - a.eval(0.98), b.eval(0.02) - b.eval(0.0));
+        a.hypot() > 1e-12 && b.hypot() > 1e-12 && a.cross(b).atan2(a.dot(b)).abs().to_degrees() > CORNER_DEGREES
+    };
+    for i in 1..n {
+        if turns(&segs[i - 1], &segs[i]) {
+            breaks.push(i as f64);
+        }
+    }
+    if closed && turns(&segs[n - 1], &segs[0]) {
+        breaks.push(0.0);
+    }
+    let mut divide = |other: &PathSeg, neighbour: Option<usize>| {
+        let mut lines = Vec::new();
+        let mut from = other.start();
+        kurbo::flatten(kurbo::Shape::path_elements(other, 0.05), 0.05, |el| {
+            if let PathEl::LineTo(p) = el {
+                lines.push(Line::new(from, p));
+                from = p;
+            }
+        });
+        let own_box = kurbo::ParamCurveExtrema::bounding_box(other).inflate(reach, reach);
+        for (i, seg) in segs.iter().enumerate() {
+            // The segments either side of it meet it at their shared end, which
+            // is a corner or nothing.
+            if let Some(j) = neighbour
+                && (i == j || i + 1 == j || j + 1 == i || (closed && i.abs_diff(j) == n - 1))
+            {
+                continue;
+            }
+            if !boxes_overlap(kurbo::ParamCurveExtrema::bounding_box(seg), own_box) {
+                continue;
+            }
+            for line in &lines {
+                breaks.extend(seg.intersect_line(*line).iter().map(|h| i as f64 + h.segment_t.clamp(0.0, 1.0)));
+            }
+            for end in [other.start(), other.end()] {
+                let hit = kurbo::ParamCurveNearest::nearest(seg, end, 1e-6);
+                if neighbour.is_none() && hit.distance_sq <= reach * reach {
+                    breaks.push(i as f64 + hit.t);
+                }
+            }
+        }
+    };
+    for (k, other) in subs.iter().enumerate() {
+        for (j, seg) in other.iter().enumerate() {
+            divide(seg, (k == which).then_some(j));
+        }
+    }
+    for other in others {
+        for seg in other.segments() {
+            divide(&seg, None);
+        }
+    }
+
+    // The clicked piece runs `from`..`to`; what is kept of this subpath is the
+    // stretch after it and the one before it, which in a closed line are one.
+    let end = n as f64;
+    let before = breaks.iter().copied().filter(|b| *b <= clicked).fold(f64::NAN, f64::max);
+    let after = breaks.iter().copied().filter(|b| *b > clicked).fold(f64::NAN, f64::min);
+    let kept: Vec<Vec<(f64, f64)>> = if closed {
+        if breaks.is_empty() {
+            Vec::new()
+        } else {
+            let last = breaks.iter().copied().fold(f64::NAN, f64::max);
+            let first = breaks.iter().copied().fold(f64::NAN, f64::min);
+            match (before.is_nan(), after.is_nan()) {
+                // The piece runs over the join.
+                (true, _) => vec![vec![(first, last)]],
+                (_, true) => vec![vec![(first, last)]],
+                _ => vec![vec![(after, end), (0.0, before)]],
+            }
+        }
+    } else {
+        let from = if before.is_nan() { 0.0 } else { before };
+        let to = if after.is_nan() { end } else { after };
+        vec![vec![(0.0, from)], vec![(to, end)]]
+    };
+
+    let mut out = BezPath::new();
+    for (k, sub) in subpaths(path).iter().enumerate() {
+        if k != which {
+            out.extend(sub.iter());
+            continue;
+        }
+        for run in &kept {
+            let mut started = false;
+            for &(from, to) in run {
+                for (i, seg) in segs.iter().enumerate() {
+                    let (t0, t1) = ((from - i as f64).clamp(0.0, 1.0), (to - i as f64).clamp(0.0, 1.0));
+                    // A sliver left by a crossing found twice is nothing.
+                    if t1 - t0 < 1e-6 {
+                        continue;
+                    }
+                    let part = if t0 == 0.0 && t1 == 1.0 { *seg } else { seg.subsegment(t0..t1) };
+                    if !started {
+                        out.move_to(part.start());
+                        started = true;
+                    }
+                    push_seg(&mut out, part);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 fn push_seg(path: &mut BezPath, seg: PathSeg) {
     match seg {
         PathSeg::Line(l) => path.line_to(l.p1),

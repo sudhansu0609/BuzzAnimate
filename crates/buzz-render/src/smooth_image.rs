@@ -22,6 +22,65 @@ const MAX_PIXELS: u64 = 8_388_608;
 /// The cache is cleared when the copies it holds pass this many bytes.
 const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
+/// The longest side the renderer can draw: every picture of a frame shares one
+/// sheet this size (`MAX_ATLAS_SIZE` in `vello_encoding`), and one that does
+/// not fit on it is left out without a word.
+const SHEET_SIDE: u32 = 8192;
+
+/// **`asset` at a size that can be drawn**, or `None` when it already is: a
+/// picture longer than [`SHEET_SIDE`] a whole number of times smaller, built
+/// once. An 8,334 pixel room behind a sofa was simply not there, on the stage,
+/// in exports and in the Assets panel (2026-12-24).
+pub fn within_the_sheet(asset: &ImageAsset) -> Option<Arc<ImageAsset>> {
+    static MADE: OnceLock<Mutex<HashMap<u64, Arc<ImageAsset>>>> = OnceLock::new();
+    let times = asset.width.max(asset.height).div_ceil(SHEET_SIDE);
+    if times < 2 {
+        return None;
+    }
+    let made = MADE.get_or_init(Default::default);
+    if let Some(hit) = made.lock().ok().and_then(|m| m.get(&asset.blob_id()).cloned()) {
+        return Some(hit);
+    }
+    let (w, h) = ((asset.width / times).max(1), (asset.height / times).max(1));
+    let small = Arc::new(ImageAsset::from_pixels(asset.id, asset.name.clone(), w, h, Arc::new(shrink(asset, w, h))));
+    if let Ok(mut m) = made.lock() {
+        if m.values().map(|a| a.pixels.len()).sum::<usize>() + small.pixels.len() > MAX_CACHE_BYTES {
+            m.clear();
+        }
+        m.insert(asset.blob_id(), Arc::clone(&small));
+    }
+    Some(small)
+}
+
+/// Each pixel the mean of those it stands for, weighted by how solid they are.
+fn shrink(asset: &ImageAsset, w: u32, h: u32) -> Vec<u8> {
+    let (sw, sh, w, h) = (asset.width as usize, asset.height as usize, w as usize, h as usize);
+    let src = asset.pixels.as_slice();
+    let mut out = vec![0u8; w * h * 4];
+    for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
+        let (y0, y1) = (y * sh / h, (y + 1) * sh / h);
+        for (x, to) in row.chunks_exact_mut(4).enumerate() {
+            let (x0, x1) = (x * sw / w, (x + 1) * sw / w);
+            let (mut colour, mut solid) = ([0u32; 3], 0u32);
+            for from in (y0..y1).flat_map(|sy| src[(sy * sw + x0) * 4..(sy * sw + x1) * 4].chunks_exact(4)) {
+                let a = u32::from(from[3]);
+                solid += a;
+                for c in 0..3 {
+                    colour[c] += u32::from(from[c]) * a;
+                }
+            }
+            if solid > 0 {
+                for c in 0..3 {
+                    to[c] = ((colour[c] + solid / 2) / solid) as u8;
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                to[3] = ((solid + n / 2) / n) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// The factor to enlarge by for a magnification of `m` device pixels per
 /// source pixel, or `None` when the picture should be drawn as it is.
 pub fn factor_for(width: u32, height: u32, m: f64) -> Option<u32> {
@@ -174,6 +233,24 @@ fn upscale(asset: &ImageAsset, k: u32, tile: bool) -> Vec<u8> {
 #[cfg(test)]
 mod worth_showing {
     use super::*;
+
+    /// A picture too long for the sheet gets a smaller copy, the same picture;
+    /// one that fits is left alone.
+    #[test]
+    fn a_picture_too_big_for_the_sheet_is_made_to_fit() {
+        let picture = |w: u32, h: u32| {
+            let pixels = (0..w * h).flat_map(|i| if i % w < w / 2 { [200, 20, 40, 255] } else { [0, 0, 0, 0] }).collect();
+            ImageAsset::from_pixels(buzz_scene::ImageId(1), "p", w, h, Arc::new(pixels))
+        };
+        assert!(within_the_sheet(&picture(SHEET_SIDE, 2)).is_none());
+        for (w, h) in [(8334, 11), (SHEET_SIDE * 2 + 1, 7), (5, 9001)] {
+            let small = within_the_sheet(&picture(w, h)).expect("too big to draw");
+            assert!(small.width.max(small.height) <= SHEET_SIDE, "{}x{}", small.width, small.height);
+            assert_eq!(small.pixels.len(), (small.width * small.height * 4) as usize);
+            assert_eq!(small.pixels[..4], [200, 20, 40, 255], "colour kept");
+            assert_eq!(small.pixels[small.pixels.len() - 1], 0, "clear stays clear");
+        }
+    }
 
     /// A soft puff is enlarged only as far as its colours have steps to show;
     /// a crisp picture all the way.

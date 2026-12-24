@@ -700,6 +700,9 @@ pub enum Command {
     /// **Add or remove the Shadow layer** (user 2026-11-28): its row under
     /// the Camera's gives each object on the stage a shadow of its own.
     ToggleShadowLayer,
+    /// **Clear the stage** on this frame, every layer that shows and is not
+    /// locked: a double-click on the Eraser, as in Animate.
+    EraseEverything,
     /// **Show or hide the timeline's layer tools** (user 2026-11-28): the
     /// play buttons and the frame counter stay either way.
     ToggleTimelineOptions,
@@ -1059,6 +1062,7 @@ command_table! {
             ToggleEditMultipleFrames => "toggle_edit_multiple_frames",
             ToggleCamera => "toggle_camera",
             ToggleShadowLayer => "toggle_shadow_layer",
+            EraseEverything => "erase_everything",
             ToggleTimelineOptions => "toggle_timeline_options",
             AddCameraKeyframe => "add_camera_keyframe",
             RemoveCameraKeyframe => "remove_camera_keyframe",
@@ -1577,6 +1581,7 @@ impl Command {
 
             ToggleCamera => "Enable Camera",
             ToggleShadowLayer => "Shadow Layer",
+            EraseEverything => "Clear the Stage",
             ToggleTimelineOptions => "Timeline Options",
             AddCameraKeyframe => "Add Camera Keyframe",
             RemoveCameraKeyframe => "Remove Camera Keyframe",
@@ -1893,6 +1898,7 @@ impl Command {
 
             ToggleCamera => None,
             ToggleShadowLayer => None,
+            EraseEverything => None,
             ToggleTimelineOptions => None,
             AddCameraKeyframe => None,
             RemoveCameraKeyframe => None,
@@ -2121,6 +2127,7 @@ pub fn palette_commands() -> Vec<Command> {
         ToggleEditMultipleFrames,
         ToggleCamera,
         ToggleShadowLayer,
+        EraseEverything,
         ToggleTimelineOptions,
         AddCameraKeyframe,
         RemoveCameraKeyframe,
@@ -2433,6 +2440,7 @@ mod tests {
             ToggleEditMultipleFrames,
             ToggleCamera,
             ToggleShadowLayer,
+            EraseEverything,
             ToggleTimelineOptions,
             AddCameraKeyframe,
             RemoveCameraKeyframe,
@@ -2618,7 +2626,7 @@ mod tests {
         }
         assert_eq!(
             Command::unit_commands().len() + Command::data_command_hints().len(),
-            273
+            274
         );
     }
 

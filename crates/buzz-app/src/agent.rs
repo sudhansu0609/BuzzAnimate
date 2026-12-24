@@ -188,7 +188,7 @@ pub fn route(command: Command) -> Route {
         | FirstFrame | LastFrame | CutFrames | CopyFrames | PasteFrames | SelectAllFrames | CopyMotion | CopyPose | ClearFrames
         | ReverseFrames | CopyPasteStage | ClearStageCopy | ClearTalkRanges | PuppetMode | ToggleOnionSkin | ToggleAutoKeyframe | ToggleFramesOnLockedLayers | ToggleEqualLayerLengths | ToggleEditMultipleFrames
         | ToggleProtectKeyframes | ProtectThisKeyframe | ProtectFromHere
-        | ToggleCamera | ToggleShadowLayer | ToggleTimelineOptions | AddCameraKeyframe | RemoveCameraKeyframe | ResetCamera
+        | ToggleCamera | ToggleShadowLayer | EraseEverything | ToggleTimelineOptions | AddCameraKeyframe | RemoveCameraKeyframe | ResetCamera
         | AddLightKeyframe | RemoveLightKeyframe | SaveAsTemplate | RenameBodyLayers
         | RenameFaceLayers | GroupEmptyLayers | RemoveFolder | RemoveAllFolders => Route::Run,
 
@@ -732,6 +732,7 @@ pub(crate) const STYLE_FIELDS: &[&str] = &[
     "brush_smoothing",
     "eraser_size",
     "eraser_mode",
+    "eraser_faucet",
     "hairline",
     "stroke_kind",
     "drawing_mode",
@@ -779,6 +780,7 @@ fn apply_style_field(
         "brush_smoothing" => style.brush.smoothing = number()?.min(1.0),
         "eraser_size" => style.eraser_size = number()?,
         "hairline" => style.hairline = boolean()?,
+        "eraser_faucet" => style.eraser_faucet = boolean()?,
         "auto_keyframe" => *auto_keyframe = boolean()?,
         "brush_kind" => style.brush.kind = pick_named(&buzz_ui::BrushKind::ALL, text()?, key)?,
         "effect_brush" => {
@@ -974,7 +976,7 @@ fn snapshot(app: &App, args: &Value) -> AgentResult {
 /// The tools beyond `command` and `inspect`, with their argument hints.
 pub const AGENT_TOOLS: &[(&str, &str)] = &[
     ("gesture", "{tool: tool id e.g. rectangle|brush|paint_bucket|selection, points: [{x,y,pressure?,t?}] in document coords (one point = click), mods?: {shift,alt,ctrl}}"),
-    ("set_style", "{stroke?: \"#rrggbb\", fill?: \"#rrggbb\", stroke_width?, brush_size?, brush_kind?, effect_brush?, brush_smoothing?, eraser_size?, eraser_mode?, hairline?, stroke_kind?, drawing_mode?, pencil_mode?, pencil_smoothing?, rect_corner_radius?, polystar_star?, polystar_sides?, polystar_point_size?, stroke_enabled?, fill_enabled?, auto_keyframe?}"),
+    ("set_style", "{stroke?: \"#rrggbb\", fill?: \"#rrggbb\", stroke_width?, brush_size?, brush_kind?, effect_brush?, brush_smoothing?, eraser_size?, eraser_mode?, eraser_faucet?, hairline?, stroke_kind?, drawing_mode?, pencil_mode?, pencil_smoothing?, rect_corner_radius?, polystar_star?, polystar_sides?, polystar_point_size?, stroke_enabled?, fill_enabled?, auto_keyframe?}"),
     ("script", "{code: JSFL JavaScript, one undo step; returns fl.trace output and errors}"),
     ("snapshot", "{frame?: 0-based frame} -> {png_base64, width, height}, longest side <= 768"),
     ("set_property", "{target: element:<id>|layer:<index|name> (index = inspect timeline \"index\", not \"id\")|frame:<layer>:<frame>|light:<id>|light:rig|camera|document|scene, field, value}; inspect {what:\"properties\", target} lists the fields, values and hints. {target:\"document\", field:\"playhead\", value:<0-based frame>} moves the playhead (frame 24 = 23)"),

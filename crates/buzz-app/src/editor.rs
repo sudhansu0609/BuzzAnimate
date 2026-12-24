@@ -4486,6 +4486,7 @@ impl Editor {
             }
 
             ToolAction::Erase { path, width } => self.erase(path, width),
+            ToolAction::Faucet { point } => self.faucet(point),
 
             ToolAction::BucketFill { point } => {
                 // **Clear Fill**, armed by its button for one click.
@@ -5602,11 +5603,19 @@ impl Editor {
             return;
         };
 
-        let cutter = buzz_geom::outline_stroke(
-            &path,
-            buzz_geom::StrokeStyle::new(width.max(0.01)),
-            (width / 40.0).max(1e-4),
-        );
+        // The rub's own outline, `width` across; a click rubs a round dot.
+        let start = match path.elements().first() {
+            Some(buzz_geom::PathEl::MoveTo(p)) => *p,
+            _ => return,
+        };
+        let rubbed = |across: f64| {
+            let across = across.max(0.01);
+            if path.segments().next().is_none() {
+                return kurbo::Circle::new(start, across / 2.0).to_path((width / 200.0).max(1e-4));
+            }
+            buzz_geom::outline_stroke(&path, buzz_geom::StrokeStyle::new(across), (width / 40.0).max(1e-4))
+        };
+        let cutter = rubbed(width);
         if cutter.elements().is_empty() {
             return;
         }
@@ -5639,6 +5648,20 @@ impl Editor {
         // cannot describe two different behaviours.
         let mode = self.style.eraser_mode;
         let selected: Vec<ObjectId> = self.selection.iter().collect();
+        // Erase Inside: the fill the rub began on, and nothing when it began on
+        // none — said, or the tool seems broken.
+        let begun_on = match mode {
+            buzz_ui::EraserMode::Inside => self.paint_inside_target(start, layer),
+            _ => None,
+        };
+        if mode == buzz_ui::EraserMode::Inside && begun_on.is_none() {
+            self.status = Some("Erase Inside rubs only the fill you start on \u{2014} start inside a fill on this layer".into());
+            return;
+        }
+        if mode == buzz_ui::EraserMode::SelectedFills && selected.is_empty() {
+            self.status = Some("Erase Selected Fills needs a fill selected first".into());
+            return;
+        }
         self.doc.edit("Erase", |scene| {
             // **Edit Multiple Frames: each keyframe in the range on its own.**
             // Its copy of a shape may be drawn differently and stand elsewhere,
@@ -5674,6 +5697,7 @@ impl Editor {
                                     shape.fill.is_some(),
                                     shape.stroke.is_some(),
                                     selected.contains(&o.id),
+                                    begun_on == Some(o.id),
                                 ),
                                 // A group, a symbol or a rig is not a fill or a
                                 // line, so only the unrestricted eraser touches it.
@@ -5721,11 +5745,7 @@ impl Editor {
                             .as_ref()
                             .map_or((0.0, true), |st| (st.width, st.hairline));
                         let stage_line = if hairline { 0.0 } else { line_width * det.abs().sqrt() };
-                        let reach = buzz_geom::outline_stroke(
-                            &path,
-                            buzz_geom::StrokeStyle::new((width + stage_line).max(0.01)),
-                            (width / 40.0).max(1e-4),
-                        );
+                        let reach = rubbed(width + stage_line);
                         let local_reaches: Vec<BezPath> = std::iter::once(reach.clone())
                             .chain(mirrors.iter().map(|t| *t * reach.clone()))
                             .map(|r| back * r)
@@ -5820,6 +5840,113 @@ impl Editor {
             }
         });
         self.selection.prune(self.doc.scene());
+    }
+
+    /// **The Eraser's Faucet**: the piece of line, or the fill, under the click
+    /// goes in one step, as Animate's does. A line goes from corner or crossing
+    /// to corner or crossing ([`buzz_geom::without_piece_at`]); a shape holding
+    /// both an outline and a fill loses the one clicked. A symbol, a group or a
+    /// rig is left alone: it is not a line or a fill.
+    fn faucet(&mut self, point: Point) {
+        let frame = self.current_frame;
+        let near = self.pick_tolerance();
+        let Some(id) = self.pick_at(point) else {
+            self.status = Some("The Faucet takes a line or a fill \u{2014} click one".into());
+            return;
+        };
+        let scene = self.doc.scene();
+        let Some((layer, object)) = scene.find_object_at(frame, id) else { return };
+        let ObjectKind::Shape(shape) = &object.kind else {
+            self.status = Some("The Faucet takes lines and fills \u{2014} open the symbol, or break it apart first".into());
+            return;
+        };
+        let drawn = seen_to_layer(scene, layer, frame, point).inverse();
+        let to_stage = drawn * object.transform;
+        let scale = to_stage.determinant().abs().sqrt();
+        let Some(back) = invert(to_stage) else { return };
+        let at_point = back * point;
+        let reach = near / scale.max(f64::MIN_POSITIVE);
+
+        let on_line = shape.stroke.as_ref().is_some_and(|stroke| {
+            let half = if stroke.hairline { 0.0 } else { stroke.width / 2.0 };
+            shape
+                .path
+                .segments()
+                .map(|s| kurbo::ParamCurveNearest::nearest(&s, at_point, 1e-6).distance_sq.sqrt())
+                .fold(f64::INFINITY, f64::min)
+                <= half.max(reach)
+        });
+        let bare_line = shape.fill.is_none();
+        let left = if bare_line {
+            // Lines of other colours divide it too.
+            let others: Vec<BezPath> = scene
+                .layers()
+                .get(layer)
+                .map(|l| {
+                    l.objects_at(frame)
+                        .iter()
+                        .filter(|o| o.id != id && o.visible)
+                        .filter_map(|o| match &o.kind {
+                            ObjectKind::Shape(s) if s.stroke.is_some() => Some(back * drawn * o.transform * s.path.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let touch = shape.stroke.as_ref().map_or(0.0, |s| s.width) / 2.0;
+            buzz_geom::without_piece_at(&shape.path, at_point, &others, touch.max(1e-3))
+        } else {
+            None
+        };
+
+        let at = self.edit_at();
+        let gone = match &left {
+            Some(path) => path.elements().is_empty(),
+            None => bare_line || shape.stroke.is_none(),
+        };
+        self.doc.edit("Faucet", |scene| {
+            if gone {
+                scene.remove_object_where(at, id);
+                return;
+            }
+            update_shape(scene, at, id, |s| match &left {
+                Some(path) => s.path = path.clone(),
+                None if on_line => s.stroke = None,
+                None => s.fill = None,
+            });
+        });
+        self.doc.end_gesture();
+        self.selection.prune(self.doc.scene());
+    }
+
+    /// **Clear the stage**: everything on this frame, on every layer that shows
+    /// and is not locked — Animate's double-click on the Eraser. One undo step.
+    fn erase_everything(&mut self) {
+        let frame = self.current_frame;
+        let master = self.doc.master_audio().map(|(_, layer)| layer);
+        let scene = self.doc.scene();
+        let ids: Vec<ObjectId> = scene
+            .layers()
+            .selectable_in_paint_order(scene.stage().sort_by_depth)
+            .into_iter()
+            .filter(|l| l.kind.holds_artwork() && Some(l.id) != master && !l.audio_guide)
+            .filter(|l| !scene.layers().is_effectively_locked(l.id))
+            .flat_map(|l| l.objects_at(frame).iter().map(|o| o.id).collect::<Vec<_>>())
+            .collect();
+        if ids.is_empty() {
+            self.status = Some("Nothing on this frame to clear".into());
+            return;
+        }
+        let at = self.edit_at();
+        self.doc.end_gesture();
+        self.doc.edit("Clear the Stage", |scene| {
+            for id in &ids {
+                scene.remove_object_where(at, *id);
+            }
+        });
+        self.doc.end_gesture();
+        self.selection.clear();
+        self.status = Some("Stage cleared on this frame \u{2014} Ctrl+Z brings it all back".into());
     }
 
     // -- hit testing ---------------------------------------------------------
@@ -8105,6 +8232,7 @@ impl Editor {
             // -- camera ------------------------------------------------------
             ToggleCamera => self.toggle_camera(),
             ToggleShadowLayer => self.toggle_shadow_layer(),
+            EraseEverything => self.erase_everything(),
             ToggleTimelineOptions => {
                 self.workspace.timeline_options = !self.workspace.timeline_options;
                 self.workspace.save();

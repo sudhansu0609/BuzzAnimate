@@ -235,6 +235,43 @@ impl ShadowKey {
     }
 }
 
+/// **What the Shadow layer gives a shadow to by itself** — an object switched
+/// on or off by hand keeps what it was given either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowCasters {
+    /// Symbols, groups, rigs, texts, pictures and drawing objects; not single
+    /// strokes and loose shapes (user 2026-12-24). See
+    /// [`crate::Object::is_loose_artwork`].
+    #[default]
+    SymbolsAndObjects,
+    /// Every stroke and shape too.
+    Everything,
+}
+
+impl ShadowCasters {
+    pub const ALL: [Self; 2] = [Self::SymbolsAndObjects, Self::Everything];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SymbolsAndObjects => "Symbols and objects",
+            Self::Everything => "Everything",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SymbolsAndObjects => "Symbols, groups, characters, text, pictures and drawing objects cast a shadow; single strokes and loose shapes do not",
+            Self::Everything => "Every stroke and shape casts a shadow too",
+        }
+    }
+
+    /// Does `object` cast one under this setting?
+    pub fn takes(self, object: &crate::Object) -> bool {
+        self == Self::Everything || !object.is_loose_artwork()
+    }
+}
+
 /// The Shadow layer of a scene.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShadowLayer {
@@ -245,13 +282,15 @@ pub struct ShadowLayer {
     pub hidden: bool,
     /// Its row's padlock: no key is added, changed or removed.
     pub locked: bool,
+    /// What casts without being switched on by hand.
+    pub casters: ShadowCasters,
     keys: Vec<ShadowKey>,
 }
 
 impl ShadowLayer {
-    /// Nothing to keep: never added, and no keys.
+    /// Nothing to keep: never added, no keys, and nothing set.
     pub fn is_unused(&self) -> bool {
-        !self.enabled && self.keys.is_empty()
+        !self.enabled && self.keys.is_empty() && self.casters == ShadowCasters::default()
     }
 
     /// Shadows are drawn: the layer is added and its eye is open.
@@ -275,7 +314,7 @@ impl ShadowLayer {
     pub fn from_keys(enabled: bool, hidden: bool, locked: bool, mut keys: Vec<ShadowKey>) -> Self {
         keys.sort_by_key(|k| k.frame);
         keys.dedup_by_key(|k| k.frame);
-        Self { enabled, hidden, locked, keys }
+        Self { enabled, hidden, locked, casters: ShadowCasters::default(), keys }
     }
 
     /// Put `key` in, replacing any at its frame.

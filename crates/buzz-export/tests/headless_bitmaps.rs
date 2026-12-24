@@ -380,3 +380,40 @@ fn layer_transparency_fades_the_working_view_and_not_the_export() {
         );
     });
 }
+
+/// **A picture bigger than the renderer's sheet is drawn, not left out.** An
+/// 8,334 pixel wide room was missing behind its own sofa (2026-12-24).
+#[test]
+fn a_picture_too_big_for_the_sheet_is_still_drawn() {
+    with_exporter(|exporter| {
+        let (w, h) = (8400u32, 600u32);
+        let pixels = (0..w * h)
+            .flat_map(|i| match (i % w < w / 2, i / w < h / 2) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 0, 255],
+            })
+            .collect();
+        let wide = Arc::new(ImageAsset::from_pixels(ImageId(1), "Wide", w, h, Arc::new(pixels)));
+        for smooth in [false, true] {
+            let mut scene = staged(Arc::clone(&wide), Rect::new(100.0, 100.0, 500.0, 300.0));
+            for id in scene.layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+                scene.update_layer(id, |l| {
+                    for o in l.frames.objects_at_mut(0).into_iter().flatten() {
+                        if let buzz_scene::ObjectKind::Shape(s) = &mut Arc::make_mut(o).kind
+                            && let Some(buzz_scene::Paint::Image(i)) = s.fill.as_mut().map(|f| &mut f.paint)
+                        {
+                            i.smooth = smooth;
+                        }
+                    }
+                });
+            }
+            let frame = exporter.render(&scene, 0, &ExportSettings::for_stage(&scene)).expect("a frame");
+            for (x, y, want) in [(200, 150, [255, 0, 0]), (400, 150, [0, 255, 0]), (200, 250, [0, 0, 255]), (400, 250, [255, 255, 0])] {
+                let got = frame.pixel(x, y);
+                assert!((0..3).all(|c| got[c].abs_diff(want[c]) < 8), "at {x},{y}: {got:?}, not {want:?} (smooth {smooth})");
+            }
+        }
+    });
+}

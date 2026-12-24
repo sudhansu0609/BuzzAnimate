@@ -96,7 +96,7 @@ pub use buzz_light::{
     SHADOW_LENGTH_RANGE, ShadeModel, ShadowAdjustment, ShadowFall,
 };
 pub use cleanup::{CleanupOptions, CleanupPlan, CleanupReport, CleanupScope};
-pub use shadow_layer::{KeySpan, ObjectShadow, ShadowKey, ShadowLayer};
+pub use shadow_layer::{KeySpan, ObjectShadow, ShadowCasters, ShadowKey, ShadowLayer};
 pub use camera_track::{
     CameraKey, CameraMove, CameraTrack, DEFAULT_FOCAL_DISTANCE, FocusKey, MAX_TILT, MIN_CAMERA_ZOOM, NamedAngle,
     camera_zoom,

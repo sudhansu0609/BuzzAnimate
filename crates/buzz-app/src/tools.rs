@@ -129,6 +129,8 @@ pub enum ToolAction {
     },
     /// Erase within a stroked path.
     Erase { path: BezPath, width: f64 },
+    /// The Eraser's Faucet: take away the piece of line, or the fill, here.
+    Faucet { point: Point },
     /// Fill whatever is under the point with the current fill colour.
     BucketFill { point: Point },
     /// Apply the current stroke to whatever is under the point.
@@ -1668,8 +1670,9 @@ impl ToolMachine {
                     Some(path) => Preview::Shape(path),
                     None => Preview::None,
                 },
+                ToolId::Eraser if ctx.style.eraser_faucet => Preview::None,
                 ToolId::Eraser => Preview::Stroke {
-                    path: centreline_of(samples, ctx.style.brush.conditioning()),
+                    path: centreline_of(samples, eraser_conditioning()),
                     width: ctx.style.eraser_size.max(0.5),
                 },
                 // A soft brush previews its own pixels, because the pixels are
@@ -1904,10 +1907,10 @@ impl ToolMachine {
         mods: Mods,
         ctx: &ToolContext<'_>,
     ) -> ToolAction {
-        // A brush tap paints a dot, so one sample is enough for it; every
-        // other freehand tool needs a real drag.
+        // A brush tap paints a dot and an eraser's rubs one out, so one sample
+        // is enough for them; every other freehand tool needs a real drag.
         let is_brush = self.tool == ToolId::Brush;
-        if samples.len() < 2 && !is_brush {
+        if samples.len() < 2 && !is_brush && self.tool != ToolId::Eraser {
             return ToolAction::None;
         }
 
@@ -1939,8 +1942,12 @@ impl ToolMachine {
                 },
                 None => ToolAction::None,
             },
+            ToolId::Eraser if ctx.style.eraser_faucet => match samples.last() {
+                Some(at) => ToolAction::Faucet { point: at.point },
+                None => ToolAction::None,
+            },
             ToolId::Eraser => ToolAction::Erase {
-                path: centreline_of(&samples, ctx.style.brush.conditioning()),
+                path: centreline_of(&samples, eraser_conditioning()),
                 width: ctx.style.eraser_size.max(0.5),
             },
             ToolId::Brush if ctx.style.brush.kind == buzz_ui::BrushKind::Raster => {
@@ -2414,6 +2421,13 @@ fn brush_width(tool: ToolId, style: &DrawStyle) -> f64 {
         ToolId::Brush => style.brush.size.max(2.0),
         _ => style.stroke_width.max(0.1),
     }
+}
+
+/// **The Eraser rubs where the pointer went**: no smoothing, no stabiliser. It
+/// used to borrow the Brush's, so with a steadied brush the rub trailed behind
+/// the hand and cut its corners, and what was rubbed over stayed (2026-12-24).
+fn eraser_conditioning() -> buzz_geom::Conditioning {
+    buzz_geom::Conditioning { smoothing: 0.0, stabiliser: 0.0, finished: true }
 }
 
 /// **How the Pencil cleans its samples up.** Its own smoothing, not the

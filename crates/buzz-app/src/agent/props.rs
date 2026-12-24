@@ -64,6 +64,7 @@ pub const PROPERTY_FIELDS: &[(&str, &str, &str, &str)] = &[
     ("document", "post.halftone.scale", "number 2..24", "Properties/Effects"),
     ("document", "post.hatching.enabled", "bool", "Properties/Effects"),
     ("document", "post.hatching.scale", "number 2..24", "Properties/Effects"),
+    ("document", "shadow_casters", "symbols_and_objects|everything (what the Shadow layer gives a shadow)", "Properties/Object Shadows"),
     // -- Scene ---------------------------------------------------------------
     ("scene", "name", "text, unique, not undoable (as in the scene tabs)", "Scene tabs"),
     // -- Camera, Depth of Field, Motion Blur, Layer Depth --------------------
@@ -613,6 +614,7 @@ fn label_of(target: &Target, field: &str) -> &'static str {
     match (target.kind(), field) {
         ("document", "frame_count") => "Document Length",
         ("document", f) if f.starts_with("loop_") => "Loop Section",
+        ("document", "shadow_casters") => "Shadows For",
         ("document", _) => "Document Properties",
         ("scene", _) => "Rename Scene",
         ("camera", "enabled") => "Camera",
@@ -741,6 +743,14 @@ fn document(scene: &mut Scene, field: &str, op: Op) -> Result<Value, String> {
             let out = col(&mut c, op, field)?;
             if set {
                 scene.stage_mut().background = c;
+            }
+            Ok(out)
+        }
+        "shadow_casters" => {
+            let mut c = scene.shadow_layer().casters;
+            let out = en(&mut c, &buzz_scene::ShadowCasters::ALL, op, field)?;
+            if set {
+                scene.shadow_layer_mut().casters = c;
             }
             Ok(out)
         }

@@ -2036,7 +2036,9 @@ impl<'a> SceneBuilder<'a> {
         // space `ImageFill::transform` is defined in, so the two agree with no
         // conversion at all.
         if let Some(fill) = paint.image() {
-            let mut asset = Arc::clone(&fill.asset);
+            // One too big for the renderer would not be drawn at all.
+            let whole = smooth_image::within_the_sheet(&fill.asset).unwrap_or_else(|| Arc::clone(&fill.asset));
+            let mut asset = Arc::clone(&whole);
             let mut quality = if fill.smooth {
                 peniko::ImageQuality::Medium
             } else {
@@ -2059,8 +2061,8 @@ impl<'a> SceneBuilder<'a> {
                 let larger = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) * 0.5).sqrt();
                 let m = self.device_scale * larger;
                 if let Some(k) = smooth_image::factor_for(asset.width, asset.height, m) {
-                    let k = k.min(smooth_image::steps_worth_showing(&fill.asset).max(2));
-                    asset = smooth_image::enlarged(&fill.asset, k, fill.tile);
+                    let k = k.min(smooth_image::steps_worth_showing(&whole).max(2));
+                    asset = smooth_image::enlarged(&whole, k, fill.tile);
                     // The copy is already about one texel per device pixel.
                     quality = peniko::ImageQuality::Low;
                 }

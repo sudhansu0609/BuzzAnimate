@@ -797,6 +797,7 @@ fn candidates(field: &str, current: &Value, fx: &Fixture) -> Vec<Value> {
         "color_effect" => return words(&["tint", "alpha", "brightness"]),
         "sound_sync" => return words(&["event", "start", "stop", "stream"]),
         "fall" => return words(&["wall", "ground"]),
+        "shadow_casters" => return words(&["everything", "symbols_and_objects"]),
         "edges" => return words(&["off", "shapes", "figure"]),
         "model" => return words(&["form", "crescent"]),
         "text_align" => return words(&["centre", "right", "left"]),

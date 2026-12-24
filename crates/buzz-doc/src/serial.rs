@@ -243,7 +243,10 @@ use serde::{Deserialize, Serialize};
 ///   and a stroke's `ends`, likewise only where they are not the default.
 ///   From here a filter's numbers mean what Animate means by them; an older
 ///   film's are turned into those that draw it as before (`drawn_as_before`).
-pub const FORMAT_VERSION: u32 = 56;
+/// * **57** — the Shadow layer's `casters`: whether single strokes and loose
+///   shapes cast too. Written only when they do; absent, which is every older
+///   file, means symbols and objects only.
+pub const FORMAT_VERSION: u32 = 57;
 
 /// Anything that can go wrong converting to or from the document model.
 #[derive(Debug, thiserror::Error)]
@@ -360,6 +363,8 @@ pub struct ShadowLayerDto {
     pub hidden: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "casts_as_usual")]
+    pub casters: buzz_scene::ShadowCasters,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<ShadowKeyDto>,
 }
@@ -409,12 +414,17 @@ pub struct ObjectShadowDto {
     pub light_strength: f32,
 }
 
+fn casts_as_usual(casters: &buzz_scene::ShadowCasters) -> bool {
+    *casters == buzz_scene::ShadowCasters::default()
+}
+
 impl ShadowLayerDto {
     fn from_layer(layer: &buzz_scene::ShadowLayer) -> Option<Self> {
         (!layer.is_unused()).then(|| Self {
             enabled: layer.enabled,
             hidden: layer.hidden,
             locked: layer.locked,
+            casters: layer.casters,
             keys: layer
                 .keys()
                 .iter()
@@ -483,7 +493,9 @@ impl ShadowLayerDto {
             }
             keys.push(key);
         }
-        Ok(buzz_scene::ShadowLayer::from_keys(self.enabled, self.hidden, self.locked, keys))
+        let mut layer = buzz_scene::ShadowLayer::from_keys(self.enabled, self.hidden, self.locked, keys);
+        layer.casters = self.casters;
+        Ok(layer)
     }
 }
 
@@ -4326,8 +4338,13 @@ mod tests {
             layer.set_shadow(12, buzz_scene::ObjectId(42), buzz_scene::ObjectShadow { on: false, ..shadow }, true);
             layer.locked = true;
         }
+        let json = serde_json::to_string(&DocumentDto::from_scene(&scene)).unwrap();
+        assert!(!json.contains("casters"), "the usual setting is not written");
         let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
         assert_eq!(back.shadow_layer(), scene.shadow_layer());
+        scene.shadow_layer_mut().casters = buzz_scene::ShadowCasters::Everything;
+        let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
+        assert_eq!(back.shadow_layer().casters, buzz_scene::ShadowCasters::Everything);
     }
 
     /// Caps, corners and dash lengths come back; a plain line writes none.

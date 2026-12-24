@@ -95,6 +95,8 @@ pub struct AssetPanelState {
     /// by its path. Same reason as [`Self::confirm_delete`]: an asset is a file
     /// on disk with no undo, so the first Delete arms and the second removes it.
     pub confirm_delete_asset: Option<std::path::PathBuf>,
+    /// The categories an asset's Move to menu offers, as last drawn.
+    categories: Vec<String>,
     /// A rename in progress.
     renaming: Option<(std::path::PathBuf, String)>,
 }
@@ -157,6 +159,7 @@ pub fn assets_panel(
         }
     }
 
+    state.categories = categories(library);
     filter_bar(ui, library, state, &mut action);
 
     // An unreadable library must say so: an empty list otherwise reads as
@@ -210,38 +213,56 @@ pub fn assets_panel(
     action
 }
 
-/// **One line: the top folders, then Animated and Static.** A folder button
-/// (Animate, Cast…) shows the assets in it and everything filed inside it,
-/// and is where Add Selection keeps a new one; clicking it again shows every
-/// folder's. Dropping an asset on one files it there, and right-click deletes
-/// it. Animated or Static shows that kind alone; clicking the lit one again
-/// shows both. Folders whose names start with `_` (backups) are not shown.
+/// What the dropdown calls showing every category together.
+const EVERY_CATEGORY: &str = "All categories";
+
+/// The categories: the library's top folders, without those whose names start
+/// with `_` (backups).
+fn categories(library: &AssetLibrary) -> Vec<String> {
+    library.child_folders("").into_iter().filter(|f| !f.starts_with('_')).cloned().collect()
+}
+
+/// **One line: a dropdown of the categories, then Animated and Static**
+/// (user 2026-12-24: sixteen folder buttons ran together over several lines).
+/// Choosing a category (Characters, Props…) shows the assets in it and
+/// everything filed inside it, and is where Add Selection keeps a new one;
+/// right-click deletes the one chosen. Animated or Static shows that kind
+/// alone; clicking the lit one again shows both. In a panel too narrow for
+/// both, the switch goes under the dropdown.
 fn filter_bar(ui: &mut Ui, library: &AssetLibrary, state: &mut AssetPanelState, action: &mut Option<AssetAction>) {
+    const SWITCH: f32 = 130.0;
     let top = state.selected_folder.split('/').next().unwrap_or_default().to_string();
     ui.horizontal_wrapped(|ui| {
-        let folders: Vec<String> =
-            library.child_folders("").into_iter().filter(|f| !f.starts_with('_')).cloned().collect();
-        for folder in folders {
-            let on = top == folder;
-            let (dropped, payload) = ui.dnd_drop_zone::<DraggedAsset, egui::Response>(egui::Frame::NONE, |ui| {
-                ui.selectable_label(on, &folder)
-                    .on_hover_text("Show this folder's assets \u{b7} drop an asset here to file it \u{b7} right-click to delete")
-            });
-            let button = dropped.inner;
-            if let Some(payload) = payload {
-                *action = Some(AssetAction::MoveToFolder { asset: payload.0.clone(), folder: folder.clone() });
-            }
-            if button.clicked() {
-                state.selected_folder = if on { String::new() } else { folder.clone() };
-            }
-            button.context_menu(|ui| {
-                if ui.button("Delete folder and contents").clicked() {
-                    *action = Some(AssetAction::DeleteFolder { folder: folder.clone() });
-                    ui.close();
+        let room = ui.available_width();
+        let width = if room >= SWITCH + 100.0 { room - SWITCH } else { room };
+        let dropdown = egui::ComboBox::from_id_salt("assets-category")
+            .width(width - ui.spacing().item_spacing.x)
+            .height(480.0)
+            .truncate()
+            .selected_text(if top.is_empty() { EVERY_CATEGORY } else { &top })
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(top.is_empty(), EVERY_CATEGORY).clicked() {
+                    state.selected_folder.clear();
                 }
-            });
+                for folder in categories(library) {
+                    if ui.selectable_label(top == folder, &folder).clicked() {
+                        state.selected_folder = folder;
+                    }
+                }
+            })
+            .response;
+        if top.is_empty() {
+            dropdown.on_hover_text("Choose which category of assets to show");
+        } else {
+            dropdown
+                .on_hover_text("Choose which category of assets to show \u{b7} right-click to delete this one")
+                .context_menu(|ui| {
+                    if ui.button(format!("Delete {top} and contents")).clicked() {
+                        *action = Some(AssetAction::DeleteFolder { folder: top.clone() });
+                        ui.close();
+                    }
+                });
         }
-        ui.separator();
         for (option, label) in [(MotionFilter::Animated, "Animated"), (MotionFilter::Static, "Static")] {
             let on = state.motion == option;
             if ui.selectable_label(on, label).clicked() {
@@ -503,7 +524,7 @@ impl AssetPanelState {
     }
 }
 
-/// Place, rename and delete — the three things a row and a cell both offer.
+/// Place, rename, file and delete — what a row and a cell both offer.
 fn asset_menu(
     ui: &mut Ui,
     state: &mut AssetPanelState,
@@ -518,6 +539,15 @@ fn asset_menu(
         state.renaming = Some((asset.path.clone(), asset.name.clone()));
         ui.close();
     }
+    ui.menu_button("Move to", |ui| {
+        let here = asset.folder.split('/').next().unwrap_or_default();
+        for folder in state.categories.iter().filter(|f| *f != here) {
+            if ui.button(folder).clicked() {
+                *action = Some(AssetAction::MoveToFolder { asset: asset.clone(), folder: folder.clone() });
+                ui.close();
+            }
+        }
+    });
     // Two clicks, because there is no undo for a file on disk. The first arms
     // the delete (the shell relabels this and says so); the second, on the now
     // "confirm?" button, does it. Arming keeps the menu open so the second click
@@ -625,6 +655,45 @@ mod tests {
         assert!(state.matches("Oak"), "any case");
         state.search = "pine".into();
         assert!(!state.matches("Oak"));
+    }
+
+    /// **The categories are one dropdown, on one line with Animated and
+    /// Static** (user 2026-12-24), however many there are; under it in a panel
+    /// too narrow for both, and never past the panel's edge.
+    #[test]
+    fn the_categories_are_a_dropdown_on_one_line() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let (_dir, mut library) = library_with_an_asset();
+        for folder in ["Animals", "Buildings", "Characters", "Ground & Roads", "Props", "Walls & Fences", "_cast_backup"] {
+            library.save("One", folder, &buzz_scene::Scene::default()).expect("save");
+        }
+        assert!(categories(&library).iter().any(|f| f == "Props") && !categories(&library).iter().any(|f| f.starts_with('_')));
+        for (width, one_line) in [(420.0, true), (260.0, true), (180.0, false)] {
+            for folder in ["", "Ground & Roads"] {
+                let mut state = AssetPanelState { selected_folder: folder.into(), ..Default::default() };
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+                let mut out = Default::default();
+                // Twice: egui settles sizes on the second pass.
+                for _ in 0..2 {
+                    out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let _ = assets_panel(ui, &library, &mut state, true, &mut |_| None);
+                    });
+                }
+                let at = |text: &str| {
+                    out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                        _ => None,
+                    })
+                };
+                let chosen = at(if folder.is_empty() { EVERY_CATEGORY } else { folder }).expect("the dropdown says what is chosen");
+                let (animated, fixed) = (at("Animated").expect("Animated"), at("Static").expect("Static"));
+                assert!(at("Props").is_none(), "the others wait in the list");
+                assert!((animated.center().y - fixed.center().y).abs() < 1.0, "the switch on one line");
+                assert_eq!((chosen.center().y - animated.center().y).abs() < 4.0, one_line, "at {width}: {chosen:?} {animated:?}");
+                assert!(fixed.right() <= width && chosen.right() <= width, "inside a panel {width} wide: {fixed:?}");
+            }
+        }
     }
 
     /// The panel decides nothing: it says what the user asked for, and the

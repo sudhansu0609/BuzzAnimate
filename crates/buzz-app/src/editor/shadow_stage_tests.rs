@@ -360,6 +360,8 @@ fn one_drag_move_with_twenty_casters_is_fast() {
     }
     e.auto_keyframe = true;
     e.run(Command::ToggleShadowLayer);
+    // Loose squares cast only when the row is set to Everything.
+    e.doc.edit("Shadows For", |s| s.shadow_layer_mut().casters = buzz_scene::ShadowCasters::Everything);
     e.set_tool(ToolId::Selection);
     let mut cache = DrawCache::new();
     render(&mut e, &mut cache);
@@ -405,4 +407,88 @@ impl Editor {
         self.set_object_shadow(object, shadow);
         self.doc.end_gesture();
     }
+}
+
+/// **Symbols and objects cast, single strokes do not**, until the row is set to
+/// Everything (user 2026-12-24: "the shadow layer shall not show shadows for
+/// single strokes, it shall show shadows for symbols and objects; a toggle to
+/// show for all or only symbols and objects, by default symbols and objects").
+#[test]
+fn single_strokes_cast_only_when_the_row_is_set_to_everything() {
+    let mut e = editor();
+    e.style.fill_color = Color::BLACK;
+    let layer = e.scene().layers().iter().next().unwrap().id;
+    let mut ids: Vec<(&str, ObjectId, bool)> = Vec::new();
+    e.doc.edit("Stage", |s| {
+        s.shadow_layer_mut().enabled = true;
+        let add = |s: &mut buzz_scene::Scene, x: f64| s.add_shape_at(layer, 0, ShapeData::filled(square(x, 100.0, 30.0), Color::WHITE)).unwrap();
+        ids.push(("a loose shape", add(s, 0.0), false));
+        let stroke = add(s, 60.0);
+        s.update_object_at(0, stroke, |o| {
+            if let ObjectKind::Shape(shape) = &mut o.kind {
+                shape.fill = None;
+                shape.stroke = Some(StrokeSpec::new(Color::BLACK, 4.0));
+            }
+            // A line is a stroke in Object Drawing mode too.
+            o.drawing_object = true;
+        });
+        ids.push(("a line", stroke, false));
+        let drawn = add(s, 120.0);
+        s.update_object_at(0, drawn, |o| o.drawing_object = true);
+        ids.push(("a drawing object", drawn, true));
+        let symbol = s.add_symbol("Ball", buzz_scene::SymbolKind::Graphic, None);
+        s.enter_symbol(symbol);
+        let inside = s.layers().iter().next().unwrap().id;
+        s.add_shape(inside, ShapeData::filled(square(0.0, 0.0, 30.0), Color::WHITE));
+        s.exit_symbol();
+        let placed = ObjectId(9000);
+        s.add_object_at(layer, 0, buzz_scene::Object::instance_of(placed, symbol).with_transform(Affine::translate((180.0, 100.0)))).unwrap();
+        ids.push(("a symbol", placed, true));
+        let child = buzz_scene::Object::shape(ObjectId(9002), ShapeData::filled(square(240.0, 100.0, 30.0), Color::WHITE));
+        s.add_object_at(layer, 0, buzz_scene::Object { kind: ObjectKind::Group(vec![Arc::new(child.clone())]), id: ObjectId(9001), ..child }).unwrap();
+        ids.push(("a group", ObjectId(9001), true));
+        // A character drawn as loose shapes on linked layers is a character.
+        let arm = s.add_layer("arm", buzz_scene::LayerKind::Normal);
+        let hand = s.add_layer("hand", buzz_scene::LayerKind::Normal);
+        let part = s.add_shape_at(arm, 0, ShapeData::filled(square(0.0, 300.0, 30.0), Color::WHITE)).unwrap();
+        s.add_shape_at(hand, 0, ShapeData::filled(square(0.0, 330.0, 10.0), Color::WHITE)).unwrap();
+        s.set_follows(hand, Some(arm), 0);
+        ids.push(("a linked character", part, true));
+    });
+    e.selection.set_active_layer(Some(layer));
+    // A stroke of the brush, drawn as one, in either mode.
+    e.style.brush.kind = buzz_ui::BrushKind::Normal;
+    for mode in [DrawingMode::MergeShape, DrawingMode::ObjectDrawing] {
+        let had: Vec<ObjectId> = e.scene().layers().get(layer).unwrap().objects_at(0).iter().map(|o| o.id).collect();
+        e.style.drawing_mode = mode;
+        e.set_tool(ToolId::Brush);
+        let y = if mode == DrawingMode::MergeShape { 200.0 } else { 260.0 };
+        drag_doc(&mut e, Point::new(300.0, y), Point::new(380.0, y), Mods::default());
+        let new = e.scene().layers().get(layer).unwrap().objects_at(0).iter().map(|o| o.id).find(|id| !had.contains(id)).expect("a stroke");
+        ids.push(("a brush stroke", new, false));
+    }
+
+    // The stage hands its shadows over while the row is the one in hand.
+    e.shadow_selected = true;
+    let mut cache = DrawCache::new();
+    let check = |e: &mut Editor, cache: &mut DrawCache, everything: bool, when: &str| {
+        render(e, cache);
+        for (what, id, always) in &ids {
+            let drew = e.shadow_outlines.iter().any(|o| o.object == *id);
+            assert_eq!(drew, *always || everything, "{when}: {what}");
+        }
+    };
+    assert_eq!(e.scene().shadow_layer().casters, buzz_scene::ShadowCasters::SymbolsAndObjects, "the default");
+    check(&mut e, &mut cache, false, "to begin with");
+    // Through the same cache, so a switch is on screen at once.
+    e.doc.edit("Shadows For", |s| s.shadow_layer_mut().casters = buzz_scene::ShadowCasters::Everything);
+    check(&mut e, &mut cache, true, "set to Everything");
+    e.doc.edit("Shadows For", |s| s.shadow_layer_mut().casters = buzz_scene::ShadowCasters::SymbolsAndObjects);
+    check(&mut e, &mut cache, false, "set back");
+
+    // One switched on by hand keeps its shadow.
+    let stroke = ids[1].1;
+    e.set_object_shadow(stroke, ObjectShadow::default());
+    render(&mut e, &mut cache);
+    assert!(e.shadow_outlines.iter().any(|o| o.object == stroke), "switched on by hand");
 }

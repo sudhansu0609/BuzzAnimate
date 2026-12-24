@@ -8548,6 +8548,13 @@ impl App {
                 if let Some(tool) = panels::tool_bar_with_keys(ui, active, &mut self.editor.style, &keys, self.tool_strip_room.take())
                 {
                     commands.push(Command::SelectTool(tool));
+                    // Animate's double-click on the Eraser: the whole stage.
+                    if tool == buzz_ui::ToolId::Eraser
+                        && active == buzz_ui::ToolId::Eraser
+                        && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+                    {
+                        commands.push(Command::EraseEverything);
+                    }
                 }
             }
 
@@ -9277,18 +9284,22 @@ impl App {
             .filter(|key| buzz_scene::ObjectShadow::light_throws(key))
             .map(|key| key.name.clone());
         let shadows = scene.shadow_layer();
-        let (locked, keyed) = (shadows.locked, shadows.has_key_at(frame));
+        let (locked, keyed, casters) = (shadows.locked, shadows.has_key_at(frame), shadows.casters);
         let auto = self.editor.auto_keyframe;
         let picked = self.editor.picked_shadow();
         let Some(edit) = egui::ScrollArea::vertical()
             .id_salt("shadow-panel")
-            .show(ui, |ui| buzz_ui::shadow_panel::shadow_panel(ui, &entries, locked, keyed, auto, light_name.as_deref(), picked))
+            .show(ui, |ui| buzz_ui::shadow_panel::shadow_panel(ui, &entries, casters, locked, keyed, auto, light_name.as_deref(), picked))
             .inner
         else {
             return;
         };
         match edit {
             buzz_ui::shadow_panel::ShadowEdit::Set(object, shadow) => self.editor.set_object_shadow(object, shadow),
+            buzz_ui::shadow_panel::ShadowEdit::Casters(casters) => {
+                self.editor.doc.edit("Shadows For", |scene| scene.shadow_layer_mut().casters = casters);
+                self.editor.doc.end_gesture();
+            }
             buzz_ui::shadow_panel::ShadowEdit::All(on) => {
                 for entry in &entries {
                     let shadow = entry.shadow.unwrap_or_default();
@@ -37640,6 +37651,75 @@ mod tool_follow_tests {
     #[test]
     fn the_paint_bucket_colour_swatch_opens_its_picker() {
         colour_swatch_opens_its_picker_with(buzz_ui::ToolId::PaintBucket);
+    }
+
+    /// **A double-click on the Eraser clears the stage**, as in Animate; one
+    /// click, or a click that only takes the tool in hand, clears nothing.
+    #[test]
+    fn a_double_click_on_the_eraser_clears_the_stage() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        app.editor.doc.edit("Draw", |s| {
+            s.add_shape(layer, buzz_scene::ShapeData::filled(buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 40.0, 40.0), 1e-9), peniko::Color::BLACK));
+        });
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, after: f64, events: Vec<egui::Event>| {
+            t += after;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            })
+        };
+        // The tool in hand is the one button filled with the selection colour.
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::Eraser));
+        let mut button = None;
+        for _ in 0..4 {
+            let out = frame(&mut app, 0.016, vec![]);
+            fn find(shape: &egui::Shape, out: &mut Option<egui::Rect>) {
+                match shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == buzz_ui::theme::Palette::selected()
+                            && (r.rect.width() - buzz_ui::theme::Metrics::TOOL_BUTTON).abs() < 0.5
+                            && (r.rect.height() - buzz_ui::theme::Metrics::TOOL_BUTTON).abs() < 0.5 =>
+                    {
+                        *out = Some(r.rect)
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, out)),
+                    _ => {}
+                }
+            }
+            button = None;
+            out.shapes.iter().for_each(|s| find(&s.shape, &mut button));
+        }
+        let at = button.expect("the Eraser's button").center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let left = |app: &App| app.editor.scene().shape_count();
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::Brush));
+        // Slow clicks: the first takes the tool, the second only presses it again.
+        for _ in 0..2 {
+            frame(&mut app, 1.0, vec![egui::Event::PointerMoved(at), press(true)]);
+            frame(&mut app, 0.05, vec![press(false)]);
+            frame(&mut app, 0.016, vec![]);
+            assert_eq!(app.editor.tool(), buzz_ui::ToolId::Eraser);
+            assert_eq!(left(&app), 1, "one click clears nothing");
+        }
+        frame(&mut app, 1.0, vec![press(true)]);
+        frame(&mut app, 0.05, vec![press(false)]);
+        frame(&mut app, 0.05, vec![press(true)]);
+        frame(&mut app, 0.05, vec![press(false)]);
+        frame(&mut app, 0.016, vec![]);
+        assert_eq!(left(&app), 0, "two quick ones clear the stage");
+        assert!(app.editor.doc.undo());
+        assert_eq!(left(&app), 1);
     }
 
     fn colour_swatch_opens_its_picker_with(tool: buzz_ui::ToolId) {

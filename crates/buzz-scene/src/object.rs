@@ -1072,6 +1072,26 @@ pub fn shift_runs_for_edit(old: &str, new: &str, runs: &[TextRun]) -> Vec<TextRu
 }
 
 impl Object {
+    /// **Loose artwork rather than an object**: a brush stroke, a line, a shape
+    /// drawn straight onto the layer. Not loose: a symbol, a group, a rig, a
+    /// text, a placed picture, and a shape drawn as a drawing object, which
+    /// Animate calls objects too — but a single stroke stays a stroke whichever
+    /// mode it was drawn in. What the Shadow layer passes over unless it is set
+    /// to [`crate::ShadowCasters::Everything`].
+    pub fn is_loose_artwork(&self) -> bool {
+        let ObjectKind::Shape(shape) = &self.kind else {
+            return false;
+        };
+        if self.text.is_some() {
+            return false;
+        }
+        if let Some(crate::Paint::Image(image)) = shape.fill.as_ref().map(|f| &f.paint) {
+            // A soft brush's stroke is a painted picture; a photo is not.
+            return image.asset.painted;
+        }
+        !self.drawing_object || self.brush.is_some() || shape.fill.is_none()
+    }
+
     /// **The spine this brush stroke was drawn from**, while it still describes
     /// the artwork — `None` once the outline has been edited any other way, or
     /// for anything that was never a brush stroke.

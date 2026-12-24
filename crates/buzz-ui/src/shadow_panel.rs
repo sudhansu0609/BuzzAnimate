@@ -5,7 +5,7 @@
 //! how dark and what colour. A change is keyed the way the camera's is: at
 //! the playhead with auto-keyframe on, else on the key before it.
 
-use buzz_scene::{ObjectId, ObjectShadow};
+use buzz_scene::{ObjectId, ObjectShadow, ShadowCasters};
 use egui::{RichText, Ui};
 
 /// One object on the stage, as the panel lists it.
@@ -29,6 +29,8 @@ pub enum ShadowEdit {
     /// Every listed object's shadow on (those without one get the default),
     /// or every one off.
     All(bool),
+    /// What casts a shadow without being switched on by hand.
+    Casters(ShadowCasters),
 }
 
 /// Draw the panel. `keyed_here`: the Shadow row has a key at the playhead;
@@ -39,6 +41,7 @@ pub enum ShadowEdit {
 pub fn shadow_panel(
     ui: &mut Ui,
     entries: &[ShadowEntry],
+    casters: ShadowCasters,
     locked: bool,
     keyed_here: bool,
     auto_key: bool,
@@ -61,9 +64,22 @@ pub fn shadow_panel(
         .weak(),
     );
     ui.add_space(4.0);
+    ui.add_enabled_ui(!locked, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Shadows for");
+            for choice in ShadowCasters::ALL {
+                if ui.selectable_label(casters == choice, choice.label()).on_hover_text(choice.description()).clicked()
+                    && casters != choice
+                {
+                    edit = Some(ShadowEdit::Casters(choice));
+                }
+            }
+        });
+    });
+    ui.add_space(4.0);
     if entries.is_empty() {
         ui.label(RichText::new("Nothing on the stage at this frame.").weak());
-        return None;
+        return edit;
     }
     ui.add_enabled_ui(!locked, |ui| {
         ui.horizontal(|ui| {
@@ -211,7 +227,7 @@ mod tests {
         crate::theme::apply(&ctx);
         let mut out = None;
         let _ = ctx.run_ui(Default::default(), |ui| {
-            out = shadow_panel(ui, entries, locked, false, true, None, None);
+            out = shadow_panel(ui, entries, ShadowCasters::default(), locked, false, true, None, None);
         });
         out
     }

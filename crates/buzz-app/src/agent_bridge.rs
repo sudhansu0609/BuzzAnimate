@@ -334,6 +334,7 @@ pub fn build_tools_with(allow_all: bool) -> Vec<ToolSpec> {
                     "brush_smoothing": {"type": "number", "description": "0..1"},
                     "eraser_size": {"type": "number"},
                     "eraser_mode": {"type": "string"},
+                    "eraser_faucet": {"type": "boolean"},
                     "hairline": {"type": "boolean"},
                     "stroke_kind": {"type": "string"},
                     "drawing_mode": {"type": "string"},

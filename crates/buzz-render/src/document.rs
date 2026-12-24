@@ -4491,9 +4491,25 @@ fn layer_casts_by_default(layer: &buzz_scene::Layer) -> bool {
 /// **Does this object cast the Shadow layer's default shadow at `frame`** when
 /// no entry says otherwise: its layer passes [`layer_casts_by_default`], and
 /// what it draws does not cover the stage (at least 90 % of its width and 70 %
-/// of its height reads as a background). An explicit entry still wins and can
-/// switch any object on by hand.
+/// of its height reads as a background), and the layer's own setting takes it
+/// (user 2026-12-24: single strokes throw none unless asked to). An explicit
+/// entry still wins and can switch any object on by hand.
 pub fn casts_shadow_by_default(scene: &Scene, layer: &buzz_scene::Layer, object: &Object, _frame: u32) -> bool {
+    (scene.shadow_layer().casters.takes(object) || is_rig_part(scene.stage_layers(), layer)) && may_cast_shadow(scene, layer, object)
+}
+
+/// A drawing on a layer linked to others, or filed under a Cast character, is
+/// a part of that character however it was drawn, not a loose stroke.
+fn is_rig_part(layers: &buzz_scene::LayerStack, layer: &buzz_scene::Layer) -> bool {
+    layer.follows.is_some()
+        || cast_character_folder(layers, layer.id).is_some()
+        || layers.iter().any(|l| l.follows == Some(layer.id))
+}
+
+/// [`casts_shadow_by_default`] whatever kind of artwork the object is. The
+/// Shadow layer answers for all of these: a stroke it gives no shadow does not
+/// get a lamp's instead.
+fn may_cast_shadow(scene: &Scene, layer: &buzz_scene::Layer, object: &Object) -> bool {
     if !layer_casts_by_default(layer) {
         return false;
     }
@@ -10503,7 +10519,7 @@ fn shadow_layer_takes_over(
     let has_entry = |l: &buzz_scene::Layer| {
         l.objects_at(frame)
             .iter()
-            .any(|o| state.contains_key(&o.id) || casts_shadow_by_default(scene, l, o, frame))
+            .any(|o| state.contains_key(&o.id) || may_cast_shadow(scene, l, o))
     };
     match role {
         ShadowRole::Own => has_entry(layer),

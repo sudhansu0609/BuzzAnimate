@@ -201,7 +201,9 @@ fn ensure_length(scene: &mut Scene, symbol: SymbolId, n: u32) {
 
 /// **Key a chart layer**: at each `(frame, chart frame)` the layer's instance
 /// shows that frame of its chart, held from that key on. The head, and the
-/// symbol holding the layer, are lengthened to cover the last frame.
+/// symbol holding the layer, are lengthened to cover the last frame. Every
+/// key written is stamped (KEEP_EDITS_AND_ACTING_PLAN A1): this is always the
+/// automation, never a hand edit.
 pub fn put_chart_keys(scene: &mut Scene, face: &Face, spot: FaceSpot, keys: &[(u32, u32)]) {
     let Some(&last) = keys.iter().map(|(f, _)| f).max() else { return };
     ensure_length(scene, face.head_symbol, last + 2);
@@ -220,6 +222,12 @@ pub fn put_chart_keys(scene: &mut Scene, face: &Face, spot: FaceSpot, keys: &[(u
             }
             l.frames.set_objects(frame, vec![Arc::new(object)]);
             l.frames.set_tween(frame, buzz_scene::Tween::default());
+            if let Some(k) = l.frames.keyframe_at_mut(frame) {
+                k.generated = true;
+                // `wrote` (KEEP_EDITS_AND_ACTING_PLAN R4) is root/body only; a
+                // chart layer's instance key is never the root.
+                k.stamp = Some(buzz_scene::GeneratedStamp { hash: k.fingerprint(), placed: None, wrote: None });
+            }
         }
     });
 }
@@ -232,6 +240,39 @@ pub fn clear_chart_keys(scene: &mut Scene, spot: FaceSpot, from: u32, until: u32
         for s in starts {
             l.frames.clear_keyframe(s);
         }
+    });
+}
+
+/// [`clear_chart_keys`] then [`put_chart_keys`], keeping the user's own keys
+/// through it (KEEP_EDITS_AND_ACTING_PLAN A2, `existing` added by R1): any key
+/// of the chart in `from..until` that is not
+/// [`buzz_scene::Keyframe::is_untouched`] (and not blank) survives, replacing
+/// whichever of `keys` falls on its frame; a span between two such keys with
+/// nothing untouched in the chart beforehand keeps none of `keys` either.
+/// With no hand-edited key at all, this writes exactly what [`put_chart_keys`]
+/// would.
+///
+/// `existing` only matters when this chart layer holds no stamp at all
+/// (every key, even an old or freshly inserted one, has `stamp: None`): a
+/// chart layer like that is always replaced — R1's words exactly — whatever
+/// `existing` says, since a chart with no stamp has nothing of today's
+/// automation to tell the user's own keys apart from, and the caller only
+/// ever means `existing` for the character's *body* layers.
+pub fn rewrite_chart_keys(scene: &mut Scene, face: &Face, spot: FaceSpot, from: u32, until: u32, keys: &[(u32, u32)], existing: buzz_scene::Existing) {
+    let before: Vec<buzz_scene::Keyframe> = scene
+        .library()
+        .get(spot.symbol)
+        .and_then(|s| s.layers.get(spot.layer))
+        .map(|l| l.frames.keyframes().to_vec())
+        .unwrap_or_default();
+    let has_stamp = before.iter().any(|k| k.start > 0 && k.stamp.is_some());
+    clear_chart_keys(scene, spot, from, until);
+    put_chart_keys(scene, face, spot, keys);
+    let Some(stack) = scene.library_mut().layers_mut(spot.symbol) else { return };
+    stack.update(spot.layer, |l| {
+        let merged = buzz_scene::merge_user_keys(&before, l.frames.keyframes().to_vec(), from, until, has_stamp, if has_stamp { existing } else { buzz_scene::Existing::Replace });
+        let length = l.frames.length();
+        l.frames = LayerTimeline::from_parts(merged, length);
     });
 }
 

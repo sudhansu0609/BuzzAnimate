@@ -225,7 +225,8 @@ fn star(points: usize, outer: f64, inner: f64) -> BezPath {
 }
 
 /// Everything the Brush tool needs, as the user set it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrushSettings {
     pub kind: BrushKind,
     /// Width at full pressure, in document units.
@@ -278,6 +279,7 @@ pub struct BrushSettings {
     /// Behind an `Arc` because a brush is copied wherever the style is, and a
     /// brush made from a detailed drawing can carry a bitmap: sharing it makes
     /// a style clone a pointer rather than a photograph.
+    #[serde(skip)]
     pub custom_stamp: Option<std::sync::Arc<buzz_scene::BrushStamp>>,
     /// Stamp the captured artwork's **own colours and textures** rather than
     /// a silhouette in the fill swatch.

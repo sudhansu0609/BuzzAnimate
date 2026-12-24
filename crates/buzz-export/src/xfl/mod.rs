@@ -30,10 +30,11 @@
 //!
 //! Not yet travelling, and deliberately named rather than silently dropped —
 //! [`FlaReport::skipped`] carries them out to the user:
-//! filters, blend modes, the camera, and rigged or warped artwork. Those are written as their resolved artwork where they have any,
+//! filters and blend modes on anything but a placed symbol, the camera, and rigged or warped artwork. Those are written as their resolved artwork where they have any,
 //! so the picture is right even where the editability is not.
 
 mod edge;
+mod effects;
 mod picture;
 
 use std::collections::BTreeMap;
@@ -1043,8 +1044,13 @@ fn object_xml(
     report: &mut FlaReport,
     indent: usize,
 ) -> String {
-    if !object.filters.is_empty() {
-        report.skip("filters");
+    // Animate holds filters and blend modes on placed symbols only.
+    let placed = object.instance().is_some();
+    if object.filters.iter().any(|f| !placed || matches!(f.kind, buzz_scene::FilterKind::GradientMap(_))) {
+        report.skip("filters on plain drawings, and gradient maps");
+    }
+    if !placed && object.blend != buzz_scene::Blend::Normal {
+        report.skip("blend modes on plain drawings");
     }
     match &object.kind {
         ObjectKind::Shape(shape) => {
@@ -1075,7 +1081,7 @@ fn object_xml(
             let Some(symbol) = scene.library().get(instance.symbol) else {
                 return String::new();
             };
-            let kind = match symbol.kind {
+            let kind = match instance.kind_in(symbol) {
                 SymbolKind::MovieClip => "movie clip",
                 SymbolKind::Button => "button",
                 SymbolKind::Graphic => "graphic",
@@ -1085,20 +1091,22 @@ fn object_xml(
             // **And where it starts**: a held mouth or eye is a single-frame
             // instance on a chosen frame, and writing every one as a loop from
             // frame 0 opened each character with the same default face.
-            let playing = if matches!(symbol.kind, SymbolKind::Graphic) {
+            let playing = if matches!(instance.kind_in(symbol), SymbolKind::Graphic) {
                 let mode = instance.loop_mode.animate_name();
                 let first = if instance.first_frame > 0 {
                     format!(" firstFrame=\"{}\"", instance.first_frame)
                 } else {
                     String::new()
                 };
-                format!(" loop=\"{mode}\"{first}")
+                let last = instance.last_frame.map_or_else(String::new, |f| format!(" lastFrame=\"{f}\""));
+                format!(" loop=\"{mode}\"{first}{last}")
             } else {
                 String::new()
             };
             format!(
-                "{pad}<DOMSymbolInstance libraryItemName=\"{}\" symbolType=\"{kind}\"{playing}>\n{}{}{}{pad}</DOMSymbolInstance>\n",
+                "{pad}<DOMSymbolInstance libraryItemName=\"{}\" symbolType=\"{kind}\"{playing}{}>\n{}{}{}{}{pad}</DOMSymbolInstance>\n",
                 escape(paths.of(symbol.id)),
+                effects::blend_attr(object.blend),
                 matrix_xml(object.transform, indent + 2),
                 // **The joint goes back out too.** On a rigged character the
                 // transformation point is the shoulder an arm swings from, and
@@ -1106,6 +1114,7 @@ fn object_xml(
                 // had all been reset to the middle of their artwork.
                 pivot_xml(object.pivot, indent + 2),
                 color_xml(&instance.color, indent + 2),
+                effects::filters_xml(&object.filters, indent + 2),
             )
         }
         // Rigged and warped artwork has no equivalent in a `.fla`: Animate's
@@ -1198,7 +1207,7 @@ fn shape_xml(
     let fill = shape.fill.as_ref().and_then(|f| paint_xml(paths, &f.paint, transform, &format!("{pad}      "), report));
     let stroke = shape.stroke.as_ref().and_then(|s| {
         paint_xml(paths, &s.paint, transform, &format!("{pad}          "), report)
-            .map(|paint| (paint, if s.hairline { 0.1 } else { s.width }, s.dash))
+            .map(|paint| (paint, if s.hairline { 0.1 } else { s.width }, (s.dash, s.ends)))
     });
     // A fill needs somewhere to be: an open outline is drawn as nothing.
     let fill = fill.filter(|_| edge::is_closed(&path));
@@ -1235,19 +1244,31 @@ fn shape_xml(
             "{pad}  <fills>\n{pad}    <FillStyle index=\"1\">\n{paint}{pad}    </FillStyle>\n{pad}  </fills>\n",
         ));
     }
-    if let Some((paint, width, dash)) = stroke {
+    if let Some((paint, width, (dash, ends))) = stroke {
+        let mut look = String::new();
+        match ends.cap {
+            buzz_scene::StrokeCap::Round => {}
+            buzz_scene::StrokeCap::None => look.push_str(" caps=\"none\""),
+            buzz_scene::StrokeCap::Square => look.push_str(" caps=\"square\""),
+        }
+        match ends.join {
+            buzz_scene::StrokeJoin::Round => {}
+            buzz_scene::StrokeJoin::Miter => look.push_str(&format!(" joints=\"miter\" miterLimit=\"{}\"", number(ends.miter))),
+            buzz_scene::StrokeJoin::Bevel => look.push_str(" joints=\"bevel\""),
+        }
+        let own = |mine: f64, auto: f64| number(if mine > 0.0 { mine } else { auto });
+        let plain = ends.dash[0] + ends.dash[1] <= 0.0;
         let open_tag = match dash {
-            buzz_scene::StrokeDash::Solid => format!("<SolidStroke weight=\"{}\">", number(width)),
-            // Pattern as drawn: 3w on / 4w off before round caps, which read
-            // as 4w on / 3w off — `dash1`/`dash2` as the design settled on.
+            buzz_scene::StrokeDash::Solid => format!("<SolidStroke weight=\"{}\"{look}>", number(width)),
+            // Pattern as drawn: 3w on and 4w off, unless it has its own.
             buzz_scene::StrokeDash::Dashed => format!(
-                "<DashedStroke weight=\"{}\" dash1=\"{}\" dash2=\"{}\">",
+                "<DashedStroke weight=\"{}\" dash1=\"{}\" dash2=\"{}\"{look}>",
                 number(width),
-                number(4.0 * width),
-                number(3.0 * width)
+                own(ends.dash[0], if plain { 3.0 * width } else { 0.25 }),
+                own(ends.dash[1], if plain { 4.0 * width } else { 0.25 })
             ),
             buzz_scene::StrokeDash::Dotted => {
-                format!("<DottedStroke weight=\"{}\" dotSpace=\"{}\">", number(width), number(width))
+                format!("<DottedStroke weight=\"{}\" dotSpace=\"{}\"{look}>", number(width), own(ends.dash[1], width))
             }
         };
         let close_tag = match dash {

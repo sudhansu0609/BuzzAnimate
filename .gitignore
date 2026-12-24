@@ -30,3 +30,4 @@ installer/setup.running
 
 # macOS app bundle made by tools/make-macos-app.sh
 /BuzzAnimate.app/
+/installer/release/*.exe

@@ -324,3 +324,26 @@ mod tests {
         assert_eq!(keys.first().map(|(f, s)| (*f, buzz_audio::ANIMATE_VISEMES[*s])), Some((0, "Oh")));
     }
 }
+
+/// Lip sync on a real recording (user 2026-12-21: "the lip sync is not up
+/// to the mark"; on Windows it had nothing to listen with). Ignored: set
+/// `BUZZ_LIPSYNC_PROBE=<audio file>` to hear its first ten seconds.
+#[cfg(test)]
+mod hear_probe {
+    #[test]
+    #[ignore = "hears a real recording named by BUZZ_LIPSYNC_PROBE"]
+    fn hear_probe() {
+        let Ok(path) = std::env::var("BUZZ_LIPSYNC_PROBE") else { return };
+        let clip = buzz_audio::Clip::open(std::path::Path::new(&path)).expect("opens").trimmed(0.0, Some(10.0));
+        eprintln!("ear: {}", super::ear());
+        let t = std::time::Instant::now();
+        let samples = clip.resampled_mono(buzz_ai::phonemes::SAMPLE_RATE);
+        let phones = buzz_ai::phonemes::hear(&samples, &|| false).expect("hears");
+        eprintln!("{} sounds in {:.1} s", phones.len(), t.elapsed().as_secs_f64());
+        let line: Vec<String> = phones.iter().map(|p| format!("{:.2}:{}", p.start, p.ipa)).collect();
+        eprintln!("{}", line.join(" "));
+        let keys = super::heard_keys(&clip, 24.0, &|| false).expect("keys");
+        let names: Vec<String> = keys.iter().map(|(f, v)| format!("{f}:{}", buzz_audio::ANIMATE_VISEMES[*v])).collect();
+        eprintln!("{} keys: {}", keys.len(), names.join(" "));
+    }
+}

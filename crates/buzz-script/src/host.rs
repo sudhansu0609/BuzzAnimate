@@ -337,6 +337,18 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
             return Err(throw("a document must keep at least one layer"));
         }
         s.scene_mut().remove_layer(id);
+        // The layer the script was on is still the one it is on: the rows
+        // below the deleted one moved up. Deleted itself, the next row is.
+        let last = s.scene().layers().len() as i32 - 1;
+        if let Some(current) = s.selected_layer {
+            s.selected_layer = Some(if current > index { current - 1 } else { current.min(last) });
+        }
+        s.selected_ranges.retain(|r| r.0 != index);
+        for r in &mut s.selected_ranges {
+            if r.0 > index {
+                r.0 -= 1;
+            }
+        }
         Ok(())
     });
 
@@ -392,9 +404,7 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
         }
         let mut s = state.borrow_mut();
         let graphics = s.scene().graphic_lengths();
-        s.scene_mut().update_layer(id, |l| {
-            l.frames.insert_keyframe_carrying_on(frame, &graphics);
-        });
+        s.scene_mut().insert_keyframe_as_shown(id, frame, &graphics);
         Ok(())
     });
     host_fn!(ctx, host, state, "insertBlankKeyframe", |state| {
@@ -519,6 +529,8 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
             let mut key = buzz_scene::CameraKey::new(frame, buzz_geom::Point::new(x, y));
             key.zoom = if zoom > 0.0 { zoom } else { 1.0 };
             key.rotation = rotation.to_radians();
+            // A scripted camera moves between its keys, as it always did.
+            key.tween = true;
             camera.set_key(key.clamped());
             Ok(())
         }
@@ -950,8 +962,8 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
             let mut s = state.borrow_mut();
             let id = layer_id(&s, layer)?;
             let tween = match kind.as_str() {
-                "classic" => buzz_scene::Tween::classic(),
-                "motion" => buzz_scene::Tween::motion(),
+                "motion" | "classic" => buzz_scene::Tween::classic(),
+                "motion object" => buzz_scene::Tween::motion(),
                 "shape" => buzz_scene::Tween::shape(),
                 _ => buzz_scene::Tween::default(),
             };
@@ -966,13 +978,28 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
             Ok(())
         }
     );
+    // `frame.name`: the frame label, on the keyframe governing `frame`.
+    host_fn!(ctx, host, state, "frameLabel", |state, layer: i32, frame: u32| {
+        let s = state.borrow();
+        Ok(layer_at(&s, layer)?.frames.keyframe_at(frame).and_then(|k| k.label.clone()).unwrap_or_default())
+    });
+    host_fn!(ctx, host, state, "setFrameLabel", |state, layer: i32, frame: u32, label: String| {
+        let mut s = state.borrow_mut();
+        let id = layer_id(&s, layer)?;
+        s.scene_mut().update_layer(id, |l| {
+            if let Some(start) = l.frames.keyframe_start(frame) {
+                l.frames.set_label(start, (!label.is_empty()).then_some(label));
+            }
+        });
+        Ok(())
+    });
     // `frame.tweenEasing`: Animate's ease slider on the keyframe governing
     // `frame`, -100 (ease in) ..= 100 (ease out), 0 for none.
     host_fn!(ctx, host, state, "frameTweenEasing", |state, layer: i32, frame: u32| {
         let s = state.borrow();
         let l = layer_at(&s, layer)?;
         let ease = l.frames.keyframe_start(frame).and_then(|start| l.frames.keyframe_at(start)).map(|k| match k.tween.easing {
-            buzz_scene::Easing::Strength(v) => v * 100.0,
+            buzz_scene::Easing::Strength(v) => v,
             _ => 0.0,
         });
         Ok(ease.unwrap_or(0.0))
@@ -990,7 +1017,7 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
                 if let Some(start) = l.frames.keyframe_start(frame)
                     && let Some(k) = l.frames.keyframe_at_mut(start)
                 {
-                    k.tween.easing = if v == 0.0 { buzz_scene::Easing::Linear } else { buzz_scene::Easing::Strength(v / 100.0) };
+                    k.tween.easing = if v == 0.0 { buzz_scene::Easing::Linear } else { buzz_scene::Easing::Strength(v) };
                 }
             });
             Ok(())
@@ -1062,14 +1089,15 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
                 match &obj.kind {
                     buzz_scene::ObjectKind::Instance(inst) => {
                         let symbol = s.scene().library().get(inst.symbol);
-                        let kind_str = symbol.map(|sy| symbol_kind_str(sy.kind)).unwrap_or("");
+                        let kind_str = symbol.map(|sy| symbol_kind_str(inst.kind_in(sy))).unwrap_or("");
+                        let lib_kind = symbol.map(|sy| symbol_kind_str(sy.kind)).unwrap_or("");
                         let name = symbol.map(|sy| sy.name.clone()).unwrap_or_default();
                         let frames = symbol.map(|sy| sy.layers.frame_count()).unwrap_or(0);
                         (
                             "instance",
                             kind_str,
                             name,
-                            kind_str.to_string(),
+                            lib_kind.to_string(),
                             frames,
                             Some(inst.first_frame),
                         )
@@ -1090,6 +1118,7 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
                 "a": coeffs[0], "b": coeffs[1], "c": coeffs[2], "d": coeffs[3],
                 "tx": coeffs[4], "ty": coeffs[5],
                 "firstFrame": first_frame,
+                "lastFrame": obj.instance().map(|i| i.last_frame.map_or(-1, i64::from)),
             });
             Ok(json.to_string())
         }
@@ -1164,6 +1193,54 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
         }
     );
 
+    // `-1` plays to the symbol's end.
+    host_fn!(
+        ctx,
+        host,
+        state,
+        "setElementLastFrame",
+        |state, id: u64, frame: u32, value: i64| {
+            let mut s = state.borrow_mut();
+            let ok = s.scene_mut().update_object_at(frame, ObjectId(id), |o| {
+                if let buzz_scene::ObjectKind::Instance(inst) = &mut o.kind {
+                    inst.last_frame = u32::try_from(value).ok();
+                }
+            });
+            if !ok {
+                return Err(throw(&format!("there is no element {id} on frame {frame}")));
+            }
+            Ok(())
+        }
+    );
+
+    // `element.symbolType = "graphic"`: this copy alone, as in Animate.
+    host_fn!(
+        ctx,
+        host,
+        state,
+        "setElementSymbolType",
+        |state, id: u64, frame: u32, value: String| {
+            let kind = match value.to_ascii_lowercase().as_str() {
+                "graphic" => SymbolKind::Graphic,
+                "button" => SymbolKind::Button,
+                "movie clip" => SymbolKind::MovieClip,
+                other => return Err(throw(&format!("unknown symbol type {other:?}"))),
+            };
+            let mut s = state.borrow_mut();
+            let own = locate_element(&s, id, frame)?
+                .instance()
+                .and_then(|i| s.scene().library().get(i.symbol))
+                .map(|sy| sy.kind);
+            let Some(own) = own else { return Err(throw("only a placed symbol has a symbol type")) };
+            s.scene_mut().update_object_at(frame, ObjectId(id), |o| {
+                if let buzz_scene::ObjectKind::Instance(inst) = &mut o.kind {
+                    inst.place_as(kind, own);
+                }
+            });
+            Ok(())
+        }
+    );
+
     // -- `document.selection`, as real elements rather than placeholders -----
     host_fn!(ctx, host, state, "selectionIds", |state| {
         let ids: Vec<u64> = state
@@ -1183,9 +1260,20 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
     });
 
     // -- the timeline's own selection: `setSelectedLayers`/`setSelectedFrames` --
+    //
+    // As Adobe Animate 2023 answered (`buzz-app/tests/animate/layers.json`):
+    // picking a layer picks every frame on it; picking frames moves the
+    // playhead to the last of them; picking them by `[layer, start, end, …]`
+    // moves it to the first.
     host_fn!(ctx, host, state, "setSelectedLayers", |state, json: String| {
         let ids: Vec<i32> = serde_json::from_str(&json).unwrap_or_default();
-        state.borrow_mut().selected_layer = ids.first().copied();
+        let mut s = state.borrow_mut();
+        s.selected_layer = ids.first().copied();
+        s.selected_ranges = ids
+            .iter()
+            .filter_map(|i| Some((*i, 0, layer_at(&s, *i).ok()?.frames.length())))
+            .collect();
+        s.whole_layers = true;
         Ok(())
     });
     host_fn!(
@@ -1195,11 +1283,18 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
         "setSelectedFramesRange",
         |state, start: i32, end: i32| {
             let mut s = state.borrow_mut();
-            let layer = s.selected_layer.unwrap_or(0);
             let lo = start.min(end).max(0) as u32;
             // `setSelectedFrames(5, 5)` is the one frame 5, as in Animate.
             let hi = (start.max(end).max(0) as u32).max(lo + 1);
-            s.selected_ranges = vec![(layer, lo, hi)];
+            // On the layer picked; on each, when several were.
+            let mut layers: Vec<i32> = if s.whole_layers { s.selected_ranges.iter().map(|r| r.0).collect() } else { Vec::new() };
+            if layers.is_empty() {
+                layers.push(current_layer_index(&s));
+            }
+            s.selected_ranges = layers.into_iter().map(|l| (l, lo, hi)).collect();
+            s.whole_layers = false;
+            s.context.current_frame = hi - 1;
+            select_artwork(&mut s);
             Ok(())
         }
     );
@@ -1208,7 +1303,7 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
         host,
         state,
         "setSelectedFramesArray",
-        |state, json: String| {
+        |state, json: String, replace: bool| {
             let flat: Vec<i32> = serde_json::from_str(&json)
                 .map_err(|_| throw("expected [layer, start, end, ...]"))?;
             let ranges: Vec<(i32, u32, u32)> = flat
@@ -1218,7 +1313,17 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
                     (c[0], lo, (c[2].max(0) as u32).max(lo + 1))
                 })
                 .collect();
-            state.borrow_mut().selected_ranges = ranges;
+            let mut s = state.borrow_mut();
+            if let Some((_, start, _)) = ranges.first().copied() {
+                s.context.current_frame = start;
+            }
+            if replace || s.whole_layers {
+                s.selected_ranges = ranges;
+            } else {
+                s.selected_ranges.extend(ranges);
+            }
+            s.whole_layers = false;
+            select_artwork(&mut s);
             Ok(())
         }
     );
@@ -1234,216 +1339,236 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
     });
 
     // -- frame operations the six commands drive through that selection ------
-    host_fn!(ctx, host, state, "insertKeyframeAt", |state, frame: i32| {
-        let (id, f) = {
+    //
+    // One function for each JSFL call, on the ranges it named or else the
+    // frames selected; what each does to a layer is `LayerTimeline`'s own
+    // `*_in`, the same the menus use.
+    host_fn!(ctx, host, state, "keyFrames", |state, from: i32, to: i32, each: bool, blank: bool| {
+        // `convertToKeyframes` keys every frame of the range (`each`);
+        // `insertKeyframe` keys one: the frame named, else the playhead's.
+        let ranges = {
             let s = state.borrow();
-            let id = selection_layer(&s)?;
-            let f = if frame >= 0 {
-                frame as u32
+            if each {
+                acted_on(&s, from, to)?
             } else {
-                selected_start(&s)
-            };
-            (id, f)
-        };
-        {
-            let mut s = state.borrow_mut();
-            let scene = s.current;
-            s.keyed.push((scene, id, f));
-        }
-        if hands_off(state, id, "keyed") {
-            return Ok(());
-        }
-        let mut s = state.borrow_mut();
-        let graphics = s.scene().graphic_lengths();
-        s.scene_mut().update_layer(id, |l| {
-            // Past the layer's last frame, the layer is extended first, so the
-            // new keyframe carries the last drawing on (F6 there does).
-            if f >= l.frames.length() {
-                l.frames.insert_frame(f);
+                let f = if from >= 0 { from as u32 } else { s.context.current_frame };
+                acted_on(&s, f as i32, f as i32 + 1)?
             }
-            l.frames.insert_keyframe_carrying_on(f, &graphics);
-        });
+        };
+        // On a keyframe already there, one frame of one layer: the next frame.
+        // Not for `insertKeyframe(frame)` with the frame named: Animate keys
+        // the frame after it then too, which left a stray keyframe on every
+        // layer that had one when a command keyed them all.
+        let step = (each || blank || from < 0) && match ranges.as_slice() {
+            [(id, f, end)] if *end == *f + 1 => state.borrow().scene().layers().get(*id).is_some_and(|l| l.frames.is_keyframe(*f)),
+            _ => false,
+        };
+        let mut last = None;
+        for (id, start, end) in ranges {
+            let (start, end) = if step { (start + 1, end + 1) } else { (start, end) };
+            if !blank && !each {
+                let mut s = state.borrow_mut();
+                let scene = s.current;
+                s.keyed.push((scene, id, start));
+            }
+            if hands_off(state, id, "keyed") {
+                continue;
+            }
+            let mut s = state.borrow_mut();
+            let graphics = s.scene().graphic_lengths();
+            for f in start..end {
+                if blank {
+                    s.scene_mut().update_layer(id, |l| {
+                        if !l.frames.is_keyframe(f) {
+                            l.frames.insert_blank_keyframe(f);
+                        }
+                    });
+                    continue;
+                }
+                // Past the layer's last frame, the layer is extended
+                // first, so the new keyframe carries the last drawing on.
+                if s.scene().layers().get(id).is_some_and(|l| f >= l.frames.length()) {
+                    s.scene_mut().update_layer(id, |l| {
+                        l.frames.insert_frame(f);
+                    });
+                }
+                s.scene_mut().insert_keyframe_as_shown(id, f, &graphics);
+            }
+            last = Some(end - 1);
+        }
+        if let Some(f) = last {
+            let mut s = state.borrow_mut();
+            if from >= 0 {
+                select_named(&mut s, from, if each { to } else { from + 1 });
+            }
+            s.context.current_frame = f;
+        }
         Ok(())
     });
-    host_fn!(
-        ctx,
-        host,
-        state,
-        "insertBlankKeyframeAt",
-        |state, frame: i32| {
-            let (id, f) = {
-                let s = state.borrow();
-                let id = selection_layer(&s)?;
-                let f = if frame >= 0 {
-                    frame as u32
-                } else {
-                    selected_start(&s)
-                };
-                (id, f)
-            };
-            if hands_off(state, id, "keyed") {
-                return Ok(());
-            }
-            state.borrow_mut().scene_mut().update_layer(id, |l| {
-                l.frames.insert_blank_keyframe(f);
-            });
-            Ok(())
-        }
-    );
     host_fn!(
         ctx,
         host,
         state,
         "insertFramesAt",
         |state, count: i32, all_layers: bool, at_frame: i32| {
-            let layer_ids: Vec<LayerId> = {
-                let s = state.borrow();
-                if all_layers {
-                    s.scene().layers().iter().map(|l| l.id).collect()
-                } else if let Some(idx) = s.selected_layer {
-                    vec![layer_id(&s, idx)?]
-                } else if let Some((idx, _, _)) = s.selected_ranges.first().copied() {
-                    vec![layer_id(&s, idx)?]
-                } else {
-                    vec![target(&s)?.0]
-                }
-            };
-            let frame = if at_frame >= 0 {
+            let mut s = state.borrow_mut();
+            // Which layers, where, and how many: `count` left off is as many
+            // as are selected.
+            let picked = s.selected_ranges.clone();
+            let from = if at_frame >= 0 {
                 at_frame as u32
             } else {
-                let s = state.borrow();
-                match s.selected_ranges.first() {
-                    Some((_, start, _)) => *start,
-                    None => s.context.current_frame,
+                match picked.first() {
+                    Some((_, start, _)) if !s.whole_layers => *start,
+                    _ => s.context.current_frame,
                 }
             };
-            let mut s = state.borrow_mut();
-            for id in layer_ids {
-                for _ in 0..count.max(0) {
-                    s.scene_mut().update_layer(id, |l| {
-                        // F5 on a keyframe extends that keyframe's span: the
-                        // keyframe stays, whatever follows moves along.
-                        let at = if l.frames.is_keyframe(frame) && frame < l.frames.length() {
-                            frame + 1
-                        } else {
-                            frame
-                        };
-                        l.frames.insert_frame(at);
-                    });
-                }
+            let n = if count >= 0 {
+                count as u32
+            } else {
+                picked.first().filter(|_| !s.whole_layers).map_or(1, |(_, a, b)| b - a)
+            };
+            let indices: Vec<i32> = if all_layers {
+                (0..s.scene().layers().iter().count() as i32).collect()
+            } else if picked.is_empty() {
+                vec![current_layer_index(&s)]
+            } else {
+                picked.iter().map(|r| r.0).collect()
+            };
+            if n == 0 {
+                return Ok(());
             }
+            for index in &indices {
+                let id = layer_id(&s, *index)?;
+                if s.scene().layers().get(id).is_some_and(|l| !l.kind.holds_artwork()) {
+                    continue;
+                }
+                s.scene_mut().update_layer(id, |l| {
+                    l.frames.insert_frames_at(from, n);
+                });
+            }
+            s.selected_ranges = indices.into_iter().map(|i| (i, from, from + n)).collect();
+            s.whole_layers = false;
+            s.context.current_frame = from + n - 1;
             Ok(())
         }
     );
-    host_fn!(ctx, host, state, "removeFrames", |state| {
-        let mut s = state.borrow_mut();
-        let ranges = s.selected_ranges.clone();
-        if ranges.is_empty() {
-            return Err(throw("no frames are selected to remove"));
+    host_fn!(ctx, host, state, "changeFrames", |state, what: String, from: i32, to: i32| {
+        // `clearKeyframes` turns the selection's own keyframes into frames and
+        // leaves everything before it (user 2026-11-29: Alt+X "is also
+        // clearing the previous frames").
+        let ranges = acted_on(&state.borrow(), from, to)?;
+        select_named(&mut state.borrow_mut(), from, to);
+        if matches!(what.as_str(), "copy" | "cut") {
+            let mut s = state.borrow_mut();
+            let graphics = s.scene().graphic_lengths();
+            let clip = ranges
+                .iter()
+                .filter_map(|(id, start, end)| Some((*id, s.scene().layers().get(*id)?.frames.copied_span(*start, end - 1, None, &graphics)?)))
+                .collect();
+            s.frame_clip = clip;
         }
-        for (layer_idx, start, end) in ranges {
-            let id = layer_id(&s, layer_idx)?;
-            let count = end.saturating_sub(start);
+        if what == "copy" {
+            return Ok(());
+        }
+        for (id, start, end) in ranges {
+            if hands_off(state, id, "changed") {
+                continue;
+            }
+            let mut s = state.borrow_mut();
             s.scene_mut().update_layer(id, |l| {
-                for _ in 0..count {
-                    l.frames.remove_frame(start);
-                }
+                match what.as_str() {
+                    "remove" => l.frames.remove_frames_in(start, end - 1),
+                    "clearKeyframes" => l.frames.clear_keyframes_in(start, end - 1),
+                    "clear" | "cut" => l.frames.clear_frames_in(start, end - 1),
+                    "reverse" => l.frames.reverse_frames_in(start, end - 1),
+                    _ => false,
+                };
             });
         }
+        let mut s = state.borrow_mut();
+        let frames = s.scene().frame_count().max(1);
+        s.context.current_frame = s.context.current_frame.min(frames - 1);
         Ok(())
     });
-    // **Only the keyframes inside the selected frames** (user 2026-11-29:
-    // Alt+X, `clearAllKeyFrames.jsfl`, "is also clearing the previous frames,
-    // it shall only clear the frames after the pointer"). This called
-    // `clear_keyframe` on every selected frame, and that removes the keyframe
-    // *governing* a frame — so a frame of a span that began before the
-    // selection removed that earlier keyframe, the next frame the one before
-    // it, and so on back to frame 1. Animate's `clearKeyframes` turns the
-    // selection's own keyframes into frames and leaves everything before it.
-    host_fn!(ctx, host, state, "clearKeyframes", |state| {
+    host_fn!(ctx, host, state, "createMotionTween", |state, from: i32, to: i32| {
         let mut s = state.borrow_mut();
-        let ranges = s.selected_ranges.clone();
-        for (layer_idx, start, end) in ranges {
-            let id = layer_id(&s, layer_idx)?;
-            s.scene_mut().update_layer(id, |l| {
-                let inside: Vec<u32> = l.frames.keyframes().iter().map(|k| k.start).filter(|f| (start..end).contains(f)).collect();
-                for frame in inside {
-                    l.frames.clear_keyframe(frame);
-                }
-            });
-        }
-        Ok(())
-    });
-    host_fn!(ctx, host, state, "createMotionTween", |state| {
-        let mut s = state.borrow_mut();
-        let ranges = s.selected_ranges.clone();
-        if ranges.is_empty() {
+        if s.selected_ranges.is_empty() && from < 0 {
             return Err(throw("select a frame span before creating a tween"));
         }
-        for (layer_idx, start, _end) in ranges {
-            let id = layer_id(&s, layer_idx)?;
+        // Every drawing the frames picked are part of.
+        let ranges = acted_on(&s, from, to)?;
+        select_named(&mut s, from, to);
+        for (id, start, end) in ranges {
             s.scene_mut().update_layer(id, |l| {
-                l.frames.set_tween(start, buzz_scene::Tween::classic());
+                let spans: Vec<u32> = l.frames.keyframe_start(start).into_iter()
+                    .chain(l.frames.keyframes().iter().map(|k| k.start).filter(|f| (start + 1..end).contains(f)))
+                    .collect();
+                for f in spans {
+                    l.frames.set_tween(f, buzz_scene::Tween::classic());
+                }
             });
         }
         Ok(())
     });
-    host_fn!(ctx, host, state, "copyFrames", |state| {
-        let mut s = state.borrow_mut();
-        let ranges = s.selected_ranges.clone();
-        if ranges.is_empty() {
-            return Err(throw("nothing is selected to copy"));
-        }
-        let mut clip = Vec::new();
-        for (layer_idx, start, end) in ranges {
-            let id = layer_id(&s, layer_idx)?;
-            let Some(layer) = s.scene().layers().get(id) else {
-                continue;
-            };
-            let kfs: Vec<(u32, buzz_scene::timeline::Keyframe)> = layer
-                .frames
-                .keyframes()
-                .iter()
-                .filter(|k| k.start >= start && k.start < end)
-                .map(|k| (k.start - start, k.clone()))
-                .collect();
-            clip.push((id, kfs));
-        }
-        s.frame_clip = clip;
-        Ok(())
-    });
-    host_fn!(ctx, host, state, "pasteFrames", |state| {
-        let (target_id, start, clip) = {
+    host_fn!(ctx, host, state, "pasteFrames", |state, from: i32, to: i32| {
+        let (ranges, clip) = {
             let s = state.borrow();
-            let Some((layer_idx, start, _end)) = s.selected_ranges.first().copied() else {
+            if s.selected_ranges.is_empty() && from < 0 {
                 return Err(throw("select where to paste before pasting"));
-            };
-            let id = layer_id(&s, layer_idx)?;
-            (id, start, s.frame_clip.clone())
+            }
+            (acted_on(&s, from, to)?, s.frame_clip.clone())
         };
         if clip.is_empty() {
             return Err(throw("there is nothing on the frame clipboard"));
         }
-        if hands_off(state, target_id, "pasted onto") {
-            return Ok(());
-        }
-        let mut s = state.borrow_mut();
-        for (_src_layer, kfs) in clip.iter() {
-            for (offset, kf) in kfs.iter() {
-                let dest = start + *offset;
-                let mut objects: Vec<Arc<SceneObject>> = Vec::with_capacity(kf.objects.len());
-                for o in kf.objects.iter() {
-                    let mut copy = (**o).clone();
-                    copy.id = s.scene_mut().next_object_id();
-                    objects.push(Arc::new(copy));
-                }
-                let tween = kf.tween;
-                s.scene_mut().update_layer(target_id, |l| {
-                    l.frames.insert_blank_keyframe(dest);
-                    l.frames.set_objects(dest, objects);
-                    l.frames.set_tween(dest, tween);
-                });
+        select_named(&mut state.borrow_mut(), from, to);
+        // **Animate's own paste**: the frames picked are replaced by those
+        // copied, and what follows moves along to make room. With one frame
+        // of one layer picked, the last drawing pasted holds on until the next
+        // keyframe; otherwise what was showing after them carries on.
+        let single = ranges.len() == 1 && ranges[0].2 == ranges[0].1 + 1;
+        let length = clip.iter().map(|(_, c)| c.length).max().unwrap_or(1);
+        for (i, (id, start, end)) in ranges.into_iter().enumerate() {
+            if hands_off(state, id, "pasted onto") {
+                continue;
             }
+            let mut s = state.borrow_mut();
+            let mut segment = match clip.get(i) {
+                Some((_, c)) => c.clone(),
+                // More layers picked than copied: those get blank frames.
+                None if clip.len() > 1 || i > 0 => buzz_scene::timeline::FrameSegment { keyframes: vec![buzz_scene::timeline::Keyframe::new(0)], length },
+                None => continue,
+            };
+            for k in &mut segment.keyframes {
+                let fresh = k
+                    .objects
+                    .iter()
+                    .map(|o| {
+                        let mut copy = (**o).clone();
+                        copy.id = s.scene_mut().next_object_id();
+                        Arc::new(copy)
+                    })
+                    .collect::<Vec<_>>();
+                k.objects = Arc::new(fresh);
+            }
+            s.scene_mut().update_layer(id, |l| {
+                if start >= l.frames.length() {
+                    l.frames.insert_frame(start);
+                }
+                let end = end.min(l.frames.length()).max(start + 1);
+                if !single && end < l.frames.length() {
+                    l.frames.insert_keyframe(end);
+                }
+                let picked = end - start;
+                if segment.length > picked {
+                    // Room after the last frame picked, before any keyframe there.
+                    l.frames.insert_frames_at(end - 1, segment.length - picked);
+                } else if segment.length < picked {
+                    l.frames.remove_frames_in(start + segment.length, end - 1);
+                }
+                l.frames.put_span(start, &segment, start + segment.length);
+            });
         }
         Ok(())
     });
@@ -1549,25 +1674,75 @@ pub(crate) fn install(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> JsResult<()>
     Ok(())
 }
 
-/// Where `insertKeyframe()` / `insertBlankKeyframe()` act when given no frame:
-/// the first selected frame, else the playhead.
-fn selected_start(state: &State) -> u32 {
-    state
-        .selected_ranges
-        .first()
-        .map(|(_, start, _)| *start)
-        .unwrap_or(state.context.current_frame)
+/// The index of the layer a script is on: the one it picked, else the
+/// editor's.
+fn current_layer_index(state: &State) -> i32 {
+    state.selected_layer.unwrap_or_else(|| {
+        target(state)
+            .ok()
+            .and_then(|(id, _)| state.scene().layers().iter().position(|l| l.id == id))
+            .map_or(0, |i| i as i32)
+    })
 }
 
-/// The layer `setSelectedLayers` last named, falling back to
-/// [`target`] — the active layer, or the front one — for a caller that named
-/// none. Used by `insertKeyframe`/`insertBlankKeyframe`, which JSFL addresses
-/// through the timeline's current layer rather than through an argument.
-fn selection_layer(state: &State) -> JsResult<LayerId> {
-    match state.selected_layer {
-        Some(idx) => layer_id(state, idx),
-        None => target(state).map(|(id, _)| id),
+/// **Frames a call names are the frames selected after it**, with the
+/// playhead on the last of them, as in Animate.
+fn select_named(state: &mut State, from: i32, to: i32) {
+    if from < 0 {
+        return;
     }
+    let (start, end) = (from as u32, (to.max(0) as u32).max(from as u32 + 1));
+    if state.selected_ranges.is_empty() {
+        state.selected_ranges = vec![(current_layer_index(state), start, end)];
+    }
+    for r in &mut state.selected_ranges {
+        *r = (r.0, start, end);
+    }
+    state.selected_ranges.dedup();
+    state.whole_layers = false;
+    state.context.current_frame = end - 1;
+}
+
+/// **Picking frames picks the artwork on them** (`document.selection`), as in
+/// Animate: what the layers picked show at the playhead.
+fn select_artwork(state: &mut State) {
+    let frame = state.context.current_frame;
+    let picked = state
+        .selected_ranges
+        .iter()
+        .filter(|(_, a, b)| (*a..*b).contains(&frame))
+        .filter_map(|(index, _, _)| layer_id(state, *index).ok())
+        .filter(|id| !state.scene().layers().is_effectively_locked(*id))
+        .filter_map(|id| state.scene().layers().get(id))
+        .filter(|l| l.visible)
+        .flat_map(|l| l.objects_at(frame).iter().map(|o| o.id))
+        .collect();
+    state.context.selection = picked;
+}
+
+/// **The layers and frames a timeline call acts on**, `end` exclusive: the
+/// range it named, on each layer selected; else the frames selected; else
+/// the playhead's frame on the current layer. A layer picked whole reaches as
+/// far as it does now.
+fn acted_on(state: &State, from: i32, to: i32) -> JsResult<Vec<(LayerId, u32, u32)>> {
+    let named = (from >= 0).then(|| (from as u32, (to.max(0) as u32).max(from as u32 + 1)));
+    let mut picked = state.selected_ranges.clone();
+    if picked.is_empty() {
+        let f = state.context.current_frame;
+        picked.push((current_layer_index(state), f, f + 1));
+    }
+    let mut out: Vec<(LayerId, u32, u32)> = Vec::new();
+    for (index, start, end) in picked {
+        let id = layer_id(state, index)?;
+        let (start, end) = named.unwrap_or_else(|| {
+            let whole = state.whole_layers.then(|| state.scene().layers().get(id).map(|l| l.frames.length())).flatten();
+            (start, whole.unwrap_or(end))
+        });
+        if !out.contains(&(id, start, end)) {
+            out.push((id, start, end));
+        }
+    }
+    Ok(out)
 }
 
 /// The object an `Element(id, frame)` on the JavaScript side names: found by
@@ -1624,12 +1799,13 @@ pub(crate) fn layer_kind_str(kind: LayerKind) -> &'static str {
     }
 }
 
-/// JSFL's `tweenType` spelling of a [`buzz_scene::TweenKind`].
+/// JSFL's `tweenType` spelling of a [`buzz_scene::TweenKind`]: Animate calls
+/// the classic tween "motion", and its newer motion tween "motion object".
 pub(crate) fn tween_kind_str(kind: buzz_scene::TweenKind) -> &'static str {
     match kind {
         buzz_scene::TweenKind::None => "none",
-        buzz_scene::TweenKind::Classic => "classic",
-        buzz_scene::TweenKind::Motion => "motion",
+        buzz_scene::TweenKind::Classic => "motion",
+        buzz_scene::TweenKind::Motion => "motion object",
         buzz_scene::TweenKind::Shape => "shape",
     }
 }

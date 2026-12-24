@@ -301,9 +301,55 @@ pub fn motion_editor_panel(
     out
 }
 
+/// **Rotate and Orient to Path**, Animate's two settings beside the ease of a
+/// classic tween: whole turns on the way, and turning with the motion guide.
+/// Returns the tween changed, when it was.
+pub fn tween_turns(ui: &mut Ui, tween: buzz_scene::Tween) -> Option<buzz_scene::Tween> {
+    if !matches!(tween.kind, TweenKind::Classic | TweenKind::Motion) {
+        return None;
+    }
+    let mut next = tween;
+    let (mut way, mut times) = (tween.extra_rotations.signum(), tween.extra_rotations.abs());
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Rotate").on_hover_text("Whole extra turns between the two keyframes");
+        let name = |way: i32| match way {
+            1 => "Clockwise",
+            -1 => "Counter-clockwise",
+            _ => "Auto",
+        };
+        egui::ComboBox::from_id_salt("tween-rotate").selected_text(name(way)).show_ui(ui, |ui| {
+            for w in [0, 1, -1] {
+                ui.selectable_value(&mut way, w, name(w));
+            }
+        });
+        if way != 0 {
+            times = times.max(1);
+            ui.add(egui::DragValue::new(&mut times).range(1..=100).suffix("x"));
+        }
+    });
+    next.extra_rotations = way * times;
+    ui.checkbox(&mut next.orient_to_path, "Orient to path")
+        .on_hover_text("Turn with the line on the guide layer, or towards where it is going when there is none");
+    (next != tween).then_some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drawing the settings changes nothing, whatever they are.
+    #[test]
+    fn showing_a_tweens_turns_leaves_it_as_it_is() {
+        let ctx = egui::Context::default();
+        for (extra_rotations, orient_to_path) in [(0, false), (2, true), (-3, false)] {
+            let tween = buzz_scene::Tween { extra_rotations, orient_to_path, ..buzz_scene::Tween::classic() };
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(tween_turns(ui, tween), None);
+                assert_eq!(tween_turns(ui, buzz_scene::Tween::shape()), None);
+            });
+        }
+    }
 
     #[test]
     fn a_cubic_bezier_seeds_its_own_handles() {

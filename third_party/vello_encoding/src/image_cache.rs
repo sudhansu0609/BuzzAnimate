@@ -49,6 +49,9 @@ pub(crate) struct ImageCache {
     map: HashMap<u64, ResidentImage>,
     /// Images that must be uploaded in the current resolve pass, with atlas locations.
     images: Vec<(ImageData, u32, u32)>,
+    /// The images [`Self::pack_afresh`] was last asked to lay out, so a set that
+    /// cannot fit is not laid out and uploaded again on every frame.
+    packed_afresh: Vec<u64>,
 }
 
 impl Default for ImageCache {
@@ -70,6 +73,7 @@ impl ImageCache {
             evicted_in_resolve: 0,
             map: HashMap::default(),
             images: Vec::default(),
+            packed_afresh: Vec::new(),
         }
     }
 
@@ -206,6 +210,45 @@ impl ImageCache {
         if let Some(resident) = self.map.remove(&id) {
             self.atlas.deallocate(resident.alloc_id);
             self.evicted_in_resolve += 1;
+        }
+        true
+    }
+
+    /// **Lay the atlas out again with `wanted` alone, largest first.** Returns
+    /// whether it did, after which the resolve pass must start over.
+    ///
+    /// Evicting one image at a time leaves holes between those this pass has
+    /// already placed, and an image that would fit in an atlas of this frame's
+    /// own may fit in none of them: it was then not drawn at all, so what a
+    /// frame showed depended on the frames before it (a wall missing from a
+    /// shot exported after another film, 2026-12-24).
+    pub(crate) fn pack_afresh<'a>(&mut self, wanted: impl Iterator<Item = &'a ImageData>) -> bool {
+        let mut all: Vec<&ImageData> = wanted.filter(|image| self.can_fit_image(image)).collect();
+        all.sort_by_key(|image| (std::cmp::Reverse((image.height.max(image.width), image.height, image.width)), image.data.id()));
+        all.dedup_by_key(|image| image.data.id());
+        let ids: Vec<u64> = all.iter().map(|image| image.data.id()).collect();
+        if ids == self.packed_afresh {
+            return false;
+        }
+        self.packed_afresh = ids;
+        self.atlas = AtlasAllocator::new(self.atlas.size());
+        self.evicted_in_resolve += self.map.len();
+        self.map.clear();
+        self.images.clear();
+        for image in all {
+            if let Some(alloc) = self.atlas.allocate(size2(image.width as _, image.height as _)) {
+                self.map.insert(
+                    image.data.id(),
+                    ResidentImage {
+                        image: image.clone(),
+                        alloc_id: alloc.id,
+                        x: alloc.rectangle.min.x as u32,
+                        y: alloc.rectangle.min.y as u32,
+                        dirty: true,
+                        last_used_generation: self.generation.wrapping_sub(1),
+                    },
+                );
+            }
         }
         true
     }
@@ -387,6 +430,39 @@ mod tests {
         assert!(!cache.map.contains_key(&a.data.id()), "A, unused this frame, made way");
         assert!(cache.map.contains_key(&b.data.id()), "B, used this frame, kept its slot");
         assert_eq!(cache.images.last().map(|i| i.0.data.id()), Some(c.data.id()), "C is uploaded");
+    }
+
+    /// The wall missing from a shot: everything the frame wants fits, but not
+    /// in the holes left between what was placed first.
+    #[test]
+    fn a_scattered_atlas_is_laid_out_again_for_the_frame() {
+        let mut cache = ImageCache::new_with_sizes(16, 16);
+        let small: Vec<_> = (0..4).map(|i| image(i, 8, 4)).collect();
+        let stale: Vec<_> = (10..14).map(|i| image(i, 8, 4)).collect();
+        cache.begin_resolve();
+        for (a, b) in small.iter().zip(&stale) {
+            assert!(cache.get_or_insert(a).is_some() && cache.get_or_insert(b).is_some());
+        }
+        cache.finish_resolve();
+
+        let wall = image(20, 16, 8);
+        cache.begin_resolve();
+        for a in &small {
+            cache.get_or_insert(a);
+        }
+        while cache.get_or_insert(&wall).is_none() && cache.evict_least_recent() {}
+        let wanted = || small.iter().chain([&wall]);
+        if cache.get_or_insert(&wall).is_none() {
+            assert!(cache.pack_afresh(wanted()));
+            cache.restart_resolve_pass();
+        }
+        for image in wanted() {
+            assert!(cache.get_or_insert(image).is_some(), "all of it fits");
+        }
+        assert_eq!(cache.images.len(), 5, "and all of it is uploaded");
+        cache.finish_resolve();
+        // A set that was laid out once is not laid out again every frame.
+        assert!(!cache.pack_afresh(wanted()));
     }
 
     #[test]

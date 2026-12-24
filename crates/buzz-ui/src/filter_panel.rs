@@ -991,7 +991,9 @@ fn blur_fields(ui: &mut Ui, x: &mut f64, y: &mut f64) -> bool {
 
 fn strength_field(ui: &mut Ui, strength: &mut f64) -> bool {
     crate::panels::property_row(ui, "Strength", None, |ui| {
-        ui.add(egui::Slider::new(strength, 0.0..=1.0).fixed_decimals(2))
+        // Over 1 it goes solid further out, as Animate's over 100%. A film
+        // with more than the slider offers is not cut down by being looked at.
+        ui.add(egui::Slider::new(strength, 0.0..=5.0).clamping(egui::SliderClamping::Edits).fixed_decimals(2))
             .changed()
     })
 }

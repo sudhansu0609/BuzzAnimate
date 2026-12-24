@@ -207,6 +207,9 @@ struct Target {
     padded_row: u32,
 }
 
+/// A piece of a frame is not cut smaller than this many pixels a side.
+const SMALLEST_PIECE: u32 = 24;
+
 impl Exporter {
     /// Bring up a GPU for exporting.
     pub fn new(preference: &GpuPreference) -> Result<Self> {
@@ -646,15 +649,23 @@ impl Exporter {
         Ok(())
     }
 
-    /// Draw `frame` in horizontal strips, each culled to its own rows and
+    /// Draw `frame` in pieces, each culled to its own part of the picture and
     /// rendered as its own Vello pass, so a frame the ladder still calls
     /// over budget at `Flat` never has to fit one GPU pass all at once — see
     /// Phase 4d in `docs/FLA_IMPORT_BLANK_AND_LAG_PLAN.md`.
     ///
-    /// The level `draw_into_target`'s ladder settled on is **held**: a band
+    /// The level `draw_into_target`'s ladder settled on is **held**: a piece
     /// encodes at that level without reconsidering, because reconsidering a
     /// fraction of the artwork against the whole frame's budget would answer
     /// a different question than the one already answered.
+    ///
+    /// It starts from horizontal strips, and **a piece that does not fit is
+    /// cut in two before it is ever drawn**, across its longer side, until it
+    /// does. Drawing first and looking afterwards sent a strip of a real film
+    /// (a tree of ten thousand leaf clusters, all in one part of the frame) to
+    /// the graphics card with more in it than the card takes, and the export
+    /// crashed (2026-12-24); and no number of strips alone would have parted
+    /// them.
     fn render_bands(
         &mut self,
         scene: &Scene,
@@ -665,97 +676,91 @@ impl Exporter {
         stage: Rect,
         background: Color,
     ) -> Result<()> {
-        let mut n = self.lights.bands_needed();
-        loop {
-            let row_bytes = settings.width as usize * 4;
-            let mut buffer = vec![0u8; row_bytes * settings.height as usize];
-            let mut any_band_over = false;
+        let row_bytes = settings.width as usize * 4;
+        let mut buffer = vec![0u8; row_bytes * settings.height as usize];
+        // Pieces still to draw, in pixels: x0, y0, x1, y1.
+        let n = self.lights.bands_needed();
+        let mut pieces: Vec<[u32; 4]> = (0..n)
+            .rev()
+            .map(|i| {
+                let y = |i: u32| (u64::from(settings.height) * u64::from(i) / u64::from(n)) as u32;
+                [0, y(i), settings.width, y(i + 1)]
+            })
+            .filter(|p| p[3] > p[1])
+            .collect();
+        while let Some([x0, y0, x1, y1]) = pieces.pop() {
+            // The document-space rect the export camera frames those pixels
+            // to, grown by 2% of the frame for the same reason the whole-frame
+            // cull is: a stroke or a seam seal can poke a hair past an
+            // object's own fill bounds.
+            let a = camera.screen_to_doc(Point::new(f64::from(x0), f64::from(y0)));
+            let b = camera.screen_to_doc(Point::new(f64::from(x1), f64::from(y1)));
+            let piece = Rect::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
+            let hair = (piece.width().max(piece.height()) * 0.02).max(4.0 * piece.width() / f64::from((x1 - x0).max(1)));
+            let piece = piece.inflate(hair, hair);
 
-            for i in 0..n {
-                let y0 = (u64::from(settings.height) * u64::from(i) / u64::from(n)) as u32;
-                let y1 = (u64::from(settings.height) * u64::from(i + 1) / u64::from(n)) as u32;
-                if y1 <= y0 {
-                    continue;
+            let mut piece_options = *options;
+            piece_options.cull = Some(piece);
+            // `stamp_view` stays `None` (inherited from `*options`), so
+            // `try_stamp_symbol`'s off-screen rule falls back to `cull`
+            // above — this piece's own part. Setting it to the *frame's*
+            // whole cull instead was tried and reverted: a symbol that
+            // then passed the rule was appended whole, unclipped to any
+            // one band, into every band it touched, so more bands stopped
+            // shrinking the largest band's own lines. See H0 item 1 in
+            // `docs/IMPORT_PERF_PLAN.md` and
+            // `buzz_render::document::FrameOptions::stamp_view`.
+
+            let mut piece_scene = buzz_render::vello::Scene::new();
+            let lines = {
+                let mut builder = SceneBuilder::new(&mut piece_scene, camera);
+                if !settings.transparent {
+                    builder.fill_shape(&stage, scene.stage().background);
                 }
-
-                // The document-space rect the export camera frames those
-                // rows to, grown by 2% for the same reason the whole-frame
-                // cull is: a stroke or a seam seal can poke a hair past an
-                // object's own fill bounds.
-                let top_left = camera.screen_to_doc(Point::new(0.0, f64::from(y0)));
-                let bottom_right =
-                    camera.screen_to_doc(Point::new(f64::from(settings.width), f64::from(y1)));
-                let band = Rect::new(
-                    top_left.x.min(bottom_right.x),
-                    top_left.y.min(bottom_right.y),
-                    top_left.x.max(bottom_right.x),
-                    top_left.y.max(bottom_right.y),
+                document::draw_frame_cached(
+                    &mut builder,
+                    scene,
+                    frame,
+                    scene.camera_transform(options.at(frame)),
+                    &piece_options,
+                    &mut self.lights,
                 );
-                let band = band.inflate(band.width() * 0.02, band.height() * 0.02);
-
-                let mut band_options = *options;
-                band_options.cull = Some(band);
-                // `stamp_view` stays `None` (inherited from `*options`), so
-                // `try_stamp_symbol`'s off-screen rule falls back to `cull`
-                // above — this band's own strip. Setting it to the *frame's*
-                // whole cull instead was tried and reverted: a symbol that
-                // then passed the rule was appended whole, unclipped to any
-                // one band, into every band it touched, so more bands stopped
-                // shrinking the largest band's own lines. See H0 item 1 in
-                // `docs/IMPORT_PERF_PLAN.md` and
-                // `buzz_render::document::FrameOptions::stamp_view`.
-
-                let mut band_scene = buzz_render::vello::Scene::new();
-                let lines = {
-                    let mut builder = SceneBuilder::new(&mut band_scene, camera);
-                    if !settings.transparent {
-                        builder.fill_shape(&stage, scene.stage().background);
-                    }
-                    document::draw_frame_cached(
-                        &mut builder,
-                        scene,
-                        frame,
-                        scene.camera_transform(options.at(frame)),
-                        &band_options,
-                        &mut self.lights,
-                    );
-                    builder.estimated_lines()
-                };
-                // V2 (`docs/VRAM_ADAPTIVE_BUFFERS_PLAN.md`): this cache's own
-                // scale, not the thread-local `vello_encoding` reads.
-                if lines > self.lights.line_budget() {
-                    any_band_over = true;
+                builder.estimated_lines()
+            };
+            // V2 (`docs/VRAM_ADAPTIVE_BUFFERS_PLAN.md`): this cache's own
+            // scale, not the thread-local `vello_encoding` reads.
+            let fits = lines <= self.lights.line_budget() && buzz_render::fits_one_pass(&piece_scene);
+            let (w, h) = (x1 - x0, y1 - y0);
+            if !fits && w.max(h) >= 2 * SMALLEST_PIECE {
+                if w > h {
+                    let middle = x0 + w / 2;
+                    pieces.push([middle, y0, x1, y1]);
+                    pieces.push([x0, y0, middle, y1]);
+                } else {
+                    let middle = y0 + h / 2;
+                    pieces.push([x0, middle, x1, y1]);
+                    pieces.push([x0, y0, x1, middle]);
                 }
-
-                let target = self.target.as_ref().expect("target just ensured");
-                self.gpu
-                    .render(
-                        &band_scene,
-                        &target.view,
-                        settings.width,
-                        settings.height,
-                        background,
-                    )
-                    .context("rendering a band")?;
-                let sample = self.read_raw()?;
-                for y in y0..y1 {
-                    let start = y as usize * row_bytes;
-                    buffer[start..start + row_bytes]
-                        .copy_from_slice(&sample.pixels[start..start + row_bytes]);
-                }
-            }
-
-            if any_band_over && n < 64 {
-                n = (n * 2).min(64);
                 continue;
             }
 
-            // Put the stitched picture back into the target exactly as
-            // `render_blurred` does, so the compositor and read-back that
-            // follow see it as an ordinary finished frame.
-            self.upload(&buffer, settings.width, settings.height)?;
-            return Ok(());
+            let target = self.target.as_ref().expect("target just ensured");
+            self.gpu
+                .render(&piece_scene, &target.view, settings.width, settings.height, background)
+                .context("rendering part of a frame")?;
+            let sample = self.read_raw()?;
+            for y in y0..y1 {
+                let row = y as usize * row_bytes;
+                let (from, to) = (row + x0 as usize * 4, row + x1 as usize * 4);
+                buffer[from..to].copy_from_slice(&sample.pixels[from..to]);
+            }
         }
+
+        // Put the stitched picture back into the target exactly as
+        // `render_blurred` does, so the compositor and read-back that
+        // follow see it as an ordinary finished frame.
+        self.upload(&buffer, settings.width, settings.height)?;
+        Ok(())
     }
 
     /// Make sure the render target matches the requested size.

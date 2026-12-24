@@ -646,6 +646,18 @@ pub fn outline_runs(
     out
 }
 
+/// How far above the baseline this face reaches, in the units of `size_px` —
+/// where the first line of a text box sits below the box's top.
+pub fn ascent(size_px: f64, font: Option<&str>, style: FontStyle) -> f64 {
+    resolve_font_for(font, style, "")
+        .and_then(|data| {
+            let face = FontRef::from_index(data.bytes(), data.index).ok()?;
+            let size = Size::new(size_px as f32);
+            Some(f64::from(face.metrics(size, LocationRef::default()).ascent))
+        })
+        .unwrap_or(size_px * 0.9)
+}
+
 /// The advance width of `text` set in its own face and size — one span's
 /// share of a line, measured the same way [`measure_styled`] measures a whole
 /// line.

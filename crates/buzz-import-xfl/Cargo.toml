@@ -11,6 +11,7 @@ authors.workspace = true
 buzz-audio.workspace = true
 buzz-geom.workspace = true
 buzz-scene.workspace = true
+buzz-text.workspace = true
 
 flate2 = "1"
 kurbo.workspace = true

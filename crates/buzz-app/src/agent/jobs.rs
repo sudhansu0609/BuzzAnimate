@@ -155,6 +155,271 @@ pub fn transcribe(app: &mut App, args: &Value) -> AgentResult {
     }
 }
 
+/// `redo_lip_sync {characters?, from?, to?, existing?}` (A4): Redo Lip Sync
+/// for Selection with the scope given directly — a headless run has no
+/// selection of its own.
+pub fn redo_lip_sync(app: &mut App, args: &Value) -> AgentResult {
+    if let Some(map) = args.as_object() {
+        for key in map.keys() {
+            if !["characters", "from", "to", "existing"].contains(&key.as_str()) {
+                return AgentResult::err(format!("unknown arg '{key}'; valid: characters, from, to, existing"));
+            }
+        }
+    }
+    let given = |key: &str| args.get(key).filter(|v| !v.is_null());
+    let characters = match given("characters") {
+        None => None,
+        Some(v) => match v.as_array() {
+            Some(a) => {
+                let mut names = Vec::with_capacity(a.len());
+                for item in a {
+                    match item.as_str() {
+                        Some(s) => names.push(s.to_string()),
+                        None => return AgentResult::err("'characters' needs a list of names"),
+                    }
+                }
+                Some(names)
+            }
+            None => return AgentResult::err("'characters' needs a list of names"),
+        },
+    };
+    let frame = |key: &str| -> Result<Option<u32>, String> {
+        match given(key) {
+            None => Ok(None),
+            Some(v) => {
+                let n = v.as_f64().filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 1.0).ok_or(format!("'{key}' needs a whole number, counted from 1"))?;
+                Ok(Some(n as u32))
+            }
+        }
+    };
+    let (from, to) = match (frame("from"), frame("to")) {
+        (Err(e), _) | (_, Err(e)) => return AgentResult::err(e),
+        (Ok(a), Ok(b)) => (a, b),
+    };
+    if from.is_some() != to.is_some() {
+        return AgentResult::err("'from' and 'to' are given together, or not at all");
+    }
+    let existing = match given("existing").and_then(|v| v.as_str()) {
+        None => buzz_scene::Existing::Keep,
+        Some("keep") => buzz_scene::Existing::Keep,
+        Some("replace") => buzz_scene::Existing::Replace,
+        Some(_) => return AgentResult::err("'existing' must be \"keep\" or \"replace\""),
+    };
+    match app.agent_redo_lip_sync(characters, from, to, existing) {
+        Ok(value) => AgentResult::ok(value),
+        Err(e) => AgentResult::err(e),
+    }
+}
+
+/// Refuses any key not in `valid` (matches `redo_lip_sync`'s own check).
+fn check_keys(args: &Value, valid: &[&str]) -> Result<(), String> {
+    if let Some(map) = args.as_object() {
+        for key in map.keys() {
+            if !valid.contains(&key.as_str()) {
+                return Err(format!("unknown arg '{key}'; valid: {}", valid.join(", ")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A required whole number, counted from 1 (`from`/`to`/`frames`).
+fn whole(args: &Value, key: &str) -> Result<u32, String> {
+    args.get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
+        .map(|n| n as u32)
+        .ok_or_else(|| format!("'{key}' needs a whole number, counted from 1"))
+}
+
+/// `layers` \u{2014} a list of layer names or indices \u{2014} defaulting to
+/// every layer in the active scene when omitted or empty.
+fn resolve_layers(scene: &buzz_scene::Scene, args: &Value) -> Result<Vec<buzz_scene::LayerId>, String> {
+    let all = || scene.layers().iter().map(|l| l.id).collect();
+    match args.get("layers").filter(|v| !v.is_null()) {
+        None => Ok(all()),
+        Some(v) => {
+            let items = v.as_array().ok_or_else(|| "'layers' needs a list of layer names or indices".to_string())?;
+            if items.is_empty() {
+                return Ok(all());
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let text = item
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| item.as_u64().map(|n| n.to_string()))
+                    .ok_or_else(|| "'layers' needs a list of layer names or indices".to_string())?;
+                out.push(super::props::layer_by_ref(scene, &text)?);
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// `preset`, I3's seven [`buzz_scene::retime::Spacing`] presets by name.
+fn parse_spacing(s: &str) -> Result<buzz_scene::retime::Spacing, String> {
+    use buzz_scene::retime::Spacing as S;
+    match s.trim().to_lowercase().replace(['-', ' '], "_").as_str() {
+        "even" => Ok(S::Even),
+        "ease_in" => Ok(S::EaseIn),
+        "ease_out" => Ok(S::EaseOut),
+        "ease_both" => Ok(S::EaseBoth),
+        "favour_first" | "favor_first" => Ok(S::FavourFirst),
+        "favour_last" | "favor_last" => Ok(S::FavourLast),
+        "hold_ends" => Ok(S::HoldEnds),
+        other => Err(format!(
+            "unknown preset '{other}'; valid: even, ease_in, ease_out, ease_both, favour_first, favour_last, hold_ends"
+        )),
+    }
+}
+
+/// `retime {layers?, from, to, frames}` (IMPROVEMENTS_PLAN I3): scales the
+/// frame range `from..=to` (counted from 1) to `frames` frames, about
+/// `from`, on `layers` (default: every layer in the active scene) \u{2014} a
+/// rig character's layer brings every layer of its rig with it.
+pub fn retime(app: &mut App, args: &Value) -> AgentResult {
+    if let Err(e) = check_keys(args, &["layers", "from", "to", "frames"]) {
+        return AgentResult::err(e);
+    }
+    let layers = match resolve_layers(app.agent_editor().doc.scene(), args) {
+        Ok(l) => app.agent_editor().expand_rig_layers(l),
+        Err(e) => return AgentResult::err(e),
+    };
+    let (from, to, frames) = match (whole(args, "from"), whole(args, "to"), whole(args, "frames")) {
+        (Ok(f), Ok(t), Ok(n)) => (f - 1, t - 1, n),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return AgentResult::err(e),
+    };
+    match app.agent_editor_mut().retime(&layers, from, to, frames) {
+        Ok(r) => AgentResult::ok(json!({
+            "id": "retime",
+            "status": app.agent_editor().status,
+            "layers": r.layers.iter().map(|l| l.0).collect::<Vec<_>>(),
+            "old_length": r.old_length,
+            "new_length": r.new_length,
+            "can_undo": app.agent_editor().doc.can_undo(),
+        })),
+        Err(e) => AgentResult::err(e),
+    }
+}
+
+/// `spacing {layers?, from, to, preset}` (IMPROVEMENTS_PLAN I3): writes
+/// `preset` on every tween starting in `from..to` (counted from 1, the
+/// range half-open the way the timeline shows it \u{2014} `to` itself is
+/// included), on `layers` (default: every layer in the active scene).
+pub fn spacing(app: &mut App, args: &Value) -> AgentResult {
+    if let Err(e) = check_keys(args, &["layers", "from", "to", "preset"]) {
+        return AgentResult::err(e);
+    }
+    let layers = match resolve_layers(app.agent_editor().doc.scene(), args) {
+        Ok(l) => app.agent_editor().expand_rig_layers(l),
+        Err(e) => return AgentResult::err(e),
+    };
+    let (from, to) = match (whole(args, "from"), whole(args, "to")) {
+        (Ok(f), Ok(t)) => (f - 1, t - 1),
+        (Err(e), _) | (_, Err(e)) => return AgentResult::err(e),
+    };
+    let preset = match args.get("preset").and_then(|v| v.as_str()) {
+        Some(s) => match parse_spacing(s) {
+            Ok(p) => p,
+            Err(e) => return AgentResult::err(e),
+        },
+        None => return AgentResult::err("'preset' needs a spacing preset name"),
+    };
+    let count = app.agent_editor_mut().apply_spacing(&layers, from, to + 1, preset);
+    AgentResult::ok(json!({
+        "id": "spacing",
+        "status": app.agent_editor().status,
+        "tweens_changed": count,
+        "can_undo": app.agent_editor().doc.can_undo(),
+    }))
+}
+
+/// The body [`buzz_scene::ObjectId`] of the rig character `layer` belongs to
+/// \u{2014} any part of a layer rig, or the layer carrying a bone rig's
+/// armature.
+fn body_of_layer(scene: &buzz_scene::Scene, layer: buzz_scene::LayerId) -> Result<buzz_scene::ObjectId, String> {
+    if let Some(view) = buzz_act::layer_rig::rig_of_layer(scene, layer) {
+        return Ok(view.body);
+    }
+    let l = scene.layers().get(layer).ok_or_else(|| "no such layer".to_string())?;
+    l.frames
+        .keyframes()
+        .iter()
+        .find_map(|k| k.objects.iter().find(|o| matches!(o.kind, buzz_scene::ObjectKind::Armature(_))).map(|o| o.id))
+        .ok_or_else(|| "that layer is not a rig character (no layer-rig parts, and no armature on it)".to_string())
+}
+
+/// `animate_between {character, from, to, ease?, overlap?, arcs?,
+/// anticipation?, settle?}` (IMPROVEMENTS_PLAN I1): the motion a good
+/// animator would put between the pose keyed at `from` and the one at `to`
+/// (counted from 1) on `character`'s rig (any layer of it, by name or
+/// index). `ease` excludes `hold_ends`, which is structural and has no
+/// meaning here, same as the dialog.
+pub fn animate_between(app: &mut App, args: &Value) -> AgentResult {
+    if let Err(e) = check_keys(args, &["character", "from", "to", "ease", "overlap", "arcs", "anticipation", "settle"]) {
+        return AgentResult::err(e);
+    }
+    let Some(character) = args.get("character").and_then(|v| v.as_str()) else {
+        return AgentResult::err("'character' needs a layer name or index");
+    };
+    let layer = match super::props::layer_by_ref(app.agent_editor().doc.scene(), character) {
+        Ok(l) => l,
+        Err(e) => return AgentResult::err(e),
+    };
+    let body = match body_of_layer(app.agent_editor().doc.scene(), layer) {
+        Ok(b) => b,
+        Err(e) => return AgentResult::err(e),
+    };
+    let (from, to) = match (whole(args, "from"), whole(args, "to")) {
+        (Ok(f), Ok(t)) => (f - 1, t - 1),
+        (Err(e), _) | (_, Err(e)) => return AgentResult::err(e),
+    };
+    let mut options = buzz_act::between::BetweenOptions::default();
+    if let Some(v) = args.get("ease").and_then(|v| v.as_str()) {
+        options.ease = match parse_spacing(v) {
+            Ok(buzz_scene::retime::Spacing::HoldEnds) => return AgentResult::err("'ease' must not be hold_ends for Animate Between Poses"),
+            Ok(p) => p,
+            Err(e) => return AgentResult::err(e),
+        };
+    }
+    if let Some(v) = args.get("overlap") {
+        match v.as_u64().filter(|n| *n <= 8) {
+            Some(n) => options.overlap = n as u32,
+            None => return AgentResult::err("'overlap' needs a whole number, 0 to 8"),
+        }
+    }
+    if let Some(v) = args.get("arcs") {
+        match v.as_bool() {
+            Some(b) => options.arcs = b,
+            None => return AgentResult::err("'arcs' needs true or false"),
+        }
+    }
+    if let Some(v) = args.get("anticipation") {
+        match v.as_f64().filter(|n| n.is_finite() && (0.0..=0.2).contains(n)) {
+            Some(n) => options.anticipation = n,
+            None => return AgentResult::err("'anticipation' needs a number, 0.0 to 0.2"),
+        }
+    }
+    if let Some(v) = args.get("settle") {
+        match v.as_bool() {
+            Some(b) => options.settle = b,
+            None => return AgentResult::err("'settle' needs true or false"),
+        }
+    }
+    match app.agent_editor_mut().animate_between(body, from, to, &options) {
+        Ok(r) => AgentResult::ok(json!({
+            "id": "animate_between",
+            "status": app.agent_editor().status,
+            "poses": r.poses,
+            "parts": r.parts,
+            "frames_written": r.frames_written,
+            "can_undo": app.agent_editor().doc.can_undo(),
+        })),
+        Err(e) => AgentResult::err(e),
+    }
+}
+
 /// The `{started:true, job, note}` every async tool answers with.
 pub fn started(id: &str, job: u64, what: &str) -> Value {
     json!({"id": id, "started": true, "job": job, "note": format!("{what}; {WAIT_NOTE}")})

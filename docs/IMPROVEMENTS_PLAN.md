@@ -20,13 +20,13 @@ What already exists and is **built on, not rebuilt**:
 
 | Step | State | Date | Evidence |
 |---|---|---|---|
-| I3 Timing: Retime + Spacing | todo | | |
-| I1 Animate Between Poses (in-betweens with overlap) | todo | | |
-| I2 Motion library | todo | | |
+| I3 Timing: Retime + Spacing | built, no live edge-drag | 2026-12-23 | `buzz-scene/src/retime.rs`; reviewed, 12 tests pass; mouth/lid charts inside head symbols are not retimed |
+| I1 Animate Between Poses (in-betweens with overlap) | built, no live preview | 2026-12-23 | `buzz-act/src/between.rs`; reworked in review (joints stay put, 2+ poses, few keys, no jumps); 20 tests pass |
+| I2 Motion library | file store only | 2026-12-23 | `motion_store.rs` saves/loads; capture, apply and panel not started |
 | I4 Storyboard → animatic + episode with camera (= STORYBOARD_PLAN S4 + S5) | todo | | |
 | I5 Notes → revisions | todo | | |
-| I6 Render Episode + contact sheet + shot checks | todo | | |
-| I7 Character check | todo | | |
+| I6 Render Episode + contact sheet + shot checks | Check Scene built; Render Episode todo | 2026-12-23 | `buzz-app/src/shot_checks.rs`; reviewed, looks through the camera; 12 tests pass; Render Episode queue not started |
+| I7 Character check | engine partly done, no menu | 2026-12-23 | `character_check.rs`: flat fills only, and it would flag a wardrobe recolour as wrong: fix both before giving it a menu |
 | Review (planner) after each step | – | | |
 
 Order of work is the table order: the small timing tool first, because I1 and I2

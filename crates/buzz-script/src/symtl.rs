@@ -44,7 +44,8 @@ fn element_json(scene: &Scene, obj: &SceneObject) -> serde_json::Value {
         ObjectKind::Instance(inst) => {
             let symbol = scene.library().get(inst.symbol);
             let kind = symbol.map(|sy| crate::host::symbol_kind_str(sy.kind)).unwrap_or("");
-            ("instance", kind, symbol.map(|sy| sy.name.clone()).unwrap_or_default(), kind)
+            let placed = symbol.map(|sy| crate::host::symbol_kind_str(inst.kind_in(sy))).unwrap_or("");
+            ("instance", placed, symbol.map(|sy| sy.name.clone()).unwrap_or_default(), kind)
         }
         ObjectKind::Group(_) => ("group", "", String::new(), ""),
         _ => ("shape", "", String::new(), ""),
@@ -224,7 +225,14 @@ pub(crate) fn install<'js>(
                 _ => LayerKind::Normal,
             };
             let reference = s.selected_layer.filter(|i| *i >= 0 && (*i as usize) < count);
+            // As long as the timeline is, as Animate makes it.
+            let length = s.scene().layers().iter().map(|l| l.frames.length()).max().unwrap_or(1);
             let id = s.scene_mut().add_layer(name, kind);
+            if kind.holds_artwork() && length > 1 {
+                s.scene_mut().update_layer(id, |l| {
+                    l.frames.insert_frame(length - 1);
+                });
+            }
             // The new layer is at the front; the layer it was added next to has
             // moved down one. Above that layer is its old row, below is the next.
             let to = match reference {

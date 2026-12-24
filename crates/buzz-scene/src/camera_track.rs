@@ -63,6 +63,22 @@ pub struct CameraKey {
     /// as the linear camera it was authored against. Version 41.
     #[serde(default)]
     pub ease: Easing,
+
+    /// **Whether the camera moves from this key to the next** (user
+    /// 2026-12-21: "it shall tween only when I tween it"). Off, the key holds
+    /// its framing until the next key, which then cuts — Animate's camera
+    /// layer, where a keyframe holds until a tween is put on it. A new key is
+    /// off; Create Tween on the camera row turns it on, Remove Tween off. The
+    /// named camera moves, the director, scripts and FLA tweens turn it on.
+    ///
+    /// Absent in a file written before this: on, so those cameras still move
+    /// exactly as they were made.
+    #[serde(default = "tween_by_default")]
+    pub tween: bool,
+}
+
+fn tween_by_default() -> bool {
+    true
 }
 
 /// **A camera move worth a name.**
@@ -225,6 +241,7 @@ impl CameraKey {
             pitch: 0.0,
             yaw: 0.0,
             ease: Easing::Linear,
+            tween: false,
         }
     }
 
@@ -512,6 +529,23 @@ impl CameraTrack {
         }
     }
 
+    /// **A key set by the animator's own hand** (F6, the Camera tool, the
+    /// Camera panel). As [`Self::set_key`]; and when it lands after every
+    /// other key, neither it nor the key before it is tweened, so the camera
+    /// holds and then cuts — Animate's camera layer — until Create Tween is
+    /// used (user 2026-12-21). The key before had nothing to move to, so this
+    /// changes no picture already made; it stops an older file's keys, which
+    /// read as tweened, sliding into a key added after them.
+    pub fn set_key_by_hand(&mut self, mut key: CameraKey) {
+        if self.keys.iter().all(|k| k.frame < key.frame) {
+            key.tween = false;
+            if let Some(before) = self.keys.last_mut() {
+                before.tween = false;
+            }
+        }
+        self.set_key(key);
+    }
+
     pub fn remove_key(&mut self, frame: u32) -> bool {
         let before = self.keys.len();
         self.keys.retain(|k| k.frame != frame);
@@ -571,6 +605,10 @@ impl CameraTrack {
         let after = self.keys.partition_point(|k| (k.frame as f64) <= time);
         let a = self.keys[after - 1];
         let b = self.keys[after];
+        // Not tweened: the key holds until the next one.
+        if !a.tween {
+            return Some(CameraKey { frame: at.frame(), ..a });
+        }
 
         let span = (b.frame - a.frame) as f64;
         let t = if span > 0.0 {
@@ -590,9 +628,9 @@ impl CameraTrack {
                 lerp(a.center.x, b.center.x, t),
                 lerp(a.center.y, b.center.y, t),
             ),
-            // Zoom interpolates geometrically: going 1x to 4x should pass
-            // through 2x at the midpoint, not 2.5x, or the move visibly
-            // accelerates.
+            // The size of the *frame* moves evenly, as in Animate: 1x to 4x
+            // passes through 1.6x (a frame halfway between whole and a quarter
+            // wide), not 2.5x, or the move visibly accelerates.
             zoom: lerp_zoom(a.zoom, b.zoom, t),
             rotation: lerp_angle(a.rotation, b.rotation, t),
             // Tilt interpolates like rotation — the short way round — so a
@@ -604,7 +642,17 @@ impl CameraTrack {
             // back and re-keyed — which is what every camera edit does — keeps
             // the pacing it was already moving with instead of snapping linear.
             ease: a.ease,
+            tween: a.tween,
         })
+    }
+
+    /// Does the camera move across `frame`: a tweened key governs it and a
+    /// later key is there to move to. What the timeline washes as a tween.
+    pub fn tweens_at(&self, frame: u32) -> bool {
+        let Some(at) = self.keys.iter().rposition(|k| k.frame <= frame) else {
+            return false;
+        };
+        self.keys[at].tween && at + 1 < self.keys.len()
     }
 
     /// **Write a named camera move across a span**, as two ordinary keys.
@@ -648,10 +696,12 @@ impl CameraTrack {
         };
 
         start.ease = movement.ease();
+        start.tween = true;
         // The arriving key ends the move. Its own ease governs whatever comes
         // *after* it, and a move should not impose a shape on a span somebody
         // else will write, so it is left alone at linear.
         end.ease = Easing::Linear;
+        end.tween = false;
 
         self.set_key(start);
         self.set_key(end);
@@ -1021,15 +1071,20 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
-/// Geometric interpolation, so zooming reads as a constant rate of change.
+/// The zoom part of the way through a move, **as Animate's camera does it**
+/// (measured against its own pictures, 2026-12-24): what moves evenly is the
+/// size of the frame the camera sees, one over the zoom. Together with the
+/// evenly moving centre that keeps whatever the camera is closing in on still
+/// on the screen, instead of sliding away and back.
 fn lerp_zoom(a: f64, b: f64, t: f64) -> f64 {
-    if a <= 0.0 || b <= 0.0 || !a.is_finite() || !b.is_finite() {
+    if !(a > 0.0 && b > 0.0) {
         return lerp(a, b, t).max(f64::MIN_POSITIVE);
     }
-    (a.ln() + (b.ln() - a.ln()) * t).exp()
+    // An ease that overshoots may ask for a frame of no size at all.
+    let seen = lerp(1.0 / a, 1.0 / b, t).max((1.0 / a).min(1.0 / b) * 0.05);
+    1.0 / seen
 }
 
-/// Interpolate by the shortest way round the circle.
 fn lerp_angle(a: f64, b: f64, t: f64) -> f64 {
     let tau = std::f64::consts::TAU;
     let mut delta = (b - a) % tau;
@@ -1044,6 +1099,39 @@ fn lerp_angle(a: f64, b: f64, t: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// User 2026-12-21: a camera key holds until it is tweened.
+    #[test]
+    fn a_camera_key_holds_until_it_is_tweened() {
+        let mut t = CameraTrack::new();
+        t.enabled = true;
+        t.set_key(CameraKey::new(0, Point::new(0.0, 0.0)));
+        t.set_key(CameraKey::new(10, Point::new(100.0, 0.0)));
+        assert_eq!(t.state_at(5).unwrap().center.x, 0.0, "a new key holds");
+        assert_eq!(t.state_at(10).unwrap().center.x, 100.0, "and the next key cuts in");
+        assert!(!t.tweens_at(5));
+        t.set_key(CameraKey { tween: true, ..CameraKey::new(0, Point::new(0.0, 0.0)) });
+        assert!((t.state_at(5).unwrap().center.x - 50.0).abs() < 1e-9, "tweened, it moves");
+        assert!(t.tweens_at(5) && !t.tweens_at(10), "the last key has nothing to move to");
+        // A named move is a tween the animator asked for.
+        let mut m = CameraTrack::new();
+        m.enabled = true;
+        assert!(m.add_move(CameraMove::PushIn, 0, 20, Rect::new(0.0, 0.0, 800.0, 600.0)));
+        assert!(m.tweens_at(10));
+        // Older saves had no flag: read as tweened, the way they were made.
+        let old: CameraKey = serde_json::from_str(
+            r#"{"frame":0,"center":{"x":1.0,"y":2.0},"zoom":1.0,"rotation":0.0,"pitch":0.0,"yaw":0.0}"#,
+        )
+        .unwrap();
+        assert!(old.tween);
+        // By hand after the last key: neither slides.
+        let mut h = CameraTrack::new();
+        h.enabled = true;
+        h.set_key(CameraKey { tween: true, ..CameraKey::new(0, Point::new(0.0, 0.0)) });
+        h.set_key_by_hand(CameraKey { tween: true, ..CameraKey::new(10, Point::new(100.0, 0.0)) });
+        assert_eq!(h.state_at(5).unwrap().center.x, 0.0);
+        assert!(!h.keys()[1].tween);
+    }
 
     fn track() -> CameraTrack {
         let mut t = CameraTrack::new();
@@ -1147,7 +1235,7 @@ mod tests {
     /// that leaves slowly rather than at full speed.
     #[test]
     fn easing_changes_where_the_camera_is_mid_move() {
-        let a = CameraKey::new(0, Point::new(0.0, 0.0));
+        let a = CameraKey { tween: true, ..CameraKey::new(0, Point::new(0.0, 0.0)) };
         let mut eased = a;
         eased.ease = SMOOTH;
         let b = CameraKey::new(100, Point::new(1000.0, 0.0));
@@ -1465,6 +1553,7 @@ mod tests {
             pitch: 0.0,
             yaw: 0.0,
             ease: Easing::Linear,
+            tween: true,
         });
         track.save_angle("Wide", 0);
         let angle = track.angle("Wide").expect("saved");
@@ -1501,7 +1590,7 @@ mod tests {
     #[test]
     fn position_interpolates_between_keys() {
         let mut t = track();
-        t.set_key(CameraKey::new(0, Point::new(0.0, 0.0)));
+        t.set_key(CameraKey { tween: true, ..CameraKey::new(0, Point::new(0.0, 0.0)) });
         t.set_key(CameraKey::new(10, Point::new(100.0, 200.0)));
 
         let mid = t.state_at(5).unwrap();
@@ -1509,9 +1598,10 @@ mod tests {
         assert!((mid.center.y - 100.0).abs() < 1e-9);
     }
 
-    /// Geometric zoom interpolation: 1x to 4x passes through 2x, not 2.5x.
+    /// **As Animate moves in** (2026-12-24, its frames of a real film): the
+    /// width of what is seen goes evenly, so 1x to 4x passes through 1.6x.
     #[test]
-    fn zoom_interpolates_geometrically() {
+    fn zooming_changes_the_width_seen_evenly() {
         let mut t = track();
         t.set_key(CameraKey {
             frame: 0,
@@ -1521,6 +1611,7 @@ mod tests {
             pitch: 0.0,
             yaw: 0.0,
             ease: Easing::Linear,
+            tween: true,
         });
         t.set_key(CameraKey {
             frame: 10,
@@ -1530,12 +1621,13 @@ mod tests {
             pitch: 0.0,
             yaw: 0.0,
             ease: Easing::Linear,
+            tween: true,
         });
 
         let mid = t.state_at(5).unwrap();
         assert!(
-            (mid.zoom - 2.0).abs() < 1e-9,
-            "expected 2.0 at the midpoint, got {}",
+            (mid.zoom - 1.6).abs() < 1e-9,
+            "expected 1.6 at the midpoint, got {}",
             mid.zoom
         );
     }
@@ -1553,6 +1645,7 @@ mod tests {
             pitch: 0.0,
             yaw: 0.0,
             ease: Easing::Linear,
+            tween: true,
         });
         t.set_key(CameraKey {
             frame: 10,
@@ -1562,6 +1655,7 @@ mod tests {
             pitch: 0.0,
             yaw: 0.0,
             ease: Easing::Linear,
+            tween: true,
         });
 
         let mid = t.state_at(5).unwrap().rotation.to_degrees();
@@ -1637,6 +1731,7 @@ mod tests {
             pitch: 0.0,
             yaw: 0.0,
             ease: Easing::Linear,
+            tween: true,
         });
 
         let transform = t.transform_at(0, stage);
@@ -1661,6 +1756,7 @@ mod tests {
                 pitch: 0.0,
                 yaw: 0.0,
                 ease: Easing::Linear,
+                tween: true,
             });
             let coeffs = t.transform_at(0, Size::new(550.0, 400.0)).as_coeffs();
             // NaN in, NaN out is acceptable for the value itself, but the
@@ -1880,6 +1976,7 @@ mod tests {
             pitch,
             yaw,
             ease: Easing::Linear,
+            tween: true,
         });
         track
     }
@@ -1990,6 +2087,7 @@ mod tests {
             pitch: 99.0,
             yaw: -99.0,
             ease: Easing::Linear,
+            tween: true,
         }
         .clamped();
         assert!(key.pitch <= MAX_TILT && key.yaw >= -MAX_TILT);
@@ -2011,6 +2109,7 @@ mod tests {
         track.enabled = true;
         track.set_key(CameraKey {
             pitch: 0.0,
+            tween: true,
             ..CameraKey::new(0, Point::new(275.0, 200.0))
         });
         track.set_key(CameraKey {

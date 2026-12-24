@@ -1521,10 +1521,25 @@ pub fn timeline_panel_with_tools_slot(
     // **Slim, as Animate's** (user 2026-12-21: "too thick"): back to the
     // theme's 6 px, the other panels' width; the thumb keeps its light colour,
     // so slim is not dark again.
-    let theme_scroll = ui.spacing().scroll;
-    ui.spacing_mut().scroll.bar_width = 6.0;
-    // Animate Dark takes Animate's own thumb grey (user 2026-12-18).
-    ui.spacing_mut().scroll.foreground_color = crate::theme::theme() != crate::theme::Theme::Dark;
+    //
+    // **The stage's own bars** (user 2026-12-23: "as thin as the stage
+    // section"): the same width as before, but the solid track behind the thumb
+    // made it read far thicker. Now the thumb alone, in the stage's colour,
+    // rounded, and blue under the pointer.
+    let panel_style = ui.style().clone();
+    {
+        let style = ui.style_mut();
+        style.spacing.scroll.bar_width = 6.0;
+        style.spacing.scroll.foreground_color = false;
+        style.visuals.extreme_bg_color = egui::Color32::TRANSPARENT;
+        let widgets = &mut style.visuals.widgets;
+        widgets.inactive.bg_fill = Palette::scroll_thumb();
+        widgets.hovered.bg_fill = Palette::active();
+        widgets.active.bg_fill = Palette::active();
+        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            state.corner_radius = egui::CornerRadius::same(3);
+        }
+    }
     // The horizontal bar runs under the frames only, from the first frame
     // column, not under the layer names (which never scroll sideways).
     let mut bars = ui.available_rect_before_wrap();
@@ -1539,6 +1554,8 @@ pub fn timeline_panel_with_tools_slot(
         // so a layer past the fold is a scrollbar away rather than invisible.
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
+            // The bars' look is for the bars alone, not for what the rows draw.
+            ui.set_style(panel_style.clone());
             // **No gaps between the rows.** egui puts its standard item spacing
             // between anything laid out one after another, which here was a
             // stripe of panel background between every layer — Animate's rows
@@ -1732,7 +1749,7 @@ pub fn timeline_panel_with_tools_slot(
             ruler(ui, pinned, scene, columns, *scene.looping(), state, &mut response);
         });
 
-    ui.spacing_mut().scroll = theme_scroll;
+    ui.set_style(panel_style);
     if ui.input(|i| i.pointer.any_released()) {
         // A frame drag ends here, with every row it crossed collected.
         let drag = ui
@@ -3761,7 +3778,8 @@ fn camera_row(
         let kind = camera_cell(camera, frame, end);
         // The tween wash between keys only; the hold after the last key is a
         // plain span.
-        let tween = (!camera.is_empty() && frame < last && !camera.has_key_at(frame)).then_some(
+        // Only where a key is tweened (user 2026-12-21): an untweened key holds.
+        let tween = (camera.tweens_at(frame) && !camera.has_key_at(frame)).then_some(
             TweenCell {
                 tint,
                 complete: true,

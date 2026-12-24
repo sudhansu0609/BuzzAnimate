@@ -201,10 +201,11 @@ fn panning_the_camera_smears_a_still_stage() {
             cam.enabled = true;
             // The pan passes through the stage centre exactly at frame 12, so
             // the square is in shot there and only the *speed* is under test.
-            cam.set_key(buzz_scene::CameraKey::new(
-                0,
-                buzz_geom::Point::new(0.0, 100.0),
-            ));
+            // Tweened: a camera moves only where it is tweened.
+            cam.set_key(buzz_scene::CameraKey {
+                tween: true,
+                ..buzz_scene::CameraKey::new(0, buzz_geom::Point::new(0.0, 100.0))
+            });
             cam.set_key(buzz_scene::CameraKey::new(
                 LAST,
                 buzz_geom::Point::new(400.0, 100.0),

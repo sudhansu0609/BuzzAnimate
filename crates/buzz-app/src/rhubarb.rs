@@ -26,14 +26,19 @@ pub struct Cue {
 }
 
 /// The Rhubarb program to run: the app's own copy, else one on `PATH`.
+/// Rhubarb's program name: on Windows it is `rhubarb.exe`, and a path
+/// without the `.exe` is never a file there (user 2026-12-21: Rhubarb was
+/// installed and on PATH, yet lip sync said it was missing).
+const EXE: &str = if cfg!(windows) { "rhubarb.exe" } else { "rhubarb" };
+
 pub fn binary() -> Option<PathBuf> {
     let own = buzz_doc::commands::commands_root()
         .parent()
-        .map(|config| config.join("tools").join("rhubarb").join("rhubarb"))
+        .map(|config| config.join("tools").join("rhubarb").join(EXE))
         .filter(|p| p.is_file());
     own.or_else(|| {
         std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths).map(|d| d.join("rhubarb")).find(|p| p.is_file())
+            std::env::split_paths(&paths).map(|d| d.join(EXE)).find(|p| p.is_file())
         })
     })
 }
@@ -93,21 +98,26 @@ pub fn cues(clip: &buzz_audio::Clip, cancelled: &dyn Fn() -> bool) -> Result<Vec
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let wav = std::env::temp_dir().join(format!("buzz_rhubarb_{}_{stamp}.wav", std::process::id()));
     write_wav(clip, &wav)?;
-    let mut child = std::process::Command::new(&program)
-        .args(["-r", "phonetic", "-f", "json", "--extendedShapes", "GHX", "-q"])
+    // Not `-q`: it keeps Rhubarb 1.14 from writing its answer too, so there
+    // was never one to read (2026-12-24).
+    let mut child = buzz_export::video::quiet_command(&program)
+        .args(["-r", "phonetic", "-f", "json", "--extendedShapes", "GHX"])
         .arg(&wav)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", program.display()))?;
-    // Read stdout on its own thread so a long answer cannot fill the pipe
-    // while this one waits.
-    let mut stdout = child.stdout.take().context("no output from Rhubarb")?;
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut text);
-        text
-    });
+    // Each is read on its own thread, so neither a long answer nor the
+    // progress it reports on stderr can fill its pipe while this one waits.
+    fn read(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = from.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    }
+    let reader = read(child.stdout.take().context("no output from Rhubarb")?);
+    let messages = read(child.stderr.take().context("no messages from Rhubarb")?);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -120,10 +130,7 @@ pub fn cues(clip: &buzz_audio::Clip, cancelled: &dyn Fn() -> bool) -> Result<Vec
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     let text = reader.join().unwrap_or_default();
-    let mut stderr = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut e, &mut stderr);
-    }
+    let stderr = messages.join().unwrap_or_default();
     let _ = std::fs::remove_file(&wav);
     if !status.success() {
         bail!("Rhubarb failed: {}", stderr.lines().last().unwrap_or("no message"));
@@ -339,6 +346,21 @@ mod tests {
         // At 24 fps: X@0, B@7, D@9 then C@10 (D and C land on frames 9 and
         // 10), C again is no change, A@17.
         assert_eq!(keys(&cues, 24.0), vec![(0, 0), (7, 9), (9, 1), (10, 10), (17, 6)]);
+    }
+
+    /// Rhubarb itself, where it is installed: a second of tone and a second of
+    /// silence come back as shapes. (Its quiet option used to swallow them.)
+    #[test]
+    fn rhubarb_answers_when_it_is_installed() {
+        if binary().is_none() {
+            return;
+        }
+        let samples = (0..32_000)
+            .map(|i| if i < 16_000 { 0.3 * (i as f32 * 0.2).sin() * (i as f32 * 0.0015).sin() } else { 0.0 })
+            .collect();
+        let clip = buzz_audio::Clip::new("tone", 16_000, 1, samples).expect("a clip");
+        let cues = cues(&clip, &|| false).expect("an answer");
+        assert!(!cues.is_empty() && cues.last().unwrap().end > 1.5, "{cues:?}");
     }
 
     #[test]

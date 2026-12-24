@@ -184,6 +184,13 @@ pub struct SoundLibrary {
 }
 
 impl SoundLibrary {
+    /// The very same sounds, not looked into: see `ImageLibrary`.
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sounds, &other.sounds)
+            || (self.sounds.len() == other.sounds.len()
+                && self.sounds.iter().zip(other.sounds.iter()).all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(a.1, b.1)))
+    }
+
     pub fn len(&self) -> usize {
         self.sounds.len()
     }

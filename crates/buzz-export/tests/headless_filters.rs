@@ -364,9 +364,9 @@ fn a_layer_filter_applies_to_the_whole_layer() {
         let after = render(exporter, &scene);
 
         assert_ne!(before.pixels, after.pixels, "the layer filter did nothing");
-        for (x, y, which) in [(150, 100, "the small square"), (360, 225, "the big one")] {
+        for (x, y, which) in [(143, 100, "the small square"), (353, 225, "the big one")] {
             let pixel = after.pixel(x, y);
-            assert!(pixel[0] > pixel[2] + 20, "no glow round {which}: {pixel:?}");
+            assert!(i32::from(pixel[0]) > i32::from(pixel[2]) + 20, "no glow round {which}: {pixel:?}");
         }
     });
 }
@@ -476,9 +476,9 @@ fn a_layer_filter_applies_to_symbol_instances() {
             before.pixels, after.pixels,
             "layer filter did not affect symbol instance"
         );
-        let glow_pixel = after.pixel(360, 225);
+        let glow_pixel = after.pixel(353, 225);
         assert!(
-            glow_pixel[0] > glow_pixel[2] + 20,
+            i32::from(glow_pixel[0]) > i32::from(glow_pixel[2]) + 20,
             "glow should appear outside the symbol instance: {glow_pixel:?}"
         );
     });

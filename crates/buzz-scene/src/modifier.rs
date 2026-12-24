@@ -841,6 +841,70 @@ impl Breath {
         moved
     }
 
+    /// **An affine map this breath is within `tolerance` of, over all of `r`**
+    /// (both in the breath's own space), or `None`.
+    ///
+    /// Exact where `r` lies wholly where the breath is rigid — above the
+    /// shoulders, carried and widened as one piece, or below the hips, where
+    /// nothing moves. Across the band between, the breath bends, but over one
+    /// part of a character so little that a straight-line (affine) fit at its
+    /// middle stays within a fraction of a pixel; the fit is checked on a grid
+    /// over `r` (widened a little, for a curve's control points) and given
+    /// only when it holds everywhere there.
+    ///
+    /// Lets the renderer reuse a cached picture of a breathing character's
+    /// parts (user 2026-12-21: a breathing DeepakFront redrew 1.2 million path
+    /// points every frame, 230 ms).
+    pub fn affine_over(&self, r: buzz_geom::Rect, tolerance: f64) -> Option<Affine> {
+        if self.is_still() {
+            return Some(Affine::IDENTITY);
+        }
+        let span = self.hips - self.shoulders;
+        let margin = 0.05 * span.abs() + 1e-6;
+        if r.y0 >= self.hips + margin {
+            return Some(Affine::IDENTITY);
+        }
+        if r.y1 <= self.shoulders - margin {
+            // `at` with full reach: x' = centre + (x − centre)(1 + widen),
+            // y' = y − rise.
+            return Some(Affine::new([
+                1.0 + self.widen,
+                0.0,
+                0.0,
+                1.0,
+                -self.centre * self.widen,
+                -self.rise,
+            ]));
+        }
+        if !(tolerance > 0.0) || span <= 1e-9 || !(r.width().is_finite() && r.height().is_finite()) {
+            return None;
+        }
+        // The fit: the breath and its slope at the middle of `r`.
+        let c = r.center();
+        let u = ((self.hips - c.y) / span).clamp(0.0, 1.0);
+        let t = u * u * (3.0 - 2.0 * u);
+        let dt_dy = if u > 0.0 && u < 1.0 { -(6.0 * u - 6.0 * u * u) / span } else { 0.0 };
+        let to = self.at(c);
+        let jxx = 1.0 + self.widen * t;
+        let jxy = (c.x - self.centre) * self.widen * dt_dy;
+        let jyy = 1.0 - self.rise * dt_dy;
+        let fit = Affine::new([jxx, 0.0, jxy, jyy, to.x - jxx * c.x - jxy * c.y, to.y - jyy * c.y]);
+        let w = r.inflate(r.width() * 0.05, r.height() * 0.05);
+        const N: usize = 8;
+        for i in 0..=N {
+            for j in 0..=N {
+                let p = Point::new(
+                    w.x0 + w.width() * i as f64 / N as f64,
+                    w.y0 + w.height() * j as f64 / N as f64,
+                );
+                if (self.at(p) - fit * p).hypot() > tolerance {
+                    return None;
+                }
+            }
+        }
+        Some(fit)
+    }
+
     /// Is there anything to do? A breath at the top or bottom of its cycle
     /// moves nothing, and the renderer should not pay for it.
     pub fn is_still(&self) -> bool {
@@ -999,6 +1063,34 @@ impl Deform {
 
     /// How far beyond its own bounds the artwork can now reach, for the
     /// renderer's culling box.
+    /// **An affine map this deformation is within `tolerance` of over `r`**
+    /// (both in the space it is applied in), or `None`: a hair or cloth bend
+    /// never is; a breath is where [`Breath::affine_over`] finds one. The
+    /// enclosing breath, if any, follows this one, as [`Self::at`] does; each
+    /// may use half the tolerance.
+    pub fn affine_over(&self, r: buzz_geom::Rect, tolerance: f64) -> Option<Affine> {
+        fn one(breath: &Option<Breath>, bend: &Option<crate::secondary::ChainBend>, space: Affine, r: buzz_geom::Rect, tolerance: f64) -> Option<Affine> {
+            if bend.is_some() {
+                return None;
+            }
+            let Some(breath) = breath else { return Some(Affine::IDENTITY) };
+            if space == Affine::IDENTITY {
+                return breath.affine_over(r, tolerance);
+            }
+            let back = invert(space)?;
+            // A distance in the breath's space is `length_scale(space)` times
+            // as long where it is applied.
+            let inside = tolerance / length_scale(space).max(1e-12);
+            Some(space * breath.affine_over(crate::object::transform_rect(back, r), inside)? * back)
+        }
+        let share = if self.outer.is_some() { tolerance * 0.5 } else { tolerance };
+        let own = one(&self.breath, &self.bend, self.space, r, share)?;
+        match &self.outer {
+            None => Some(own),
+            Some(o) => Some(one(&o.breath, &o.bend, o.space, crate::object::transform_rect(own, r), share)? * own),
+        }
+    }
+
     pub fn reach(&self) -> f64 {
         self.bend.map_or(0.0, |b| b.reach()) * length_scale(self.space)
             + self
@@ -2020,6 +2112,36 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// User 2026-12-21: the fit that lets a breathing character's parts come
+    /// from the renderer's cache. Exact where the breath is rigid, within the
+    /// tolerance everywhere over the part in the band, refused for a bend.
+    #[test]
+    fn a_breath_is_fitted_by_an_affine_map_only_where_it_is_one_to_within_tolerance() {
+        let b = Breath { hips: 120.0, shoulders: 50.0, centre: 0.0, rise: 3.0, widen: 0.02 };
+        let head = buzz_geom::Rect::new(-20.0, 0.0, 20.0, 40.0);
+        let legs = buzz_geom::Rect::new(-25.0, 130.0, 25.0, 220.0);
+        let torso = buzz_geom::Rect::new(-30.0, 60.0, 30.0, 110.0);
+        assert_eq!(b.affine_over(legs, 0.0), Some(Affine::IDENTITY), "legs do not move");
+        let up = b.affine_over(head, 0.0).expect("the head is carried as one piece");
+        for p in [Point::new(-20.0, 0.0), Point::new(20.0, 40.0), Point::new(3.0, 17.0)] {
+            assert!((up * p - b.at(p)).hypot() < 1e-9, "exact above the shoulders at {p:?}");
+        }
+        assert_eq!(b.affine_over(torso, 0.01), None, "the band bends by more than 0.01");
+        let fit = b.affine_over(torso, 1.0).expect("within a unit over the torso");
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let p = Point::new(-30.0 + 3.0 * i as f64, 60.0 + 2.5 * j as f64);
+                assert!((fit * p - b.at(p)).hypot() <= 1.0, "within tolerance at {p:?}");
+            }
+        }
+        // In another space, and inside an enclosing breath, the same holds.
+        let d = Deform { breath: Some(b), bend: None, space: Affine::translate((100.0, 0.0)) * Affine::scale(0.5), outer: None };
+        let placed = crate::object::transform_rect(d.space, head);
+        let m = d.affine_over(placed, 1e-9).expect("rigid in its own space");
+        let p = d.space * Point::new(5.0, 5.0);
+        assert!((m * p - d.at(p)).hypot() < 1e-9);
+    }
     use crate::{ArmatureData, LayerKind, Object, ShapeData, Tween};
     use buzz_geom::{Affine, Point, Rect, Shape as _};
     use buzz_rig::{Armature, Bone};

@@ -115,6 +115,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use buzz_act::acting::{Cue, action_cue, dialogue_cue, stem_word, talk_amount};
+pub use buzz_act::acting::gesture_for;
 use buzz_act::perform::{self, Action, Performance};
 use buzz_act::puppet::{self, PuppetSpec};
 use buzz_act::scenery::{self, Scenery};
@@ -765,144 +767,10 @@ fn clauses(text: &str) -> Vec<String> {
 }
 
 // -- gestures ---------------------------------------------------------------------------------
-
-/// A gesture chosen for a line, and the word that chose it.
-#[derive(Debug, Clone, PartialEq)]
-struct Cue {
-    action: Action,
-    amount: f64,
-    why: String,
-    /// An action line asked for it, rather than the words suggesting it. Only
-    /// these may land on two of a speaker's lines in a row.
-    asked: bool,
-}
-
-/// The first word that starts with one of `stems` — the director's rule
-/// (`buzz_act::direct`), a prefix of a whole word, so "walks" answers to
-/// "walk" and a name with "walk" inside it does not.
-fn stem_word(words: &[String], stems: &[&str]) -> Option<String> {
-    words
-        .iter()
-        .find(|w| stems.iter().any(|s| w.starts_with(s)))
-        .cloned()
-}
-
-/// **What an action line has its subject do with their body**, if it is one
-/// of the gestures. The stems are the director's own (`buzz_act::direct`), so
-/// the two read *sits*, *gets up* and *flinches* the same way; *wave* and
-/// *beckon* are a wave here rather than the director's point, and a bang on
-/// something is a small reaction.
-fn action_cue(action_text: &str) -> Option<Cue> {
-    let lower = action_text.to_lowercase();
-    let words = buzz_act::direct::words_of(&lower);
-    if words.is_empty() {
-        return None;
-    }
-    let cue = |action: Action, amount: f64, why: String| Cue {
-        action,
-        amount,
-        why,
-        asked: true,
-    };
-    let up = lower.contains(" up");
-    // Getting up before sitting down: "stands up" has nothing to do with a
-    // chair, and "sits up" is not sitting down either.
-    let getting_up = stem_word(&words, &["rise", "rose", "risen"]).or_else(|| {
-        up.then(|| stem_word(&words, &["stand", "get", "got", "clamber", "haul"]))
-            .flatten()
-    });
-    if let Some(w) = getting_up {
-        return Some(cue(Action::Stand, 1.0, w));
-    }
-    if let Some(w) = stem_word(&words, &["sit", "sat", "seat", "perch", "slump"]) {
-        return Some(cue(Action::Sit, 1.0, w));
-    }
-    if let Some(w) = stem_word(
-        &words,
-        &["react", "recoil", "flinch", "startl", "jump", "gasp", "wince", "jolt", "shrink"],
-    ) {
-        return Some(cue(Action::React, 1.0, w));
-    }
-    // A blow on something: the body jolts with it, by less than a fright.
-    if let Some(w) = stem_word(&words, &["bang", "slam", "thump"]) {
-        return Some(cue(Action::React, 0.6, w));
-    }
-    let reaching = stem_word(&words, &["reach", "grab", "grasp", "seiz", "snatch", "lift", "pluck"])
-        .or_else(|| up.then(|| stem_word(&words, &["pick", "take", "took"])).flatten());
-    if let Some(w) = reaching {
-        return Some(cue(Action::Reach, 1.0, w));
-    }
-    if let Some(w) = stem_word(&words, &["wave", "waving", "beckon"]) {
-        return Some(cue(Action::Wave, 1.0, w));
-    }
-    if let Some(w) = stem_word(&words, &["point", "gestur", "indicat"]) {
-        return Some(cue(Action::Point, 1.0, w));
-    }
-    if let Some(w) = stem_word(&words, &["nod"]) {
-        return Some(cue(Action::Nod, 1.0, w));
-    }
-    if let Some(w) = stem_word(&words, &["shrug"]) {
-        return Some(cue(Action::Shrug, 1.0, w));
-    }
-    None
-}
-
-/// **What the words themselves suggest**, Romanised Hindi and English: a
-/// leading *haan* nods, a leading *nahi* shakes the head, a greeting anywhere
-/// is a namaste, a call for attention at the start is a small wave, and a
-/// question with nothing else to go on shrugs.
-fn dialogue_cue(line: &str) -> Option<Cue> {
-    let lower = line.to_lowercase();
-    let words = buzz_act::direct::words_of(&lower);
-    let cue = |action: Action, amount: f64, why: &str| Cue {
-        action,
-        amount,
-        why: why.to_string(),
-        asked: false,
-    };
-    if let Some(w) = words
-        .iter()
-        .find(|w| matches!(w.as_str(), "namaste" | "namaskar" | "pranam"))
-    {
-        return Some(cue(Action::Namaste, 1.0, w));
-    }
-    if words.windows(2).any(|p| p[0] == "ram" && p[1] == "ram") {
-        return Some(cue(Action::Namaste, 1.0, "ram ram"));
-    }
-    if let Some(first) = words.first().map(String::as_str) {
-        match first {
-            "haan" | "ha" | "ji" | "theek" | "accha" => return Some(cue(Action::Nod, 1.0, first)),
-            "nahi" | "nahin" | "na" | "no" => return Some(cue(Action::HeadShake, 1.0, first)),
-            "arre" | "oye" | "suno" | "hey" => return Some(cue(Action::Wave, 0.6, first)),
-            _ => {}
-        }
-    }
-    if line.trim_end().ends_with('?') {
-        return Some(cue(Action::Shrug, 0.5, "?"));
-    }
-    None
-}
-
-/// Both, the action line first: a writer who says what the body does has
-/// said more than the words imply.
-fn cue_for(line: &str, action_text: &str) -> Option<Cue> {
-    action_cue(action_text).or_else(|| dialogue_cue(line))
-}
-
-/// **The gesture for a line**, and how big: from `action_text` (the action
-/// line next to it that names the speaker, or `""`) and then from the line's
-/// own words. At most one; `None` for a line that is just talk.
-pub fn gesture_for(line: &str, action_text: &str) -> Option<(Action, f64)> {
-    cue_for(line, action_text).map(|c| (c.action, c.amount))
-}
-
-/// **How big the talking is.** A shout — a `!`, or a line in capitals — is
-/// talked bigger, with no gesture of its own for it.
-pub fn talk_amount(line: &str) -> f64 {
-    let letters: Vec<char> = line.chars().filter(|c| c.is_alphabetic()).collect();
-    let capitals = letters.len() >= 2 && letters.iter().all(|c| c.is_uppercase());
-    if line.contains('!') || capitals { 1.3 } else { 1.0 }
-}
+//
+// The word logic (`Cue`, `stem_word`, `action_cue`, `dialogue_cue`, `cue_for`,
+// `gesture_for`, `talk_amount`) moved to `buzz_act::acting`
+// (KEEP_EDITS_AND_ACTING_PLAN B1), unchanged, and is imported above.
 
 /// The clauses of an action line that are about `key`: the ones it is the
 /// first-named in, and the unnamed ones after those, which carry on with the
@@ -3232,6 +3100,8 @@ fn write_shots(scene: &mut Scene, plan: &[Shot], total: u32, report: &mut SceneR
             let end = plan.get(i + 1).map_or(total, |s| s.start).min(total);
             let mut key = buzz_scene::CameraKey::new(shot.start, shot.center);
             key.zoom = shot.zoom;
+            // The planned shots move between their keys, as they always did.
+            key.tween = true;
             camera.set_key(key);
             let hold_to = end.saturating_sub(1);
             let mut push_to = None;
@@ -4890,6 +4760,10 @@ pub fn scene_file_stem(number: u32, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only exercised directly by this module's own tests (production code
+    // calls `action_cue`/`dialogue_cue` separately — see `cue_for`'s own
+    // doc comment in `buzz_act::acting`).
+    use buzz_act::acting::cue_for;
 
     #[test]
     fn a_name_is_found_as_a_whole_word_only() {

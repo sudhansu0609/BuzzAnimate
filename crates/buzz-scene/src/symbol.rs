@@ -365,6 +365,11 @@ pub struct SymbolInstance {
     pub symbol: SymbolId,
     /// Which frame of the symbol's timeline the instance starts on.
     pub first_frame: u32,
+    /// **The frame it plays to**, Animate's Last under Looping: playing stops
+    /// or starts again there instead of at the symbol's end. Before the first
+    /// frame, it plays round past the end to it. `None`, or a frame the symbol
+    /// has not got, plays the whole symbol.
+    pub last_frame: Option<u32>,
     pub loop_mode: LoopMode,
     pub color: ColorTransform,
     /// **Lock this instance's playhead to the root timeline's frame number.**
@@ -378,29 +383,54 @@ pub struct SymbolInstance {
     /// up wherever the mouth actually lives. Toggle it off to key the character
     /// by hand instead.
     pub sync_to_root: bool,
+    /// **What this copy is placed as**, when that is not what its symbol is in
+    /// the library: Animate keeps Graphic / Movie Clip / Button on every
+    /// instance (2026-12-24: a movie clip symbol placed as a graphic stood
+    /// frozen here and walked there). `None` is the ordinary case, the
+    /// symbol's own type. Read through [`Self::kind_in`].
+    pub placed_as: Option<SymbolKind>,
 }
 
 impl SymbolInstance {
+    /// How this copy behaves, given the symbol it shows.
+    pub fn kind_in(&self, symbol: &Symbol) -> SymbolKind {
+        self.placed_as.unwrap_or(symbol.kind)
+    }
+
+    /// Place this copy as `kind`, whatever its symbol is in the library.
+    pub fn place_as(&mut self, kind: SymbolKind, symbol_kind: SymbolKind) {
+        self.placed_as = (kind != symbol_kind).then_some(kind);
+    }
+
     pub fn new(symbol: SymbolId) -> Self {
         Self {
             symbol,
             first_frame: 0,
+            last_frame: None,
             loop_mode: LoopMode::Loop,
             color: ColorTransform::default(),
             sync_to_root: false,
+            placed_as: None,
         }
     }
 
     /// Which frame of the symbol to show, given the parent's frame.
     ///
+    /// `kind` is the symbol's own; what this copy is placed as wins over it.
     /// `elapsed` is how many frames the instance has been on stage.
     pub fn resolve_frame(&self, kind: SymbolKind, elapsed: u32, symbol_length: u32) -> u32 {
+        let kind = self.placed_as.unwrap_or(kind);
         let length = symbol_length.max(1);
 
         if !kind.follows_parent_timeline() {
             // A movie clip runs on its own timeline, so while authoring
             // Animate shows its first frame and nothing else.
             return self.first_frame.min(length - 1);
+        }
+
+        if let Some(step) = self.step_in_range(elapsed, length) {
+            let first = self.first_frame % length;
+            return if self.plays_backwards() { (first + length - step) % length } else { (first + step) % length };
         }
 
         match self.loop_mode {
@@ -412,9 +442,27 @@ impl SymbolInstance {
         }
     }
 
+    fn plays_backwards(&self) -> bool {
+        matches!(self.loop_mode, LoopMode::LoopReverse | LoopMode::PlayOnceReverse)
+    }
+
+    /// How many frames past its first it is after `elapsed`, when it plays to
+    /// a last frame of its own (measured in Animate 2023, 2026-12-24).
+    fn step_in_range(&self, elapsed: u32, length: u32) -> Option<u32> {
+        let last = self.last_frame.filter(|&l| l < length && self.loop_mode != LoopMode::SingleFrame)?;
+        let first = self.first_frame % length;
+        let (from, to) = if self.plays_backwards() { (last, first) } else { (first, last) };
+        let frames = (to + length - from) % length + 1;
+        Some(match self.loop_mode {
+            LoopMode::PlayOnce | LoopMode::PlayOnceReverse => elapsed.min(frames - 1),
+            _ => elapsed % frames,
+        })
+    }
+
     /// Is it locked to the root's frame? Not a loop that plays while shown,
     /// which keeps its own clock whatever the stage does.
     pub fn follows_root(&self, kind: SymbolKind) -> bool {
+        let kind = self.placed_as.unwrap_or(kind);
         self.sync_to_root && !(self.loop_mode == LoopMode::LoopWhileShown && kind.follows_parent_timeline())
     }
 
@@ -736,6 +784,15 @@ fn is_character(library: &Library, symbol: &Symbol) -> bool {
 }
 
 impl Library {
+    /// Equal, without looking into the symbols the two share.
+    pub(crate) fn is_the_same_as(&self, other: &Self) -> bool {
+        let Self { symbols, folders, similar_memo: _ } = self;
+        *folders == other.folders
+            && (Arc::ptr_eq(symbols, &other.symbols)
+                || (symbols.len() == other.symbols.len()
+                    && symbols.iter().zip(other.symbols.iter()).all(|(a, b)| a.0 == b.0 && crate::shared_or_equal(a.1, b.1))))
+    }
+
     /// The symbols as one shared map, changed copy-on-write. A holder of a
     /// clone of this `Arc` sees any change as a different `Arc` — the change
     /// had to copy the map — so the same `Arc` means the same symbols: what
@@ -1185,6 +1242,20 @@ mod tests {
         lib
     }
 
+    /// **What a copy is placed as wins over its symbol's own type** (79 people
+    /// of one film are movie clips placed as graphics, and stood frozen).
+    #[test]
+    fn a_copy_plays_as_what_it_is_placed_as() {
+        let mut copy = SymbolInstance::new(SymbolId(1));
+        assert_eq!(copy.resolve_frame(SymbolKind::MovieClip, 7, 20), 0, "a clip waits on the stage");
+        copy.place_as(SymbolKind::Graphic, SymbolKind::MovieClip);
+        assert_eq!(copy.placed_as, Some(SymbolKind::Graphic));
+        assert_eq!(copy.resolve_frame(SymbolKind::MovieClip, 7, 20), 7);
+        // Placed as what it is: nothing to remember, and it follows the library.
+        copy.place_as(SymbolKind::MovieClip, SymbolKind::MovieClip);
+        assert_eq!(copy.placed_as, None);
+    }
+
     #[test]
     fn symbol_kinds_differ_in_timeline_behaviour() {
         assert!(SymbolKind::Graphic.follows_parent_timeline());
@@ -1256,6 +1327,31 @@ mod tests {
 
     /// **The first frame that shows a given frame**, in every mode — what
     /// "match the frame number" needs to set on a head inside a body.
+    /// First and last frame together, every value read off Animate 2023's own
+    /// picture of a ten-frame symbol after 1, 3, 5, 8 and 14 frames.
+    #[test]
+    fn a_last_frame_ends_or_restarts_play_as_in_animate() {
+        let table: [(LoopMode, u32, u32, [u32; 5]); 12] = [
+            (LoopMode::Loop, 6, 3, [7, 9, 1, 6, 2]),
+            (LoopMode::Loop, 3, 6, [4, 6, 4, 3, 5]),
+            (LoopMode::Loop, 2, 30, [3, 5, 7, 0, 6]),
+            (LoopMode::Loop, 8, 8, [8, 8, 8, 8, 8]),
+            (LoopMode::Loop, 5, 0, [6, 8, 0, 7, 7]),
+            (LoopMode::PlayOnce, 6, 3, [7, 9, 1, 3, 3]),
+            (LoopMode::PlayOnce, 3, 6, [4, 6, 6, 6, 6]),
+            (LoopMode::SingleFrame, 6, 3, [6, 6, 6, 6, 6]),
+            (LoopMode::LoopReverse, 6, 3, [5, 3, 5, 6, 4]),
+            (LoopMode::LoopReverse, 3, 6, [2, 0, 8, 3, 7]),
+            (LoopMode::PlayOnceReverse, 6, 3, [5, 3, 3, 3, 3]),
+            (LoopMode::PlayOnceReverse, 3, 6, [2, 0, 8, 6, 6]),
+        ];
+        for (loop_mode, first_frame, last, shown) in table {
+            let i = SymbolInstance { first_frame, last_frame: Some(last), loop_mode, ..SymbolInstance::new(SymbolId(1)) };
+            let ours = [1, 3, 5, 8, 14].map(|elapsed| i.resolve_frame(SymbolKind::Graphic, elapsed, 10));
+            assert_eq!(ours, shown, "{loop_mode:?} {first_frame} to {last}");
+        }
+    }
+
     #[test]
     fn first_frame_showing_undoes_resolve_frame() {
         for mode in LoopMode::ALL {

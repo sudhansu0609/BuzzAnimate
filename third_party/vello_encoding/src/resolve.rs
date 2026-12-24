@@ -511,8 +511,9 @@ impl Resolver {
         'outer: loop {
             self.image_cache.restart_resolve_pass();
             // Loop over the images, attempting to allocate them all into the atlas.
-            for pending_image in &mut self.pending_images {
-                pending_image.xy = loop {
+            for i in 0..self.pending_images.len() {
+                let pending_image = &self.pending_images[i];
+                let xy = loop {
                     if let Some(xy) = self.image_cache.get_or_insert(&pending_image.image) {
                         break Some(xy);
                     }
@@ -533,6 +534,12 @@ impl Resolver {
                         // one and try again, rather than leaving this image undrawn until
                         // the others go stale.
                         continue;
+                    } else if self.image_cache.can_fit_image(&pending_image.image)
+                        && self.image_cache.pack_afresh(self.pending_images.iter().map(|p| &p.image))
+                    {
+                        // Nothing left to free, yet what this frame wants may still fit
+                        // when it is laid out together.
+                        continue 'outer;
                     } else {
                         // If the atlas is already maximum size, there's nothing we can do. Set
                         // the xy field to None so this image isn't rendered and then carry on--
@@ -540,6 +547,7 @@ impl Resolver {
                         break None;
                     }
                 };
+                self.pending_images[i].xy = xy;
             }
             // If we made it here, we've either successfully allocated all images or we reached
             // the maximum atlas size.

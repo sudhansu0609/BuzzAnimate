@@ -19,6 +19,7 @@ mod silhouette;
 pub mod filters;
 pub mod lighting;
 mod smooth_image;
+mod soft_fill;
 pub mod warm;
 
 use anyhow::{Context, Result};
@@ -74,6 +75,15 @@ pub struct GpuContext {
     /// S7: the thread that keeps the GPU's clocks up during playback; made on
     /// the first [`Self::keep_warm`].
     warmer: Option<GpuWarmer>,
+}
+
+/// **Will the graphics card take this scene in one pass?** WebGPU starts at
+/// most 65,535 groups of work at once, and Vello gives one group 256 path tags
+/// (and one 256 drawings). A little under it, for what it adds itself.
+pub fn fits_one_pass(scene: &Scene) -> bool {
+    const MOST: usize = 65_000 * 256;
+    let encoding = scene.encoding();
+    encoding.path_tags.len() < MOST && encoding.draw_tags.len() < MOST
 }
 
 impl GpuContext {
@@ -288,6 +298,10 @@ impl GpuContext {
     }
 
     /// Rasterise `scene` into `target`.
+    ///
+    /// An error, and nothing drawn, when `scene` holds more than one pass can
+    /// take ([`fits_one_pass`]): asked for all the same, the graphics layer
+    /// panics and takes the program with it.
     pub fn render(
         &mut self,
         scene: &Scene,
@@ -296,6 +310,9 @@ impl GpuContext {
         height: u32,
         base_color: Color,
     ) -> Result<()> {
+        if !fits_one_pass(scene) {
+            return Err(anyhow::anyhow!("this part of the picture holds more line work than the graphics card takes in one go"));
+        }
         // V2 in `docs/VRAM_ADAPTIVE_BUFFERS_PLAN.md`: this context's own live
         // scale, set on the calling thread right before Vello lays out the
         // `RenderConfig` for this call — see `vello_encoding::BUFFER_SCALE`.
@@ -671,6 +688,91 @@ pub(crate) fn seal_width_px(thickness_px: f64, extent_px: f64) -> Option<f64> {
         .max(SEAL_EXTENT_SHARE * extent_px.max(0.0));
     let width = SEAM_SEAL_PX.min(SEAL_MAX_SHARE * size);
     (width >= SEAL_MIN_PX).then_some(width)
+}
+
+/// A gradient as the renderer takes it, in its own unit space.
+pub(crate) fn gradient_brush(g: &buzz_scene::Gradient) -> peniko::Gradient {
+    let stops = straight_stops(g.stops().iter().map(|s| (s.offset as f32, s.color)));
+
+    let kind = match g.kind {
+        GradientKind::Linear => peniko::GradientKind::Linear(
+            peniko::LinearGradientPosition::new((-1.0, 0.0), (1.0, 0.0)),
+        ),
+        // The focal point is Animate's: the hot spot slides along the unit
+        // x axis while the outer circle stays put. A two-point radial with
+        // a zero inner radius is exactly that, and is what SWF's focal
+        // gradients mean as well.
+        GradientKind::Radial => {
+            peniko::GradientKind::Radial(peniko::RadialGradientPosition::new_two_point(
+                (g.focal.clamp(-1.0, 1.0), 0.0),
+                0.0,
+                (0.0, 0.0),
+                1.0,
+            ))
+        }
+    };
+
+    let mut brush = peniko::Gradient {
+        kind,
+        ..Default::default()
+    };
+    brush.extend = match g.spread {
+        GradientSpread::Pad => peniko::Extend::Pad,
+        GradientSpread::Reflect => peniko::Extend::Reflect,
+        GradientSpread::Repeat => peniko::Extend::Repeat,
+    };
+    brush.stops = stops.as_slice().into();
+    brush
+}
+
+/// **The same linear ramp, placed without skew.** The rasteriser carries only
+/// the ramp's two ends through a transform and draws its bands square to the
+/// line between them, so a ramp on a leaning or unevenly stretched fill had its
+/// bands lying the wrong way (2026-12-24: a sky, against Animate's picture).
+/// How far along the ramp a point is depends on one direction only; this is
+/// the upright placement with that same direction and length.
+fn squared_ramp(placed: Affine) -> Affine {
+    let [a, b, c, d, x, y] = placed.as_coeffs();
+    let det = a * d - b * c;
+    let across = c * c + d * d;
+    if det.abs() < 1e-12 || across < 1e-12 {
+        return placed;
+    }
+    let (gx, gy) = (d * det / across, -c * det / across);
+    Affine::new([gx, gy, -gy, gx, x, y])
+}
+
+/// A gradient's stops for the rasteriser, **blended between as Animate blends
+/// them** (2026-12-24, measured against its own picture): colour and opacity
+/// each on their own.
+///
+/// The rasteriser weighs colour by opacity, so a glow running from solid cream
+/// to see-through orange never showed any orange: it came out white. Where both
+/// change between two stops, the colours in between are worked out here and
+/// handed over as stops of their own.
+fn straight_stops(stops: impl Iterator<Item = (f32, Color)>) -> Vec<peniko::ColorStop> {
+    const BETWEEN: usize = 12;
+    let mut out: Vec<peniko::ColorStop> = Vec::new();
+    let mut before: Option<(f32, Color)> = None;
+    for (offset, color) in stops {
+        if let Some((from, start)) = before {
+            let (a, b) = (start.components, color.components);
+            let recoloured = (0..3).any(|c| (a[c] - b[c]).abs() > 1.0 / 255.0);
+            if recoloured && (a[3] - b[3]).abs() > 1.0 / 255.0 && offset > from {
+                for i in 1..BETWEEN {
+                    let t = i as f32 / BETWEEN as f32;
+                    let mix = |c: usize| a[c] + (b[c] - a[c]) * t;
+                    out.push(peniko::ColorStop::from((
+                        from + (offset - from) * t,
+                        Color::new([mix(0), mix(1), mix(2), mix(3)]),
+                    )));
+                }
+            }
+        }
+        out.push(peniko::ColorStop::from((offset, color)));
+        before = Some((offset, color));
+    }
+    out
 }
 
 /// Is this paint fully opaque everywhere?
@@ -1957,6 +2059,7 @@ impl<'a> SceneBuilder<'a> {
                 let larger = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) * 0.5).sqrt();
                 let m = self.device_scale * larger;
                 if let Some(k) = smooth_image::factor_for(asset.width, asset.height, m) {
+                    let k = k.min(smooth_image::steps_worth_showing(&fill.asset).max(2));
                     asset = smooth_image::enlarged(&fill.asset, k, fill.tile);
                     // The copy is already about one texel per device pixel.
                     quality = peniko::ImageQuality::Low;
@@ -2015,42 +2118,12 @@ impl<'a> SceneBuilder<'a> {
             return (peniko::Brush::Solid(paint.color()), None);
         };
 
-        let stops: Vec<peniko::ColorStop> = g
-            .stops()
-            .iter()
-            .map(|s| peniko::ColorStop::from((s.offset as f32, s.color)))
-            .collect();
+        let brush = gradient_brush(g);
 
-        let kind = match g.kind {
-            GradientKind::Linear => peniko::GradientKind::Linear(
-                peniko::LinearGradientPosition::new((-1.0, 0.0), (1.0, 0.0)),
-            ),
-            // The focal point is Animate's: the hot spot slides along the unit
-            // x axis while the outer circle stays put. A two-point radial with
-            // a zero inner radius is exactly that, and is what SWF's focal
-            // gradients mean as well.
-            GradientKind::Radial => {
-                peniko::GradientKind::Radial(peniko::RadialGradientPosition::new_two_point(
-                    (g.focal.clamp(-1.0, 1.0), 0.0),
-                    0.0,
-                    (0.0, 0.0),
-                    1.0,
-                ))
-            }
-        };
-
-        let mut brush = peniko::Gradient {
-            kind,
-            ..Default::default()
-        };
-        brush.extend = match g.spread {
-            GradientSpread::Pad => peniko::Extend::Pad,
-            GradientSpread::Reflect => peniko::Extend::Reflect,
-            GradientSpread::Repeat => peniko::Extend::Repeat,
-        };
-        brush.stops = stops.as_slice().into();
-
-        let placed = self.doc_to_render() * to_doc * g.transform;
+        let mut placed = self.doc_to_render() * to_doc * g.transform;
+        if g.kind == GradientKind::Linear {
+            placed = squared_ramp(placed);
+        }
         (peniko::Brush::Gradient(brush), Some(placed))
     }
 
@@ -2060,6 +2133,28 @@ impl<'a> SceneBuilder<'a> {
     /// space. It is the accumulated placement the caller already has, and it is
     /// what keeps a gradient stuck to its artwork when the artwork is moved,
     /// scaled or turned.
+    pub(crate) fn fill_shape_gradient(&mut self, shape: &impl Shape, gradient: &peniko::Gradient, to_doc: Affine) {
+        let path = self.to_render_space(shape);
+        let mut placed = self.doc_to_render() * to_doc;
+        if matches!(gradient.kind, peniko::GradientKind::Linear(_)) {
+            placed = squared_ramp(placed);
+        }
+        target(&mut *self.scene, &mut self.runs).fill(Fill::NonZero, self.split.gpu_view, gradient, Some(placed), &path);
+        self.add_fill_lines();
+    }
+
+    /// A document picture at `alpha`, without a copy of its pixels.
+    pub(crate) fn fill_shape_faded(&mut self, shape: &impl Shape, paint: &Paint, to_doc: Affine, alpha: f32) {
+        let path = self.to_render_space(shape);
+        let (mut brush, brush_transform) = self.brush_for(paint, to_doc);
+        if let peniko::Brush::Image(image) = &mut brush {
+            image.sampler.alpha = alpha;
+        }
+        target(&mut *self.scene, &mut self.runs).fill(Fill::NonZero, self.split.gpu_view, &brush, brush_transform, &path);
+        self.add_fill_lines();
+    }
+
+    /// [`Self::fill_shape_gradient`] for a document paint.
     pub fn fill_shape_paint(&mut self, shape: &impl Shape, paint: &Paint, to_doc: Affine) {
         let path = self.to_render_space(shape);
         let (brush, brush_transform) = self.brush_for(paint, to_doc);
@@ -2252,6 +2347,26 @@ impl<'a> SceneBuilder<'a> {
         to_doc: Affine,
     ) {
         self.stroke_shape_paint_into(shape, paint, width, to_doc, false);
+    }
+
+    /// [`Self::stroke_shape_paint`] with the caps and corners of `ends`.
+    pub(crate) fn stroke_shape_with(
+        &mut self,
+        shape: &impl Shape,
+        ends: &buzz_scene::StrokeEnds,
+        paint: &Paint,
+        width: f64,
+        to_doc: Affine,
+    ) {
+        if *ends == buzz_scene::StrokeEnds::default() {
+            return self.stroke_shape_paint(shape, paint, width, to_doc);
+        }
+        let render_width = self.split.scale_length(width).max(f64::MIN_POSITIVE);
+        let path = self.to_render_space_for_stroke(shape, Some(render_width * self.device_scale));
+        let (brush, brush_transform) = self.brush_for(paint, to_doc);
+        let pen = ends.pen(render_width).to_kurbo();
+        target(&mut *self.scene, &mut self.runs).stroke(&pen, self.split.gpu_view, &brush, brush_transform, &path);
+        self.add_stroke_lines(render_width);
     }
 
     /// [`Self::stroke_shape_paint`], drawn beneath the open seal run when
@@ -2574,6 +2689,26 @@ impl<'a> SceneBuilder<'a> {
         self.group_opened();
     }
 
+    /// Begin a group that **rubs out** what is already drawn in the group round
+    /// it, as much as each thing in it would have covered. Closed by
+    /// [`Self::pop_isolation`]; meant for inside a [`Self::push_isolation`], or
+    /// it rubs out the stage.
+    pub fn push_erase(&mut self, bounds: buzz_geom::Rect) {
+        let path = self.to_render_space(&bounds);
+        target(&mut *self.scene, &mut self.runs).push_layer(
+            Fill::NonZero,
+            peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut),
+            1.0,
+            self.split.gpu_view,
+            &path,
+        );
+        if probe::enabled() {
+            probe::tag(probe::Kind::Clip); // probe only (S12)
+        }
+        self.add_fill_lines();
+        self.group_opened();
+    }
+
     /// Begin a group that is composited at `alpha` when it closes.
     ///
     /// **What this buys over drawing at that alpha directly**: inside the
@@ -2721,6 +2856,47 @@ impl<'a> SceneBuilder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ramp on a leaning fill keeps its bands where the lean puts them: how
+    /// far along it a point is must not change, only the lean goes.
+    #[test]
+    fn a_leaning_ramp_is_placed_upright_with_the_same_bands() {
+        let lean = Affine::new([120.0, 35.0, -60.0, 90.0, 40.0, 25.0]);
+        let upright = squared_ramp(lean);
+        for p in [(0.0, 0.0), (130.0, 10.0), (-40.0, 200.0)].map(buzz_geom::Point::from) {
+            let along = |m: Affine| (m.inverse() * p).x;
+            assert!((along(lean) - along(upright)).abs() < 1e-9, "{p:?}");
+        }
+        let [a, b, c, d, ..] = upright.as_coeffs();
+        assert!((a * c + b * d).abs() < 1e-9, "no lean left");
+    }
+
+    /// A glow from solid cream to see-through orange shows orange on the way.
+    #[test]
+    fn a_fading_gradient_keeps_its_colour() {
+        let (cream, orange) = (Color::from_rgba8(255, 250, 220, 255), Color::from_rgba8(255, 120, 0, 0));
+        let stops = straight_stops([(0.0, cream), (1.0, orange)].into_iter());
+        assert_eq!(stops.len(), 13);
+        let half = stops[6].color.to_alpha_color::<peniko::color::Srgb>().components;
+        assert!((half[1] - 185.0 / 255.0).abs() < 0.01 && (half[3] - 0.5).abs() < 0.01, "{half:?}");
+        // Only one of the two changing needs nothing in between.
+        assert_eq!(straight_stops([(0.0, cream), (1.0, cream.with_alpha(0.0))].into_iter()).len(), 2);
+    }
+
+    #[test]
+    fn a_scene_past_the_cards_limit_is_known_before_it_is_drawn() {
+        let mut scene = Scene::new();
+        assert!(fits_one_pass(&scene));
+        let mut path = buzz_geom::BezPath::new();
+        path.move_to((0.0, 0.0));
+        for i in 0..1_000_000 {
+            path.line_to((f64::from(i % 1000), f64::from(i / 1000)));
+        }
+        for _ in 0..17 {
+            scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &path);
+        }
+        assert!(!fits_one_pass(&scene));
+    }
     use buzz_geom::{Point, Rect, Size};
 
     /// A shape at normal size takes the whole seal, exactly as before; an

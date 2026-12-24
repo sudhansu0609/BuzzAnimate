@@ -540,7 +540,7 @@ fn valid_fields(scene: &Scene, target: &Target) -> Vec<String> {
                 let graphic = scene
                     .library()
                     .get(instance.symbol)
-                    .is_some_and(|s| s.kind.follows_parent_timeline());
+                    .is_some_and(|s| instance.kind_in(s).follows_parent_timeline());
                 for f in INSTANCE_FIELDS {
                     let shown = match *f {
                         "loop_mode" => graphic,
@@ -1479,7 +1479,7 @@ fn instance_field(
 ) -> Result<Value, String> {
     let set = op.is_set();
     let symbol = scene.library().get(inst.symbol).ok_or("the symbol this instance refers to is no longer in the library")?;
-    let (symbol_name, symbol_kind, symbol_length) = (symbol.name.clone(), symbol.kind, symbol.length());
+    let (symbol_name, symbol_kind, symbol_length) = (symbol.name.clone(), inst.kind_in(symbol), symbol.length());
     let effect = ColorEffect::from_transform(&inst.color);
     let need = |what: &str| format!("'{field}' applies while color_effect is {what}; set color_effect first");
     let out = match field {

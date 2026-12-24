@@ -1,0 +1,16 @@
+import zipfile
+NS='xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://ns.adobe.com/xfl/2008/"'
+def rect(c,x,y,w,h):
+    a,b,p,q=[int(v*20) for v in (x,y,x+w,y+h)]
+    return f'<DOMShape><fills><FillStyle index="1"><SolidColor color="{c}"/></FillStyle></fills><edges><Edge fillStyle1="1" edges="!{a} {b}|{p} {b}!{p} {b}|{p} {q}!{p} {q}|{a} {q}!{a} {q}|{a} {b}"/></edges></DOMShape>'
+def inst(x,y,attr='',inner=''):
+    return f'<DOMSymbolInstance libraryItemName="Box" {attr}><matrix><Matrix tx="{x}" ty="{y}"/></matrix><transformationPoint><Point x="30" y="30"/></transformationPoint>{inner}</DOMSymbolInstance>'
+modes=['normal','multiply','screen','darken','lighten','overlay','hardlight','add','subtract','difference','invert','alpha','erase','layer']
+fx=['<BlurFilter blurX="20" blurY="20" quality="3"/>','<GlowFilter blurX="20" blurY="20" color="#0033CC" quality="3"/>','<GlowFilter blurX="20" blurY="20" color="#0033CC" strength="2"/>','<GlowFilter/>','<DropShadowFilter/>','<DropShadowFilter blurX="8" blurY="8" distance="12" quality="3"/>','<GlowFilter blurX="20" blurY="20" inner="true" quality="2"/>','<DropShadowFilter distance="10" angle="90" strength="0.6" hideObject="true"/>','<BevelFilter blurX="10" blurY="10" quality="3"/>','<BevelFilter/>',
+'<AdjustColorFilter brightness="40"/>','<AdjustColorFilter contrast="50"/>','<AdjustColorFilter saturation="-60"/>','<AdjustColorFilter hue="90"/>','<GlowFilter blurX="20" blurY="20" color="#0033CC" alpha="0.5" quality="2"/>','<GlowFilter blurX="20" blurY="20" color="#0033CC" knockout="true" quality="2"/>','<GlowFilter blurX="20" blurY="20" color="#0033CC" isEnabled="false"/>','<DropShadowFilter blurX="8" blurY="8" distance="12" inner="true"/>','<BlurFilter/>']
+els=''.join(inst(20+i*82,75,f'blendMode="{m}"' if m!='normal' else '') for i,m in enumerate(modes))
+gr=''.join(inst(30+(i%10)*115,400+(i//10)*140,'',f'<filters>{f}</filters>') for i,f in enumerate(fx))
+bg=rect('#6699CC',0,0,1200,220)
+doc=f'''<DOMDocument {NS} width="1200" height="800" frameRate="24" currentTimeline="1" xflVersion="2.97" creatorInfo="Adobe Animate" platform="Windows" versionInfo="Saved by Animate Windows 23.0" majorVersion="23" buildNumber="1"><symbols><Include href="Box.xml" itemIcon="0" loadImmediate="false" itemID="5a000001-00000001" lastModified="1700000000"/></symbols><timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="fx" color="#4FFF4F"><frames><DOMFrame index="0" keyMode="9728"><elements>{gr}</elements></DOMFrame></frames></DOMLayer><DOMLayer name="modes" color="#9933CC"><frames><DOMFrame index="0" keyMode="9728"><elements>{els}</elements></DOMFrame></frames></DOMLayer><DOMLayer name="ground" color="#4F80FF"><frames><DOMFrame index="0" keyMode="9728"><elements>{bg}</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>'''
+box=f'<DOMSymbolItem {NS} name="Box" itemID="5a000001-00000001" lastModified="1700000000"><timeline><DOMTimeline name="Box"><layers><DOMLayer name="a" color="#4FFF4F"><frames><DOMFrame index="0" keyMode="9728"><elements>{rect("#C05030",0,0,60,60)}</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>'
+z=zipfile.ZipFile('f3/fx2.fla','w'); z.writestr('mimetype','application/vnd.adobe.xfl'); z.writestr('DOMDocument.xml',doc); z.writestr('LIBRARY/Box.xml',box); z.close()

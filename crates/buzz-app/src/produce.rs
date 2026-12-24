@@ -396,7 +396,7 @@ fn lms_command() -> std::process::Command {
     let installed = home
         .map(|h| h.join(".lmstudio").join("bin").join(if cfg!(windows) { "lms.exe" } else { "lms" }))
         .filter(|p| p.exists());
-    let mut command = std::process::Command::new(installed.unwrap_or_else(|| PathBuf::from("lms")));
+    let mut command = buzz_export::video::quiet_command(installed.unwrap_or_else(|| PathBuf::from("lms")));
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     command
 }

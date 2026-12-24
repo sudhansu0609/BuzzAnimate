@@ -413,9 +413,11 @@ pub struct TraceReport {
 
 impl TraceReport {
     /// The Blur filter for a soft-edged shape of [`TraceReport::blurs`], `radius`
-    /// in the stage's units.
+    /// in the stage's units: how far the softness reaches past the edge.
     pub fn blur_filter(radius: f64) -> buzz_fx::Filter {
-        buzz_fx::Filter::new(buzz_fx::FilterKind::Blur { x: radius, y: radius, quality: buzz_fx::Quality::Low })
+        let quality = buzz_fx::Quality::Low;
+        let across = radius / quality.reach();
+        buzz_fx::Filter::new(buzz_fx::FilterKind::Blur { x: across, y: across, quality })
     }
 }
 

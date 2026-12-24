@@ -1194,6 +1194,8 @@ fn camera<'js>(ctx: &Ctx<'js>, host: &JsObject<'js>, state: &Rc<RefCell<State>>)
             key.zoom = if zoom > 0.0 { zoom } else { 1.0 };
             key.rotation = rotation.to_radians();
             key.ease = easing;
+            // A scripted camera moves between its keys, as it always did.
+            key.tween = true;
             camera.set_key(key.clamped());
             Ok(())
         }

@@ -140,18 +140,10 @@ impl Easing {
             Self::Strength(amount) => {
                 // -100..100 in Animate's units; 0 is linear.
                 let a = (amount / 100.0).clamp(-1.0, 1.0);
-                if a.abs() < 1e-9 {
-                    return t;
-                }
-                if a > 0.0 {
-                    // Ease out: fast then slow.
-                    let p = 1.0 + a;
-                    1.0 - (1.0 - t).powf(p)
-                } else {
-                    // Ease in: slow then fast.
-                    let p = 1.0 - a;
-                    t.powf(p)
-                }
+                // Animate 2023's own curve, measured: a push along the
+                // parabola through both ends, out (fast then slow) for a
+                // positive amount, in for a negative one.
+                t + a * t * (1.0 - t)
             }
             Self::CubicBezier { x1, y1, x2, y2 } => cubic_bezier_ease(t, x1, y1, x2, y2),
             Self::Elastic { form, oscillations } => {
@@ -417,15 +409,15 @@ impl EasingSet {
 /// `Tween::easing` (or an `EasingSet` override) applied to the same raw
 /// `progress`, once per property.
 #[derive(Debug, Clone, Copy)]
-struct EasedProgress {
+pub(crate) struct EasedProgress {
     all: f64,
-    position: f64,
-    rotation: f64,
+    pub(crate) position: f64,
+    pub(crate) rotation: f64,
     scale: f64,
 }
 
 impl EasedProgress {
-    fn compute(tween: &Tween, curve: Option<&EasingSet>, progress: f64) -> Self {
+    pub(crate) fn compute(tween: &Tween, curve: Option<&EasingSet>, progress: f64) -> Self {
         let all = curve
             .and_then(|c| c.all.as_deref())
             .map(|points| eval_bezier_ease(points, progress))
@@ -590,7 +582,7 @@ pub fn interpolate_objects(
 /// on every keyframe, and matching by id alone held every part still, then
 /// jumped it on the next key. Shapes are not paired this way: a classic tween
 /// does not move raw artwork.
-fn classic_partners(from: &[std::sync::Arc<Object>], to: &[std::sync::Arc<Object>]) -> Vec<Option<usize>> {
+pub(crate) fn classic_partners(from: &[std::sync::Arc<Object>], to: &[std::sync::Arc<Object>]) -> Vec<Option<usize>> {
     let mut partner: Vec<Option<usize>> = from.iter().map(|start| to.iter().position(|e| e.id == start.id)).collect();
     let mut taken = vec![false; to.len()];
     for j in partner.iter().flatten() {
@@ -695,7 +687,7 @@ pub fn match_drawings(
     }
     costs.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    for (cost, i, j) in costs {
+    for &(cost, i, j) in &costs {
         if pairing[i].is_some() || taken[j] {
             continue;
         }
@@ -707,6 +699,22 @@ pub fn match_drawings(
         }
         pairing[i] = Some(j);
         taken[j] = true;
+    }
+
+    // **One drawing left on each side is one drawing**, however far it went or
+    // however much it shrank (2026-12-24). Animate always turns the first into
+    // the second; a raindrop falling the height of the stage was held to be
+    // two unrelated drawings here, so it shrank where it was and never fell.
+    let left = |done: &mut dyn Iterator<Item = bool>| {
+        let mut open = done.enumerate().filter(|(_, d)| !d).map(|(i, _)| i);
+        open.next().filter(|_| open.next().is_none())
+    };
+    if let (Some(i), Some(j)) = (
+        left(&mut pairing.iter().map(|p| p.is_some())),
+        left(&mut taken.iter().copied()),
+    ) && costs.iter().any(|c| (c.1, c.2) == (i, j))
+    {
+        pairing[i] = Some(j);
     }
     pairing
 }
@@ -955,20 +963,8 @@ fn interpolate_object(
     };
 
     // Filters tween, which is how a glow grows or a shadow swings across a
-    // shot. Matched by position in the stack and by kind: Animate holds a
-    // filter that has no counterpart rather than interpolating towards
-    // nothing, and so does this.
-    if !start.filters.is_empty() {
-        out.filters = start
-            .filters
-            .iter()
-            .enumerate()
-            .map(|(i, filter)| match end.filters.get(i) {
-                Some(target) => filter.lerp(target, eased.all),
-                None => filter.clone(),
-            })
-            .collect();
-    }
+    // shot; one that only one keyframe has fades in or out, as in Animate.
+    out.filters = buzz_fx::tween_filters(&start.filters, &end.filters, eased.all);
 
     // **Armature poses tween.** This is what makes rigging an animation tool
     // rather than a posing tool: two keyframes holding the same rig in
@@ -1002,6 +998,21 @@ fn interpolate_shape_object(start: &Object, end: &Object, t: f64) -> Object {
         && let ObjectKind::Shape(target) = &mut out.kind
     {
         target.path = interpolate_path(&a.path, &b.path, t);
+        // And what it is painted with: a red square on its way to a blue
+        // circle stayed red until the last frame (2026-12-24).
+        if let (Some(from), Some(to), Some(fill)) = (&a.fill, &b.fill, &mut target.fill)
+            && from.paint != to.paint
+        {
+            fill.paint = from.paint.lerp(&to.paint, t);
+            fill.swatch = None;
+        }
+        if let (Some(from), Some(to), Some(stroke)) = (&a.stroke, &b.stroke, &mut target.stroke) {
+            if from.paint != to.paint {
+                stroke.paint = from.paint.lerp(&to.paint, t);
+                stroke.swatch = None;
+            }
+            stroke.width = from.width + (to.width - from.width) * t;
+        }
     }
 
     // A shape tween over rigged artwork interpolates the *rig*, not the

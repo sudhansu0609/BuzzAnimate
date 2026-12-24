@@ -160,8 +160,9 @@ fn a_layer_glow_inside_a_character_shows_on_the_stage() {
             })];
         });
         let stage = on_stage(exporter, &scene, 0);
-        // 4 units right of the square's right edge (x = 250): glowing red.
-        let p = stage.pixel(254, 175);
+        // 2 units right of the square's right edge (x = 250): glowing red,
+        // nearly half as strong as the colour itself, as in Animate.
+        let p = stage.pixel(252, 175);
         assert!(p[0] > 200 && p[1] < 200, "the layer's glow should show on the stage: {p:?}");
         let inside = opened(exporter, &scene, sym, place, 0);
         // The glow itself, outward from each side of the square (stage

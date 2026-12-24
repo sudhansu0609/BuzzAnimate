@@ -151,7 +151,17 @@ pub fn import_animate_commands(from: &Path, to: &Path) -> Result<ImportReport, S
             report.skipped.push((name, "Animate's own command (needs Animate's built-in scripts)".into()));
             continue;
         }
-        std::fs::copy(&path, to.join(&name)).map_err(|e| format!("{name}: {e}"))?;
+        // **A command changed here is kept** (user 2026-12-24): importing
+        // again put Animate's plain copy of the talking command back over the
+        // one that lip-synced by itself. A copy keeps its original's date, so
+        // a later one means it was edited on this shelf.
+        let mine = to.join(&name);
+        let changed_on = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if std::fs::read_to_string(&mine).is_ok_and(|t| t != text) && changed_on(&mine) > changed_on(&path) {
+            report.skipped.push((name, "changed in BuzzAnimate since, so yours is kept (delete it from the shelf to take Animate's)".into()));
+            continue;
+        }
+        std::fs::copy(&path, &mine).map_err(|e| format!("{name}: {e}"))?;
         report.copied.push(name);
     }
     let names = from.join("names.xml");
@@ -622,6 +632,28 @@ mod tests {
             config_dir: PathBuf::new(),
             internal: false,
         }
+    }
+
+    /// **Importing again keeps a command changed here** (user 2026-12-24: the
+    /// talking command that lip-synced by itself was replaced by Animate's
+    /// plain one), and still brings an untouched one up to date.
+    #[test]
+    fn importing_again_keeps_a_command_changed_here() {
+        let (animate, shelf) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let day = |n: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + n * 86_400);
+        let write = |dir: &Path, name: &str, text: &str, when: u64| {
+            std::fs::write(dir.join(name), text).unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(day(when)).unwrap();
+        };
+        write(animate.path(), "talk.jsfl", "plain", 1);
+        write(animate.path(), "wave.jsfl", "wave, newer", 5);
+        write(shelf.path(), "talk.jsfl", "with lip sync", 3);
+        write(shelf.path(), "wave.jsfl", "wave", 2);
+        let report = import_animate_commands(animate.path(), shelf.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(shelf.path().join("talk.jsfl")).unwrap(), "with lip sync");
+        assert_eq!(std::fs::read_to_string(shelf.path().join("wave.jsfl")).unwrap(), "wave, newer");
+        assert_eq!(report.copied, vec!["wave.jsfl"]);
+        assert!(report.skipped[0].1.contains("yours is kept"), "{:?}", report.skipped);
     }
 
     #[test]

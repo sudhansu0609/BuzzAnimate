@@ -138,7 +138,7 @@ impl ToolDrawingModes {
 /// line. Each mode is a clip applied to the finished stroke, so the preview is
 /// the stroke as drawn and the commit is that stroke with the forbidden parts
 /// taken away.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PaintMode {
     /// Over everything: lines and fills alike.
     #[default]
@@ -247,7 +247,7 @@ impl From<buzz_scene::StrokeDash> for StrokeKind {
 /// Animate's list also has None and Bitmap fill. None is the `fill_enabled`
 /// flag this already had; Bitmap is [`FillKind::Texture`], which paints a new
 /// shape with a procedural tile instead of a colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FillKind {
     #[default]
     Solid,
@@ -339,7 +339,8 @@ impl CopiedTexture {
 }
 
 /// The stroke and fill new shapes are drawn with.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DrawStyle {
     pub stroke_color: Color,
     pub fill_color: Color,
@@ -364,10 +365,12 @@ pub struct DrawStyle {
     /// document — so the editor bakes it, puts it in the library, and hands the
     /// result back. `None` until then, and a shape drawn in that gap simply
     /// takes the texture's average colour rather than refusing to be drawn.
+    #[serde(skip)]
     pub fill_texture_asset: Option<std::sync::Arc<buzz_scene::ImageAsset>>,
     /// **A texture copied off the stage** (the Eyedropper dragged over a
     /// shirt), painted in place of [`Self::fill_texture`] while it is set.
     /// Choosing a pattern in the panel puts it away.
+    #[serde(skip)]
     pub fill_texture_copy: Option<CopiedTexture>,
     /// **How large the texture is laid**, a multiple of its own size (user
     /// 2026-12-10: "increase and decrease size of the texture"): 1 is the
@@ -404,6 +407,8 @@ pub struct DrawStyle {
     /// Animate's hairline: always one pixel, whatever the zoom.
     pub hairline: bool,
     pub stroke_kind: StrokeKind,
+    /// Cap, corner and dash lengths of a new line.
+    pub stroke_ends: buzz_scene::StrokeEnds,
     /// **How round the Rectangle tool's corners are**, in document units
     /// (Animate's Rectangle corner radius). 0 is the sharp rectangle; a radius
     /// larger than half the short side is held to half of it.
@@ -446,6 +451,7 @@ pub struct DrawStyle {
     /// "clear the fill of any shape even if there is a small opening in it by
     /// the click of a button"): set by the Clear Fill button, spent by the
     /// click, so the click after pours again.
+    #[serde(skip)]
     pub bucket_clear_once: bool,
     /// Symmetry drawing — every stroke mirrored across the stage centre.
     pub symmetry: SymmetrySettings,
@@ -455,7 +461,8 @@ pub struct DrawStyle {
 
 /// **The PolyStar tool's options** — Animate's Polygon / Star style, number of
 /// sides and star point size.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PolyStarStyle {
     /// A star (alternating outer and inner points) rather than a polygon.
     pub star: bool,
@@ -494,7 +501,7 @@ impl Default for PolyStarStyle {
 }
 
 /// **What the Pencil does to the line you draw.**
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PencilMode {
     /// Turns near-straight stretches into straight lines, as Animate's
     /// Straighten pencil does.
@@ -533,7 +540,7 @@ impl PencilMode {
 /// art over a flat colour: one slip takes the colour with the line. Restricting
 /// it is how that is worked around, and it is a mode changed several times a
 /// minute, so it belongs in the tool's own options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EraserMode {
     /// Everything under the rub, lines and colour alike.
     #[default]
@@ -587,7 +594,7 @@ impl EraserMode {
 
 /// How new strokes are mirrored as they are drawn — a mandala/character-symmetry
 /// aid. The axes pass through the centre of the stage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SymmetryMode {
     /// Draw once, no mirroring.
     Off,
@@ -644,7 +651,8 @@ impl SymmetryMode {
 }
 
 /// Symmetry mode plus how many copies a radial symmetry makes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SymmetrySettings {
     pub mode: SymmetryMode,
     /// Number of copies for [`SymmetryMode::Radial`], 2..=24.
@@ -717,6 +725,7 @@ impl Default for DrawStyle {
             eraser_mode: EraserMode::default(),
             hairline: false,
             stroke_kind: StrokeKind::Solid,
+            stroke_ends: Default::default(),
             rect_corner_radius: 0.0,
             polystar: PolyStarStyle::default(),
             pencil_mode: PencilMode::default(),
@@ -736,6 +745,32 @@ impl Default for DrawStyle {
 }
 
 impl DrawStyle {
+    /// Where the saved tool settings live: `tool_settings.json` beside the
+    /// workspace file.
+    pub fn settings_path() -> std::path::PathBuf {
+        crate::workspace::workspace_path().with_file_name("tool_settings.json")
+    }
+
+    /// The saved form of the style, as JSON text (what [`Self::save_to`]
+    /// writes); also what the editor compares to see whether anything changed.
+    pub fn saved_form(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    /// Read saved settings; a missing or unreadable file is `None`.
+    pub fn load_from(path: &std::path::Path) -> Option<DrawStyle> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Write the settings atomically (a temporary file, then a rename).
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let tmp = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
+    }
+
     /// Swap stroke and fill, as Animate's swap arrow does.
     pub fn swap_colors(&mut self) {
         std::mem::swap(&mut self.stroke_color, &mut self.fill_color);
@@ -1135,5 +1170,25 @@ mod tests {
         assert!(s.stroke_enabled && s.fill_enabled);
         assert_eq!(s.stroke_color.to_rgba8().to_u8_array()[0], 0);
         assert_eq!(s.fill_color.to_rgba8().to_u8_array()[0], 255);
+    }
+}
+
+#[cfg(test)]
+mod tool_settings_file_tests {
+    use super::*;
+
+    #[test]
+    fn saved_settings_round_trip_through_a_scratch_file() {
+        let path = std::env::temp_dir().join(format!("buzz-tool-settings-{}.json", std::process::id()));
+        let mut style = DrawStyle::default();
+        style.brush.size = 33.0;
+        style.brush.paint_mode = PaintMode::Behind;
+        style.gap_size = buzz_scene::GapSize::Large;
+        style.eraser_size = 40.0;
+        style.save_to(&path).unwrap();
+        let back = DrawStyle::load_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back, style);
+        assert!(DrawStyle::load_from(&path).is_none());
     }
 }

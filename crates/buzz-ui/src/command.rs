@@ -165,6 +165,14 @@ pub enum Command {
     /// its own, one after another, stacked on one spot so scrubbing flips
     /// through them. See `Editor::distribute_to_keyframes`.
     DistributeToKeyframes,
+    /// **Modify \u{25b8} Timeline \u{25b8} Retime…**: scale the timeline frame
+    /// selection to a new length, about its first frame. Opens a dialog; the
+    /// shell calls `Editor::retime_selection` (IMPROVEMENTS_PLAN I3).
+    RetimeSelection,
+    /// **Modify \u{25b8} Timeline \u{25b8} Spacing \u{25b8} …**: write this easing
+    /// preset on every tween starting in the timeline frame selection. See
+    /// `Editor::spacing_selection` (IMPROVEMENTS_PLAN I3).
+    SpacingSelection(buzz_scene::retime::Spacing),
     BringToFront,
     BringForward,
     SendBackward,
@@ -485,9 +493,23 @@ pub enum Command {
     /// script's speakers, and give every character on the stage the mouth and the talking on their own
     /// lines (SIMPLE_EPISODE_FLOW_PLAN E3).
     LipSyncAllCharacters,
+    /// **Sequence \u{25b8} Redo Lip Sync for Selection**: the selected Cast
+    /// characters only, inside the selected frame range when more than one
+    /// frame is selected, else the whole scene; everything outside is left
+    /// untouched (KEEP_EDITS_AND_ACTING_PLAN A4).
+    RedoLipSyncForSelection,
+    /// **Sequence > Act While Talking**: lip sync also acts the lines.
+    ToggleActWhileTalking,
+    /// **Sequence > Check Scene…**: look for empty, frozen or silent shots.
+    CheckScene,
     /// **Modify \u{25b8} Add Life to All Characters**: breath and blinks for every Cast character on the
     /// stage, from the playhead to the scene's end (E2).
     AddLifeToAllCharacters,
+    /// **Modify \u{25b8} Animate Between Poses…**: the motion a good animator
+    /// would put between the selected character's keyed poses (rule-based,
+    /// no LLM). Opens a dialog; the shell calls
+    /// `Editor::animate_between_selection` (IMPROVEMENTS_PLAN I1).
+    AnimateBetweenSelection,
     /// **Sequence \u{25b8} Make Setup from This Scene**: mark the active scene a
     /// reusable Setup — a source to stamp shots from, never itself in the
     /// exported film.
@@ -972,6 +994,9 @@ command_table! {
             ToggleMasterAudioMode => "toggle_master_audio_mode",
             ReapplyMasterAudio => "reapply_master_audio",
             LipSyncAllCharacters => "lip_sync_all_characters",
+            RedoLipSyncForSelection => "redo_lip_sync_for_selection",
+            ToggleActWhileTalking => "toggle_act_while_talking",
+            CheckScene => "check_scene",
             AddLifeToAllCharacters => "add_life_to_all_characters",
             MakeSetupFromScene => "make_setup_from_scene",
             SplitAtPlayhead => "split_at_playhead",
@@ -1041,6 +1066,8 @@ command_table! {
             AddLightKeyframe => "add_light_keyframe",
             RemoveLightKeyframe => "remove_light_keyframe",
             SaveAsTemplate => "save_as_template",
+            RetimeSelection => "retime_selection",
+            AnimateBetweenSelection => "animate_between_selection",
     }
     data {
         TogglePanel(_) => "toggle_panel", "{panel: panel id e.g. layers|timeline|ai}";
@@ -1063,6 +1090,7 @@ command_table! {
         MatchSize(_) => "match_size", "{mode: width|height|both}";
         Nudge{..} => "nudge", "{dx: int, dy: int}";
         MoveFrames{..} => "move_frames", "{to: 0-based frame the timeline frame selection's first frame lands on, rows?: int layer rows down (negative up, default 0), copy?: bool}";
+        SpacingSelection(_) => "spacing_selection", "{preset: even|ease_in|ease_out|ease_both|favour_first|favour_last|hold_ends}";
     }
 }
 
@@ -1261,6 +1289,14 @@ impl Command {
                 };
                 let copy = args.get("copy").and_then(|v| v.as_bool()).unwrap_or(false);
                 MoveFrames { to, rows, copy }
+            }
+            "spacing_selection" => {
+                use buzz_scene::retime::Spacing as S;
+                SpacingSelection(pick_named(
+                    &[S::Even, S::EaseIn, S::EaseOut, S::EaseBoth, S::FavourFirst, S::FavourLast, S::HoldEnds],
+                    arg_str(args, "preset")?,
+                    "spacing preset",
+                )?)
             }
             other => return Err(format!("unknown command '{other}'")),
         })
@@ -1465,6 +1501,9 @@ impl Command {
             ToggleMasterAudioMode => "Master Audio Mode",
             ReapplyMasterAudio => "Re-apply Master Audio",
             LipSyncAllCharacters => "Lip Sync All Characters",
+            RedoLipSyncForSelection => "Redo Lip Sync for Selection",
+            ToggleActWhileTalking => "Act While Talking",
+            CheckScene => "Check Scene\u{2026}",
             AddLifeToAllCharacters => "Add Life to All Characters",
             MakeSetupFromScene => "Make Setup from This Scene",
             NewShotFromSetup(_) => "New Shot from Setup",
@@ -1557,6 +1596,20 @@ impl Command {
             Align { op, .. } => op.label(),
             Distribute(op) => op.label(),
             MatchSize(op) => op.label(),
+            RetimeSelection => "Retime\u{2026}",
+            AnimateBetweenSelection => "Animate Between Poses\u{2026}",
+            SpacingSelection(preset) => {
+                use buzz_scene::retime::Spacing::*;
+                match preset {
+                    Even => "Even",
+                    EaseIn => "Ease In",
+                    EaseOut => "Ease Out",
+                    EaseBoth => "Ease Both",
+                    FavourFirst => "Favour First",
+                    FavourLast => "Favour Last",
+                    HoldEnds => "Hold Ends",
+                }
+            }
         }
     }
 
@@ -1740,6 +1793,9 @@ impl Command {
             | ToggleMasterAudioMode
             | ReapplyMasterAudio
             | LipSyncAllCharacters
+            | RedoLipSyncForSelection
+            | ToggleActWhileTalking
+            | CheckScene
             | AddLifeToAllCharacters
             | MakeSetupFromScene
             | NewShotFromSetup(_)
@@ -1871,6 +1927,9 @@ impl Command {
             | AiRigVectorCharacter | AiRigLayers | AiSceneFromImage | AiSplitPictureIntoLayers
             | AiGenerateBackground | AiRemoveObject | AiDirectStory
             | AiMouthChart => None,
+            // A dialog with a form of its own, or a submenu of presets: no
+            // single keystroke fits either.
+            RetimeSelection | SpacingSelection(_) | AnimateBetweenSelection => None,
         }
     }
 
@@ -1891,6 +1950,8 @@ impl Command {
                 | BreakApart
                 | DistributeToLayers
                 | DistributeToKeyframes
+                | RetimeSelection
+                | SpacingSelection(_)
                 | BringToFront
                 | BringForward
                 | SendBackward
@@ -1978,6 +2039,7 @@ pub fn palette_commands() -> Vec<Command> {
         BreakApart,
         DistributeToLayers,
         DistributeToKeyframes,
+        RetimeSelection,
         BringToFront,
         BringForward,
         SendBackward,
@@ -2114,7 +2176,11 @@ pub fn palette_commands() -> Vec<Command> {
         ToggleMasterAudioMode,
         ReapplyMasterAudio,
         LipSyncAllCharacters,
+        RedoLipSyncForSelection,
+        ToggleActWhileTalking,
+        CheckScene,
         AddLifeToAllCharacters,
+        AnimateBetweenSelection,
         MakeSetupFromScene,
         SplitAtPlayhead,
         FlattenToMasterScene,
@@ -2552,8 +2618,29 @@ mod tests {
         }
         assert_eq!(
             Command::unit_commands().len() + Command::data_command_hints().len(),
-            267
+            273
         );
+    }
+
+    #[test]
+    fn spacing_selection_round_trips_and_rejects_a_bad_preset() {
+        use buzz_scene::retime::Spacing;
+        use serde_json::json;
+        for (name, preset) in [
+            ("even", Spacing::Even),
+            ("ease_in", Spacing::EaseIn),
+            ("ease_out", Spacing::EaseOut),
+            ("ease_both", Spacing::EaseBoth),
+            ("favour_first", Spacing::FavourFirst),
+            ("favour_last", Spacing::FavourLast),
+            ("hold_ends", Spacing::HoldEnds),
+        ] {
+            let got = Command::from_id("spacing_selection", &json!({"preset": name})).unwrap();
+            assert_eq!(got, Command::SpacingSelection(preset));
+            assert_eq!(got.id(), "spacing_selection");
+        }
+        assert!(Command::from_id("spacing_selection", &json!({"preset": "nope"})).is_err());
+        assert!(Command::from_id("spacing_selection", &json!({})).is_err());
     }
 
     #[test]

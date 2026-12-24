@@ -31,7 +31,7 @@
 //! costs one boolean per band. The renderer caches the result; nothing else
 //! here needs caching at all.
 
-use buzz_geom::{Affine, BezPath, BooleanOptions, expand_fill};
+use buzz_geom::{Affine, BezPath, BooleanOptions, Rect, Shape as _, expand_fill};
 use peniko::Color;
 
 use crate::{BevelKind, ColorAdjust, Filter, FilterKind, Quality};
@@ -59,9 +59,123 @@ pub enum Op {
         /// again, which is how the first version quietly lost Blur Y.
         transform: Affine,
     },
+    /// A fill whose alpha runs along a gradient. `transform` takes the
+    /// gradient's own space to the path's.
+    Fade {
+        path: BezPath,
+        gradient: Box<peniko::Gradient>,
+        transform: Affine,
+    },
     /// Clip everything until the matching [`Op::PopClip`].
     PushClip(BezPath),
+    /// Gather everything until the matching [`Op::PopClip`] on a sheet of its
+    /// own first, so an erase inside it takes away only what is on that sheet.
+    PushGroup(Rect),
+    /// Until the matching [`Op::PopClip`], what is drawn **rubs out** what is
+    /// already on the group, as much as it would have covered it.
+    PushErase(Rect),
     PopClip,
+}
+
+impl Op {
+    /// The same op in other colours.
+    pub fn recoloured(&self, f: impl Fn(Color) -> Color) -> Self {
+        let mut op = self.clone();
+        match &mut op {
+            Self::Fill { color, .. } | Self::Stroke { color, .. } => *color = f(*color),
+            Self::Fade { gradient, .. } => {
+                for stop in gradient.stops.0.iter_mut() {
+                    stop.color = f(stop.color.to_alpha_color()).into();
+                }
+            }
+            _ => {}
+        }
+        op
+    }
+}
+
+/// **A part of the artwork that can be seen through.** Animate makes a glow or
+/// a shadow out of what is *visible*: a bulb painted from red to nothing glows
+/// like a bulb, and a pane at 40% throws 40% of a shadow. Built from the
+/// outline alone, both came out as solid blocks (2026-12-24).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Faint {
+    pub path: BezPath,
+    /// How solid it is, `0.0` to `1.0`, where that is one number.
+    pub seen: f64,
+    /// Where it is not: the gradient whose alpha says, and what takes its space
+    /// to the path's. Its colours do not matter.
+    pub fade: Option<(peniko::Gradient, Affine)>,
+}
+
+impl Faint {
+    fn moved(&self, by: Affine) -> Self {
+        Self {
+            path: by * self.path.clone(),
+            seen: self.seen,
+            fade: self.fade.as_ref().map(|(g, t)| (g.clone(), by * *t)),
+        }
+    }
+
+    /// `path` in `color`, as solid as `solid` makes of how much is seen there.
+    fn painted(&self, path: &BezPath, color: Color, solid: impl Fn(f64) -> f64) -> Op {
+        let Some((gradient, transform)) = &self.fade else {
+            return body(path, color.multiply_alpha(solid(self.seen).clamp(0.0, 1.0) as f32));
+        };
+        const STEPS: usize = 24;
+        let mut out = gradient.clone();
+        let mut stops: Vec<peniko::ColorStop> = Vec::with_capacity(STEPS + 1);
+        for i in 0..=STEPS {
+            let at = i as f32 / STEPS as f32;
+            let seen = alpha_along(gradient, at) * self.seen;
+            stops.push((at, color.multiply_alpha(solid(seen).clamp(0.0, 1.0) as f32)).into());
+        }
+        out.stops = stops.as_slice().into();
+        Op::Fade { path: path.clone(), gradient: Box::new(out), transform: *transform }
+    }
+
+    /// `ops` left only as solid as `solid` makes of how much is seen.
+    fn held_to(&self, ops: Vec<Op>, room: Rect, solid: impl Fn(f64) -> f64) -> Vec<Op> {
+        let mut out = vec![Op::PushGroup(room)];
+        out.extend(ops);
+        out.push(Op::PushErase(room));
+        out.push(self.painted(&room.to_path(1e-3), Color::BLACK, |seen| 1.0 - solid(seen)));
+        out.extend([Op::PopClip, Op::PopClip]);
+        out
+    }
+
+    /// The blur of it: a shadow, or a glow, which shows through it.
+    fn halo(&self, color: Color, soft: Soft) -> Vec<Op> {
+        let one = Soft { strength: 1.0, ..soft };
+        let room = room_for(&self.path, soft.radius.0.max(soft.radius.1) * soft.quality.reach());
+        if self.fade.is_none() {
+            return halo(&self.path, color, Soft { strength: soft.strength * self.seen, ..soft });
+        }
+        self.held_to(halo(&self.path, color, one), room, |seen| soft.strong(seen))
+    }
+
+    /// A glow or a shadow falling inwards.
+    fn inner(&self, hole: &Self, color: Color, soft: Soft) -> Vec<Op> {
+        let room = room_for(&self.path, 1.0);
+        // As much of it as is not there, as solid as it is.
+        let mut out = vec![self.painted(&self.path, color, |seen| soft.strong(1.0 - seen) * seen)];
+        out.extend(self.held_to(inner_edge(&self.path, &hole.path, color, soft), room, |seen| seen * seen));
+        out
+    }
+}
+
+fn alpha_along(gradient: &peniko::Gradient, at: f32) -> f64 {
+    let stops = &gradient.stops.0;
+    let alpha = |i: usize| f64::from(stops[i].color.to_alpha_color::<peniko::color::Srgb>().components[3]);
+    let Some(next) = stops.iter().position(|s| s.offset >= at) else {
+        return if stops.is_empty() { 1.0 } else { alpha(stops.len() - 1) };
+    };
+    if next == 0 {
+        return alpha(0);
+    }
+    let span = stops[next].offset - stops[next - 1].offset;
+    let t = if span > 0.0 { f64::from((at - stops[next - 1].offset) / span) } else { 1.0 };
+    alpha(next - 1) + (alpha(next) - alpha(next - 1)) * t
 }
 
 /// Everything a stack of filters paints around one subject.
@@ -101,6 +215,12 @@ impl Painted {
 /// `silhouette` is the subject's outline in the space the ops will be drawn in:
 /// every filled path it contains, concatenated, to be filled non-zero.
 pub fn build(filters: &[Filter], silhouette: &BezPath) -> Painted {
+    build_seen(filters, silhouette, &[])
+}
+
+/// [`build`] for artwork of which `faint` can be seen through; `silhouette` is
+/// the rest of it.
+pub fn build_seen(filters: &[Filter], silhouette: &BezPath, faint: &[Faint]) -> Painted {
     let mut out = Painted::default();
 
     for filter in filters.iter().filter(|f| f.enabled) {
@@ -142,19 +262,23 @@ pub fn build(filters: &[Filter], silhouette: &BezPath) -> Painted {
                 let (sin, cos) = angle.sin_cos();
                 let offset = Affine::translate((cos * distance, sin * distance));
                 let cast = offset * silhouette.clone();
-                let colour = with_strength(*color, *strength);
-
+                let soft = Soft { radius: (*x, *y), quality: *quality, strength: *strength };
+                let behind = halo(&cast, *color, soft);
+                let thrown: Vec<Faint> = faint.iter().map(|f| f.moved(offset)).collect();
                 if *inner {
+                    for (part, hole) in faint.iter().zip(&thrown) {
+                        out.over.extend(part.inner(hole, *color, soft));
+                    }
                     // An inner shadow is the *absence* of the offset shape,
                     // clipped to the artwork: the light is blocked everywhere
                     // the offset silhouette does not cover.
-                    out.over.push(Op::PushClip(silhouette.clone()));
-                    out.over
-                        .extend(inner_edge(silhouette, &cast, colour, (*x, *y), *quality));
-                    out.over.push(Op::PopClip);
+                    out.over.extend(inner_edge(silhouette, &cast, *color, soft));
+                } else if *knockout {
+                    let all = thrown.iter().flat_map(|f| f.halo(*color, soft)).chain(behind).collect();
+                    out.behind.extend(cut_out(all, silhouette, faint, reach_of(&filter.kind) + distance.abs()));
                 } else {
-                    out.behind
-                        .extend(soft_edge(&cast, colour, (*x, *y), *quality));
+                    out.behind.extend(thrown.iter().flat_map(|f| f.halo(*color, soft)));
+                    out.behind.extend(behind);
                 }
 
                 if *knockout || *hide_object {
@@ -171,20 +295,18 @@ pub fn build(filters: &[Filter], silhouette: &BezPath) -> Painted {
                 knockout,
                 quality,
             } => {
-                let colour = with_strength(*color, *strength);
+                let soft = Soft { radius: (*x, *y), quality: *quality, strength: *strength };
                 if *inner {
-                    out.over.push(Op::PushClip(silhouette.clone()));
-                    out.over.extend(inner_edge(
-                        silhouette,
-                        silhouette,
-                        colour,
-                        (*x, *y),
-                        *quality,
-                    ));
-                    out.over.push(Op::PopClip);
+                    out.over.extend(faint.iter().flat_map(|f| f.inner(f, *color, soft)));
+                    out.over.extend(inner_edge(silhouette, silhouette, *color, soft));
+                } else if *knockout {
+                    // The halo with the artwork's own shape cut out of it, so
+                    // what is behind shows through the middle.
+                    let all = faint.iter().flat_map(|f| f.halo(*color, soft)).chain(halo(silhouette, *color, soft)).collect();
+                    out.behind.extend(cut_out(all, silhouette, faint, reach_of(&filter.kind)));
                 } else {
-                    out.behind
-                        .extend(soft_edge(silhouette, colour, (*x, *y), *quality));
+                    out.behind.extend(faint.iter().flat_map(|f| f.halo(*color, soft)));
+                    out.behind.extend(glow_ring(silhouette, *color, soft));
                 }
                 if *knockout {
                     out.hide_subject = true;
@@ -207,66 +329,46 @@ pub fn build(filters: &[Filter], silhouette: &BezPath) -> Painted {
                 let towards = Affine::translate((cos * distance, sin * distance));
                 let away = Affine::translate((-cos * distance, -sin * distance));
 
-                let lit = with_strength(*highlight, *strength);
-                let dark = with_strength(*shadow, *strength);
-
-                // The lit side is the shape offset towards the light, the dark
-                // side the shape offset away — each showing only where it does
-                // *not* overlap the shape, which is exactly the edge.
-                let mut edges = Vec::new();
-                edges.extend(inner_edge(
-                    silhouette,
-                    &(towards * silhouette.clone()),
-                    dark,
-                    (*x, *y),
-                    *quality,
-                ));
-                edges.extend(inner_edge(
-                    silhouette,
-                    &(away * silhouette.clone()),
-                    lit,
-                    (*x, *y),
-                    *quality,
-                ));
-
-                match kind {
-                    BevelKind::Inner => {
-                        out.over.push(Op::PushClip(silhouette.clone()));
-                        out.over.extend(edges);
-                        out.over.push(Op::PopClip);
+                // `angle` is the way the shadow falls, so the lit edge is on
+                // the other side: at 45°, light on the top left and dark on the
+                // bottom right (2026-12-24: the two were swapped).
+                let soft = Soft { radius: (*x, *y), quality: *quality, strength: *strength };
+                let reach = reach_of(&filter.kind);
+                let edges = |of: &BezPath| {
+                    let (near, far) = (away * of.clone(), towards * of.clone());
+                    let room = room_for(of, reach);
+                    [
+                        one_without_the_other(&near, &far, *highlight, soft, room),
+                        one_without_the_other(&far, &near, *shadow, soft, room),
+                    ]
+                    .concat()
+                };
+                let outer = matches!(kind, BevelKind::Outer | BevelKind::Full);
+                let within = matches!(kind, BevelKind::Inner | BevelKind::Full);
+                let clipped = |of: &BezPath, edges: Vec<Op>| {
+                    let mut ops = vec![Op::PushClip(of.clone())];
+                    ops.extend(edges);
+                    ops.push(Op::PopClip);
+                    ops
+                };
+                for part in faint {
+                    let (edges, room) = (edges(&part.path), room_for(&part.path, reach));
+                    if outer {
+                        out.behind.extend(part.held_to(edges.clone(), room, |seen| seen));
                     }
-                    BevelKind::Outer => {
-                        // Outside the shape: the same two edges, drawn behind
-                        // so the artwork covers the half that falls inside.
-                        out.behind.extend(soft_edge(
-                            &(towards * silhouette.clone()),
-                            dark,
-                            (*x, *y),
-                            *quality,
-                        ));
-                        out.behind.extend(soft_edge(
-                            &(away * silhouette.clone()),
-                            lit,
-                            (*x, *y),
-                            *quality,
-                        ));
+                    if within {
+                        out.over.extend(part.held_to(clipped(&part.path, edges), room, |seen| seen * seen));
                     }
-                    BevelKind::Full => {
-                        out.behind.extend(soft_edge(
-                            &(towards * silhouette.clone()),
-                            dark,
-                            (*x, *y),
-                            *quality,
-                        ));
-                        out.behind.extend(soft_edge(
-                            &(away * silhouette.clone()),
-                            lit,
-                            (*x, *y),
-                            *quality,
-                        ));
-                        out.over.push(Op::PushClip(silhouette.clone()));
-                        out.over.extend(edges);
-                        out.over.push(Op::PopClip);
+                }
+                if !silhouette.elements().is_empty() {
+                    let edges = edges(silhouette);
+                    if outer {
+                        // Outside the shape: drawn behind, so the artwork covers
+                        // the half that falls inside.
+                        out.behind.extend(edges.iter().cloned());
+                    }
+                    if within {
+                        out.over.extend(clipped(silhouette, edges));
                     }
                 }
 
@@ -329,57 +431,281 @@ pub fn soft_edge(path: &BezPath, color: Color, radius: (f64, f64), quality: Qual
     ops
 }
 
-/// The soft edge of a hole: colour everywhere `subject` covers and `hole` does
-/// not, fading inwards. This is an inner shadow, an inner glow and a bevel's
-/// lit edge.
-fn inner_edge(
-    subject: &BezPath,
-    hole: &BezPath,
-    color: Color,
+/// How soft, how finely drawn and how strong a filter's edge is.
+#[derive(Clone, Copy)]
+struct Soft {
     radius: (f64, f64),
     quality: Quality,
-) -> Vec<Op> {
-    if subject.elements().is_empty() {
+    strength: f64,
+}
+
+impl Soft {
+    /// Animate's Strength multiplies what is there and stops at solid, so over
+    /// 100% it pushes the solid part outwards.
+    fn strong(self, coverage: f64) -> f64 {
+        (coverage * self.strength.max(0.0)).clamp(0.0, 1.0)
+    }
+
+    /// The bands a ramp `reach` wide (in Blur X) is drawn in: about one for
+    /// every unit and a quarter it crosses, so its steps stay under a pixel or
+    /// two and are not seen as rings. A stroke is cheap; a cap keeps a very
+    /// wide blur from costing more than it shows.
+    fn bands(self, reach: f64) -> usize {
+        let across = self.radius.0.max(self.radius.1) * reach;
+        ((across / 1.25).ceil() as usize).clamp(3, 3 * self.quality.bands())
+    }
+}
+
+/// **How much of a blurred shape is left `out` radii-widths outside its edge**
+/// (a fraction of Blur X). Read off Animate's own picture, 2026-12-24: its blur
+/// is a plain average over Blur X, done once at Low, twice at Medium and three
+/// times at High. Half is left at the edge itself, and inside is the mirror
+/// image: `1 - falloff(depth)`.
+fn falloff(out: f64, quality: Quality) -> f64 {
+    let u = out.max(0.0);
+    match quality {
+        Quality::Low => (0.5 - u).max(0.0),
+        Quality::Medium => 0.5 * (1.0 - u).max(0.0).powi(2),
+        Quality::High if u <= 0.5 => 0.5 - 0.75 * u + u.powi(3) / 3.0,
+        Quality::High => (1.5 - u).max(0.0).powi(3) / 6.0,
+    }
+}
+
+/// Strokes round `path`, widest first, that together lay `target(d)` at a
+/// distance `d` (in Blur X) from its edge, and what they add up to at the edge.
+/// They lie on both sides of it.
+fn ramp(path: &BezPath, color: Color, soft: Soft, target: impl Fn(f64) -> f64) -> (Vec<Op>, f64) {
+    let (squash, unsquash, r) = anisotropy(soft.radius.0, soft.radius.1);
+    let squashed = squash * path.clone();
+    let reach = soft.quality.reach();
+    // Strength over 100% goes solid before the edge: the bands belong where the
+    // ramp still climbs.
+    let most = target(0.0).clamp(0.0, 1.0);
+    let full = (0..64)
+        .map(|step| reach * f64::from(step) / 64.0)
+        .take_while(|d| target(*d).clamp(0.0, 1.0) >= most - 1e-3)
+        .last()
+        .unwrap_or(0.0);
+    let bands = soft.bands(reach - full);
+    let mut laid = 0.0;
+    let mut ops = Vec::with_capacity(bands);
+    for i in 0..bands {
+        let at = |left: f64| full + (reach - full) * left / bands as f64;
+        let half = at((bands - i) as f64);
+        let middle = at((bands - i) as f64 - 0.5);
+        let want = target(middle).clamp(0.0, 1.0);
+        if want <= laid + 1e-4 {
+            continue;
+        }
+        ops.push(Op::Stroke {
+            path: squashed.clone(),
+            color: color.with_alpha(((want - laid) / (1.0 - laid)) as f32),
+            width: 2.0 * r * half,
+            transform: unsquash,
+        });
+        laid = want;
+    }
+    (ops, laid)
+}
+
+/// The colour that brings what already covers `laid` up to `want`.
+fn topped_up(color: Color, laid: f64, want: f64) -> Color {
+    let need = if laid >= 1.0 { 0.0 } else { ((want - laid) / (1.0 - laid)).clamp(0.0, 1.0) };
+    color.with_alpha(need as f32)
+}
+
+fn body(path: &BezPath, color: Color) -> Op {
+    Op::Fill { path: path.clone(), color, even_odd: false }
+}
+
+/// Fill `path` at `alpha` **in place of** what is there: the ramp's strokes lie
+/// on both sides of the edge and do not reach the middle, so a see-through body
+/// laid over them would come out darker round its rim.
+fn body_instead(path: &BezPath, color: Color, alpha: f64, room: Rect) -> Vec<Op> {
+    let fill = body(path, color.with_alpha(alpha as f32));
+    if alpha >= 1.0 {
+        return vec![fill];
+    }
+    vec![Op::PushErase(room), body(path, Color::BLACK), Op::PopClip, fill]
+}
+
+/// **A glow round artwork that will be drawn over it**: only the part outside
+/// is ever seen, and that part is exact.
+fn glow_ring(path: &BezPath, color: Color, soft: Soft) -> Vec<Op> {
+    let solid = f64::from(color.components[3]);
+    if path.elements().is_empty() {
         return Vec::new();
     }
+    let (mut ops, laid) = ramp(path, color, soft, |d| solid * soft.strong(falloff(d, soft.quality)));
+    ops.push(body(path, topped_up(color, laid, solid * soft.strong(1.0))));
+    ops
+}
 
-    // Subject minus hole, as one even-odd path: the two boundaries together,
-    // filled even-odd, is the region between them. No boolean needed — and
-    // where they do not overlap at all, even-odd still gives the right answer.
-    let mut ring = subject.clone();
-    for element in hole.elements() {
-        ring.push(*element);
+/// **The whole blurred silhouette**, for a shadow, whose own edge is in view.
+///
+/// Fading on the inside of the edge means taking colour away again, along every
+/// line in the path. That is right for a plain outline and draws the seams of a
+/// figure built from overlapping parts, so such a silhouette stays full inside
+/// and fades outwards only.
+fn halo(path: &BezPath, color: Color, soft: Soft) -> Vec<Op> {
+    if path.elements().is_empty() {
+        return Vec::new();
     }
-
-    let bands = quality.bands();
-    let alphas = band_alphas(bands);
-    let (rx, ry) = (radius.0.max(0.0), radius.1.max(0.0));
-    let mut ops = Vec::with_capacity(bands + 1);
-
-    ops.push(Op::Fill {
-        path: ring,
+    let solid = f64::from(color.components[3]);
+    if soft.radius.0 <= 0.0 && soft.radius.1 <= 0.0 {
+        return vec![body(path, color.with_alpha((solid * soft.strong(1.0)) as f32))];
+    }
+    if !is_plain_outline(path) {
+        let room = room_for(path, soft.radius.0.max(soft.radius.1) * soft.quality.reach());
+        let mut ops = vec![Op::PushGroup(room)];
+        ops.extend(ramp(path, color, soft, |d| solid * soft.strong(2.0 * falloff(d, soft.quality))).0);
+        ops.extend(body_instead(path, color, solid * soft.strong(1.0), room));
+        ops.push(Op::PopClip);
+        return ops;
+    }
+    let room = room_for(path, soft.radius.0.max(soft.radius.1) * soft.quality.reach());
+    let mut ops = vec![Op::PushGroup(room)];
+    ops.extend(field(
+        path,
         color,
-        even_odd: true,
-    });
+        soft,
+        room,
+        |d| soft.strong(falloff(d, soft.quality)),
+        |e| soft.strong(1.0 - falloff(e, soft.quality)),
+    ));
+    ops.push(Op::PopClip);
+    ops
+}
 
-    if rx > 0.0 || ry > 0.0 {
-        // Soften along the hole's edge, which is where the shadow is darkest.
-        let (squash, unsquash, r) = anisotropy(rx, ry);
-        let squashed = squash * hole.clone();
-        for (i, alpha) in alphas.iter().enumerate() {
-            let width = 2.0 * r * (bands - i) as f64 / bands as f64;
-            ops.push(Op::Stroke {
-                path: squashed.clone(),
-                // Half strength: an inner edge is drawn over artwork rather
-                // than over the background, and a full-strength ramp on top of
-                // the colour it is shading reads as a smear.
-                color: color.multiply_alpha(*alpha as f32 * 0.5),
-                width,
-                transform: unsquash,
-            });
+/// Colour laid by distance from `path`'s edge: `outside(d)` beyond it,
+/// `inside(e)` within it, solid deep inside. Belongs in a group: the inside is
+/// reached by rubbing out.
+fn field(
+    path: &BezPath,
+    color: Color,
+    soft: Soft,
+    room: Rect,
+    outside: impl Fn(f64) -> f64,
+    inside: impl Fn(f64) -> f64,
+) -> Vec<Op> {
+    let solid = f64::from(color.components[3]);
+    let deep = inside(soft.quality.reach()).clamp(0.0, 1.0);
+    let (mut ops, _) = ramp(path, color, soft, |d| solid * outside(d));
+    ops.extend(body_instead(path, color, solid * deep, room));
+    if deep > 0.0 {
+        let (rubbed, _) = ramp(path, Color::BLACK, soft, |e| 1.0 - inside(e) / deep);
+        if !rubbed.is_empty() {
+            ops.push(Op::PushErase(room));
+            ops.push(Op::PushClip(path.clone()));
+            ops.extend(rubbed);
+            ops.push(Op::PopClip);
+            ops.push(Op::PopClip);
         }
     }
     ops
+}
+
+/// Colour everywhere `subject` covers and the blurred `hole` does not. This is
+/// an inner shadow and an inner glow.
+fn inner_edge(subject: &BezPath, hole: &BezPath, color: Color, soft: Soft) -> Vec<Op> {
+    if subject.elements().is_empty() {
+        return Vec::new();
+    }
+    let room = room_for(subject, 1.0);
+    let kept = |covered: f64| 1.0 - soft.strong(1.0 - covered);
+    let mut ops = vec![Op::PushClip(subject.clone()), Op::PushGroup(room), body(&room.to_path(1e-3), color)];
+    ops.push(Op::PushErase(room));
+    ops.extend(field(
+        hole,
+        Color::BLACK,
+        soft,
+        room,
+        |d| kept(falloff(d, soft.quality)),
+        |e| kept(1.0 - falloff(e, soft.quality)),
+    ));
+    ops.extend([Op::PopClip, Op::PopClip, Op::PopClip]);
+    ops
+}
+
+/// The blurred `one` where the blurred `other` is not: one side of a bevel.
+fn one_without_the_other(one: &BezPath, other: &BezPath, color: Color, soft: Soft, room: Rect) -> Vec<Op> {
+    let plain = Soft { strength: 1.0, ..soft };
+    let blurred = |path: &BezPath, color: Color, soft: Soft| {
+        field(
+            path,
+            color,
+            soft,
+            room,
+            move |d| soft.strong(falloff(d, soft.quality)),
+            move |e| soft.strong(1.0 - falloff(e, soft.quality)),
+        )
+    };
+    let mut ops = vec![Op::PushGroup(room)];
+    ops.extend(blurred(one, color, soft));
+    ops.push(Op::PushErase(room));
+    ops.extend(blurred(other, Color::BLACK, plain));
+    ops.extend([Op::PopClip, Op::PopClip]);
+    ops
+}
+
+/// `ops` with the artwork cut out of them, as much as it is seen.
+fn cut_out(ops: Vec<Op>, shape: &BezPath, faint: &[Faint], reach: f64) -> Vec<Op> {
+    let room = std::iter::once(shape)
+        .chain(faint.iter().map(|f| &f.path))
+        .filter(|path| !path.elements().is_empty())
+        .map(|path| room_for(path, reach))
+        .reduce(|a, b| a.union(b))
+        .unwrap_or_default();
+    let mut out = vec![Op::PushGroup(room)];
+    out.extend(ops);
+    out.push(Op::PushErase(room));
+    out.push(body(shape, Color::BLACK));
+    out.extend(faint.iter().map(|f| f.painted(&f.path, Color::BLACK, |seen| seen)));
+    out.extend([Op::PopClip, Op::PopClip]);
+    out
+}
+
+fn room_for(path: &BezPath, reach: f64) -> Rect {
+    path.bounding_box().inflate(reach + 2.0, reach + 2.0)
+}
+
+fn reach_of(kind: &FilterKind) -> f64 {
+    kind.reach()
+}
+
+/// Is every line of `path` really an edge of the picture it fills? Holes are;
+/// one part lying over another is not.
+pub fn is_plain_outline(path: &BezPath) -> bool {
+    const MANY: usize = 48;
+    let mut parts: Vec<(Rect, bool)> = Vec::new();
+    for sub in path.elements().split_inclusive(|el| matches!(el, buzz_geom::PathEl::ClosePath)) {
+        // An open subpath runs on to the next `MoveTo`.
+        for piece in split_at_moves(sub) {
+            if parts.len() == MANY {
+                return false;
+            }
+            let piece = BezPath::from_vec(piece.to_vec());
+            parts.push((piece.bounding_box(), piece.area() >= 0.0));
+        }
+    }
+    parts.iter().enumerate().all(|(i, (a, way))| {
+        parts[i + 1..].iter().all(|(b, other)| way != other || a.intersect(*b).is_zero_area())
+    })
+}
+
+fn split_at_moves(elements: &[buzz_geom::PathEl]) -> Vec<&[buzz_geom::PathEl]> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (i, el) in elements.iter().enumerate() {
+        if i > from && matches!(el, buzz_geom::PathEl::MoveTo(_)) {
+            out.push(&elements[from..i]);
+            from = i;
+        }
+    }
+    if elements[from..].len() > 1 {
+        out.push(&elements[from..]);
+    }
+    out
 }
 
 /// Blur one filled path: a stack of offset copies from shrunk to grown.
@@ -406,8 +732,13 @@ pub fn blur_ops(
         }];
     }
 
+    // Most shapes are one plain outline, and the soft edge of that is strokes
+    // and an eraser: finer steps than copies could afford, and no booleans.
+    if is_plain_outline(path) {
+        return halo(path, color, Soft { radius: (rx, ry), quality, strength: 1.0 });
+    }
+
     let bands = quality.bands();
-    let alphas = band_alphas(bands);
     let opts = BooleanOptions {
         tolerance,
         ..BooleanOptions::default()
@@ -415,11 +746,24 @@ pub fn blur_ops(
     let (squash, unsquash, r) = anisotropy(rx, ry);
     let squashed = squash * path.clone();
 
-    // From +r (outermost, faintest) down to -r (the opaque core).
+    // From the outermost, faintest copy down to the solid core, laid so that
+    // together they follow Animate's falloff on both sides of the edge.
+    let reach = quality.reach();
+    let mut laid = 0.0;
     let mut ops = Vec::with_capacity(bands);
-    for (i, alpha) in alphas.iter().enumerate() {
-        let t = (bands - i) as f64 / bands as f64; // 1 .. 1/bands
-        let offset = r * (2.0 * t - 1.0);
+    for i in 0..bands {
+        let at = |step: f64| reach * (1.0 - 2.0 * step / bands as f64);
+        let middle = at(i as f64 + 0.5);
+        let want = if i + 1 == bands {
+            1.0
+        } else if middle >= 0.0 {
+            falloff(middle, quality)
+        } else {
+            1.0 - falloff(-middle, quality)
+        };
+        let alpha = (want - laid) / (1.0 - laid);
+        laid = want;
+        let offset = r * at(i as f64);
         let grown = if offset.abs() < 1e-9 {
             squashed.clone()
         } else {
@@ -432,7 +776,7 @@ pub fn blur_ops(
         }
         ops.push(Op::Fill {
             path: unsquash * grown,
-            color: color.multiply_alpha(*alpha as f32),
+            color: color.multiply_alpha(alpha as f32),
             even_odd: false,
         });
     }
@@ -467,15 +811,6 @@ fn band_alphas(bands: usize) -> Vec<f64> {
     out
 }
 
-/// Colour at a filter's strength.
-///
-/// Animate's Strength is a percentage that can exceed 100; beyond full opacity
-/// it darkens by stacking, which here is simply a clamp — a shadow cannot be
-/// more opaque than opaque.
-fn with_strength(color: Color, strength: f64) -> Color {
-    color.multiply_alpha(strength.clamp(0.0, 1.0) as f32)
-}
-
 /// Squash and unsquash transforms that turn an elliptical blur into a round
 /// one, and the radius to use in that round space.
 fn anisotropy(rx: f64, ry: f64) -> (Affine, Affine, f64) {
@@ -508,6 +843,53 @@ mod tests {
 
     /// The ramp must actually reach opacity, and never overshoot: an alpha
     /// outside `0..=1` is a colour the renderer cannot draw.
+    fn last_fill(ops: &[Op]) -> &BezPath {
+        ops.iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::Fill { path, .. } => Some(path),
+                _ => None,
+            })
+            .expect("the effect has a body")
+    }
+
+    fn opens(op: &Op) -> bool {
+        matches!(op, Op::PushClip(_) | Op::PushGroup(_) | Op::PushErase(_))
+    }
+
+    /// **The falloff is Animate's**: what it laid outside a 60-unit square,
+    /// read off its own picture (2026-12-24) for a 20-unit glow at each
+    /// quality, a unit at a time from the edge.
+    #[test]
+    fn the_falloff_is_what_animate_draws() {
+        let high = [0.47, 0.43, 0.4, 0.36, 0.32, 0.29, 0.25, 0.22, 0.19, 0.16, 0.14, 0.12, 0.1, 0.08, 0.07, 0.05, 0.04, 0.03, 0.02, 0.02, 0.01];
+        // Twice the strength at Low, half the alpha at Medium.
+        let low = [0.94, 0.84, 0.74, 0.64, 0.53, 0.43, 0.33, 0.23, 0.13, 0.02, 0.0];
+        let medium = [0.24, 0.21, 0.19, 0.17, 0.15, 0.13, 0.11, 0.09, 0.08, 0.07, 0.05, 0.04, 0.03, 0.02, 0.02, 0.01, 0.01, 0.0];
+        for (measured, quality, by) in [(&high[..], Quality::High, 1.0), (&low[..], Quality::Low, 2.0), (&medium[..], Quality::Medium, 0.5)] {
+            for (at, want) in measured.iter().enumerate() {
+                let ours = by * falloff((at as f64 + 0.5) / 20.0, quality);
+                assert!((ours - want).abs() < 0.035, "{quality:?}, {at} units out: {ours:.3}, Animate {want}");
+            }
+        }
+    }
+
+    /// A figure made of overlapping parts is not rubbed out along the lines
+    /// where they overlap; a shape with a hole in it is one plain outline.
+    #[test]
+    fn only_a_plain_outline_fades_inwards() {
+        let part = |x: f64| Rect::new(x, 0.0, x + 60.0, 60.0).to_path(1e-9);
+        let mut overlapping = part(0.0);
+        overlapping.extend(part(40.0));
+        let mut apart = part(0.0);
+        apart.extend(part(90.0));
+        let mut holed = part(0.0);
+        holed.extend(Rect::new(20.0, 20.0, 40.0, 40.0).to_path(1e-9).reverse_subpaths());
+        assert!(!is_plain_outline(&overlapping));
+        assert!(is_plain_outline(&apart));
+        assert!(is_plain_outline(&holed));
+    }
+
     #[test]
     fn the_ramp_climbs_from_nothing_to_opaque() {
         for bands in [1usize, 4, 8, 14, 40] {
@@ -566,11 +948,9 @@ mod tests {
         assert!(!painted.behind.is_empty());
         assert!(!painted.hide_subject);
 
-        // The shadow's body is the last op, and it sits down and to the right
-        // of the artwork — the default 45° angle.
-        let Some(Op::Fill { path, .. }) = painted.behind.last() else {
-            panic!("the shadow should end with its body: {:?}", painted.behind);
-        };
+        // The shadow's body sits down and to the right of the artwork — the
+        // default 45° angle.
+        let path = last_fill(&painted.behind);
         let bounds = path.bounding_box();
         assert!(bounds.x0 > 0.0 && bounds.y0 > 0.0, "{bounds:?}");
     }
@@ -583,9 +963,7 @@ mod tests {
             *angle = std::f64::consts::PI;
         }
         let painted = build(&filters(west), &square());
-        let Some(Op::Fill { path, .. }) = painted.behind.last() else {
-            panic!()
-        };
+        let path = last_fill(&painted.behind);
         assert!(
             path.bounding_box().x0 < 0.0,
             "a shadow to the west should fall left of the artwork"
@@ -644,7 +1022,7 @@ mod tests {
         let pushes = painted
             .over
             .iter()
-            .filter(|op| matches!(op, Op::PushClip(_)))
+            .filter(|op| opens(op))
             .count();
         let pops = painted
             .over
@@ -664,7 +1042,7 @@ mod tests {
             let mut depth = 0i32;
             for op in ops.iter() {
                 match op {
-                    Op::PushClip(_) => depth += 1,
+                    op if opens(op) => depth += 1,
                     Op::PopClip => depth -= 1,
                     _ => {}
                 }
@@ -739,29 +1117,23 @@ mod tests {
     /// must be bigger than the shape and fainter than the core.
     #[test]
     fn a_blur_spreads_outwards_and_fades() {
-        let ops = blur_ops(&square(), Color::BLACK, (10.0, 10.0), Quality::Low, 0.01);
-        assert!(ops.len() > 1, "a blur should be a ramp: {}", ops.len());
-
-        let Op::Fill { path, color, .. } = &ops[0] else {
-            panic!("expected a fill")
+        // A plain outline is softened by strokes and an eraser...
+        let ops = blur_ops(&square(), Color::BLACK, (10.0, 10.0), Quality::Medium, 0.01);
+        let Some(Op::Stroke { width, color, .. }) = ops.iter().find(|op| matches!(op, Op::Stroke { .. })) else {
+            panic!("a blur should be a ramp: {ops:?}")
         };
-        let outer = path.bounding_box();
-        assert!(
-            outer.x0 < -5.0 && outer.x1 > 105.0,
-            "the outermost band should be grown: {outer:?}"
-        );
-        assert!(
-            color.components[3] < 0.5,
-            "the outermost band should be faint: {color:?}"
-        );
+        assert!((width - 20.0).abs() < 1e-9 && color.components[3] < 0.1, "widest first and faint: {width} {color:?}");
+        assert!(ops.iter().any(|op| matches!(op, Op::PushErase(_))), "it fades inside its edge as well");
 
-        let Op::Fill { color: core, .. } = ops.last().unwrap() else {
-            panic!()
+        // ...and parts lying over each other by copies from grown to shrunk.
+        let mut parts = square();
+        parts.extend(Rect::new(50.0, 50.0, 200.0, 200.0).to_path(1e-9));
+        let ops = blur_ops(&parts, Color::BLACK, (10.0, 10.0), Quality::Medium, 0.01);
+        let (Some(Op::Fill { path: outer, color: faint, .. }), Some(Op::Fill { path: core, color: solid, .. })) = (ops.first(), ops.last()) else {
+            panic!("{ops:?}")
         };
-        assert!(
-            core.components[3] > color.components[3],
-            "the core should be more opaque than the edge"
-        );
+        assert!(outer.bounding_box().x0 < -9.0 && core.bounding_box().x0 > 5.0);
+        assert!(solid.components[3] > faint.components[3]);
     }
 
     /// A shape thinner than the blur has no opaque core left, and must not

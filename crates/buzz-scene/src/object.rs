@@ -122,11 +122,11 @@ impl Paint {
         match (self, other) {
             (Self::Solid(a), Self::Solid(b)) => Self::Solid(crate::gradient::lerp_color(*a, *b, t)),
             (Self::Gradient(a), Self::Gradient(b)) => Self::Gradient(Arc::new(a.lerp(b, t))),
-            // A solid tweening to a gradient, or the reverse. Interpolating the
-            // flat colour towards the gradient's average would move the colour
-            // and then jump to a ramp at the far end, which reads as a glitch
-            // rather than as a transition. It switches instead, at the halfway
-            // point, the way the spread mode does.
+            // A flat colour is a ramp of that one colour, so it grows into the
+            // other's ramp, as in Animate, rather than jumping halfway.
+            (Self::Solid(a), Self::Gradient(b)) => Self::Gradient(Arc::new(b.all_one(*a).lerp(b, t))),
+            (Self::Gradient(a), Self::Solid(b)) => Self::Gradient(Arc::new(a.lerp(&a.all_one(*b), t))),
+            // A picture has nothing in between: it switches halfway.
             (a, b) => {
                 if t < 0.5 {
                     a.clone()
@@ -229,6 +229,69 @@ pub enum StrokeDash {
     Dotted,
 }
 
+/// The end of a line: Animate's Cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StrokeCap {
+    #[default]
+    Round,
+    /// Cut off where the line ends.
+    None,
+    /// Cut off half a line's width past it.
+    Square,
+}
+
+/// A corner of a line: Animate's Join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StrokeJoin {
+    #[default]
+    Round,
+    Miter,
+    Bevel,
+}
+
+/// **How a line ends, turns and breaks up** (2026-12-24). Every line was
+/// round-ended and round-cornered, with one dash for each width; Animate's
+/// Cap, Join, Miter and dash lengths came in from a FLA and were dropped.
+/// The default is what every line was.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StrokeEnds {
+    pub cap: StrokeCap,
+    pub join: StrokeJoin,
+    /// How many times the line's width a miter may reach before it is cut off.
+    pub miter: f64,
+    /// Dash and gap, or for dots the second alone, the space between them. In
+    /// the shape's own units; zero for a pattern that goes with the width.
+    pub dash: [f64; 2],
+}
+
+impl Default for StrokeEnds {
+    fn default() -> Self {
+        Self { cap: StrokeCap::Round, join: StrokeJoin::Round, miter: 3.0, dash: [0.0; 2] }
+    }
+}
+
+impl StrokeEnds {
+    /// A pen of this `width`, for [`buzz_geom::outline_stroke`].
+    pub fn pen(&self, width: f64) -> buzz_geom::StrokeStyle {
+        let pen = buzz_geom::StrokeStyle::new(width);
+        if *self == Self::default() {
+            return pen;
+        }
+        let cap = match self.cap {
+            StrokeCap::Round => kurbo::Cap::Round,
+            StrokeCap::None => kurbo::Cap::Butt,
+            StrokeCap::Square => kurbo::Cap::Square,
+        };
+        let join = match self.join {
+            StrokeJoin::Round => kurbo::Join::Round,
+            StrokeJoin::Miter => kurbo::Join::Miter,
+            StrokeJoin::Bevel => kurbo::Join::Bevel,
+        };
+        buzz_geom::StrokeStyle { join, start_cap: cap, end_cap: cap, miter_limit: self.miter.clamp(1.0, 60.0), ..pen }
+    }
+}
+
 /// How a shape's outline is painted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrokeSpec {
@@ -241,6 +304,8 @@ pub struct StrokeSpec {
     pub swatch: Option<crate::SwatchId>,
     /// Solid, dashed or dotted. See [`Self::dashed`].
     pub dash: StrokeDash,
+    /// Its caps, corners and dash lengths.
+    pub ends: StrokeEnds,
 }
 
 impl StrokeSpec {
@@ -251,6 +316,7 @@ impl StrokeSpec {
             hairline: false,
             swatch: None,
             dash: StrokeDash::default(),
+            ends: StrokeEnds::default(),
         }
     }
 
@@ -262,6 +328,7 @@ impl StrokeSpec {
             hairline: false,
             swatch: Some(swatch),
             dash: StrokeDash::default(),
+            ends: StrokeEnds::default(),
         }
     }
 
@@ -272,6 +339,7 @@ impl StrokeSpec {
             hairline: false,
             swatch: None,
             dash: StrokeDash::default(),
+            ends: StrokeEnds::default(),
         }
     }
 
@@ -282,6 +350,7 @@ impl StrokeSpec {
             hairline: true,
             swatch: None,
             dash: StrokeDash::default(),
+            ends: StrokeEnds::default(),
         }
     }
 
@@ -299,7 +368,15 @@ impl StrokeSpec {
     /// `Solid` borrows `path` unchanged — nothing clones or changes for the
     /// common case, which is every stroke before this existed.
     pub fn dashed<'a>(&self, path: &'a BezPath, width: f64) -> std::borrow::Cow<'a, BezPath> {
+        let [on, off] = self.ends.dash.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
         match self.dash {
+            StrokeDash::Dashed if on + off > 0.0 => {
+                std::borrow::Cow::Owned(buzz_geom::dash_lengths(path, on.max(0.01), off.max(0.01)))
+            }
+            // Animate's Dot Spacing is the clear space between two dots.
+            StrokeDash::Dotted if off > 0.0 => {
+                std::borrow::Cow::Owned(buzz_geom::dash_lengths(path, 0.01 * width.max(1e-6), width + off))
+            }
             StrokeDash::Solid => std::borrow::Cow::Borrowed(path),
             StrokeDash::Dashed => {
                 std::borrow::Cow::Owned(buzz_geom::dash_path(path, buzz_geom::DashPattern::Dashed, width))
@@ -825,6 +902,71 @@ pub fn restyle_runs(
         out.push(run);
     }
     prune_and_merge_runs(out)
+}
+
+/// **Fill every gap `TextData::runs` leaves against the base**, so the result
+/// is a full, gapless, sorted partition of `content` — one entry per
+/// contiguous segment, paired with the colour it paints in (a run's own, or
+/// `base_color` where nothing overrides it). What
+/// [`buzz_text::outline_runs`] lays out and the editor
+/// turns into one shape per segment.
+pub fn partition_text_runs(
+    content: &str,
+    base_size: f64,
+    base_font: Option<&str>,
+    base_style: buzz_text::FontStyle,
+    base_color: Color,
+    runs: &[TextRun],
+) -> Vec<(buzz_text::TextSpan, Color)> {
+    let len = content.chars().count();
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&TextRun> = runs.iter().collect();
+    sorted.sort_by_key(|r| r.start);
+
+    let base_span = |start: usize, end: usize| {
+        (
+            buzz_text::TextSpan {
+                start,
+                end,
+                size: base_size,
+                font: base_font.map(str::to_string),
+                style: base_style,
+            },
+            base_color,
+        )
+    };
+
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for run in sorted {
+        let start = run.start.min(len);
+        let end = run.end.min(len);
+        if start > at {
+            out.push(base_span(at, start));
+        }
+        if end > start {
+            out.push((
+                buzz_text::TextSpan {
+                    start,
+                    end,
+                    size: run.size.unwrap_or(base_size),
+                    font: run.font.clone().or_else(|| base_font.map(str::to_string)),
+                    style: buzz_text::FontStyle::new(
+                        run.bold.unwrap_or(base_style.bold),
+                        run.italic.unwrap_or(base_style.italic),
+                    ),
+                },
+                run.color.unwrap_or(base_color),
+            ));
+            at = at.max(end);
+        }
+    }
+    if at < len {
+        out.push(base_span(at, len));
+    }
+    out
 }
 
 /// Drop a run left recording nothing, then fuse adjacent runs that ended up

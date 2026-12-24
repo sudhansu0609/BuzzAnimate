@@ -704,7 +704,7 @@ pub fn frame_the_shot(scene: &mut Scene, directed: &DirectedScene) -> usize {
     // Where an actor is, and how tall, at a frame.
     let look_at = |scene: &Scene, actor: usize, frame: u32| -> Option<(Point, f64)> {
         let (layer, _) = directed.staged.cast.get(actor)?;
-        let bounds = scene.layers().get(*layer)?.bounds_at(frame)?;
+        let bounds = scene.layer_bounds_at(*layer, frame)?;
         Some((bounds.center(), bounds.height().max(1.0)))
     };
 
@@ -714,6 +714,8 @@ pub fn frame_the_shot(scene: &mut Scene, directed: &DirectedScene) -> usize {
     fn push(keys: &mut Vec<CameraKey>, frame: u32, at: Point, zoom: f64) {
         let mut key = CameraKey::new(frame, at);
         key.zoom = zoom;
+        // The directed camera moves between its keys, as it always did.
+        key.tween = true;
         keys.push(key);
     }
 

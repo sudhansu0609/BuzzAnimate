@@ -179,6 +179,7 @@ fn build(doc: &PdfDocument) -> Result<(Scene, ImportReport), ImportError> {
             // Animate has no keyframe colour effect; every imported keyframe is plain.
             color: buzz_scene::ColorTransform::default(),
             generated: false,
+            stamp: None,
             start: index as u32,
             objects: std::sync::Arc::new(objects),
             label: None,

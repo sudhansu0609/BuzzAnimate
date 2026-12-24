@@ -635,6 +635,8 @@ dependencies = [
  "buzz-text",
  "kurbo",
  "peniko",
+ "serde",
+ "serde_json",
  "thiserror 2.0.20",
 ]
 
@@ -835,6 +837,7 @@ dependencies = [
  "buzz-audio",
  "buzz-geom",
  "buzz-scene",
+ "buzz-text",
  "flate2",
  "kurbo",
  "peniko",
@@ -881,6 +884,7 @@ dependencies = [
  "kurbo",
  "peniko",
  "pollster 1.0.1",
+ "rayon",
  "serde",
  "thiserror 2.0.20",
  "tracing",

@@ -54,6 +54,14 @@ pub struct Keyframe {
     /// Written by the automation (breathing from Add Life, casting, a mood),
     /// not by hand; a move of the character carries across it.
     pub generated: bool,
+    /// **Proof this keyframe is still exactly what the automation wrote**
+    /// (KEEP_EDITS_AND_ACTING_PLAN A1): a fingerprint of the artwork and tween
+    /// as written, so a later re-run can tell an untouched generated key from
+    /// one the user has since moved, rotated, retimed or redrawn — without any
+    /// edit route having to clear anything itself. `None` on every keyframe a
+    /// person's own edit made or touched (copy, duplicate, insert-keyframe,
+    /// and anything that is not automation).
+    pub stamp: Option<GeneratedStamp>,
 }
 
 impl Keyframe {
@@ -67,6 +75,7 @@ impl Keyframe {
             sound: None,
             color: crate::ColorTransform::default(),
             generated: false,
+            stamp: None,
         }
     }
 
@@ -74,6 +83,430 @@ impl Keyframe {
     pub fn is_blank(&self) -> bool {
         self.objects.is_empty()
     }
+
+    /// **A fingerprint of this keyframe's own artwork and tween**, stable
+    /// across runs and platforms: two documents built the same way hash the
+    /// same, and a save/load round trip hashes the same (`-0.0` reads as
+    /// `0.0`). Per object: id, transform (rounded to 1e-3), pivot, visibility,
+    /// locked, filters, blend, spatial, modifiers, text, turnaround (each
+    /// only when not default), an instance's colour effect, symbol, first
+    /// frame, loop mode and `sync_to_root`; a non-instance's shape proxy
+    /// (kind, element count, bounds rounded to 1e-2) plus its real content —
+    /// path points (rounded 1e-2, word by word rather than byte by byte),
+    /// fill, stroke and blend for a shape, each child recursed into for a
+    /// group, the pose for an armature, the handles for a warp. Plus the
+    /// tween's kind, easing, extra rotations and orient-to-path, any custom
+    /// ease curve, and the keyframe's own colour effect. Does not look at
+    /// `start`, `label`, `sound`, `generated` or `stamp` itself — none of
+    /// them are "the artwork" (KEEP_EDITS_AND_ACTING_PLAN R2).
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = Fnv1a::new();
+        h.u64(self.objects.len() as u64);
+        for o in self.objects.iter() {
+            fingerprint_object(&mut h, o);
+        }
+        h.u8(self.tween.kind as u8);
+        fingerprint_easing(&mut h, self.tween.easing);
+        h.i64(i64::from(self.tween.extra_rotations));
+        h.bool(self.tween.orient_to_path);
+        match &self.ease_curve {
+            Some(set) => {
+                h.u8(1);
+                fingerprint_easing_set(&mut h, set);
+            }
+            None => h.u8(0),
+        }
+        fingerprint_color(&mut h, &self.color);
+        h.finish()
+    }
+
+    /// Has nothing changed since the automation wrote this keyframe? `false`
+    /// with no stamp at all — a keyframe a person's own edit ever touched.
+    pub fn is_untouched(&self) -> bool {
+        self.stamp.is_some_and(|s| s.hash == self.fingerprint())
+    }
+}
+
+/// A keyframe's proof that it is still exactly what the automation wrote it
+/// as (see [`Keyframe::fingerprint`] and [`Keyframe::is_untouched`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeneratedStamp {
+    /// The keyframe's [`Keyframe::fingerprint`] at the moment it was written.
+    pub hash: u64,
+    /// Where the character stood when this keyframe was written — the root
+    /// layer's own [`crate::Affine`] coefficients, body/root layer only;
+    /// `None` on every other keyframe, which has no placement of its own.
+    pub placed: Option<[f64; 6]>,
+    /// **The body object's own transform, exactly as written** (root/body
+    /// key only; `None` everywhere else) — KEEP_EDITS_AND_ACTING_PLAN R4.
+    /// Measured against the key's *current* own transform, this is what lets
+    /// a later edit's real move be told apart from one that only turns the
+    /// character about its own pivot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrote: Option<[f64; 6]>,
+}
+
+/// A small, explicit FNV-1a: stable across runs and platforms, unlike
+/// `DefaultHasher` (randomised per process) or a native-endian `Hasher`.
+struct Fnv1a(u64);
+
+impl Fnv1a {
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    fn byte(&mut self, b: u8) {
+        self.0 ^= u64::from(b);
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    fn bytes(&mut self, bs: &[u8]) {
+        for &b in bs {
+            self.byte(b);
+        }
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.byte(v);
+    }
+
+    fn bool(&mut self, v: bool) {
+        self.byte(u8::from(v));
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    fn i64(&mut self, v: i64) {
+        self.u64(v as u64);
+    }
+
+    /// A float rounded onto a grid of `step` before hashing, so save/load and
+    /// tiny arithmetic noise never change the hash, and `-0.0` hashes as `0.0`.
+    fn rounded(&mut self, v: f64, step: f64) {
+        let q = if v.is_finite() { (v / step).round() } else { 0.0 };
+        self.i64(q as i64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+fn fingerprint_color(h: &mut Fnv1a, c: &crate::ColorTransform) {
+    for v in c.multiply {
+        h.rounded(f64::from(v), 1e-3);
+    }
+    for v in c.add {
+        h.rounded(f64::from(v), 1e-3);
+    }
+}
+
+fn fingerprint_easing(h: &mut Fnv1a, easing: crate::tween::Easing) {
+    use crate::tween::{EaseForm, Easing};
+    let form = |f: EaseForm| f as u8;
+    match easing {
+        Easing::Linear => h.u8(0),
+        Easing::Strength(a) => {
+            h.u8(1);
+            h.rounded(a, 1e-3);
+        }
+        Easing::CubicBezier { x1, y1, x2, y2 } => {
+            h.u8(2);
+            for v in [x1, y1, x2, y2] {
+                h.rounded(v, 1e-3);
+            }
+        }
+        Easing::Elastic { form: f, oscillations } => {
+            h.u8(3);
+            h.u8(form(f));
+            h.rounded(oscillations, 1e-3);
+        }
+        Easing::Bounce { form: f, bounces } => {
+            h.u8(4);
+            h.u8(form(f));
+            h.u64(u64::from(bounces));
+        }
+    }
+}
+
+/// The curve lists of an [`crate::tween::EasingSet`], each only when set.
+fn fingerprint_easing_set(h: &mut Fnv1a, set: &crate::tween::EasingSet) {
+    let curve = |h: &mut Fnv1a, c: &Option<std::sync::Arc<[buzz_geom::Point]>>| match c {
+        Some(points) => {
+            h.u8(1);
+            h.u64(points.len() as u64);
+            for p in points.iter() {
+                h.rounded(p.x, 1e-3);
+                h.rounded(p.y, 1e-3);
+            }
+        }
+        None => h.u8(0),
+    };
+    curve(h, &set.all);
+    curve(h, &set.position);
+    curve(h, &set.rotation);
+    curve(h, &set.scale);
+}
+
+/// Per-object part of [`Keyframe::fingerprint`] (KEEP_EDITS_AND_ACTING_PLAN R2).
+fn fingerprint_object(h: &mut Fnv1a, o: &Object) {
+    h.u64(o.id.0);
+    for v in o.transform.as_coeffs() {
+        h.rounded(v, 1e-3);
+    }
+    match o.pivot {
+        Some(p) => {
+            h.u8(1);
+            h.rounded(p.x, 1e-3);
+            h.rounded(p.y, 1e-3);
+        }
+        None => h.u8(0),
+    }
+    h.bool(o.visible);
+    h.bool(o.locked);
+    if o.filters.is_empty() {
+        h.u8(0);
+    } else {
+        h.u8(1);
+        for f in &o.filters {
+            h.bytes(format!("{f:?}").as_bytes());
+        }
+    }
+    if o.blend == buzz_fx::Blend::default() {
+        h.u8(0);
+    } else {
+        h.u8(1);
+        h.u8(o.blend as u8);
+    }
+    if o.spatial.is_flat() {
+        h.u8(0);
+    } else {
+        h.u8(1);
+        h.rounded(o.spatial.rotation_x, 1e-3);
+        h.rounded(o.spatial.rotation_y, 1e-3);
+        h.rounded(o.spatial.rotation_z, 1e-3);
+        h.rounded(o.spatial.z, 1e-3);
+    }
+    if o.modifiers.is_empty() {
+        h.u8(0);
+    } else {
+        h.u8(1);
+        for m in &o.modifiers {
+            h.bytes(format!("{m:?}").as_bytes());
+        }
+    }
+    match &o.text {
+        Some(t) => {
+            h.u8(1);
+            h.bytes(format!("{t:?}").as_bytes());
+        }
+        None => h.u8(0),
+    }
+    if o.turnaround.is_empty() {
+        h.u8(0);
+    } else {
+        h.u8(1);
+        h.bytes(format!("{:?}", o.turnaround.views()).as_bytes());
+    }
+    match o.instance() {
+        Some(i) => {
+            h.u8(1);
+            h.u64(i.symbol.0);
+            h.u64(u64::from(i.first_frame));
+            h.u64(i.last_frame.map_or(0, |f| 1 + u64::from(f)));
+            h.u8(i.loop_mode as u8);
+            h.bool(i.sync_to_root);
+            h.u8(i.placed_as.map_or(0, |k| 1 + k as u8));
+            fingerprint_color(h, &i.color);
+        }
+        None => {
+            h.u8(0);
+            let (kind, elements) = shape_proxy_tag(&o.kind);
+            h.u8(kind);
+            h.u64(elements);
+            let b = o.local_bounds();
+            for v in [b.x0, b.y0, b.x1, b.y1] {
+                h.rounded(v, 1e-2);
+            }
+            fingerprint_shape_kind(h, &o.kind);
+        }
+    }
+}
+
+/// `(kind tag, a cheap count of how much is on it)` for a non-instance
+/// object, the shape proxy [`Keyframe::fingerprint`] uses in place of reading
+/// its geometry in full.
+fn shape_proxy_tag(kind: &crate::object::ObjectKind) -> (u8, u64) {
+    use crate::object::ObjectKind;
+    match kind {
+        ObjectKind::Shape(s) => (0, s.path.elements().len() as u64),
+        ObjectKind::Group(children) => (1, children.len() as u64),
+        ObjectKind::Instance(_) => (2, 0),
+        ObjectKind::Armature(a) => (3, a.armature.bones.len() as u64),
+        ObjectKind::Warp(w) => (4, w.handles.len() as u64),
+    }
+}
+
+/// **The real content** behind [`shape_proxy_tag`]'s cheap count
+/// (KEEP_EDITS_AND_ACTING_PLAN R2): a shape's own path, fill, stroke and
+/// blend; each child of a group, recursed into whole; an armature's pose (its
+/// bones' own angles); a warp's handles, where the user has moved them.
+fn fingerprint_shape_kind(h: &mut Fnv1a, kind: &crate::object::ObjectKind) {
+    use crate::object::ObjectKind;
+    match kind {
+        ObjectKind::Shape(s) => fingerprint_shape_data(h, s),
+        ObjectKind::Group(children) => {
+            for c in children.iter() {
+                fingerprint_object(h, c);
+            }
+        }
+        ObjectKind::Armature(a) => {
+            for b in &a.armature.bones {
+                h.rounded(b.angle, 1e-3);
+            }
+        }
+        ObjectKind::Warp(w) => {
+            for handle in &w.handles {
+                h.rounded(handle.current.x, 1e-2);
+                h.rounded(handle.current.y, 1e-2);
+            }
+        }
+        ObjectKind::Instance(_) => {}
+    }
+}
+
+/// A shape's path (word by word, not byte by byte — a traced part can hold
+/// thousands of points), fill, stroke and blend.
+fn fingerprint_shape_data(h: &mut Fnv1a, s: &crate::object::ShapeData) {
+    for el in s.path.elements() {
+        fingerprint_path_el(h, *el);
+    }
+    h.u8(s.blend as u8);
+    match &s.fill {
+        Some(f) => {
+            h.u8(1);
+            h.u8(f.rule as u8);
+            fingerprint_paint(h, &f.paint);
+        }
+        None => h.u8(0),
+    }
+    match &s.stroke {
+        Some(st) => {
+            h.u8(1);
+            h.rounded(st.width, 1e-3);
+            h.bool(st.hairline);
+            h.u8(st.dash as u8);
+            fingerprint_paint(h, &st.paint);
+        }
+        None => h.u8(0),
+    }
+}
+
+fn fingerprint_path_el(h: &mut Fnv1a, el: buzz_geom::PathEl) {
+    let pt = |h: &mut Fnv1a, p: buzz_geom::Point| {
+        h.rounded(p.x, 1e-2);
+        h.rounded(p.y, 1e-2);
+    };
+    match el {
+        buzz_geom::PathEl::MoveTo(p) => {
+            h.u8(0);
+            pt(h, p);
+        }
+        buzz_geom::PathEl::LineTo(p) => {
+            h.u8(1);
+            pt(h, p);
+        }
+        buzz_geom::PathEl::QuadTo(a, b) => {
+            h.u8(2);
+            pt(h, a);
+            pt(h, b);
+        }
+        buzz_geom::PathEl::CurveTo(a, b, c) => {
+            h.u8(3);
+            pt(h, a);
+            pt(h, b);
+            pt(h, c);
+        }
+        buzz_geom::PathEl::ClosePath => h.u8(4),
+    }
+}
+
+/// A paint, reduced to the one colour it stands for — cheap, and enough to
+/// catch a fill or stroke that visibly changed.
+fn fingerprint_paint(h: &mut Fnv1a, p: &crate::object::Paint) {
+    for v in p.color().components {
+        h.rounded(f64::from(v), 1e-3);
+    }
+}
+
+/// **Whether a scope with no stamp at all already counts as the user's own**
+/// (A3/R1, KEEP_EDITS_AND_ACTING_PLAN): a character's body layers with not one
+/// stamp between them, or a chart layer with none, were either hand-animated
+/// or written by an older version, and the two cannot be told apart from the
+/// keys alone. `Keep`: every one of them is the user's. `Replace`: today's
+/// result (before A2) — none of them are, so the automation's own output
+/// stands untouched. Does not affect a scope that holds even one stamp: there,
+/// an unstamped or changed key is always the user's, whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Existing {
+    Keep,
+    Replace,
+}
+
+/// **A2's merge** (KEEP_EDITS_AND_ACTING_PLAN, R1 for `has_stamp`/`existing`):
+/// `after` is one layer's keyframes once the automation has cleared and
+/// rewritten `from..to`; `before` is the same layer exactly as it was before
+/// any of that — the snapshot taken once, at the outermost call. Returns
+/// `after` with the user's own keys put back, each exactly as it was,
+/// replacing whatever the automation wrote on its frame.
+///
+/// `has_stamp` says whether the *scope* this layer belongs to holds even one
+/// stamp after frame 0 — decided per character across every part layer for a
+/// body layer, per chart layer for a mouth or lid, not from this one layer's
+/// `before` alone (R1): a part layer with none of its own, in a character that
+/// has some elsewhere, is still judged as if it did.
+///
+/// A **user key** is one of `before`'s own: `start > 0`, inside `from..to`,
+/// not blank (a pose-switch blank keeps today's behaviour), and, with
+/// `has_stamp`, not [`Keyframe::is_untouched`] (an unstamped key always
+/// counts, whatever `existing` says — it must be the user's, since the
+/// automation stamps everything it writes); without it, every key when
+/// `existing` is [`Existing::Keep`], none when [`Existing::Replace`]. Shared
+/// with [`merge_user_keys`]'s own predicate so a caller (A3's status line)
+/// can count how many of `before`'s keys will be kept without redoing the
+/// merge.
+pub fn is_user_key(k: &Keyframe, from: u32, to: u32, has_stamp: bool, existing: Existing) -> bool {
+    k.start > 0 && k.start >= from && k.start < to && !k.is_blank() && if has_stamp { !k.is_untouched() } else { existing == Existing::Keep }
+}
+
+/// Between two neighbouring user keys with nothing untouched in `before` between
+/// them, the whole span is the user's: none of `after`'s keys there survive
+/// either — only ever keys the automation itself just wrote, since `after` is
+/// the result of a clear and a rewrite. A user key's own tween travels with
+/// it; the key before it, in `after`, already tweens into whatever key
+/// follows, so it keeps tweening into this one unmodified.
+pub fn merge_user_keys(before: &[Keyframe], after: Vec<Keyframe>, from: u32, to: u32, has_stamp: bool, existing: Existing) -> Vec<Keyframe> {
+    let user: Vec<&Keyframe> = before.iter().filter(|k| is_user_key(k, from, to, has_stamp, existing)).collect();
+    if user.is_empty() {
+        return after;
+    }
+    let cleared_spans: Vec<(u32, u32)> = user
+        .windows(2)
+        .filter(|w| !before.iter().any(|k| k.start > w[0].start && k.start < w[1].start && k.is_untouched()))
+        .map(|w| (w[0].start, w[1].start))
+        .collect();
+    let mut out: Vec<Keyframe> = after
+        .into_iter()
+        .filter(|k| !cleared_spans.iter().any(|&(a, b)| k.start > a && k.start < b))
+        .collect();
+    for uk in &user {
+        out.retain(|k| k.start != uk.start);
+        out.push((*uk).clone());
+    }
+    out.sort_by_key(|k| k.start);
+    out
 }
 
 /// What occupies a particular frame.
@@ -138,15 +571,15 @@ impl TweenSpan {
 fn carry_graphics_on(
     objects: &mut Arc<Vec<Arc<Object>>>,
     elapsed: u32,
-    graphics: &std::collections::HashMap<crate::SymbolId, u32>,
+    graphics: &std::collections::HashMap<crate::SymbolId, (crate::SymbolKind, u32)>,
 ) {
     let carried = |object: &Object| -> Option<u32> {
         let instance = object.instance()?;
-        let length = *graphics.get(&instance.symbol)?;
-        if instance.sync_to_root {
+        let (kind, length) = *graphics.get(&instance.symbol)?;
+        if instance.sync_to_root || !instance.placed_as.unwrap_or(kind).follows_parent_timeline() {
             return None;
         }
-        let shown = instance.resolve_frame(crate::SymbolKind::Graphic, elapsed, length);
+        let shown = instance.resolve_frame(kind, elapsed, length);
         (shown != instance.first_frame).then_some(shown)
     };
     // One inside a group plays on as a loose one does.
@@ -471,6 +904,142 @@ impl LayerTimeline {
         true
     }
 
+    // -- whole selections, as Animate edits them -----------------------------
+    //
+    // Each of these is what Adobe Animate 2023 answered for the same layer and
+    // the same selection (`buzz-app/tests/animate/*.json`, 2026-12-24). They
+    // are not the one-frame edits above repeated over a range: that removed
+    // the wrong drawing, or extended the wrong one.
+
+    /// **F5 with `first..=last` selected**: that many frames more in the span
+    /// `first` is in. Its keyframe stays put, whatever follows moves along.
+    /// Selected past the layer's end, the layer is made to reach `last`.
+    pub fn insert_frames_in(&mut self, first: u32, last: u32) -> bool {
+        if last < first {
+            return false;
+        }
+        if last >= self.length {
+            self.length = last + 1;
+            return true;
+        }
+        self.insert_frames_at(first, last - first + 1)
+    }
+
+    /// `count` frames more in the span holding `frame`.
+    pub fn insert_frames_at(&mut self, frame: u32, count: u32) -> bool {
+        if count == 0 {
+            return false;
+        }
+        if frame >= self.length {
+            self.length = frame + count;
+            return true;
+        }
+        for k in &mut self.keyframes {
+            if k.start > frame {
+                k.start += count;
+            }
+        }
+        self.length += count;
+        true
+    }
+
+    /// **Shift+F5 with `first..=last` selected**: exactly those frames go. A
+    /// keyframe among them whose span goes on after `last` keeps its drawing
+    /// for the frames that are left. A layer keeps one frame.
+    pub fn remove_frames_in(&mut self, first: u32, last: u32) -> bool {
+        if first >= self.length || last < first {
+            return false;
+        }
+        let last = last.min(self.length - 1);
+        let count = last - first + 1;
+        if count >= self.length {
+            if self.length == 1 {
+                return false;
+            }
+            *self = Self::new();
+            return true;
+        }
+        // The keyframe in force just after the range, when it began inside it.
+        let survivor = (last + 1 < self.length)
+            .then(|| self.keyframe_start(last + 1))
+            .flatten()
+            .filter(|s| (first..=last).contains(s));
+        self.keyframes.retain(|k| !(first..=last).contains(&k.start) || Some(k.start) == survivor);
+        for k in &mut self.keyframes {
+            if Some(k.start) == survivor {
+                k.start = first;
+            } else if k.start > last {
+                k.start -= count;
+            }
+        }
+        self.length -= count;
+        true
+    }
+
+    /// **Shift+F6 with `first..=last` selected**: the keyframes starting there
+    /// become frames of the drawing before them. With nothing before them (the
+    /// layer's first keyframe is among them) the next keyframe left takes
+    /// their frames; with none left, the layer is blank.
+    pub fn clear_keyframes_in(&mut self, first: u32, last: u32) -> bool {
+        let before = self.keyframes.len();
+        self.keyframes.retain(|k| !(first..=last).contains(&k.start));
+        if self.keyframes.len() == before {
+            return false;
+        }
+        match self.keyframes.first_mut() {
+            Some(k) => k.start = 0,
+            None => self.keyframes.push(Keyframe::new(0)),
+        }
+        true
+    }
+
+    /// **Clear Frames with `first..=last` selected**: those frames show
+    /// nothing, and the frames after them go on showing what they showed.
+    pub fn clear_frames_in(&mut self, first: u32, last: u32) -> bool {
+        if first >= self.length || last < first {
+            return false;
+        }
+        let last = last.min(self.length - 1);
+        if (first..=last).all(|f| self.keyframe_at(f).is_none_or(Keyframe::is_blank)) {
+            return false;
+        }
+        self.blank_range(first, last);
+        true
+    }
+
+    /// **Reverse Frames with `first..=last` selected**: the drawings the
+    /// selection touches play back to front, each for as long as it did, and
+    /// a tween between two of them stays between those two. Fewer than two
+    /// drawings, and there is nothing to reverse.
+    pub fn reverse_frames_in(&mut self, first: u32, last: u32) -> bool {
+        let last = last.min(self.length.saturating_sub(1));
+        let (Some(a), Some(b)) = (self.index_at(first), self.index_at(last)) else {
+            return false;
+        };
+        if b <= a {
+            return false;
+        }
+        let start = self.keyframes[a].start;
+        let end = self.keyframes.get(b + 1).map_or(self.length, |k| k.start);
+        let old: Vec<Keyframe> = self.keyframes[a..=b].to_vec();
+        let until = |i: usize| old.get(i + 1).map_or(end, |k| k.start);
+        let mut at = start;
+        let mut new = Vec::with_capacity(old.len());
+        for i in (0..old.len()).rev() {
+            let mut key = old[i].clone();
+            let length = until(i) - old[i].start;
+            key.start = at;
+            // The tween that led *to* this drawing now leads on from it.
+            let (tween, curve) = i.checked_sub(1).map(|p| (old[p].tween, old[p].ease_curve.clone())).unwrap_or_default();
+            key.tween = tween;
+            key.ease_curve = curve;
+            at += length;
+            new.push(key);
+        }
+        self.keyframes.splice(a..=b, new);
+        true
+    }
+
     /// **F6** — insert a keyframe at `frame`, carrying the previous artwork.
     ///
     /// Duplicating the content is the point: F6 is how you make a copy to
@@ -501,7 +1070,9 @@ impl LayerTimeline {
         // tween and nothing moves until it is changed.
         let split = self.index_at(frame).and_then(|i| {
             let k = &self.keyframes[i];
-            (k.tween.is_active() && self.keyframes.get(i + 1).is_some()).then(|| (k.tween, k.ease_curve.clone()))
+            // With no later keyframe yet the tween is carried on too, so the
+            // next keyframe added tweens from this one (Animate 2023).
+            k.tween.is_active().then(|| (k.tween, k.ease_curve.clone()))
         });
         let objects = match (&split, self.resolved_at_with_reference(frame, reference)) {
             (Some(_), ResolvedFrame::Tweened(tweened)) => Arc::new(tweened.into_iter().map(Arc::new).collect()),
@@ -525,6 +1096,7 @@ impl LayerTimeline {
             sound: None,
             color,
             generated: false,
+            stamp: None,
         });
         true
     }
@@ -542,14 +1114,14 @@ impl LayerTimeline {
     /// its first frame whatever the timeline does, is left alone, as is a
     /// Single Frame instance (it already shows the same frame) and one locked
     /// to the root timeline.
-    pub fn insert_keyframe_carrying_on(&mut self, frame: u32, graphics: &std::collections::HashMap<crate::SymbolId, u32>) -> bool {
+    pub fn insert_keyframe_carrying_on(&mut self, frame: u32, graphics: &std::collections::HashMap<crate::SymbolId, (crate::SymbolKind, u32)>) -> bool {
         self.insert_keyframe_carrying_on_in(frame, graphics, None)
     }
 
     fn insert_keyframe_carrying_on_in(
         &mut self,
         frame: u32,
-        graphics: &std::collections::HashMap<crate::SymbolId, u32>,
+        graphics: &std::collections::HashMap<crate::SymbolId, (crate::SymbolKind, u32)>,
         reference: Option<buzz_geom::Affine>,
     ) -> bool {
         let start = self.keyframe_start(frame).filter(|s| *s < frame);
@@ -662,21 +1234,9 @@ impl LayerTimeline {
         true
     }
 
-    /// Set the artwork of the keyframe governing `frame`.
-    /// **Clear Frames** \u2014 empty the artwork here, keeping the frames.
-    ///
-    /// Distinct from [`Self::clear_keyframe`], which removes the keyframe
-    /// itself and hands the frames back to the one before it. This keeps the
-    /// keyframe and empties it: the span is unchanged and what was drawn is
-    /// gone, which is what Animate's Clear Frames does.
+    /// **Clear Frames** on one frame: see [`Self::clear_frames_in`].
     pub fn clear_frames(&mut self, frame: u32) -> bool {
-        match self.keyframe_at_mut(frame) {
-            Some(keyframe) if !keyframe.objects.is_empty() => {
-                keyframe.objects = Arc::new(Vec::new());
-                true
-            }
-            _ => false,
-        }
+        self.clear_frames_in(frame, frame)
     }
 
     /// **Re-expose this layer on `step`s** — animation "on twos", or threes.
@@ -731,22 +1291,9 @@ impl LayerTimeline {
         dropped
     }
 
-    /// **Reverse Frames** \u2014 play this layer's keyframes back to front.
-    ///
-    /// The artwork of the first keyframe ends up on the last, and so on. The
-    /// keyframes stay where they are; it is their *contents* that swap, so the
-    /// timing an animator built is kept and only the order changes \u2014 which is
-    /// what Animate does, and what makes it useful for a cycle.
+    /// **Reverse Frames** on the whole layer: see [`Self::reverse_frames_in`].
     pub fn reverse_frames(&mut self) -> bool {
-        if self.keyframes.len() < 2 {
-            return false;
-        }
-        let contents: Vec<Arc<Vec<Arc<Object>>>> =
-            self.keyframes.iter().map(|k| k.objects.clone()).collect();
-        for (keyframe, objects) in self.keyframes.iter_mut().zip(contents.into_iter().rev()) {
-            keyframe.objects = objects;
-        }
-        true
+        self.reverse_frames_in(0, self.length.saturating_sub(1))
     }
 
     /// The artwork on the keyframe governing `frame`, for copying.
@@ -934,7 +1481,7 @@ impl LayerTimeline {
         first: u32,
         last: u32,
         reference: Option<buzz_geom::Affine>,
-        graphics: &std::collections::HashMap<crate::SymbolId, u32>,
+        graphics: &std::collections::HashMap<crate::SymbolId, (crate::SymbolKind, u32)>,
     ) -> Option<FrameSegment> {
         if first >= self.length || last < first {
             return None;
@@ -994,6 +1541,7 @@ impl LayerTimeline {
                 k.label = None;
                 k.sound = None;
                 k.generated = false;
+                k.stamp = None;
                 k
             })
             .collect();
@@ -1632,6 +2180,365 @@ mod tests {
             "a frame the layer does not reach cannot be tweened"
         );
     }
+
+    // -- KEEP_EDITS_AND_ACTING_PLAN A1: the stamp --------------------------------------------
+
+    fn object_at(id: u64, x: f64) -> Arc<Object> {
+        let mut o = Object::shape(ObjectId(id), ShapeData::filled(Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9), Color::WHITE));
+        o.transform = buzz_geom::Affine::translate((x, 0.0));
+        Arc::new(o)
+    }
+
+    /// A key stamped at `x`: `generated`, with a fresh fingerprint — what the
+    /// automation leaves behind.
+    fn stamped(start: u32, x: f64) -> Keyframe {
+        let mut k = Keyframe { objects: Arc::new(vec![object_at(1, x)]), ..Keyframe::new(start) };
+        k.generated = true;
+        k.stamp = Some(GeneratedStamp { hash: k.fingerprint(), placed: None, wrote: None });
+        k
+    }
+
+    /// The same key, but never stamped — a hand edit, or an older document.
+    fn hand_edited(start: u32, x: f64) -> Keyframe {
+        Keyframe { objects: Arc::new(vec![object_at(1, x)]), ..Keyframe::new(start) }
+    }
+
+    /// Whether any key in `ks`, after frame 0, holds a stamp — the aggregate
+    /// `merge_user_keys` expects a caller to have already worked out
+    /// (KEEP_EDITS_AND_ACTING_PLAN R1).
+    fn has_stamp(ks: &[Keyframe]) -> bool {
+        ks.iter().any(|k| k.start > 0 && k.stamp.is_some())
+    }
+
+    #[test]
+    fn a_stamp_matches_a_fresh_fingerprint_until_something_changes() {
+        let k = stamped(10, 5.0);
+        assert!(k.is_untouched(), "nothing has touched it since it was written");
+
+        let mut moved = k.clone();
+        Arc::make_mut(&mut moved.objects)[0] = Arc::new({
+            let mut o = (*moved.objects[0]).clone();
+            o.transform = buzz_geom::Affine::translate((6.0, 0.0));
+            o
+        });
+        assert!(!moved.is_untouched(), "moved");
+
+        let mut rotated = k.clone();
+        Arc::make_mut(&mut rotated.objects)[0] = Arc::new({
+            let mut o = (*rotated.objects[0]).clone();
+            o.transform = o.transform * buzz_geom::Affine::rotate(0.2);
+            o
+        });
+        assert!(!rotated.is_untouched(), "rotated");
+
+        let mut tweened = k.clone();
+        tweened.tween.kind = crate::tween::TweenKind::Classic;
+        assert!(!tweened.is_untouched(), "tween kind changed");
+
+        let mut chart_frame = k.clone();
+        Arc::make_mut(&mut chart_frame.objects)[0] = Arc::new({
+            let mut o = (*chart_frame.objects[0]).clone();
+            o.kind = crate::object::ObjectKind::Instance(crate::symbol::SymbolInstance::new(crate::symbol::SymbolId(99)));
+            o
+        });
+        assert!(!chart_frame.is_untouched(), "a chart's frame (an instance) changed");
+
+        assert!(k.is_untouched(), "the original is unaffected by the clones");
+        assert!(!k.clone().is_blank());
+        let mut cleared = k;
+        cleared.stamp = None;
+        assert!(!cleared.is_untouched(), "no stamp at all is never untouched");
+    }
+
+    // -- KEEP_EDITS_AND_ACTING_PLAN A2: the merge ---------------------------------------------
+
+    #[test]
+    fn merge_with_no_user_keys_is_the_automations_own_output() {
+        let before = vec![Keyframe::new(0), stamped(10, 1.0), stamped(20, 2.0)];
+        let after = vec![Keyframe::new(0), stamped(10, 10.0), stamped(20, 20.0), stamped(30, 30.0)];
+        let merged = merge_user_keys(&before, after.clone(), 0, 40, has_stamp(&before), Existing::Replace);
+        assert_eq!(merged, after, "with nothing hand-edited, a re-run changes nothing of the merge");
+    }
+
+    #[test]
+    fn merge_keeps_one_edited_key_bit_for_bit_and_regenerates_its_neighbours() {
+        let before = vec![
+            Keyframe::new(0),
+            stamped(10, 1.0),      // generated, untouched: a plain neighbour
+            hand_edited(20, 2.0),  // the user's own edit
+            stamped(30, 3.0),      // generated, untouched: a plain neighbour
+        ];
+        let after = vec![
+            Keyframe::new(0),
+            stamped(10, 11.0), // the automation's fresh rewrite
+            stamped(20, 12.0), // would have overwritten the user's key
+            stamped(30, 13.0),
+        ];
+        let merged = merge_user_keys(&before, after.clone(), 0, 40, has_stamp(&before), Existing::Replace);
+        let at = |f: u32| merged.iter().find(|k| k.start == f).cloned().unwrap();
+        assert_eq!(at(20), before[2], "the edited key survives bit for bit");
+        assert_eq!(at(10), after[1], "its neighbour is regenerated, not reverted to the old key");
+        assert_eq!(at(30), after[3], "its other neighbour is regenerated too");
+    }
+
+    #[test]
+    fn merge_clears_a_span_owned_by_two_user_keys() {
+        let before = vec![Keyframe::new(0), hand_edited(10, 1.0), hand_edited(40, 4.0)];
+        let after = vec![
+            Keyframe::new(0),
+            stamped(10, 11.0),
+            stamped(20, 12.0),
+            stamped(30, 13.0),
+            stamped(40, 14.0),
+        ];
+        // Neither key in `before` carries a stamp: today's behaviour for an
+        // older/hand-animated scene keeps every one of them (A3's `Keep it`),
+        // which is what this test (predating R1) already relied on.
+        let merged = merge_user_keys(&before, after, 0, 50, has_stamp(&before), Existing::Keep);
+        let starts: Vec<u32> = merged.iter().map(|k| k.start).collect();
+        assert_eq!(starts, vec![0, 10, 40], "nothing the automation wrote between two user keys survives");
+        assert_eq!(merged[1], before[1]);
+        assert_eq!(merged[2], before[2]);
+    }
+
+    #[test]
+    fn merge_keeps_an_untouched_key_between_two_user_keys_and_does_not_clear_that_span() {
+        let before = vec![Keyframe::new(0), hand_edited(10, 1.0), stamped(25, 2.5), hand_edited(40, 4.0)];
+        let after = vec![
+            Keyframe::new(0),
+            stamped(10, 11.0),
+            stamped(20, 12.0),
+            stamped(25, 12.5),
+            stamped(30, 13.0),
+            stamped(40, 14.0),
+        ];
+        let merged = merge_user_keys(&before, after.clone(), 0, 50, has_stamp(&before), Existing::Replace);
+        let starts: Vec<u32> = merged.iter().map(|k| k.start).collect();
+        assert_eq!(starts, vec![0, 10, 20, 25, 30, 40], "an untouched key between the user keys keeps the span");
+        assert_eq!(merged.iter().find(|k| k.start == 20).unwrap(), &after[2]);
+        assert_eq!(merged.iter().find(|k| k.start == 30).unwrap(), &after[4]);
+    }
+
+    #[test]
+    fn merge_leaves_a_blank_pose_switch_key_alone() {
+        let before = vec![Keyframe::new(0), Keyframe::new(20)]; // frame 20 is a blank keyframe
+        let after = vec![Keyframe::new(0), stamped(20, 9.0)];
+        let merged = merge_user_keys(&before, after.clone(), 0, 30, has_stamp(&before), Existing::Keep);
+        assert_eq!(merged, after, "a blank pose-switch key is not a user key to keep");
+    }
+
+    // -- KEEP_EDITS_AND_ACTING_PLAN R1: Existing::{Keep, Replace} ------------------------------
+
+    /// **No stamp at all, `Existing::Replace`**: today's result before A2 — a
+    /// hand-animated or older scene's keys are not mistaken for the user's,
+    /// and the automation's fresh output stands exactly as it was written.
+    #[test]
+    fn merge_with_no_stamp_and_replace_keeps_none_of_the_old_scene() {
+        let before = vec![Keyframe::new(0), hand_edited(10, 1.0), hand_edited(20, 2.0)];
+        let after = vec![Keyframe::new(0), stamped(10, 11.0), stamped(20, 12.0)];
+        assert!(!has_stamp(&before));
+        let merged = merge_user_keys(&before, after.clone(), 0, 30, false, Existing::Replace);
+        assert_eq!(merged, after, "Replace on an unstamped scene keeps nothing of it");
+    }
+
+    /// **No stamp at all, `Existing::Keep`**: a hand-animated or older
+    /// scene's keys are every one of them the user's own (A3's default).
+    #[test]
+    fn merge_with_no_stamp_and_keep_treats_every_key_as_the_users() {
+        let before = vec![Keyframe::new(0), hand_edited(10, 1.0), hand_edited(20, 2.0)];
+        let after = vec![Keyframe::new(0), stamped(10, 11.0), stamped(20, 12.0)];
+        let merged = merge_user_keys(&before, after, 0, 30, false, Existing::Keep);
+        assert_eq!(merged, before, "Keep on an unstamped scene keeps every one of its keys");
+    }
+
+    /// **Some stamp, whatever `existing` says**: once the character is known
+    /// to carry automation at all, a key with no stamp of its own is the
+    /// user's regardless of the argument — it is never a key the automation
+    /// would have left unstamped.
+    #[test]
+    fn merge_with_some_stamp_keeps_an_unstamped_key_whatever_existing_says() {
+        let before = vec![Keyframe::new(0), stamped(10, 1.0), hand_edited(20, 2.0)];
+        let after = vec![Keyframe::new(0), stamped(10, 11.0), stamped(20, 12.0)];
+        assert!(has_stamp(&before));
+        for existing in [Existing::Replace, Existing::Keep] {
+            let merged = merge_user_keys(&before, after.clone(), 0, 30, true, existing);
+            let at20 = merged.iter().find(|k| k.start == 20).cloned().unwrap();
+            assert_eq!(at20, before[2], "the unstamped key is the user's with {existing:?}");
+        }
+    }
+
+    // -- KEEP_EDITS_AND_ACTING_PLAN R2: fingerprint gaps ----------------------------------------
+
+    /// Two otherwise-identical stamped keyframes, one touched by `edit`: the
+    /// fingerprint must tell them apart, proving the field `edit` changes is
+    /// actually covered.
+    fn touched_by(edit: impl FnOnce(&mut Keyframe)) -> bool {
+        let base = stamped(10, 5.0);
+        let mut changed = base.clone();
+        edit(&mut changed);
+        !changed.is_untouched()
+    }
+
+    #[test]
+    fn fingerprint_covers_ease_curve_and_the_tweens_extra_fields() {
+        assert!(touched_by(|k| k.ease_curve = Some(crate::tween::EasingSet { all: Some(std::sync::Arc::from([buzz_geom::Point::new(0.1, 0.2)])), ..Default::default() })), "ease_curve");
+        assert!(touched_by(|k| k.tween.extra_rotations = 2), "tween.extra_rotations");
+        assert!(touched_by(|k| k.tween.orient_to_path = true), "tween.orient_to_path");
+    }
+
+    #[test]
+    fn fingerprint_covers_an_instances_sync_to_root() {
+        let mut k = stamped(10, 5.0);
+        Arc::make_mut(&mut k.objects)[0] = Arc::new(Object::instance_of(ObjectId(1), crate::symbol::SymbolId(7)));
+        k.stamp = Some(GeneratedStamp { hash: k.fingerprint(), placed: None, wrote: None });
+        assert!(k.is_untouched(), "sanity: this key is freshly stamped");
+        let mut touched = k.clone();
+        Arc::make_mut(&mut touched.objects)[0] = Arc::new({
+            let mut o = (*touched.objects[0]).clone();
+            if let crate::object::ObjectKind::Instance(i) = &mut o.kind {
+                i.sync_to_root = !i.sync_to_root;
+            }
+            o
+        });
+        assert!(!touched.is_untouched(), "sync_to_root");
+    }
+
+    #[test]
+    fn fingerprint_covers_filters_blend_spatial_modifiers_text_turnaround_and_locked() {
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            o.locked = true;
+            o
+        })), "locked");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            o.blend = buzz_fx::Blend::Multiply;
+            o
+        })), "blend");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            o.spatial.rotation_y = 0.3;
+            o
+        })), "spatial");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            o.filters.push(buzz_fx::Filter::new(buzz_fx::FilterKind::blur()));
+            o
+        })), "filters");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            o.modifiers.push(crate::modifier::Modifier::Wiggle { amplitude: 1.0, frequency: 1.0 });
+            o
+        })), "modifiers");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            o.text = Some(crate::object::TextData::new("hi", 12.0, None));
+            o
+        })), "text");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            o.turnaround.set(0.5, Arc::new(Object::shape(ObjectId(2), ShapeData::filled(Rect::new(0.0, 0.0, 1.0, 1.0).to_path(1e-9), Color::BLACK))));
+            o
+        })), "turnaround");
+    }
+
+    #[test]
+    fn fingerprint_covers_a_shapes_path_fill_stroke_and_blend_recursing_into_groups() {
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            if let crate::object::ObjectKind::Shape(s) = &mut o.kind {
+                s.path.line_to((20.0, 20.0));
+            }
+            o
+        })), "a shape's own path points");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            if let crate::object::ObjectKind::Shape(s) = &mut o.kind {
+                s.fill = Some(crate::object::FillSpec::solid(Color::BLACK));
+            }
+            o
+        })), "a shape's fill");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            if let crate::object::ObjectKind::Shape(s) = &mut o.kind {
+                s.stroke = Some(crate::object::StrokeSpec::new(Color::BLACK, 2.0));
+            }
+            o
+        })), "a shape's stroke");
+        assert!(touched_by(|k| Arc::make_mut(&mut k.objects)[0] = Arc::new({
+            let mut o = (*k.objects[0]).clone();
+            if let crate::object::ObjectKind::Shape(s) = &mut o.kind {
+                s.blend = crate::object::PaintBlend::Additive;
+            }
+            o
+        })), "a shape's own blend");
+        // A change inside a group's child is found by recursing, not just by its count.
+        let grouped = {
+            let mut k = Keyframe::new(10);
+            let child = Arc::new(Object::shape(ObjectId(2), ShapeData::filled(Rect::new(0.0, 0.0, 5.0, 5.0).to_path(1e-9), Color::WHITE)));
+            let group = Arc::new(Object { kind: crate::object::ObjectKind::Group(vec![child]), ..(*object_at(1, 0.0)).clone() });
+            k.objects = Arc::new(vec![group]);
+            k.generated = true;
+            k.stamp = Some(GeneratedStamp { hash: k.fingerprint(), placed: None, wrote: None });
+            k
+        };
+        assert!(grouped.is_untouched());
+        let mut moved_child = grouped.clone();
+        Arc::make_mut(&mut moved_child.objects)[0] = Arc::new({
+            let mut o = (*moved_child.objects[0]).clone();
+            if let crate::object::ObjectKind::Group(children) = &mut o.kind {
+                Arc::make_mut(&mut children[0]).transform = buzz_geom::Affine::translate((9.0, 0.0));
+            }
+            o
+        });
+        assert!(!moved_child.is_untouched(), "a group's child moved, only found by recursing into it");
+    }
+
+    #[test]
+    fn fingerprint_covers_an_armatures_pose() {
+        let mut k = stamped(10, 5.0);
+        let mut armature = buzz_rig::Armature::new(buzz_geom::Point::ZERO);
+        armature.bones.push(buzz_rig::Bone::new("a", None, 10.0, 0.1));
+        let data = crate::rig::ArmatureData {
+            armature,
+            parts: Vec::new(),
+            poses: Vec::new(),
+            pattern: None,
+            posed_memo: Default::default(),
+        };
+        Arc::make_mut(&mut k.objects)[0] = Arc::new(Object { kind: crate::object::ObjectKind::Armature(data), ..(*k.objects[0]).clone() });
+        k.stamp = Some(GeneratedStamp { hash: k.fingerprint(), placed: None, wrote: None });
+        assert!(k.is_untouched());
+        let mut posed = k.clone();
+        Arc::make_mut(&mut posed.objects)[0] = Arc::new({
+            let mut o = (*posed.objects[0]).clone();
+            if let crate::object::ObjectKind::Armature(a) = &mut o.kind {
+                a.armature.bones[0].angle += 0.4;
+            }
+            o
+        });
+        assert!(!posed.is_untouched(), "the armature's pose (a bone's angle) changed");
+    }
+
+    #[test]
+    fn fingerprint_covers_a_warps_handles() {
+        let mut k = stamped(10, 5.0);
+        let shape = ShapeData::filled(Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9), Color::WHITE);
+        let mut warp = crate::rig::WarpData::new(shape);
+        warp.handles.push(buzz_rig::warp::WarpHandle::new(buzz_geom::Point::new(1.0, 1.0)));
+        Arc::make_mut(&mut k.objects)[0] = Arc::new(Object { kind: crate::object::ObjectKind::Warp(warp), ..(*k.objects[0]).clone() });
+        k.stamp = Some(GeneratedStamp { hash: k.fingerprint(), placed: None, wrote: None });
+        assert!(k.is_untouched());
+        let mut dragged = k.clone();
+        Arc::make_mut(&mut dragged.objects)[0] = Arc::new({
+            let mut o = (*dragged.objects[0]).clone();
+            if let crate::object::ObjectKind::Warp(w) = &mut o.kind {
+                w.handles[0].current = buzz_geom::Point::new(5.0, 5.0);
+            }
+            o
+        });
+        assert!(!dragged.is_untouched(), "the warp handle moved");
+    }
 }
 
 #[cfg(test)]
@@ -1759,7 +2666,7 @@ mod move_frames_tests {
                 instance(5, 7, 10, LoopMode::Loop, true),        // locked to the root
             ],
         );
-        let graphics: std::collections::HashMap<SymbolId, u32> = [(SymbolId(7), 400)].into_iter().collect();
+        let graphics: std::collections::HashMap<SymbolId, (crate::SymbolKind, u32)> = [(SymbolId(7), (crate::SymbolKind::Graphic, 400))].into_iter().collect();
         assert!(t.insert_keyframe_carrying_on(25, &graphics));
         let firsts: Vec<u32> = t.objects_at(25).iter().map(|o| o.instance().unwrap().first_frame).collect();
         assert_eq!(firsts, vec![25, 65, 3, 10, 10]);

@@ -296,6 +296,10 @@ pub struct Layer {
     /// sync, blinks and head movement there were made in that mood, and are
     /// made again in it when Lip Sync All runs over them. Empty everywhere else.
     pub moods: Vec<crate::mood::MoodSpan>,
+    /// **How a character acts its lines**, on its layer folder: gestures, beats
+    /// and reactions, as `buzz-app`'s `scene_life` wrote them (JSON), so a mood
+    /// set later performs the same acting. `None`: plain talk and breath.
+    pub acting: Option<String>,
 
     /// **A character's own traits**, on its layer folder: the way it moves
     /// that every mood works from. `None` is the ordinary character.
@@ -392,6 +396,7 @@ impl Layer {
             main_sound: false,
             cast_source: None,
             moods: Vec::new(),
+            acting: None,
             traits: None,
             filters: Vec::new(),
             frames: LayerTimeline::new(),
@@ -549,6 +554,13 @@ pub struct LayerStack {
 impl LayerStack {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Equal, without looking into the layers the two share.
+    pub(crate) fn is_the_same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.layers, &other.layers)
+            || (self.layers.len() == other.layers.len()
+                && self.layers.iter().zip(other.layers.iter()).all(|(a, b)| crate::shared_or_equal(a, b)))
     }
 
     pub fn len(&self) -> usize {
@@ -893,6 +905,9 @@ impl LayerStack {
             .follows
             .and_then(|parent| self.get(parent))
             .and_then(|parent| parent.rest_pose);
+        if let Some(guided) = crate::motion_guide::along_the_guide(self, id, at, frame_of_reference) {
+            return guided;
+        }
         layer.frames.resolved_at_with_reference(at, frame_of_reference)
     }
 

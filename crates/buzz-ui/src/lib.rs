@@ -104,7 +104,7 @@ pub use font_preview::FontPreviews;
 pub use library_panel::{LibraryState, MotionFilter, ThumbnailSize, library_panel};
 pub use light_panel::{LightPanelState, LightResponse, light_panel};
 pub use lipsync_panel::{Choice, LipSyncResponse, LipSyncState, lip_sync_dialog};
-pub use motion_editor::{MotionEditorResponse, MotionEditorState, motion_editor_panel};
+pub use motion_editor::{MotionEditorResponse, MotionEditorState, motion_editor_panel, tween_turns};
 pub use new_document::{DocumentSetup, NewDocumentResponse, NewDocumentState, new_document_dialog};
 pub use title_dialog::{
     TITLE_POSITIONS, TITLE_PRESETS, TitleCardResponse, TitleCardSettings, TitleCardState,

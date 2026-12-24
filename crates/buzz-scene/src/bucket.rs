@@ -31,9 +31,9 @@ use std::collections::{HashMap, HashSet};
 pub enum GapSize {
     /// Fill only a perfectly closed region — leak out of any gap. Animate's
     /// "Don't Close Gaps".
-    #[default]
     None,
     ExtraSmall,
+    #[default]
     Small,
     Medium,
     Large,

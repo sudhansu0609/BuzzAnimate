@@ -378,7 +378,7 @@ BuzzAnimate supports 7 specialized layer types:
 4. **Inverse Mask Layer** *(Exclusive to BuzzAnimate)*: Inverts standard masking — hides everything *inside* the mask shape while keeping everything *outside* visible! Essential for cutting dynamic holes, doorways, and silhouettes.
 5. **Masked Layer**: A child layer governed by an active mask above it.
 6. **Guide Layer**: Reference artwork layer (e.g. rough model sheets or rotoscope video). Displays faded on the stage and is **never exported** to the final render.
-7. **Guided Layer**: A layer attached to a guide curve (e.g. for motion paths).
+7. **Guided Layer**: Follows the line drawn on the Guide layer above it. Draw a line on a Guide layer, put the layer below it and set its type to *Guided*, place the symbol on the line's start at one keyframe and on its end at the next, and add a Classic Tween: it travels along the line, eased as the tween is. With *Orient to path* on (Motion Editor), it turns with the line.
 
 ### Layer Parenting
 - Drag a layer row and nest it under another layer to create a parent-child relationship (e.g., *Head* parented to *Neck*, parented to *Torso*).
@@ -406,9 +406,17 @@ BuzzAnimate offers three tween engines to automate in-between frames:
 ### 3. Shape Tween (`Insert ▸ Create Shape Tween`)
 - Organic vector morphing between Merge Shapes (e.g., a star morphing into a circle).
 - Both start and end keyframes must contain raw, ungrouped vector shapes.
+- Fill colour, gradients, line colour and line width change along the way too.
 
 ### The Motion Editor
 Open `Window ▸ Motion Editor` to inspect the cubic Bézier acceleration curves of the active tween. Drag control handles to adjust ease-in, ease-out, bounce, and elastic timing.
+
+Below the curve, for a Classic or Motion tween: **Rotate** adds whole turns on the way (Clockwise or Counter-clockwise, and how many), and **Orient to path** turns the object with the line on its Guide layer.
+
+A filter that only one of the two keyframes has fades in or out across the tween, as in Animate.
+
+### Playing part of a symbol
+Select a Graphic on the stage. In **Properties**, *Looping* says how it plays, *First frame* where it starts, and *Last* (tick it, then set the number) where it stops or starts again. A last frame before the first plays on past the symbol's end and round to it.
 
 ---
 
@@ -431,6 +439,8 @@ Symbols are reusable master assets stored inside the project **Library** (`Windo
 │               │ [Up] [Over] [Down] [Hit]                    │
 └───────────────┴─────────────────────────────────────────────┘
 ```
+
+The type can differ for **each copy** on the stage, as in Animate: `Properties ▸ Type` changes the selected copy only. The Library keeps the type new copies start with.
 
 ### Creating and Editing Symbols
 - **Convert Selection to Symbol**: Select shapes on the stage and press **`F8`**. Give it a name and choose the symbol type.
@@ -588,6 +598,10 @@ Select an object or an entire layer and open the **Filters** panel (`Window ▸ 
 │ Adjust Color    │ Brightness, Contrast, Saturation, Hue Rotation (-180°..+180°).│
 └─────────────────┴─────────────────────────────────────────────────────────┘
 ```
+
+Every filter is drawn as Animate draws it: the same softness for the same Blur and Quality, and Adjust Color with the same numbers gives the same colours. Films imported from an FLA bring their filters and blend modes with them.
+
+A **Blur** softens photos and gradients as they are, and is as wide as it says however the symbol is scaled or turned.
 
 ### 10 Blend Modes
 Choose blend modes on any symbol or layer:
@@ -816,6 +830,10 @@ Animate several lines and characters with one press of your talking command (Shi
 3. Mark as many ranges as you like, for any characters.
 4. Press **Shift+A**. For every range, for every character ticked on it, the command runs from the range's first frame to its last: hands, body, brows, eyes and blinks. The mouth is lip-synced over the same frames by Rhubarb. It all lands as **one undo step**.
 5. Right-click a band on the ruler to remove it, or choose **Clear Talk Ranges** for all of them, and move on to the next part.
+
+**One line, no range marked:** select the character and press Shift+A. Select the line's frames in the timeline first and it runs over exactly those, without asking. Otherwise it asks for the end frame, starting on the end of the spoken line. The mouth is lip-synced by itself a moment later, and you stay on the stage.
+
+**Lip sync only touches the frames you select.** That holds for Shift+A, talk ranges, `Commands ▸ Lip Sync…` and Lip Sync All Characters. The mouth outside those frames stays as it was. With no frames selected, the last two run over the whole sound.
 
 - Ranges are temporary. They belong to the scene and the open tab, and are never saved in the `.buzz` file.
 - Any shelf command whose first question asks for the **END frame** runs over the ranges this way (`autoTalkingAnimation`, `randomTalkingBodyMovement`, `autoLipSyncImporter`). One-key commands such as the hand moves (1–8) or F work as before.

@@ -522,6 +522,14 @@ pub struct ImageLibrary {
 }
 
 impl ImageLibrary {
+    /// The very same pictures. Pictures are not looked into: two that are not
+    /// shared count as different.
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.images, &other.images)
+            || (self.images.len() == other.images.len()
+                && self.images.iter().zip(other.images.iter()).all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(a.1, b.1)))
+    }
+
     pub fn len(&self) -> usize {
         self.images.len()
     }

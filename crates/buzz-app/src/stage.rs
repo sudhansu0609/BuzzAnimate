@@ -542,6 +542,38 @@ fn encode(
             let to_doc = onto_stage
                 .as_affine()
                 .unwrap_or(buzz_geom::Affine::IDENTITY);
+            // **The paint mode, shown as it will land**: only inside the region
+            // the mode allows, and never over the lines (or, behind, the art).
+            let joined = |paths: &[buzz_geom::BezPath]| {
+                let mut out = buzz_geom::BezPath::new();
+                for p in paths {
+                    for el in (to_doc * p.clone()).elements() {
+                        out.push(*el);
+                    }
+                }
+                out
+            };
+            let clip = editor.paint_mode_clip();
+            let mut group = buzz_geom::Rect::ZERO;
+            let mut first = true;
+            if clip.is_some() {
+                for mirror in placements() {
+                    for shape in &shapes {
+                        let reach = shape.stroke.as_ref().map_or(0.0, |k| k.width) + 2.0;
+                        let b = buzz_geom::Shape::bounding_box(&(to_doc * mirror * shape.path.clone()))
+                            .inflate(reach, reach);
+                        group = if first { b } else { group.union(b) };
+                        first = false;
+                    }
+                }
+            }
+            let hides = clip.is_some_and(|c| !c.hide.is_empty());
+            if let Some(show) = clip.and_then(|c| c.show.as_ref()) {
+                builder.push_clip(&joined(show));
+            }
+            if hides {
+                builder.push_inverse_clip(group);
+            }
             for mirror in placements() {
                 let to_doc = to_doc * mirror;
                 for shape in &shapes {
@@ -573,6 +605,12 @@ fn encode(
                         builder.stroke_shape_paint(&path, &stroke.paint, width, to_doc);
                     }
                 }
+            }
+            if hides && let Some(c) = clip {
+                builder.pop_inverse_clip(&joined(&c.hide));
+            }
+            if clip.and_then(|c| c.show.as_ref()).is_some() {
+                builder.pop_isolation();
             }
         }
         // A soft brush's preview is a bitmap filling the rectangle it will

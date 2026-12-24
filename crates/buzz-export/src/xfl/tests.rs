@@ -21,9 +21,10 @@ fn round_trip(scene: &Scene) -> (Scene, FlaReport) {
     let (back, import) =
         buzz_import_xfl::import_fla_bytes(&bytes).expect("and read back as a .fla");
     assert!(
-        import.is_complete(),
-        "the importer had trouble with our own file: {}",
-        import.summary()
+        // A hidden layer is mentioned on the way in, and nothing is lost.
+        import.unsupported.iter().all(|note| note.starts_with("hidden layer")),
+        "the importer had trouble with our own file: {:?}",
+        import.unsupported
     );
     (back, report)
 }
@@ -116,6 +117,46 @@ fn a_strokes_dash_survives_the_round_trip() {
             })
             .expect("a stroke should have come back");
         assert_eq!(stroke.dash, kind, "{kind:?} should round-trip through the fla");
+    }
+}
+
+/// So do its caps, corners and dash lengths, as Animate writes them; and a
+/// layer under a motion guide comes back following it, whether the file says
+/// so on the layer or, as Animate does, only by whom it points at.
+#[test]
+fn a_strokes_ends_and_a_guided_layer_survive_the_round_trip() {
+    use buzz_scene::{StrokeCap, StrokeDash, StrokeEnds, StrokeJoin};
+    let looks = [
+        (StrokeDash::Solid, StrokeEnds { cap: StrokeCap::None, join: StrokeJoin::Miter, miter: 10.0, dash: [0.0; 2] }),
+        (StrokeDash::Solid, StrokeEnds { cap: StrokeCap::Square, join: StrokeJoin::Bevel, ..Default::default() }),
+        (StrokeDash::Dashed, StrokeEnds { dash: [12.0, 8.0], ..Default::default() }),
+        (StrokeDash::Dotted, StrokeEnds { dash: [0.0, 6.0], ..Default::default() }),
+    ];
+    for (dash, ends) in looks {
+        let mut scene = Scene::default();
+        let guided = scene.add_layer("Rider", LayerKind::Guided);
+        scene.add_shape(guided, ShapeData::filled(square(0.0, 0.0, 20.0), Color::BLACK));
+        let guide = scene.add_layer("Track", LayerKind::Guide);
+        let mut shape = ShapeData::stroked(square(0.0, 0.0, 60.0), Color::BLACK, 2.0);
+        let stroke = shape.stroke.as_mut().unwrap();
+        (stroke.dash, stroke.ends) = (dash, ends);
+        scene.add_shape(guide, shape);
+        let (back, _) = round_trip(&scene);
+        let kinds: Vec<LayerKind> = back.layers().iter().map(|l| l.kind).filter(|k| *k != LayerKind::Normal).collect();
+        assert!(kinds.contains(&LayerKind::Guided) && kinds.contains(&LayerKind::Guide), "{kinds:?}");
+        let stroke = back
+            .layers()
+            .iter()
+            .flat_map(|l| l.objects_at(0).iter())
+            .find_map(|o| match &o.kind {
+                buzz_scene::ObjectKind::Shape(s) => s.stroke.clone(),
+                _ => None,
+            })
+            .expect("a stroke should have come back");
+        assert_eq!((stroke.dash, stroke.ends.cap, stroke.ends.join, stroke.ends.dash), (dash, ends.cap, ends.join, ends.dash));
+        if ends.join == StrokeJoin::Miter {
+            assert_eq!(stroke.ends.miter, ends.miter);
+        }
     }
 }
 
@@ -748,6 +789,7 @@ fn an_instance_writes_its_symbol_playback_and_matrix() {
     scene.update_object_at(0, id, |o| {
         if let ObjectKind::Instance(i) = &mut o.kind {
             i.first_frame = 3;
+            i.last_frame = Some(7);
             i.loop_mode = buzz_scene::LoopMode::PlayOnce;
         }
     });
@@ -756,8 +798,11 @@ fn an_instance_writes_its_symbol_playback_and_matrix() {
     assert!(line.contains("libraryItemName=\"Walker\""), "{line}");
     assert!(line.contains("symbolType=\"graphic\""));
     assert!(line.contains("loop=\"play once\""));
-    assert!(line.contains("firstFrame=\"3\""));
+    assert!(line.contains("firstFrame=\"3\" lastFrame=\"7\""));
     assert!(xml.contains("tx=\"12.5\"") && xml.contains("ty=\"-3\""), "{xml}");
+    let (back, _) = round_trip(&scene);
+    let placed = back.layers().iter().next().unwrap().objects_at(0)[0].instance().unwrap().clone();
+    assert_eq!((placed.first_frame, placed.last_frame), (3, Some(7)), "and Animate's Last comes back in");
 }
 
 /// Pins that movie clips and buttons do not get graphic-only playback

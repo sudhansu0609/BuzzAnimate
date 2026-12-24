@@ -31,7 +31,8 @@ use buzz_geom::{Affine, BezPath, Point};
 use crate::image::{ImageAsset, ImageFill};
 
 /// How the wand decides what it caught.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct WandOptions {
     /// How far a pixel may differ from the one clicked and still be taken.
     ///

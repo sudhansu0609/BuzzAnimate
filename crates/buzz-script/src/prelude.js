@@ -59,6 +59,7 @@
       },
       symbolType: {
         get: function () { return elementInfo(id, frame).symbolType; },
+        set: function (v) { host.setElementSymbolType(id, frame, String(v)); },
         enumerable: true,
       },
       libraryItem: {
@@ -103,6 +104,12 @@
       firstFrame: {
         get: function () { return elementInfo(id, frame).firstFrame; },
         set: function (v) { host.setElementFirstFrame(id, frame, Number(v)); },
+        enumerable: true,
+      },
+      // The frame it plays to; -1 is the symbol's end.
+      lastFrame: {
+        get: function () { return elementInfo(id, frame).lastFrame; },
+        set: function (v) { host.setElementLastFrame(id, frame, Number(v)); },
         enumerable: true,
       },
       // The matrix, as Animate reports it: scale is the length of each
@@ -293,7 +300,18 @@
         get: function () { return host.frameDuration(layerIndex, frame); },
         enumerable: true,
       },
-      // "none" | "classic" | "motion" | "shape". Assignable, as the ported
+      // The frame label.
+      name: {
+        get: function () { return host.frameLabel(layerIndex, frame); },
+        set: function (v) { host.setFrameLabel(layerIndex, frame, String(v)); },
+        enumerable: true,
+      },
+      labelType: {
+        get: function () { return host.frameLabel(layerIndex, frame) === "" ? "none" : "name"; },
+        enumerable: true,
+      },
+      // "none" | "motion" (a classic tween) | "motion object" | "shape", as
+      // Animate spells them; "classic" is taken too. Assignable, as the ported
       // commands assign it directly (`frame.tweenType = "none"`) rather than
       // going through `document.setTween`.
       tweenType: {
@@ -515,30 +533,22 @@
   Timeline.prototype.deleteLayer = function (index) {
     host.deleteLayer(index === undefined ? 0 : Number(index));
   };
-  // `insertFrames(numFrames, allLayers, frameIndex)` — every argument past
-  // the first is optional, as in JSFL. With none of them the frame is
-  // wherever `setSelectedFrames` last pointed (or the active layer's current
-  // frame, if it never has); with `frameIndex` given, that is where the
-  // insertion happens instead.
+  // `insertFrames(numFrames, allLayers, frameIndex)`: each optional, as in
+  // JSFL. Left off: as many as are selected, on the layers selected, where
+  // the selection starts.
   Timeline.prototype.insertFrames = function (count, allLayers, atFrame) {
-    host.insertFramesAt(
-      count === undefined ? 1 : Number(count),
-      !!allLayers,
-      atFrame === undefined ? -1 : Number(atFrame)
-    );
+    host.insertFramesAt(at(count), !!allLayers, at(atFrame));
   };
-  // `insertKeyframe(frameIndex)` — the frame is optional; left off, it is
-  // wherever the playhead is.
-  Timeline.prototype.insertKeyframe = function (frame) {
-    host.insertKeyframeAt(frame === undefined ? -1 : Number(frame));
-  };
-  Timeline.prototype.insertBlankKeyframe = function (frame) {
-    host.insertBlankKeyframeAt(frame === undefined ? -1 : Number(frame));
-  };
-  // Animate's name for the same thing.
-  Timeline.prototype.convertToBlankKeyframes = function (frame) {
-    host.insertBlankKeyframeAt(frame === undefined ? -1 : Number(frame));
-  };
+  // A frame argument, or -1 when it was left off.
+  function at(v) { return v === undefined || v === null ? -1 : Number(v); }
+  function upTo(start, end) { return start === undefined || start === null ? -1 : end === undefined || end === null ? Number(start) + 1 : Number(end); }
+  // `insertKeyframe(frameIndex)`: the frame named, else the playhead's; on a
+  // keyframe already there, the frame after it. `convertToKeyframes` keys
+  // every frame of a range.
+  Timeline.prototype.insertKeyframe = function (frame) { host.keyFrames(at(frame), -1, false, false); };
+  Timeline.prototype.insertBlankKeyframe = function (frame) { host.keyFrames(at(frame), -1, false, true); };
+  Timeline.prototype.convertToKeyframes = function (start, end) { host.keyFrames(at(start), upTo(start, end), true, false); };
+  Timeline.prototype.convertToBlankKeyframes = function (start, end) { host.keyFrames(at(start), upTo(start, end), true, true); };
 
   // ---- the timeline's own selection ----------------------------------------
   //
@@ -563,11 +573,10 @@
   // existing selection instead of replacing it.
   Timeline.prototype.setSelectedFrames = function (a, b) {
     if (Array.isArray(a)) {
-      host.setSelectedFramesArray(JSON.stringify(a.map(Number)));
+      host.setSelectedFramesArray(JSON.stringify(a.map(Number)), b === undefined ? true : !!b);
     } else {
       var start = Number(a);
-      var end = b === undefined ? start + 1 : Number(b);
-      host.setSelectedFramesRange(start, end);
+      host.setSelectedFramesRange(start, b === undefined ? start + 1 : Number(b));
     }
   };
   // The flat `[layer, start, end, layer2, start2, end2, ...]` array Animate
@@ -575,24 +584,45 @@
   Timeline.prototype.getSelectedFrames = function () {
     return JSON.parse(host.getSelectedFrames());
   };
-  // `removeFrames([start [, end]])`: with a range, it acts on that range of the
-  // layer last named (end is exclusive, as Animate documents it); without, on
-  // the selected frames.
-  Timeline.prototype.removeFrames = function (start, end) {
-    if (start !== undefined) {
-      var from = Number(start);
-      host.setSelectedFramesRange(from, end === undefined ? from + 1 : Number(end));
+  // Each takes `(start, end)`, `end` one past the last, or neither: the frames
+  // selected.
+  [["removeFrames", "remove"], ["clearKeyframes", "clearKeyframes"], ["clearFrames", "clear"],
+   ["reverseFrames", "reverse"], ["copyFrames", "copy"], ["cutFrames", "cut"]].forEach(function (f) {
+    Timeline.prototype[f[0]] = function (start, end) { host.changeFrames(f[1], at(start), upTo(start, end)); };
+  });
+  Timeline.prototype.pasteFrames = function (start, end) { host.pasteFrames(at(start), upTo(start, end)); };
+  // JSFL's own name for the purple Classic Tween, which is what every one of
+  // the ported commands uses it for, not Animate's newer Motion Tween.
+  Timeline.prototype.createMotionTween = function (start, end) { host.createMotionTween(at(start), upTo(start, end)); };
+  // `setFrameProperty(property, value [, start, end])` and
+  // `getFrameProperty(property [, start, end])`: on the frames named, else
+  // those selected; `undefined` when they do not agree.
+  function eachFrame(timeline, start, end, visit) {
+    var sel = timeline.getSelectedFrames();
+    var from = at(start), to = upTo(start, end);
+    for (var i = 0; i + 2 < sel.length; i += 3) {
+      var layer = timeline.layers[sel[i]];
+      var a = from < 0 ? sel[i + 1] : from, b = from < 0 ? sel[i + 2] : to;
+      for (var f = a; f < b && f < layer.frameCount; f = Math.max(f + 1, layer.frames[f].startFrame + layer.frames[f].duration)) visit(layer.frames[f]);
     }
-    host.removeFrames();
+  }
+  Timeline.prototype.setFrameProperty = function (property, value, start, end) {
+    eachFrame(this, start, end, function (fr) { fr[property] = value; });
   };
-  Timeline.prototype.clearKeyframes = function () { host.clearKeyframes(); };
-  Timeline.prototype.copyFrames = function () { host.copyFrames(); };
-  Timeline.prototype.pasteFrames = function () { host.pasteFrames(); };
-  // A classic tween across the selected span — see the note on `createMotionTween`
-  // in `docs/TIMELINE_LIGHTS_FOLDERS_PLAN.md`'s Impl J: named for JSFL's own
-  // call, which every one of the ported commands uses to mean the purple
-  // Classic Tween rather than Animate's newer Motion Tween.
-  Timeline.prototype.createMotionTween = function () { host.createMotionTween(); };
+  Timeline.prototype.getFrameProperty = function (property, start, end) {
+    var out, first = true;
+    eachFrame(this, start, end, function (fr) {
+      var v = fr[property];
+      if (first) { out = v; first = false; } else if (out !== v) out = undefined;
+    });
+    return out;
+  };
+  Timeline.prototype.selectAllFrames = function () {
+    var all = [];
+    this.layers.forEach(function (l, i) { if (l.layerType !== "folder") all.push(i, 0, l.frameCount); });
+    this.setSelectedFrames(all, true);
+    this.currentFrame = Math.max(0, this.frameCount - 1);
+  };
 
   // ---- the library --------------------------------------------------------
   function Library() {
@@ -1088,6 +1118,9 @@
     this.getTimeline = function () { return new Timeline(); };
   }
 
+  // `document.close()`: a script here works on the film it was run on, which
+  // stays open; Animate's own test scripts end with it.
+  Document.prototype.close = function () {};
   var theDocument = new Document();
 
   // ---- fl -----------------------------------------------------------------

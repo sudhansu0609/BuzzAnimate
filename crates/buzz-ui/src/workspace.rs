@@ -628,6 +628,9 @@ pub struct Workspace {
     /// is nobody on screen (narration, off screen).
     #[serde(default)]
     pub speaker_cast: std::collections::BTreeMap<String, String>,
+    /// **Act While Talking**: lip sync also gives gestures, beats and listeners' reactions.
+    #[serde(default = "act_while_talking_default")]
+    pub act_while_talking: bool,
     /// Settings for local AI models, vision, and LLM backends.
     #[serde(default)]
     pub ai: AiSettings,
@@ -1178,6 +1181,10 @@ fn default_true_options() -> bool {
 
 fn default_ui_scale() -> f32 {
     1.0
+}
+
+fn act_while_talking_default() -> bool {
+    true
 }
 
 impl Default for Workspace {
@@ -1751,6 +1758,7 @@ impl Workspace {
             extra_keys: std::collections::BTreeMap::new(),
             script_keys: std::collections::BTreeMap::new(),
             speaker_cast: std::collections::BTreeMap::new(),
+            act_while_talking: true,
             ai: AiSettings::default(),
             ui_scale: default_ui_scale(),
             reduce_motion: false,

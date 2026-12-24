@@ -34,7 +34,13 @@ use buzz_scene::{ObjectId, ObjectKind, Scene};
 use crate::figure::Joint;
 
 /// What the figure is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Serialize`/`Deserialize` by a stable lowercase name (KEEP_EDITS_AND_ACTING_PLAN
+/// B1), so an acting plan (`crate::acting`) can be saved with the document without
+/// depending on the variants' declaration order; this does not change how any
+/// existing caller uses the type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Action {
     /// A walk cycle: legs and arms swinging in opposition, the body rising and
     /// falling twice per cycle, travelling forward.
@@ -1497,6 +1503,33 @@ fn front_walk(action: Action, phase: f64, amount: f64, rest: &buzz_rig::Armature
     beat
 }
 
+/// **What a performer adds on top of a plain performance, at one frame**
+/// (KEEP_EDITS_AND_ACTING_PLAN B2, "details fixed by the reviewer"): acting's
+/// accents, nods and leans (`crate::acting::overlay`), turned into numbers
+/// this module understands. Hands lift through `amount` — Talk's hand
+/// targets already rise with it ([`hand_targets`]) — never by turning a
+/// shoulder directly. The neutral value, [`Extra::default`], leaves every key
+/// [`apply_from_with`] writes bit-identical to [`apply_from`]'s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Extra {
+    /// Multiplies [`Performance::amount`] for this frame's beat.
+    pub amount: f64,
+    /// Added to the head joint's angle, radians.
+    pub head: f64,
+    /// Added to the chest joint's angle, radians.
+    pub chest: f64,
+}
+
+impl Default for Extra {
+    fn default() -> Self {
+        Self {
+            amount: 1.0,
+            head: 0.0,
+            chest: 0.0,
+        }
+    }
+}
+
 /// What a run of [`apply`] produced.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PerformReport {
@@ -1571,14 +1604,27 @@ pub fn apply_from(
     performance: &Performance,
     placed: Affine,
 ) -> Result<PerformReport, PerformError> {
+    apply_from_with(scene, object, performance, placed, &|_| Extra::default())
+}
+
+/// [`apply_from`], with `extra` applied to every beat before it is written —
+/// see [`Extra`]. `apply_from` is this with a no-op `extra`, so every
+/// existing caller is unchanged.
+pub fn apply_from_with(
+    scene: &mut Scene,
+    object: ObjectId,
+    performance: &Performance,
+    placed: Affine,
+    extra: &dyn Fn(u32) -> Extra,
+) -> Result<PerformReport, PerformError> {
     if performance.frames.is_empty() {
         return Err(PerformError::NoFrames);
     }
     // **Which rig**, asked once (`layer_rig::rig_of`): a layer rig is posed
-    // part by part ([`apply_layers`]); an armature carries on below.
+    // part by part ([`apply_layers_with`]); an armature carries on below.
     match crate::layer_rig::rig_of(scene, object) {
         Some(crate::layer_rig::CharacterRig::Layers(view)) => {
-            return apply_layers(scene, &view, performance, placed);
+            return apply_layers_with(scene, &view, performance, placed, extra);
         }
         Some(crate::layer_rig::CharacterRig::Armature(_)) => {}
         None if scene.find_object(object).is_some() => return Err(PerformError::NotRigged),
@@ -1636,15 +1682,16 @@ pub fn apply_from(
         } else {
             linear
         };
-        let beat = tilted(
-            pose_on(
-                performance.action,
-                progress * cycles,
-                performance.amount,
-                &at_rest,
-            ),
-            performance.head_tilt,
+        let e = extra(frame);
+        let mut beat = pose_on(
+            performance.action,
+            progress * cycles,
+            performance.amount * e.amount,
+            &at_rest,
         );
+        beat.set(Joint::Head, beat.joints[Joint::Head.index()] + e.head);
+        beat.set(Joint::Chest, beat.joints[Joint::Chest.index()] + e.chest);
+        let beat = tilted(beat, performance.head_tilt);
         // A lift is a share of the rig's height; everything else is already
         // in units, and is left exactly as it was.
         let rise = if beat.lift == 0.0 {
@@ -1704,7 +1751,7 @@ pub fn apply_from(
     })
 }
 
-/// [`apply_from`] for a **layer rig** (see [`crate::layer_rig`]).
+/// [`apply_from_with`] for a **layer rig** (see [`crate::layer_rig`]).
 ///
 /// The same beats, from [`pose_on`] on an armature built from the layers' rest
 /// geometry ([`crate::layer_rig::rest_armature`]), on the same frames with the
@@ -1714,12 +1761,14 @@ pub fn apply_from(
 /// from the layers it follows taken off, so a child does not turn twice. The
 /// travel and the rise move the whole rig from `placed`, the rig's rest space
 /// to the stage ([`crate::layer_rig::placement`]); the root carries them and
-/// the rest follow. Keys are classic tweens.
-fn apply_layers(
+/// the rest follow. Keys are classic tweens. `extra` is applied to every beat
+/// before it is written — see [`Extra`].
+fn apply_layers_with(
     scene: &mut Scene,
     view: &crate::layer_rig::LayerRigView,
     performance: &Performance,
     placed: Affine,
+    extra: &dyn Fn(u32) -> Extra,
 ) -> Result<PerformReport, PerformError> {
     crate::layer_rig::record_rests(scene, view);
     let (at_rest, parts) =
@@ -1753,15 +1802,16 @@ fn apply_layers(
         } else {
             linear
         };
-        let beat = tilted(
-            pose_on(
-                performance.action,
-                progress * cycles,
-                performance.amount,
-                &at_rest,
-            ),
-            performance.head_tilt,
+        let e = extra(frame);
+        let mut beat = pose_on(
+            performance.action,
+            progress * cycles,
+            performance.amount * e.amount,
+            &at_rest,
         );
+        beat.set(Joint::Head, beat.joints[Joint::Head.index()] + e.head);
+        beat.set(Joint::Chest, beat.joints[Joint::Chest.index()] + e.chest);
+        let beat = tilted(beat, performance.head_tilt);
         let rise = if beat.lift == 0.0 {
             beat.offset.y
         } else {
@@ -2608,5 +2658,128 @@ mod tests {
         assert!(at(0.0).lift.abs() < 1e-12 && at(0.5).lift.abs() < 1e-9);
         // A cycle ends where it began.
         assert_eq!(at(0.0).joints, at(1.0).joints);
+    }
+
+    // -- B2: apply_from_with's neutral Extra ---------------------------------
+
+    /// A small two-part layer rig (a chest the rest follow, and a left
+    /// shoulder), as `layer_rig.rs`'s own tests build one.
+    fn layer_rig_document() -> (Scene, buzz_scene::LayerId, ObjectId) {
+        let mut scene = Scene::default();
+        let chest_layer = scene.add_layer("Chest", LayerKind::Normal);
+        let chest_id = scene
+            .add_shape(
+                chest_layer,
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(0.0, 0.0, 20.0, 100.0), 1e-9),
+                    peniko::Color::WHITE,
+                ),
+            )
+            .expect("the chest");
+        scene.update_object(chest_id, |o| o.pivot = Some(Point::new(10.0, 100.0)));
+        let arm_layer = scene.add_layer("Shoulder L", LayerKind::Normal);
+        let arm_id = scene
+            .add_shape(
+                arm_layer,
+                buzz_scene::ShapeData::filled(
+                    buzz_geom::Shape::to_path(&buzz_geom::Rect::new(20.0, 0.0, 80.0, 10.0), 1e-9),
+                    peniko::Color::WHITE,
+                ),
+            )
+            .expect("the arm");
+        scene.update_object(arm_id, |o| o.pivot = Some(Point::new(20.0, 5.0)));
+        scene.set_follows(arm_layer, Some(chest_layer), 0);
+        (scene, chest_layer, chest_id)
+    }
+
+    /// **Neutral `Extra` changes nothing.** `apply_from_with` with a no-op
+    /// `extra` writes exactly what `apply_from` does, on an armature and on a
+    /// layer rig alike — the check that lets every other caller of
+    /// `apply_from` stay as it is.
+    #[test]
+    fn neutral_extra_gives_the_same_keys_as_apply_from_on_an_armature_and_a_layer_rig() {
+        // An armature.
+        {
+            let (mut plain, layer, id) = document();
+            apply_from(
+                &mut plain,
+                id,
+                &Performance { distance: 300.0, ..Performance::new(Action::Walk, 0..24) },
+                Affine::IDENTITY,
+            )
+            .expect("plain applies");
+            let (mut with, layer2, id2) = document();
+            apply_from_with(
+                &mut with,
+                id2,
+                &Performance { distance: 300.0, ..Performance::new(Action::Walk, 0..24) },
+                Affine::IDENTITY,
+                &|_| Extra::default(),
+            )
+            .expect("with-extra applies");
+            assert_eq!(
+                plain.layers().get(layer).unwrap().frames.keyframes(),
+                with.layers().get(layer2).unwrap().frames.keyframes(),
+                "a neutral Extra must not change an armature's keys"
+            );
+        }
+
+        // A layer rig.
+        {
+            let (mut plain, chest, chest_id) = layer_rig_document();
+            apply_from(
+                &mut plain,
+                chest_id,
+                &Performance::new(Action::Talk, 0..24),
+                Affine::IDENTITY,
+            )
+            .expect("plain applies");
+            let (mut with, chest2, chest_id2) = layer_rig_document();
+            apply_from_with(
+                &mut with,
+                chest_id2,
+                &Performance::new(Action::Talk, 0..24),
+                Affine::IDENTITY,
+                &|_| Extra::default(),
+            )
+            .expect("with-extra applies");
+            assert_eq!(
+                plain.layers().get(chest).unwrap().frames.keyframes(),
+                with.layers().get(chest2).unwrap().frames.keyframes(),
+                "a neutral Extra must not change a layer rig's keys"
+            );
+        }
+    }
+
+    /// A non-neutral `Extra` really does change the beat: `head`/`chest` are
+    /// added onto those joints, on top of whatever the action's own table put
+    /// there, by exactly the amount given (amount left at 1.0, so the table's
+    /// own part of the beat is identical either way).
+    #[test]
+    fn a_non_neutral_extra_changes_the_pose_by_exactly_itself() {
+        let (mut plain, _, id1) = document();
+        apply_from(&mut plain, id1, &Performance::new(Action::Idle, 0..24), Affine::IDENTITY)
+            .expect("applies");
+        let (mut with, _, id2) = document();
+        apply_from_with(
+            &mut with,
+            id2,
+            &Performance::new(Action::Idle, 0..24),
+            Affine::IDENTITY,
+            &|_| Extra { amount: 1.0, head: 0.3, chest: 0.2 },
+        )
+        .expect("applies");
+        let head_plain = angle(&plain, 0, id1, Joint::Head);
+        let head_with = angle(&with, 0, id2, Joint::Head);
+        let chest_plain = angle(&plain, 0, id1, Joint::Chest);
+        let chest_with = angle(&with, 0, id2, Joint::Chest);
+        assert!(
+            (head_with - head_plain - 0.3).abs() < 1e-9,
+            "head should carry exactly the extra: {head_with} against {head_plain}"
+        );
+        assert!(
+            (chest_with - chest_plain - 0.2).abs() < 1e-9,
+            "chest should carry exactly the extra: {chest_with} against {chest_plain}"
+        );
     }
 }

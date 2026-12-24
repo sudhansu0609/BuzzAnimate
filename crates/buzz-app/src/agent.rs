@@ -78,6 +78,10 @@ pub const AGENT_EXCLUDED: &[(&str, &str)] = &[
     ("move_stage_frames", "opens the Move Stage Frames dialog for the person to pick a range and a destination"),
     ("bring_character_here", "opens a picker for the person to choose a character from another shot"),
     ("mark_talk_range", "a two-press marker on the person's playhead, then a dialog to pick who talks"),
+    ("check_scene", "opens a window; the agent uses the check_scene tool"),
+    ("redo_lip_sync_for_selection", "reads the person's own stage and timeline selection; the agent uses the redo_lip_sync tool, which names the characters and the frame range directly"),
+    ("retime_selection", "opens the Retime window for the person to fill in; the agent uses the retime tool, which takes the layers and the frame range directly"),
+    ("animate_between_selection", "opens the Animate Between Poses window for the person to fill in; the agent uses the animate_between tool, which takes the character and the frame range directly"),
 ];
 
 /// How the agent reaches a command.
@@ -140,6 +144,14 @@ pub fn route(command: Command) -> Route {
         // Needs the user, or has no document effect.
         Quit | Close | MoveStageFrames | BringCharacterHere | MarkTalkRange | ShortcutEditor | Snapshots | About | AiModels | AiGenerateImage | NextDocument | PreviousDocument | PasteboardColour
         | TestMovie | RunScript | VoicePushToTalk | VoiceMute => Route::Excluded,
+        // Reads the person's own stage/timeline selection; the agent uses
+        // `redo_lip_sync` instead, which names the characters and the range
+        // directly.
+        RedoLipSyncForSelection => Route::Excluded,
+        // Opens a dialog with a form of its own; the agent uses the `retime`
+        // and `animate_between` tools instead, which take the frame range
+        // (and, for `animate_between`, the character) directly.
+        RetimeSelection | AnimateBetweenSelection | CheckScene => Route::Excluded,
         // Dialogs over BuzzEdit and Buzzcaf Studio; their tools take args.
         SendToBuzzEdit | TranscribeWithBuzzEdit | ImportScriptFromStudio => Route::Excluded,
         // The producer's dialog; its tool takes args (`produce_episode`).
@@ -169,7 +181,7 @@ pub fn route(command: Command) -> Route {
         | DuplicateScene | AddPerson | ClearModifiers | BakeModifiers | SetReverse
         | ClearReverse | AddProfileRight | AddProfileLeft | AddThreeQuarterRight
         | AddThreeQuarterLeft | MakeSetupFromScene | SplitAtPlayhead | FlattenToMasterScene
-        | ToggleMasterAudioMode | ReapplyMasterAudio | LipSyncAllCharacters | AddLifeToAllCharacters
+        | ToggleMasterAudioMode | ToggleActWhileTalking | ReapplyMasterAudio | LipSyncAllCharacters | AddLifeToAllCharacters
         | ToggleActionsPanel | ClearScriptOutput | CreateClassicTween | CreateMotionTween
         | CreateShapeTween | RemoveTween | InsertFrame | RemoveFrame | InsertKeyframe
         | InsertBlankKeyframe | ClearKeyframe | PlayPause | NextFrame | PreviousFrame
@@ -186,7 +198,7 @@ pub fn route(command: Command) -> Route {
         | DuplicateShot(_) | AddMissingSetupLayers(_) | EditSetup(_) | CutOnDialogue(_)
         | ContinueFromShot(..) | AddCameraMove(_) | SelectTool(_) | NewFromTemplate(_)
         | Align { .. } | Distribute(_) | MatchSize(_) | Nudge { .. }
-        | MoveFrames { .. } => Route::Run,
+        | MoveFrames { .. } | SpacingSelection(_) => Route::Run,
     }
 }
 
@@ -203,6 +215,14 @@ pub fn execute(app: &mut App, call: &AgentCall) -> AgentResult {
         "edit_list" => lists::edit_list(app, &call.args),
         "wait_for_jobs" => jobs::wait_for_jobs(app, &call.args),
         "transcribe" => jobs::transcribe(app, &call.args),
+        "redo_lip_sync" => jobs::redo_lip_sync(app, &call.args),
+        "retime" => jobs::retime(app, &call.args),
+        "spacing" => jobs::spacing(app, &call.args),
+        "animate_between" => jobs::animate_between(app, &call.args),
+        "check_scene" => {
+            let again = call.args.get("again").and_then(|v| v.as_bool()).unwrap_or(false);
+            AgentResult::ok(app.agent_check_scene(again))
+        },
         "arrange_assets" => assets::arrange_assets(app, &call.args),
         "cast_start_fresh" => assets::cast_start_fresh(app, &call.args),
         "cast_delete" => assets::cast_delete(app, &call.args),
@@ -959,8 +979,13 @@ pub const AGENT_TOOLS: &[(&str, &str)] = &[
     ("snapshot", "{frame?: 0-based frame} -> {png_base64, width, height}, longest side <= 768"),
     ("set_property", "{target: element:<id>|layer:<index|name> (index = inspect timeline \"index\", not \"id\")|frame:<layer>:<frame>|light:<id>|light:rig|camera|document|scene, field, value}; inspect {what:\"properties\", target} lists the fields, values and hints. {target:\"document\", field:\"playhead\", value:<0-based frame>} moves the playhead (frame 24 = 23)"),
     ("edit_list", "{target: element:<id>|layer:<index|name> (index = inspect timeline \"index\", not \"id\")|document, list: filters|modifiers|swatches|swatch_folders|poses|bones|rig, op: get|add|remove|move|set (rig list: set_rest_pose|mirror_pose|reset_pose), index?, to?, item?}; one undo step per op, returns the list. filters (element|layer): item {kind: blur|drop_shadow|glow|bevel|adjust|gradient_map, enabled?, <kind parameters>}, move uses to. modifiers (element): item {kind: wiggle|spring|look_at|squash_stretch|breathe|blink|turn|sway|drift|bob (amplitude, frequency)|pendulum|hair (side 0 top|1 left|2 right|3 bottom, segments, stiffness, damping, wind, wind_rate, lag), <parameters>}. swatches (document): add {name, color, folder?}; set index {name?, color? (repaints linked fills), folder?|null}; remove; move index to folder. swatch_folders (document): add {name}; remove {name}|index. poses (armature element): add {name} saves the pose; set index applies (item {key:true} also keys it); remove index. bones (armature element): remove index deletes a bone; move index to parent bone|null reparents"),
-    ("wait_for_jobs", "{timeout_s?: 1..300 (default 120)} -> {jobs:[{id, kind, status: running|done|failed, result?, error?}], running, timed_out}; waits for every AI job started in this run (ai_rig_vector_character, ai_rig_layers, ai_direct_story, ai_character_from_image, ai_scene_from_image, ai_split_picture_into_layers, ai_generate_background, transcribe) and returns as soon as none is running, or at the timeout with the ones still running; the BuzzEdit and Studio tools' jobs are waited for the same way. A finished job's result is given once"),
+    ("wait_for_jobs", "{timeout_s?: 1..300 (default 120)} -> {jobs:[{id, kind, status: running|done|failed, result?, error?}], running, timed_out}; waits for every AI job started in this run (ai_rig_vector_character, ai_rig_layers, ai_direct_story, ai_character_from_image, ai_scene_from_image, ai_split_picture_into_layers, ai_generate_background, transcribe, redo_lip_sync) and returns as soon as none is running, or at the timeout with the ones still running; the BuzzEdit and Studio tools' jobs are waited for the same way. A finished job's result is given once"),
     ("transcribe", "{sound?: name of a sound in the library, path?: audio file} (exactly one) -> {started:true, job}; Whisper runs in the background (the multilingual model when installed, else base.en); call wait_for_jobs for {text, language, model, timing, speakers:\"not identified\", segments:[{start_s, end_s, text}]}. There is no speaker separation: infer who speaks from the content"),
+    ("check_scene", "{again?: bool (default false), check afresh even when nothing changed} -> looks through small pictures of the whole scene for empty stretches, a speaker whose mouth does not move or who is out of view, a frozen picture while somebody talks, and frames that do not render. {state: running} first; call it again in a few seconds for {state: done, pictures, knows_who_speaks, problems: [{frame counted from 1, kind, characters, message}]}. Changes nothing"),
+    ("redo_lip_sync", "{characters?: [Cast character or character symbol names] (default: every one on the stage), from?: start frame counted from 1, to?: end frame counted from 1 (default: the whole scene; give both or neither), existing?: \"keep\"|\"replace\" (default keep) for a character whose body already moves and carries no stamp} -> redoes Lip Sync All Characters for just those characters and that range; every keyframe outside it, on any layer, is left untouched. Reuses the last hearing (KEEP_EDITS_AND_ACTING_PLAN A4) when the sound, script, fps and character names have not changed, else {started:true, job} and Whisper hears it again off the UI thread (call wait_for_jobs). Never opens a window: unmarked movement is kept, not asked about"),
+    ("retime", "{layers?: [layer name or index] (default: every layer in the active scene), from: start frame counted from 1, to: end frame counted from 1, frames: the new length in frames} -> scales the frame range from..=to to that many frames, about 'from' (IMPROVEMENTS_PLAN I3); a rig character's layer brings every layer of its rig with it. One undo step; an error leaves the document unchanged"),
+    ("spacing", "{layers?: [layer name or index] (default: every layer in the active scene), from: start frame counted from 1, to: end frame counted from 1, preset: \"even\"|\"ease_in\"|\"ease_out\"|\"ease_both\"|\"favour_first\"|\"favour_last\"|\"hold_ends\"} -> writes that easing on every tween starting in from..to (IMPROVEMENTS_PLAN I3); a rig character's layer brings every layer of its rig with it. One undo step"),
+    ("animate_between", "{character: layer name or index of any part of the rig, from: start frame counted from 1, to: end frame counted from 1, ease?: \"even\"|\"ease_in\"|\"ease_out\"|\"ease_both\"|\"favour_first\"|\"favour_last\" (default ease_both), overlap?: 0-8 frames (default 2), arcs?: bool (default true), anticipation?: 0.0-0.2 (default 0), settle?: bool (default true)} -> writes the motion a good animator would put between the pose keyed at 'from' and the one at 'to' on that character, rule-based and deterministic (IMPROVEMENTS_PLAN I1). Works on layer rigs and bone rigs. One undo step; an error leaves the document unchanged"),
     ("send_to_buzzedit", "{scope?: document|scene (default document: the whole film; scene: the scene being edited), project?: BuzzEdit project id from buzzedit_projects (default: a new BuzzEdit project), path?: .mp4 to write (must not exist; default beside the document), start?: bool (launch BuzzEdit if it is not running)} -> {started:true, job}; exports an MP4 on the export queue, then imports it into BuzzEdit; wait_for_jobs gives {project_id, project_name, new_project, video}. Needs ffmpeg"),
     ("buzzedit_projects", "{start?: bool} -> {started:true, job}; wait_for_jobs gives {projects:[{id, name, status}]} from BuzzEdit"),
     ("transcribe_with_buzzedit", "{sound: name of a sound in the library, speaker: who is talking (names the mouth symbol to lip-sync), start?: bool} -> {started:true, job}; BuzzEdit's Whisper hears the sound (it becomes a BuzzEdit project), its words become captions on a Captions layer and the speaker's lip sync; wait_for_jobs gives {buzzedit_project, words, captions, lip_sync_keys, status}"),

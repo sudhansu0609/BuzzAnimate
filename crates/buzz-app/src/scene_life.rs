@@ -12,6 +12,7 @@
 
 use std::collections::HashSet;
 
+use buzz_act::acting::{self, ActingLine, ActingTrack};
 use buzz_act::audio_align::{self, AudioLine, Heard};
 use buzz_act::layer_rig::{self, LayerRigView};
 use buzz_act::mood::{self, Mood};
@@ -131,9 +132,18 @@ fn perform_on(scene: &mut Scene, body: ObjectId, placed: Affine, action: Action,
 
 /// **Blink keys** for the head's `Eyelid` chart over `from..to`: half, shut, half, open for each blink,
 /// on the blink times of this character (seeded by name), eyes open at `from`. Returns the keys written.
-fn write_blinks(scene: &mut Scene, view: &LayerRigView, seed: &str, from: u32, to: u32, fps: f64) -> usize {
+/// `hold_end` (KEEP_EDITS_AND_ACTING_PLAN S2) is `true` only for a scoped
+/// redo (A4): without it, a chart key just inside `to` would otherwise be
+/// held forward past `to`, changing what the frames after it show even
+/// though they are outside the redo's own range. What the chart shows at
+/// `to` is read before any of this writes, and a hold only goes down there
+/// afterwards if the write actually left something else showing — so a redo
+/// that happens to leave `to`'s own governing key unchanged gains no key of
+/// its own there either.
+fn write_blinks(scene: &mut Scene, view: &LayerRigView, seed: &str, from: u32, to: u32, fps: f64, existing: buzz_scene::Existing, hold_end: bool) -> usize {
     let Some(face) = buzz_act::face::face_of(scene, view) else { return 0 };
     let Some((spot, frames)) = face.lid else { return 0 };
+    let before_at_to = hold_end.then(|| buzz_act::face::chart_track(scene, spot, to, to + 1).first().map(|k| k.1)).flatten();
     let starts: Vec<u32> = crate::episode::blink_starts(seed, to, fps).into_iter().filter(|s| *s >= from).collect();
     let mut keys: Vec<(u32, u32)> = vec![(from, frames[0])];
     for b in &starts {
@@ -145,8 +155,12 @@ fn write_blinks(scene: &mut Scene, view: &LayerRigView, seed: &str, from: u32, t
     }
     keys.sort_by_key(|k| k.0);
     keys.dedup_by_key(|k| k.0);
-    buzz_act::face::clear_chart_keys(scene, spot, from, to);
-    buzz_act::face::put_chart_keys(scene, &face, spot, &keys);
+    buzz_act::face::rewrite_chart_keys(scene, &face, spot, from, to, &keys, existing);
+    if let Some(before) = before_at_to
+        && buzz_act::face::chart_track(scene, spot, to, to + 1).first().map(|k| k.1) != Some(before)
+    {
+        buzz_act::face::put_chart_keys(scene, &face, spot, &[(to, before)]);
+    }
     keys.len()
 }
 
@@ -193,13 +207,17 @@ pub fn character_of(scene: &Scene, layer: LayerId) -> Option<LayerId> {
 /// [`Mood::Normal`] takes a mood off, bringing back the lip sync it reshaped.
 /// Everything is made from the character's own traits ([`buzz_scene::mood::CharacterTraits`]).
 pub fn apply_mood(scene: &mut Scene, folder: LayerId, from: u32, to: u32, mood: Mood) -> Result<MoodReport, String> {
-    let range_to = to.max(from + 1);
-    mark_generated(scene, from, range_to, |scene| apply_mood_inner(scene, folder, from, to, mood))
+    // Today's public entry point: no scene has told it the character already
+    // carries hand-animated, unstamped keys (A3, still to do), so it passes
+    // `Replace` — today's result — and is never nested in another call's own
+    // keep-user-keys snapshot (KEEP_EDITS_AND_ACTING_PLAN R1/R6).
+    apply_mood_inner(scene, folder, from, to, mood, buzz_scene::Existing::Replace, None)
 }
 
 /// Run `write` and mark as generated every keyframe starting in `from..to` that it made or whose
-/// artwork it changed, so a later move of the character can carry across them. Keys it left alone
-/// keep their flag.
+/// artwork it changed, so a later move of the character can carry across them; also stamps it
+/// (KEEP_EDITS_AND_ACTING_PLAN A1), so a re-run can tell it apart from a hand edit. Keys it left
+/// alone keep their flag and their stamp.
 fn mark_generated<R>(scene: &mut Scene, from: u32, to: u32, write: impl FnOnce(&mut Scene) -> R) -> R {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -213,7 +231,7 @@ fn mark_generated<R>(scene: &mut Scene, from: u32, to: u32, write: impl FnOnce(&
     let mut touched: Vec<(LayerId, u32)> = Vec::new();
     for l in scene.layers().iter() {
         for k in l.frames.keyframes() {
-            if k.generated || k.start < from || k.start >= to {
+            if k.start < from || k.start >= to {
                 continue;
             }
             if before.get(&(l.id, k.start)).is_none_or(|o| !Arc::ptr_eq(o, &k.objects)) {
@@ -225,13 +243,285 @@ fn mark_generated<R>(scene: &mut Scene, from: u32, to: u32, write: impl FnOnce(&
         scene.update_layer(id, |l| {
             if let Some(k) = l.frames.keyframes_mut().iter_mut().find(|k| k.start == start) {
                 k.generated = true;
+                // `wrote` (KEEP_EDITS_AND_ACTING_PLAN R4) is root/body only, and
+                // only ever meaningful once `rebuild_root_placement` has worked
+                // out what it should be; it re-stamps every root key it touches
+                // itself, overriding this `None`.
+                k.stamp = Some(buzz_scene::GeneratedStamp { hash: k.fingerprint(), placed: None, wrote: None });
             }
         });
     }
     out
 }
 
-fn apply_mood_inner(scene: &mut Scene, folder: LayerId, from: u32, to: u32, mood: Mood) -> Result<MoodReport, String> {
+// -- KEEP_EDITS_AND_ACTING_PLAN A2: keep the user's own keys through a re-run --------------------
+
+/// The keep-user-keys snapshot for one character's run, taken once by
+/// whichever of `lip_sync_all_except` / `life_and_moods` / `apply_mood_inner`
+/// is the outermost call for it; a call nested inside one already running (a
+/// mood inside Lip Sync All, or inside Add Life) is passed it explicitly
+/// instead of taking its own, and leaves the merge to the outer call — or the
+/// first pass's own freshly-generated output would be mistaken for the
+/// user's keys.
+///
+/// **R6**: carried as an ordinary value through the call chain
+/// (`Option<&UserKeySnapshot>` — `None` says "begin your own"), not a
+/// thread-local: a panic or an early return partway through an outer call
+/// could leave a thread-local one sitting there, silently switching every
+/// later, unrelated call's own keep-user-keys off (or on, against a
+/// character it has nothing to do with) for the rest of the thread's life. A
+/// plain value cannot go stale like that — it lives only as long as the
+/// stack frames actually passing it.
+struct UserKeySnapshot {
+    before: std::collections::HashMap<LayerId, Vec<buzz_scene::Keyframe>>,
+    root: LayerId,
+    placed0: Affine,
+}
+
+/// Snapshot `view`'s rig part layers exactly as they are now. Called only by
+/// whoever is about to become the outermost keep-user-keys call for this run
+/// (i.e. when it was itself passed no outer snapshot).
+fn begin_keep_user_keys(scene: &Scene, view: &LayerRigView, placed: Affine) -> UserKeySnapshot {
+    let before = view.layers().filter_map(|id| scene.layers().get(id).map(|l| (id, l.frames.keyframes().to_vec()))).collect();
+    UserKeySnapshot { before, root: view.root, placed0: placed }
+}
+
+/// Put the user's own keys back over `from..to` on every one of `view`'s rig part layers, and
+/// rebuild the root/body layer's placement track. Called only by whoever began `snap` itself
+/// (never on a snapshot passed down from an outer call — that call will do it once, at its own
+/// end).
+///
+/// `has_stamp` (R1) is decided per character, once, across every one of `snap.before`'s part
+/// layers — not from any single layer's own keys — so a part layer with no stamp of its own, in a
+/// character that has one elsewhere, is still judged as if it did.
+/// Returns how many of `snap.before`'s own keys counted as the user's and
+/// were put back (A3: "the status line says how many of the user's keys
+/// were kept").
+fn end_keep_user_keys(scene: &mut Scene, view: &LayerRigView, from: u32, to: u32, snap: &UserKeySnapshot, existing: buzz_scene::Existing) -> usize {
+    let has_stamp = snap.before.values().any(|ks| ks.iter().any(|k| k.start > 0 && k.stamp.is_some()));
+    let mut kept = 0usize;
+    for layer in view.layers() {
+        let Some(before) = snap.before.get(&layer) else { continue };
+        kept += before.iter().filter(|k| buzz_scene::is_user_key(k, from, to, has_stamp, existing)).count();
+        scene.update_layer(layer, |l| {
+            let merged = buzz_scene::merge_user_keys(before, l.frames.keyframes().to_vec(), from, to, has_stamp, existing);
+            let length = l.frames.length();
+            l.frames = buzz_scene::LayerTimeline::from_parts(merged, length);
+        });
+    }
+    if let Some(root_before) = snap.before.get(&snap.root) {
+        layer_rig::rebuild_root_placement(scene, view, root_before, from, to, snap.placed0);
+    }
+    kept
+}
+
+/// Key every part of the rig on `to` as it is drawn there, before the frames up
+/// to it are written again, so nothing from `to` on moves.
+fn pin_boundary(scene: &mut Scene, view: &LayerRigView, to: u32) {
+    for layer in view.layers() {
+        if !scene.layers().get(layer).is_some_and(|l| to < l.frames.length()) {
+            continue;
+        }
+        // **R3**: `ensure_keyframe` here, below, makes an ordinary,
+        // unstamped key — ordinarily indistinguishable from the user's
+        // own. When the key it duplicates was untouched, this one is
+        // just as much the automation's, and a later merge must be able
+        // to tell so: stamp it, with `placed` worked out on the root.
+        let governing = scene.layers().get(layer).and_then(|l| l.frames.keyframe_at(to)).filter(|k| k.is_untouched()).and_then(|k| k.stamp);
+        let was_untouched = governing.is_some();
+        if !scene.ensure_keyframe(layer, to) || !was_untouched {
+            continue;
+        }
+        let (placed_at_to, wrote_at_to) = if layer == view.root {
+            let transform = scene.layers().get(layer).and_then(|l| l.frames.keyframe_at(to)).and_then(|k| k.objects.iter().find(|o| o.id == view.body)).map(|o| o.transform);
+            // Where the key it was made from stood, not a fresh reading: that has the breathing in it.
+            (governing.and_then(|s| s.placed), transform.map(|t| t.as_coeffs()))
+        } else {
+            (None, None)
+        };
+        scene.update_layer(layer, |l| {
+            let Some(k) = l.frames.keyframe_at_mut(to) else { return };
+            k.stamp = Some(buzz_scene::GeneratedStamp { hash: k.fingerprint(), placed: placed_at_to, wrote: wrote_at_to });
+        });
+    }
+}
+
+// -- acting (KEEP_EDITS_AND_ACTING_PLAN B2, B3) ---------------------------------------------------
+
+/// How one character acts, as its folder keeps it ([`buzz_scene::Layer::acting`]).
+/// A lean's `toward` is its own place in `sides`, which says which way that is
+/// for this character: -1 its left on screen, 1 its right, 0 unknown.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SavedActing {
+    track: ActingTrack,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sides: Vec<f64>,
+}
+
+impl SavedActing {
+    fn of(scene: &Scene, folder: LayerId) -> Option<Self> {
+        let saved: Self = serde_json::from_str(scene.layers().get(folder)?.acting.as_deref()?).ok()?;
+        (!saved.track.is_empty()).then_some(saved)
+    }
+
+    fn keep(&self, scene: &mut Scene, folder: LayerId) {
+        let text = if self.track.is_empty() { None } else { serde_json::to_string(self).ok() };
+        scene.update_layer(folder, |l| l.acting = text);
+    }
+
+    /// This acting inside `lo..hi`, and `old` outside it.
+    fn over(self, old: Option<Self>, lo: u32, hi: u32) -> Self {
+        let mut out = Self::default();
+        let mut take = |from: &Self, a: u32, b: u32| {
+            if a >= b {
+                return;
+            }
+            out.track.moves.extend(from.track.moves.iter().filter_map(|m| clipped(m, a, b)));
+            out.track.accents.extend(from.track.accents.iter().filter(|x| x.at >= a && x.at < b));
+            out.track.nods.extend(from.track.nods.iter().filter(|x| x.at >= a && x.at < b));
+            for l in &from.track.leans {
+                let (s, e) = (l.from.max(a), l.to.min(b));
+                if s < e {
+                    out.track.leans.push(acting::Lean { from: s, to: e, toward: out.sides.len(), ..*l });
+                    out.sides.push(from.sides.get(l.toward).copied().unwrap_or(0.0));
+                }
+            }
+        };
+        let old = old.unwrap_or_default();
+        take(&old, 0, lo);
+        take(&self, lo, hi);
+        take(&old, hi, u32::MAX);
+        out
+    }
+}
+
+/// A move inside `a..b`. A gesture cut short would be squeezed into what is
+/// left of it, so that piece is plain talk.
+fn clipped(m: &acting::Move, a: u32, b: u32) -> Option<acting::Move> {
+    let (from, to) = (m.from.max(a), m.to.min(b));
+    if from >= to {
+        return None;
+    }
+    let whole = from == m.from && to == m.to;
+    Some(if whole || m.action == Action::Talk { acting::Move { from, to, ..*m } } else { acting::Move { from, to, action: Action::Talk, amount: 1.0, tempo: 1.0 } })
+}
+
+/// The character's kept acting for `from..to`, unless its mouth has since moved
+/// away from it (frames inserted, the lines shifted): then it is out of date.
+fn acting_for(scene: &Scene, folder: LayerId, talking: &[std::ops::Range<u32>], from: u32, to: u32) -> Option<SavedActing> {
+    let saved = SavedActing::of(scene, folder)?;
+    let spoken: u32 = talking.iter().map(|t| t.end.min(to).saturating_sub(t.start.max(from))).sum();
+    let shared: u32 = talking
+        .iter()
+        .flat_map(|t| saved.track.moves.iter().map(move |m| m.to.min(t.end).min(to).saturating_sub(m.from.max(t.start).max(from))))
+        .sum();
+    (f64::from(shared) >= 0.6 * f64::from(spoken)).then_some(saved)
+}
+
+/// **Perform the acting over `from..to`**: its moves, breathing between them,
+/// its beats and its reactions on top; in the character's mood when it has one.
+fn act_over(scene: &mut Scene, view: &LayerRigView, placed: Affine, act: &SavedActing, style: Option<&mood::MoodStyle>, from: u32, to: u32) -> bool {
+    let fps = scene.stage().frame_rate.max(1.0);
+    let has_head = view.has_slot(buzz_act::figure::Joint::Head.index());
+    let side = |i: usize| act.sides.get(i).copied().unwrap_or(0.0);
+    let reacts = |a: u32, b: u32| {
+        let near = (fps * 0.5) as u32;
+        act.track.nods.iter().any(|n| n.at + near >= a && n.at < b + near) || act.track.leans.iter().any(|l| l.from < b && l.to > a)
+    };
+    let mut moved = false;
+    let mut run = |scene: &mut Scene, m: Option<&acting::Move>, frames: std::ops::Range<u32>| {
+        if frames.end <= frames.start + 2 {
+            return;
+        }
+        let talks = m.is_some();
+        let mut p = match style {
+            Some(style) => mood::performance(style, talks, frames.clone()),
+            None => Performance { action: Action::Idle, frames: frames.clone(), amount: if talks { 1.0 } else { 0.9 }, tempo: 1.0, distance: 0.0, step: if talks { 2 } else { 4 }, head_tilt: 0.0 },
+        };
+        if let Some(m) = m {
+            p.action = if m.action.needs_head() && !has_head { Action::Talk } else { m.action };
+            // A gesture is the same gesture in any mood, only smaller or larger.
+            let by_mood = if p.action == Action::Talk { p.amount } else { p.amount.clamp(0.7, 1.2) };
+            p.amount = m.amount * by_mood;
+            p.tempo *= m.tempo;
+        } else if reacts(frames.start, frames.end) {
+            p.step = 2;
+        }
+        let talk = p.action == Action::Talk;
+        let extra = |frame: u32| {
+            let o = acting::overlay(&act.track, frame, fps, side);
+            perform::Extra { amount: if talk { 1.0 + HANDS_ON_A_BEAT * o.lift_hands } else { 1.0 }, head: o.head, chest: o.chest }
+        };
+        moved |= perform::apply_from_with(scene, view.body, &p, placed, &extra).is_ok();
+    };
+    let mut moves: Vec<acting::Move> = act.track.moves.iter().filter_map(|m| clipped(m, from, to)).collect();
+    moves.sort_by_key(|m| m.from);
+    let mut cursor = from;
+    for m in &moves {
+        let start = m.from.max(cursor);
+        run(scene, None, cursor..start);
+        run(scene, Some(m), start..m.to);
+        cursor = cursor.max(m.to);
+    }
+    run(scene, None, cursor..to);
+    moved
+}
+
+/// How much bigger the talking hands get on a beat, for the planner's hand lift.
+const HANDS_ON_A_BEAT: f64 = 4.0;
+
+/// **Plan everybody's acting** from all the lines: one [`SavedActing`] for each
+/// of `chars`, in their order. Character symbols count as speakers to look at.
+fn plan_acting(scene: &Scene, chars: &[StageCharacter], lines: &[SpokenLine], levels: &[f32], sound_start: u32, fps: f64) -> Vec<SavedActing> {
+    let mut names: Vec<String> = chars.iter().map(|c| c.name.clone()).collect();
+    let mut place: Vec<Vec<LayerId>> = chars.iter().map(|c| vec![c.folder]).collect();
+    let others: Vec<Talker> = talkers(scene).into_iter().filter(|t| t.folder.is_none()).collect();
+    let planned: Vec<ActingLine> = lines
+        .iter()
+        .map(|l| {
+            let who = l.speaker.clone().unwrap_or_default();
+            let on_stage = chars.iter().position(|c| c.is_speaker(&who));
+            let speaker = on_stage.unwrap_or_else(|| {
+                names.iter().skip(chars.len()).position(|n| normal(n) == normal(&who)).map(|i| i + chars.len()).unwrap_or_else(|| {
+                    names.push(who.clone());
+                    place.push(others.iter().find(|t| t.names.iter().any(|n| normal(n) == normal(&who))).map(|t| t.layers.clone()).unwrap_or_default());
+                    names.len() - 1
+                })
+            });
+            ActingLine { speaker, narrator: l.narrator || (on_stage.is_none() && who.trim().is_empty()), text: l.text.clone(), frames: span_of(l, sound_start, fps) }
+        })
+        .collect();
+    let x_of = |who: usize, frame: u32| -> Option<f64> {
+        let boxes: Vec<buzz_geom::Rect> = place.get(who)?.iter().filter_map(|&l| crate::shot_checks::character_box(scene, l, frame)).collect();
+        boxes.into_iter().reduce(|a, b| a.union(b)).map(|b| b.center().x)
+    };
+    let mut tracks = acting::plan(&planned, levels, sound_start, fps, &names);
+    tracks.truncate(chars.len());
+    tracks
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut track)| {
+            let mut sides = Vec::with_capacity(track.leans.len());
+            for lean in &mut track.leans {
+                let towards = match (x_of(i, lean.from), x_of(lean.toward, lean.from)) {
+                    (Some(me), Some(them)) if (them - me).abs() > 1.0 => (them - me).signum(),
+                    _ => 0.0,
+                };
+                let mirrored = rig_of(scene, &chars[i], lean.from).and_then(|v| layer_rig::stand(scene, &v)).is_some_and(|p| p.determinant() < 0.0);
+                lean.toward = sides.len();
+                sides.push(if mirrored { -towards } else { towards });
+            }
+            SavedActing { track, sides }
+        })
+        .collect()
+}
+
+/// [`apply_mood`]'s real body (KEEP_EDITS_AND_ACTING_PLAN R1/R6). `existing`
+/// is what an unstamped character's keys count as — only when the character
+/// turns out to hold no stamp at all; `outer` is the keep-user-keys snapshot
+/// an ancestor call already began, when this call is nested inside one
+/// (a mood inside Lip Sync All or inside Add Life): `None` to begin its own.
+fn apply_mood_inner(scene: &mut Scene, folder: LayerId, from: u32, to: u32, mood: Mood, existing: buzz_scene::Existing, outer: Option<&UserKeySnapshot>) -> Result<MoodReport, String> {
     let ch = stage_characters(scene).into_iter().find(|c| c.folder == folder).ok_or("Not a Cast character on the stage")?;
     let to = to.max(from + 1);
     let fps = scene.stage().frame_rate.max(1.0);
@@ -315,8 +605,7 @@ fn apply_mood_inner(scene: &mut Scene, folder: LayerId, from: u32, to: u32, mood
             keys.push((to, after));
         }
         if !keys.is_empty() {
-            buzz_act::face::clear_chart_keys(scene, spot, from, to);
-            buzz_act::face::put_chart_keys(scene, face, spot, &keys);
+            buzz_act::face::rewrite_chart_keys(scene, face, spot, from, to, &keys, existing);
             report.mouth_keys = keys.len();
         }
     }
@@ -328,39 +617,43 @@ fn apply_mood_inner(scene: &mut Scene, folder: LayerId, from: u32, to: u32, mood
         if let Some(after) = after {
             keys.push((to, after));
         }
-        buzz_act::face::clear_chart_keys(scene, spot, from, to);
         if let Some(face) = face.as_ref() {
-            buzz_act::face::put_chart_keys(scene, face, spot, &keys);
+            buzz_act::face::rewrite_chart_keys(scene, face, spot, from, to, &keys, existing);
         }
         report.blink_keys = keys.len();
     }
 
     // The head and body: talking where the mouth is, breathing between.
-    if let Some(placed) = layer_rig::placement(scene, view.body) {
-        let layers: Vec<LayerId> = view.layers().collect();
-        for layer in &layers {
-            if scene.layers().get(*layer).is_some_and(|l| to < l.frames.length()) {
-                scene.ensure_keyframe(*layer, to);
+    if let Some(placed) = layer_rig::stand(scene, &view) {
+        pin_boundary(scene, &view, to);
+        let owned = outer.is_none().then(|| begin_keep_user_keys(scene, &view, placed));
+        mark_generated(scene, from, to, |scene| {
+            clear_keys(scene, &view, from, to);
+            let talking = if visemes.is_empty() { Vec::new() } else { mood::talking_spans(&visemes, from, to) };
+            if let Some(act) = acting_for(scene, folder, &talking, from, to) {
+                report.moved |= act_over(scene, &view, placed, &act, Some(&style), from, to);
+                return;
             }
-        }
-        clear_keys(scene, &view, from, to);
-        let talking = if visemes.is_empty() { Vec::new() } else { mood::talking_spans(&visemes, from, to) };
-        let mut cursor = from;
-        let mut run = |scene: &mut Scene, talk: bool, frames: std::ops::Range<u32>| {
-            if frames.end > frames.start + 2 {
-                let p = mood::performance(&style, talk, frames);
-                report.moved |= perform::apply_from(scene, view.body, &p, placed).is_ok();
+            let mut cursor = from;
+            let mut run = |scene: &mut Scene, talk: bool, frames: std::ops::Range<u32>| {
+                if frames.end > frames.start + 2 {
+                    let p = mood::performance(&style, talk, frames);
+                    report.moved |= perform::apply_from(scene, view.body, &p, placed).is_ok();
+                }
+            };
+            for t in &talking {
+                if t.start > cursor {
+                    run(scene, false, cursor..t.start);
+                }
+                run(scene, true, t.clone());
+                cursor = t.end;
             }
-        };
-        for t in &talking {
-            if t.start > cursor {
-                run(scene, false, cursor..t.start);
+            if cursor < to {
+                run(scene, false, cursor..to);
             }
-            run(scene, true, t.clone());
-            cursor = t.end;
-        }
-        if cursor < to {
-            run(scene, false, cursor..to);
+        });
+        if let Some(snap) = &owned {
+            end_keep_user_keys(scene, &view, from, to, snap, existing);
         }
     }
     Ok(report)
@@ -397,7 +690,15 @@ pub fn save_traits(asset: &Asset, traits: &buzz_scene::mood::CharacterTraits) ->
 /// All has just written its mouth anew: the moods then reshape the new lip
 /// sync. Otherwise (Add Life redoing breath and blinks) each mood reshapes the
 /// mouth it kept, so nothing is reshaped twice. Returns the stretches made.
+///
+/// Today's public entry: always `Existing::Replace` and never nested
+/// (KEEP_EDITS_AND_ACTING_PLAN R1/R6) — see [`reapply_moods_in`] for a caller
+/// already inside its own keep-user-keys run.
 pub fn reapply_moods(scene: &mut Scene, folder: LayerId, from: u32, to: u32, fresh_mouth: bool) -> usize {
+    reapply_moods_in(scene, folder, from, to, fresh_mouth, buzz_scene::Existing::Replace, None)
+}
+
+fn reapply_moods_in(scene: &mut Scene, folder: LayerId, from: u32, to: u32, fresh_mouth: bool, existing: buzz_scene::Existing, outer: Option<&UserKeySnapshot>) -> usize {
     let (traits, spans) = scene.layers().get(folder).map(|l| (l.traits.unwrap_or_default(), l.moods.clone())).unwrap_or_default();
     if fresh_mouth {
         scene.update_layer(folder, |l| l.moods.clear());
@@ -423,7 +724,7 @@ pub fn reapply_moods(scene: &mut Scene, folder: LayerId, from: u32, to: u32, fre
     }
     jobs.retain(|j| j.1 > j.0);
     jobs.sort_by_key(|j| j.0);
-    jobs.into_iter().filter(|&(a, b, m)| apply_mood(scene, folder, a, b, m).is_ok()).count()
+    jobs.into_iter().filter(|&(a, b, m)| apply_mood_inner(scene, folder, a, b, m, existing, outer).is_ok()).count()
 }
 
 /// What [`add_life`] did.
@@ -441,31 +742,61 @@ pub fn add_life(scene: &mut Scene, from: u32, to: u32) -> LifeReport {
     let fps = scene.stage().frame_rate.max(1.0);
     let to = to.max(from + 8);
     for ch in stage_characters(scene) {
-        if life_of(scene, &ch, from, to, fps, &mut report) {
+        if life_and_moods(scene, &ch, from, to, fps, &mut report, buzz_scene::Existing::Replace) {
             report.characters.push(ch.name.clone());
         }
-        // Breath and blinks in the character's moods and traits, where it has them.
-        reapply_moods(scene, ch.folder, from, to, false);
     }
     report
 }
 
-fn life_of(scene: &mut Scene, ch: &StageCharacter, from: u32, to: u32, fps: f64, report: &mut LifeReport) -> bool {
-    mark_generated(scene, from, to, |scene| life_of_inner(scene, ch, from, to, fps, report))
+/// [`life_of`] then [`reapply_moods_in`] (breath and blinks in the character's own moods and
+/// traits), kept to one keep-user-keys snapshot (KEEP_EDITS_AND_ACTING_PLAN A2): taken once,
+/// before either runs, so the moods applied right after do not mistake Add Life's own fresh
+/// breath for the user's keys. Never itself nested inside another call's own snapshot — both of
+/// its callers ([`add_life`], [`cast_into_shot`]) are top-level.
+fn life_and_moods(scene: &mut Scene, ch: &StageCharacter, from: u32, to: u32, fps: f64, report: &mut LifeReport, existing: buzz_scene::Existing) -> bool {
+    let view = rig_of(scene, ch, from);
+    let placed = view.as_ref().and_then(|v| layer_rig::stand(scene, v));
+    let snap = match (&view, placed) {
+        (Some(view), Some(placed)) => Some(begin_keep_user_keys(scene, view, placed)),
+        _ => None,
+    };
+    let any = life_of(scene, ch, from, to, fps, report, existing);
+    reapply_moods_in(scene, ch.folder, from, to, false, existing, snap.as_ref());
+    if let (Some(view), Some(snap)) = (&view, &snap) {
+        end_keep_user_keys(scene, view, from, to, snap, existing);
+    }
+    any
 }
 
-fn life_of_inner(scene: &mut Scene, ch: &StageCharacter, from: u32, to: u32, fps: f64, report: &mut LifeReport) -> bool {
+/// When the character's mouth is open, off its mouth chart.
+fn shown_talking(scene: &Scene, view: &LayerRigView, from: u32, to: u32) -> Vec<std::ops::Range<u32>> {
+    let Some(face) = buzz_act::face::face_of(scene, view) else { return Vec::new() };
+    let Some(spot) = face.mouth else { return Vec::new() };
+    let map = buzz_act::face::mouth_chart(scene, &face).map(|c| buzz_act::face::viseme_map_of(scene, c)).unwrap_or(std::array::from_fn(|i| i as u32));
+    let track: Vec<(u32, Viseme)> = buzz_act::face::chart_track(scene, spot, from, to).into_iter().map(|(f, c)| (f, buzz_act::face::viseme_of_frame(&map, c))).collect();
+    mood::talking_spans(&track, from, to)
+}
+
+fn life_of(scene: &mut Scene, ch: &StageCharacter, from: u32, to: u32, fps: f64, report: &mut LifeReport, existing: buzz_scene::Existing) -> bool {
+    mark_generated(scene, from, to, |scene| life_of_inner(scene, ch, from, to, fps, report, existing))
+}
+
+fn life_of_inner(scene: &mut Scene, ch: &StageCharacter, from: u32, to: u32, fps: f64, report: &mut LifeReport, existing: buzz_scene::Existing) -> bool {
     let Some(view) = rig_of(scene, ch, from) else { return false };
     let body = view.body;
     let mut any = false;
-    if let Some(placed) = layer_rig::placement(scene, body) {
+    if let Some(placed) = layer_rig::stand(scene, &view) {
         clear_keys(scene, &view, from, to);
-        if perform_on(scene, body, placed, Action::Idle, from..to, 4) {
+        // Life given to a character that acts its lines keeps the acting.
+        let talking = shown_talking(scene, &view, from, to);
+        let act = acting_for(scene, ch.folder, &talking, from, to);
+        if act.is_some_and(|act| act_over(scene, &view, placed, &act, None, from, to)) || perform_on(scene, body, placed, Action::Idle, from..to, 4) {
             report.breath_keys += ((to - from) / 4) as usize;
             any = true;
         }
     }
-    let n = write_blinks(scene, &view, &ch.name, from, to, fps);
+    let n = write_blinks(scene, &view, &ch.name, from, to, fps, existing, false);
     report.blink_keys += n;
     any || n > 0
 }
@@ -522,10 +853,9 @@ pub fn cast_into_shot(scene: &mut Scene, assets: &AssetLibrary, asset: &Asset, l
     if life && let Some(folder) = folder {
         let ch = StageCharacter { folder, name: scene.layers().get(folder).map(|l| l.name.clone()).unwrap_or_default(), source: String::new() };
         let fps = scene.stage().frame_rate.max(1.0);
-        if life_of(scene, &ch, from, to, fps, &mut report) {
+        if life_and_moods(scene, &ch, from, to, fps, &mut report, buzz_scene::Existing::Replace) {
             report.characters.push(ch.name);
         }
-        reapply_moods(scene, folder, from, to, false);
     }
     Ok(Cast { folder, layers: placed.all, life: report })
 }
@@ -564,6 +894,8 @@ pub struct Hearing {
     pub lines: Vec<SpokenLine>,
     /// The mouth shapes in the recording, from its first frame.
     pub visemes: VisemeTrack,
+    /// How loud the recording is, frame by frame from its start.
+    pub levels: Vec<f32>,
     pub notes: Vec<String>,
     /// Rhubarb's keys over the whole recording, `(frame from its start,
     /// mouth chart slot)`, when Rhubarb ran: what a talking command's lip sync
@@ -650,7 +982,7 @@ pub fn hear_dialogue(
         Some(keys) => track_from_rhubarb(keys, clip.duration_frames(fps), fps),
         None => buzz_audio::analyse_visemes(clip, fps, &buzz_audio::LipSyncOptions::default()),
     };
-    Ok(Hearing { lines, visemes, rhubarb, notes, secs: started.elapsed().as_secs_f64(), model })
+    Ok(Hearing { levels: clip.frame_levels(fps), lines, visemes, rhubarb, notes, secs: started.elapsed().as_secs_f64(), model })
 }
 
 /// What Lip Sync All Characters did.
@@ -666,6 +998,9 @@ pub struct LipSyncAllReport {
     /// Characters with a mouth (a `Mouth` layer in the head, or a mouth part) that were written.
     pub mouths: Vec<String>,
     pub warnings: Vec<String>,
+    /// How many of the user's own keys (A2/A3) were put back, across every
+    /// character this run touched.
+    pub user_keys_kept: usize,
 }
 
 /// The frames a line covers on the scene's timeline.
@@ -684,16 +1019,44 @@ fn even(frame: u32) -> u32 {
 /// `track` is the shapes heard in the recording from its first frame at `sound_start`. One scene edit:
 /// the caller wraps it in one undo step. Writing again replaces what was written.
 pub fn lip_sync_all(scene: &mut Scene, track: &VisemeTrack, sound_start: u32, lines: &[SpokenLine]) -> LipSyncAllReport {
-    lip_sync_all_except(scene, track, sound_start, lines, &HashSet::new())
+    lip_sync_all_except(scene, track, sound_start, lines, &HashSet::new(), buzz_scene::Existing::Replace, None, None, None)
 }
 
 /// [`lip_sync_all`], leaving alone the characters in `skip` (by folder):
-/// the ones the person's own talking command performs instead.
-pub fn lip_sync_all_except(scene: &mut Scene, track: &VisemeTrack, sound_start: u32, lines: &[SpokenLine], skip: &HashSet<LayerId>) -> LipSyncAllReport {
+/// the ones the person's own talking command performs instead. `existing`
+/// (KEEP_EDITS_AND_ACTING_PLAN R1) is what an unstamped character's keys
+/// count as.
+///
+/// **A4**: `only` (`None` = every character on the stage) and `range`
+/// (`None` = the whole scene) are Redo Lip Sync for Selection's scope.
+/// Outside `range` no keyframe of any layer changes — not even by a frame —
+/// and a character not in `only` is left exactly as it stood, same as one in
+/// `skip`. A line that only partly falls in `range` is written on the frames
+/// inside it alone.
+///
+/// `acting` (B2): how loud the recording is, frame by frame from `sound_start`,
+/// to act the lines with (gestures, beats, listeners reacting); `None` is plain
+/// talk and breath, and forgets the acting a character had.
+pub fn lip_sync_all_except(
+    scene: &mut Scene,
+    track: &VisemeTrack,
+    sound_start: u32,
+    lines: &[SpokenLine],
+    skip: &HashSet<LayerId>,
+    existing: buzz_scene::Existing,
+    only: Option<&HashSet<LayerId>>,
+    range: Option<(u32, u32)>,
+    acting: Option<&[f32]>,
+) -> LipSyncAllReport {
     let fps = scene.stage().frame_rate.max(1.0);
     let mut report = LipSyncAllReport { lines: lines.len(), ..Default::default() };
     let chars = stage_characters(scene);
-    let end = scene.frame_count().max(lines.iter().map(|l| span_of(l, sound_start, fps).end).max().unwrap_or(0) + 12);
+    let natural_end = scene.frame_count().max(lines.iter().map(|l| span_of(l, sound_start, fps).end).max().unwrap_or(0) + 12);
+    let (lo, hi) = range.unwrap_or((0, natural_end));
+    // Only the unscoped (whole-scene) call pads the mouth chart a frame past
+    // `natural_end`, exactly as it always has; a scoped redo never writes
+    // past its own `hi`.
+    let mouth_hi = if range.is_none() { natural_end + 1 } else { hi };
     let mut claimed: HashSet<usize> = HashSet::new();
     let mut spans: Vec<Vec<std::ops::Range<u32>>> = vec![Vec::new(); chars.len()];
     for l in lines {
@@ -709,15 +1072,20 @@ pub fn lip_sync_all_except(scene: &mut Scene, track: &VisemeTrack, sound_start: 
         }
         match chars.iter().position(|c| c.is_speaker(&who)) {
             Some(i) => {
-                spans[i].push(span_of(l, sound_start, fps));
+                let span = span_of(l, sound_start, fps);
+                let clipped = span.start.max(lo)..span.end.min(hi);
+                if clipped.start < clipped.end {
+                    spans[i].push(clipped);
+                }
                 claimed.insert(i);
                 report.matched += 1;
             }
             None => report.unmatched.push(format!("{}: {}", if who.is_empty() { "?" } else { &who }, words.join(" "))),
         }
     }
+    let mut planned = acting.map(|levels| plan_acting(scene, &chars, lines, levels, sound_start, fps));
     for (i, ch) in chars.iter().enumerate() {
-        if skip.contains(&ch.folder) {
+        if skip.contains(&ch.folder) || only.is_some_and(|o| !o.contains(&ch.folder)) {
             continue;
         }
         let Some(view) = rig_of(scene, ch, 0) else {
@@ -727,33 +1095,55 @@ pub fn lip_sync_all_except(scene: &mut Scene, track: &VisemeTrack, sound_start: 
             continue;
         };
         let body = view.body;
-        let Some(placed) = layer_rig::placement(scene, body) else { continue };
-        clear_keys(scene, &view, 0, end);
-        // Talk over the character's lines (merging lines a breath apart), breath in the gaps.
-        let mut talks: Vec<std::ops::Range<u32>> = Vec::new();
-        for s in &spans[i] {
-            let s = even(s.start.saturating_sub(2))..(s.end + 2).min(end);
-            match talks.last_mut() {
-                Some(last) if s.start <= last.end + 8 => last.end = last.end.max(s.end),
-                _ => talks.push(s),
+        let Some(placed) = layer_rig::stand(scene, &view) else { continue };
+        if range.is_some() {
+            pin_boundary(scene, &view, hi);
+        }
+        // The acting is worked out from every line and kept for the frames written.
+        let fresh = planned.as_mut().map(|p| std::mem::take(&mut p[i])).unwrap_or_default();
+        let act = match range {
+            Some(_) => fresh.over(SavedActing::of(scene, ch.folder), lo, hi),
+            None => fresh,
+        };
+        act.keep(scene, ch.folder);
+        // One keep-user-keys snapshot for this character's whole run
+        // (KEEP_EDITS_AND_ACTING_PLAN A2): taken here, before any of it, so the
+        // mood reapplied below does not mistake this pass's own fresh talk for
+        // the user's keys.
+        let snap = begin_keep_user_keys(scene, &view, placed);
+        mark_generated(scene, lo, hi, |scene| {
+            clear_keys(scene, &view, lo, hi);
+            if acting.is_some() {
+                act_over(scene, &view, placed, &act, None, lo, hi);
+                return;
             }
-        }
-        talks.sort_by_key(|t| t.start);
-        let mut cursor = 0u32;
-        for t in &talks {
-            if t.start > cursor + 3 {
-                perform_on(scene, body, placed, Action::Idle, cursor..t.start, 4);
+            // Talk over the character's lines (merging lines a breath apart), breath in the gaps.
+            let mut talks: Vec<std::ops::Range<u32>> = Vec::new();
+            for s in &spans[i] {
+                let s = even(s.start.saturating_sub(2)).max(lo)..(s.end + 2).min(hi);
+                match talks.last_mut() {
+                    Some(last) if s.start <= last.end + 8 => last.end = last.end.max(s.end),
+                    _ => talks.push(s),
+                }
             }
-            perform_on(scene, body, placed, Action::Talk, t.clone(), 2);
-            cursor = t.end;
-        }
-        if cursor + 3 < end {
-            perform_on(scene, body, placed, Action::Idle, cursor..end, 4);
-        }
-        write_blinks(scene, &view, &ch.name, 0, end, fps);
-        let mouthed = write_mouth(scene, &view, track, sound_start, &spans[i], end);
+            talks.sort_by_key(|t| t.start);
+            let mut cursor = lo;
+            for t in &talks {
+                if t.start > cursor + 3 {
+                    perform_on(scene, body, placed, Action::Idle, cursor..t.start, 4);
+                }
+                perform_on(scene, body, placed, Action::Talk, t.clone(), 2);
+                cursor = t.end;
+            }
+            if cursor + 3 < hi {
+                perform_on(scene, body, placed, Action::Idle, cursor..hi, 4);
+            }
+        });
+        write_blinks(scene, &view, &ch.name, lo, hi, fps, existing, range.is_some());
+        let mouthed = write_mouth(scene, &view, track, sound_start, &spans[i], lo, mouth_hi, existing, range.is_some());
         // Its moods and traits, made again over the new lip sync.
-        reapply_moods(scene, ch.folder, 0, end, true);
+        reapply_moods_in(scene, ch.folder, lo, hi, true, existing, Some(&snap));
+        report.user_keys_kept += end_keep_user_keys(scene, &view, lo, hi, &snap, existing);
         if mouthed {
             report.mouths.push(ch.name.clone());
         } else if !spans[i].is_empty() {
@@ -764,13 +1154,78 @@ pub fn lip_sync_all_except(scene: &mut Scene, track: &VisemeTrack, sound_start: 
     report
 }
 
-/// The mouth of one character: the shapes heard over its own lines, Rest everywhere else.
-fn write_mouth(scene: &mut Scene, view: &LayerRigView, track: &VisemeTrack, sound_start: u32, spans: &[std::ops::Range<u32>], end: u32) -> bool {
-    let mut frames = vec![Viseme::Rest; end as usize + 1];
+/// **A3**: characters on the stage the built-in writer would touch (not in
+/// `skip`, and — for a redo scoped by A4 — in `only` when it is `Some`) with
+/// a body key after frame 0 and not one stamp anywhere on their rig —
+/// hand-animated, or written by an older version; the two cannot be told
+/// apart from the keys alone, so Lip Sync All Characters asks once instead
+/// of guessing. Named for the window, in stage order.
+pub fn unmarked_characters(scene: &Scene, skip: &HashSet<LayerId>, only: Option<&HashSet<LayerId>>) -> Vec<String> {
+    stage_characters(scene)
+        .into_iter()
+        .filter(|c| !skip.contains(&c.folder) && !only.is_some_and(|o| !o.contains(&c.folder)))
+        .filter_map(|c| {
+            let view = rig_of(scene, &c, 0)?;
+            let keys: Vec<buzz_scene::Keyframe> = view.layers().filter_map(|id| scene.layers().get(id)).flat_map(|l| l.frames.keyframes().iter().cloned()).collect();
+            let has_stamp = keys.iter().any(|k| k.start > 0 && k.stamp.is_some());
+            let has_body_key = keys.iter().any(|k| k.start > 0 && !k.is_blank());
+            (!has_stamp && has_body_key).then_some(c.name)
+        })
+        .collect()
+}
+
+/// Which of `talkers` the current selection means (A4, Redo Lip Sync for
+/// Selection): a Cast character or character symbol counts as selected
+/// when one of the objects selected on the stage sits on one of its
+/// layers, or one of its own layers is itself among the selected layers
+/// (picked in the layers list).
+pub fn selected_talkers(scene: &Scene, talkers: &[Talker], objects: &[ObjectId], layers: &[LayerId]) -> HashSet<usize> {
+    talkers
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.layers.iter().any(|l| layers.contains(l)) || objects.iter().any(|&o| scene.find_object(o).is_some_and(|(layer, _)| t.layers.contains(&layer))))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// **A4's hearing cache key**: a hash of the sound's own sample count, rate
+/// and channels, every 97th sample (S3 — this runs wherever the Sequence
+/// menu is drawn; walking millions of samples every frame is not "fast
+/// enough to tell whether the last hearing still applies"), the script
+/// text, the fps and the character names. In memory only: unlike a
+/// [`buzz_scene::GeneratedStamp`] this never has to be stable across a
+/// save/load or a platform, so the standard hasher is fine here.
+pub fn hearing_key(clip: &buzz_audio::Clip, script_text: &str, fps: f64, names: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    clip.sample_rate.hash(&mut h);
+    clip.channels.hash(&mut h);
+    clip.samples.len().hash(&mut h);
+    for s in clip.samples.iter().step_by(97) {
+        s.to_bits().hash(&mut h);
+    }
+    script_text.hash(&mut h);
+    fps.to_bits().hash(&mut h);
+    names.hash(&mut h);
+    h.finish()
+}
+
+/// The mouth of one character over `lo..hi`: the shapes heard over its own
+/// lines there, Rest everywhere else in that window — never outside it, so a
+/// scoped redo (A4) never touches a mouth key past its own `hi`. The
+/// unscoped caller still pads `hi` a frame past the scene's own end, exactly
+/// as it always has. `hold_end` is S2's own hold, for a scoped redo only:
+/// read before the write, in case what the write leaves showing at `hi`
+/// turns out to differ (the key that used to hold it there was itself
+/// rewritten) — a hold only goes down then, so a redo that happens to leave
+/// `hi`'s own key unchanged gains no key of its own there either.
+fn write_mouth(scene: &mut Scene, view: &LayerRigView, track: &VisemeTrack, sound_start: u32, spans: &[std::ops::Range<u32>], lo: u32, hi: u32, existing: buzz_scene::Existing, hold_end: bool) -> bool {
+    let mut frames = vec![Viseme::Rest; hi.saturating_sub(lo) as usize];
     for s in spans {
         for f in s.clone() {
             let Some(offset) = f.checked_sub(sound_start) else { continue };
-            if let Some(slot) = frames.get_mut(f as usize) {
+            let Some(idx) = f.checked_sub(lo) else { continue };
+            if let Some(slot) = frames.get_mut(idx as usize) {
                 *slot = track.at(offset);
             }
         }
@@ -779,13 +1234,18 @@ fn write_mouth(scene: &mut Scene, view: &LayerRigView, track: &VisemeTrack, soun
     if let Some(face) = buzz_act::face::face_of(scene, view)
         && let Some(spot) = face.mouth
     {
-        let keys = buzz_act::face::mouth_keys(scene, &face, &mine.runs());
-        buzz_act::face::clear_chart_keys(scene, spot, 0, end + 1);
-        buzz_act::face::put_chart_keys(scene, &face, spot, &keys);
+        let before_at_hi = hold_end.then(|| buzz_act::face::chart_track(scene, spot, hi, hi + 1).first().map(|k| k.1)).flatten();
+        let keys: Vec<(u32, u32)> = buzz_act::face::mouth_keys(scene, &face, &mine.runs()).into_iter().map(|(f, c)| (f + lo, c)).collect();
+        buzz_act::face::rewrite_chart_keys(scene, &face, spot, lo, hi, &keys, existing);
+        if let Some(before) = before_at_hi
+            && buzz_act::face::chart_track(scene, spot, hi, hi + 1).first().map(|k| k.1) != Some(before)
+        {
+            buzz_act::face::put_chart_keys(scene, &face, spot, &[(hi, before)]);
+        }
         return true;
     }
     if let Some(mouth) = buzz_act::textsync::find_layer_rig_mouth(scene, view) {
-        return buzz_act::textsync::write_layer_rig_mouth(scene, mouth, &mine, 0).is_ok();
+        return buzz_act::textsync::write_layer_rig_mouth(scene, mouth, &mine, lo).is_ok();
     }
     false
 }
@@ -1042,7 +1502,7 @@ pub fn speaker_for(speaker: &str, talkers: &[Talker], cast: &std::collections::B
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // -- moods ---------------------------------------------------------------------------------
@@ -1076,7 +1536,7 @@ mod tests {
     /// has the ten shapes on frames 0-9 (in that order) and a scared mouth on
     /// frame 10 labelled `scared`, and whose `Eyelid` chart is open, half and
     /// shut; lip-synced to say something over frames 10-32. `(scene, folder)`.
-    fn raju_talking() -> (Scene, LayerId) {
+    pub(crate) fn raju_talking() -> (Scene, LayerId) {
         use buzz_geom::Shape as _;
         let mut asset = Scene::default();
         let mouth = chart(&mut asset, "mouths", &[1.0, 8.0, 6.0, 10.0, 7.0, 5.0, 4.0, 2.0, 3.0, 6.0, 9.5]);
@@ -1341,5 +1801,769 @@ mod tests {
             assert_eq!(talker_at(&scene, &found, who, 20).map(|(_, id)| id), Some(later_id), "{who} at frame 20");
         }
         assert!(talker_at(&scene, &found, "Ramesh", 0).is_none(), "nobody of that name");
+    }
+
+    // -- KEEP_EDITS_AND_ACTING_PLAN A2: keep the user's own keys through a re-run ------------
+
+    fn hips_of(scene: &Scene) -> LayerId {
+        scene.layers().iter().find(|l| l.name == "Hips").unwrap().id
+    }
+
+    fn generated_starts(scene: &Scene, layer: LayerId) -> Vec<u32> {
+        scene.layers().get(layer).unwrap().frames.keyframes().iter().map(|k| k.start).filter(|s| *s > 0).collect()
+    }
+
+    /// With nothing hand-edited in between, running the same mood again
+    /// changes nothing: its output is the same as a single fresh run.
+    #[test]
+    fn a_re_run_with_no_user_keys_matches_the_first_run() {
+        let (mut once, folder_a) = raju_talking();
+        apply_mood(&mut once, folder_a, 0, 60, Mood::Sad).expect("set");
+
+        let (mut twice, folder_b) = raju_talking();
+        apply_mood(&mut twice, folder_b, 0, 60, Mood::Sad).expect("set");
+        apply_mood(&mut twice, folder_b, 0, 60, Mood::Sad).expect("set again");
+
+        // Compared by fingerprint, not by raw float: two runs of the same
+        // deterministic maths can differ in the last bit or two, which the
+        // stamp's own rounding (and a real re-run's merge) already treats as
+        // "the same drawing". Frame 0 is included (R7, R5's P(0)): an
+        // untouched frame 0 now trusts its own stamped `placed` rather than
+        // a fresh `placement()`, so it no longer drifts between re-runs
+        // either.
+        let fp = |k: &buzz_scene::Keyframe| (k.start, k.fingerprint());
+        let a: Vec<_> = once.layers().get(hips_of(&once)).unwrap().frames.keyframes().iter().map(fp).collect();
+        let b: Vec<_> = twice.layers().get(hips_of(&twice)).unwrap().frames.keyframes().iter().map(fp).collect();
+        assert_eq!(a, b);
+    }
+
+    /// **A chest-only pose edit survives a mood re-run bit for bit, and does
+    /// not shift the keys after it** — the user's edit only turned the chest
+    /// (its own placement unchanged), so later generated keys stand exactly
+    /// where they would without it.
+    #[test]
+    fn a_chest_only_pose_edit_survives_and_does_not_shift_later_keys() {
+        let (mut baseline, folder_b) = raju_talking();
+        apply_mood(&mut baseline, folder_b, 0, 60, Mood::Sad).expect("set");
+        let hips_b = hips_of(&baseline);
+        let starts = generated_starts(&baseline, hips_b);
+        assert!(starts.len() >= 3, "{starts:?}");
+        let (edit_frame, later_frame) = (starts[0], *starts.last().unwrap());
+        apply_mood(&mut baseline, folder_b, 0, 60, Mood::Sad).expect("set again");
+        let later_baseline = baseline.layers().get(hips_b).unwrap().frames.keyframe_at(later_frame).unwrap().clone();
+
+        let (mut scene, folder) = raju_talking();
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+        let hips = hips_of(&scene);
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(&scene, &ch, 0).unwrap();
+        // Read "where the track says it is" from the key's own stamp, not a
+        // fresh `placement_of`: a key's apparent world placement swings with
+        // the character's own breathing (the shape sits away from its own
+        // pivot), but the track itself holds at `placed0` until something
+        // genuinely moves it, so that is what "no real move" must compare to.
+        let old_key = scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap().clone();
+        let p_old = buzz_geom::Affine::new(old_key.stamp.expect("a stamp").placed.expect("a placement"));
+        let p_new = p_old * buzz_geom::Affine::rotate(0.3); // turns the chest; the same translation exactly
+        layer_rig::set_placement(&mut scene, view.body, edit_frame, p_new);
+        let edited = scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap().clone();
+        assert!(!edited.is_untouched(), "the edit must actually change the key's fingerprint");
+
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set again");
+
+        assert_eq!(*scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap(), edited, "the chest-only edit survives bit for bit");
+        assert_eq!(*scene.layers().get(hips).unwrap().frames.keyframe_at(later_frame).unwrap(), later_baseline, "a later key is not shifted by a pose-only edit");
+    }
+
+    /// **R7**: the same invariant as
+    /// [`a_chest_only_pose_edit_survives_and_does_not_shift_later_keys`], but
+    /// with the body's own pivot set 500px away from local-space origin —
+    /// `placement_points`'s "move of the pivot" test (R4) must still read the
+    /// 0.3 rad turn as a pose, not a move, when it is judged about the
+    /// object's real pivot rather than (wrongly) about the origin.
+    #[test]
+    fn a_chest_turn_about_a_distant_pivot_does_not_shift_later_keys() {
+        let pivot = buzz_geom::Point::new(500.0, 0.0);
+        let (mut baseline, folder_b) = raju_talking();
+        let hips_b = hips_of(&baseline);
+        let body_b = baseline.layers().get(hips_b).unwrap().frames.keyframe_at(0).unwrap().objects[0].id;
+        baseline.update_object(body_b, |o| o.pivot = Some(pivot));
+        apply_mood(&mut baseline, folder_b, 0, 60, Mood::Sad).expect("set");
+        let starts = generated_starts(&baseline, hips_b);
+        assert!(starts.len() >= 3, "{starts:?}");
+        let (edit_frame, later_frame) = (starts[0], *starts.last().unwrap());
+        apply_mood(&mut baseline, folder_b, 0, 60, Mood::Sad).expect("set again");
+        let later_baseline = baseline.layers().get(hips_b).unwrap().frames.keyframe_at(later_frame).unwrap().clone();
+
+        let (mut scene, folder) = raju_talking();
+        let hips = hips_of(&scene);
+        let body = scene.layers().get(hips).unwrap().frames.keyframe_at(0).unwrap().objects[0].id;
+        scene.update_object(body, |o| o.pivot = Some(pivot));
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(&scene, &ch, 0).unwrap();
+        let old_key = scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap().clone();
+        let p_old = buzz_geom::Affine::new(old_key.stamp.expect("a stamp").placed.expect("a placement"));
+        // Turns the chest about its own pivot, 500px from local origin, not
+        // about wherever local origin itself lands in world space.
+        let p_new = p_old * buzz_geom::Affine::translate(pivot.to_vec2()) * buzz_geom::Affine::rotate(0.3) * buzz_geom::Affine::translate(-pivot.to_vec2());
+        layer_rig::set_placement(&mut scene, view.body, edit_frame, p_new);
+        let edited = scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap().clone();
+        assert!(!edited.is_untouched(), "the edit must actually change the key's fingerprint");
+
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set again");
+
+        assert_eq!(*scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap(), edited, "the chest-only edit survives bit for bit");
+        assert_eq!(
+            *scene.layers().get(hips).unwrap().frames.keyframe_at(later_frame).unwrap(),
+            later_baseline,
+            "a later key is not shifted by a pose-only edit, even about a pivot 500px from the origin"
+        );
+    }
+
+    /// **R7**: a drag made without `carry_across_generated` (the bare
+    /// `layer_rig::set_placement`, not the editor's own move) leaves a
+    /// later, untouched key exactly where it was: nothing propagates the
+    /// move downstream without that call having run. See
+    /// [`a_drag_through_the_editors_own_move_carries_into_later_generated_keys`]
+    /// for the same drag made the other way, which does carry.
+    #[test]
+    fn a_drag_without_carrying_leaves_later_keys_where_they_were() {
+        let (mut baseline, folder_b) = raju_talking();
+        apply_mood(&mut baseline, folder_b, 0, 60, Mood::Sad).expect("set");
+        let hips_b = hips_of(&baseline);
+        let starts = generated_starts(&baseline, hips_b);
+        assert!(starts.len() >= 3, "{starts:?}");
+        let (drag_frame, later_frame) = (starts[starts.len() / 2], *starts.last().unwrap());
+        assert!(later_frame > drag_frame);
+        apply_mood(&mut baseline, folder_b, 0, 60, Mood::Sad).expect("set again");
+        let later_baseline = baseline.layers().get(hips_b).unwrap().frames.keyframe_at(later_frame).unwrap().clone();
+
+        let (mut scene, folder) = raju_talking();
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+        let hips = hips_of(&scene);
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(&scene, &ch, 0).unwrap();
+
+        let drag_key = scene.layers().get(hips).unwrap().frames.keyframe_at(drag_frame).unwrap().clone();
+        let p_old = buzz_geom::Affine::new(drag_key.stamp.expect("a stamp").placed.expect("a placement"));
+        let p_new = buzz_geom::Affine::translate((150.0, 0.0)) * p_old;
+        layer_rig::set_placement(&mut scene, view.body, drag_frame, p_new);
+
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set again");
+
+        assert_eq!(
+            *scene.layers().get(hips).unwrap().frames.keyframe_at(later_frame).unwrap(),
+            later_baseline,
+            "a drag made without carry_across_generated does not carry: later untouched keys stay where they were"
+        );
+    }
+
+    /// **R7**: a drag made through the editor's own move (so
+    /// `carry_across_generated` runs) keeps the dragged key exactly, and
+    /// carries the drag into the generated keys that follow it, to within
+    /// 0.5px.
+    #[test]
+    fn a_drag_through_the_editors_own_move_carries_into_later_generated_keys() {
+        // The baseline: what `later_frame`'s *track* (its stamped `placed`,
+        // not `placement_of` — which also carries the breathing's own small
+        // local wobble, on top of the track, at every frame) is with no drag
+        // at all. The drag's own expected effect on the track is exactly
+        // `+150` on top of this.
+        let (mut baseline, folder_b) = raju_talking();
+        apply_mood(&mut baseline, folder_b, 0, 60, Mood::Sad).expect("set");
+        let hips_b = hips_of(&baseline);
+        let starts_b = generated_starts(&baseline, hips_b);
+        let (drag_frame, later_frame) = (starts_b[starts_b.len() / 2], *starts_b.last().unwrap());
+        apply_mood(&mut baseline, folder_b, 0, 60, Mood::Sad).expect("set again");
+        let later_baseline_placed = buzz_geom::Affine::new(baseline.layers().get(hips_b).unwrap().frames.keyframe_at(later_frame).unwrap().stamp.expect("a stamp").placed.expect("a placement"));
+
+        let (mut scene, folder) = raju_talking();
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+        let hips = hips_of(&scene);
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(&scene, &ch, 0).unwrap();
+        let starts = generated_starts(&scene, hips);
+        assert!(starts.len() >= 3, "{starts:?}");
+        assert_eq!((drag_frame, later_frame), (starts[starts.len() / 2], *starts.last().unwrap()), "the same scene built twice picks the same frames");
+        assert!(later_frame > drag_frame);
+
+        let drag_key = scene.layers().get(hips).unwrap().frames.keyframe_at(drag_frame).unwrap().clone();
+        let p_old = buzz_geom::Affine::new(drag_key.stamp.expect("a stamp").placed.expect("a placement"));
+        let world_delta = buzz_geom::Affine::translate((150.0, 0.0));
+        let p_new = world_delta * p_old;
+        layer_rig::set_placement(&mut scene, view.body, drag_frame, p_new);
+        // The editor's own move (`transform_selection`) carries the drag's
+        // *world*-space delta into an object's own local space through
+        // whatever it inherits, the same way it moves the object itself —
+        // not a delta read back from the object's own (breath-wobbled)
+        // transform before and after, which is a different thing (R4: the
+        // track and the object's own written pose are not the same).
+        let inherited = scene.layers().inherited_transform(hips, drag_frame);
+        let delta = inherited.inverse() * world_delta * inherited;
+        crate::editor::carry_across_generated(&mut scene, drag_frame, view.body, delta);
+        let dragged = scene.layers().get(hips).unwrap().frames.keyframe_at(drag_frame).unwrap().clone();
+
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+
+        assert_eq!(*scene.layers().get(hips).unwrap().frames.keyframe_at(drag_frame).unwrap(), dragged, "the drag survives bit for bit");
+        let later_placed = buzz_geom::Affine::new(scene.layers().get(hips).unwrap().frames.keyframe_at(later_frame).unwrap().stamp.expect("a stamp").placed.expect("a placement"));
+        let expected_x = later_baseline_placed.as_coeffs()[4] + 150.0;
+        assert!(
+            (later_placed.as_coeffs()[4] - expected_x).abs() < 0.5,
+            "the later frame's track carries the drag along: {:?} vs expected x={}",
+            later_placed.as_coeffs(),
+            expected_x
+        );
+    }
+
+    /// **R3**: a mood applied 0..60 on layers reaching past 60 makes its own
+    /// boundary key at 60 via `ensure_keyframe`; stamped (R3), it does not
+    /// survive a later Lip Sync All Characters as if it were the user's own
+    /// — no leftover key at 60.
+    #[test]
+    fn a_mood_boundary_key_does_not_survive_as_the_users_into_lip_sync_all() {
+        let (mut scene, folder) = raju_talking();
+        let hips = hips_of(&scene);
+        scene.set_frame_count(80);
+        for l in scene.layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+            scene.update_layer(l, |layer| {
+                if layer.frames.length() < 80 {
+                    layer.frames.insert_frame(79);
+                }
+            });
+        }
+        // Breath already stamped clear across 0..70 (plain: no mood of its
+        // own), so the key governing frame 60 — where the *next* mood ends
+        // — is itself untouched before `apply_mood`'s own `ensure_keyframe`
+        // makes a boundary key there for the first time (R3's own case).
+        apply_mood(&mut scene, folder, 0, 70, Mood::Normal).expect("breathe");
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+        let frozen = scene.layers().get(hips).unwrap().frames.keyframe_at(60).unwrap().clone();
+        assert!(frozen.is_untouched(), "R3: the mood's own boundary key is stamped, not a leftover that could pass for the user's");
+
+        let fps = scene.stage().frame_rate;
+        let track = VisemeTrack { frames: vec![Viseme::Ai; 60], fps };
+        lip_sync_all(&mut scene, &track, 0, &[SpokenLine { speaker: None, narrator: false, text: "hi".into(), start: 0.0, end: 1.0 }]);
+
+        let after = scene.layers().get(hips).unwrap().frames.keyframe_at(60).unwrap().clone();
+        assert_ne!(after, frozen, "no leftover key at 60: lip sync all's own fresh performance replaces it, not blocked by a key that only looked like the user's");
+    }
+
+    /// **R7 "carry re-stamping"**: `carry_across_generated` re-stamps a
+    /// carried key's `wrote`, not only its `placed`, by the exact same
+    /// delta — both halves of what R4 needs a later edit at that key to be
+    /// judged correctly.
+    #[test]
+    fn carry_across_generated_re_stamps_wrote_alongside_placed() {
+        use buzz_geom::Shape as _;
+        let mut scene = Scene::default();
+        let layer = scene.add_layer("Arm", LayerKind::Normal);
+        let id = scene.add_shape(layer, ShapeData::filled(buzz_geom::Rect::new(0.0, 0.0, 10.0, 10.0).to_path(1e-9), peniko::Color::WHITE)).expect("a shape");
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(19);
+            l.frames.insert_keyframe(10);
+        });
+        let wrote = buzz_geom::Affine::rotate(0.1);
+        let placed = buzz_geom::Affine::translate((5.0, 0.0));
+        scene.update_layer(layer, |l| {
+            if let Some(k) = l.frames.keyframe_at_mut(10) {
+                k.generated = true;
+                k.stamp = Some(buzz_scene::GeneratedStamp { hash: k.fingerprint(), placed: Some(placed.as_coeffs()), wrote: Some(wrote.as_coeffs()) });
+            }
+        });
+
+        let delta = buzz_geom::Affine::translate((20.0, -3.0));
+        crate::editor::carry_across_generated(&mut scene, 0, id, delta);
+
+        let carried = scene.layers().get(layer).unwrap().frames.keyframe_at(10).unwrap().stamp.expect("still stamped, and still generated");
+        assert_eq!(carried.placed.map(buzz_geom::Affine::new), Some(delta * placed), "placed carries by the same delta");
+        assert_eq!(carried.wrote.map(buzz_geom::Affine::new), Some(delta * wrote), "wrote carries alongside it");
+    }
+
+    /// **A drag is exact**: with the body's own drawing moved 150 px at one key, as the editor moves it,
+    /// a re-run draws every generated key after it just where the undragged scene does, 150 px over.
+    #[test]
+    fn a_true_drag_moves_every_later_drawing_by_exactly_the_drag() {
+        let build = || {
+            let (mut scene, folder) = raju_talking();
+            apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("set");
+            (scene, folder)
+        };
+        let (mut still, still_folder) = build();
+        let (mut scene, folder) = build();
+        let hips = hips_of(&scene);
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let body = rig_of(&scene, &ch, 0).unwrap().body;
+        let starts = generated_starts(&scene, hips);
+        let drag = starts[starts.len() / 2];
+        let delta = buzz_geom::Affine::translate((150.0, 0.0));
+        scene.update_object_at(drag, body, |o| o.transform = delta * o.transform);
+        crate::editor::carry_across_generated(&mut scene, drag, body, delta);
+
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("again");
+        apply_mood(&mut still, still_folder, 0, 60, Mood::Sad).expect("again");
+
+        let drawn = |s: &Scene, f: u32| s.layers().get(hips_of(s)).unwrap().frames.keyframe_at(f).unwrap().objects[0].transform.as_coeffs();
+        let mut checked = 0;
+        for &f in starts.iter().filter(|f| **f >= drag) {
+            let (a, b) = (drawn(&scene, f), drawn(&still, f));
+            for i in 0..6 {
+                let want = if i == 4 { b[i] + 150.0 } else { b[i] };
+                assert!((a[i] - want).abs() < 1e-3, "frame {f}: {a:?} against {b:?}");
+            }
+            checked += 1;
+        }
+        assert!(checked >= 2, "{starts:?}");
+    }
+
+    /// A long scene is redone promptly: the work grows with its length, not with its square.
+    #[test]
+    fn a_three_minute_scene_is_redone_promptly() {
+        let (mut scene, _) = raju_talking();
+        let fps = scene.stage().frame_rate;
+        let n = (180.0 * fps) as usize;
+        let track = VisemeTrack { frames: (0..n).map(|i| if i / 4 % 2 == 0 { Viseme::Ai } else { Viseme::MBP }).collect(), fps };
+        let lines: Vec<SpokenLine> = (0..45)
+            .map(|i| SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "hello there".into(), start: f64::from(i) * 4.0, end: f64::from(i) * 4.0 + 3.0 })
+            .collect();
+        lip_sync_all(&mut scene, &track, 0, &lines);
+        let started = std::time::Instant::now();
+        lip_sync_all(&mut scene, &track, 0, &lines);
+        assert!(started.elapsed().as_secs_f64() < 20.0, "took {:?}", started.elapsed());
+        eprintln!("redone in {:?}", started.elapsed());
+    }
+
+    /// **A mood applied inside Lip Sync All keeps the user's own key**: the
+    /// snapshot is taken once, before the talk is written and before the
+    /// mood reshapes it again, so the second pass does not mistake the
+    /// first's own fresh output for a hand edit, or the user's key for its own.
+    #[test]
+    fn a_mood_inside_lip_sync_all_keeps_the_users_key() {
+        let (mut scene, folder) = raju_talking();
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).expect("a standing mood");
+        let fps = scene.stage().frame_rate;
+        let track = VisemeTrack { frames: vec![Viseme::Ai; 60], fps };
+        let lines = vec![SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "hello there".into(), start: 0.3, end: 1.2 }];
+        lip_sync_all(&mut scene, &track, 0, &lines);
+
+        let hips = hips_of(&scene);
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(&scene, &ch, 0).unwrap();
+        let starts = generated_starts(&scene, hips);
+        assert!(!starts.is_empty(), "the mood left generated keys on the body");
+        let edit_frame = starts[0];
+        let old_transform = scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap().objects.iter().find(|o| o.id == view.body).unwrap().transform;
+        let p_old = layer_rig::placement_of(&scene, &view, edit_frame, old_transform).expect("a placement");
+        layer_rig::set_placement(&mut scene, view.body, edit_frame, buzz_geom::Affine::translate((40.0, 0.0)) * p_old);
+        let edited = scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap().clone();
+        assert!(!edited.is_untouched());
+
+        lip_sync_all(&mut scene, &track, 0, &lines);
+
+        assert_eq!(*scene.layers().get(hips).unwrap().frames.keyframe_at(edit_frame).unwrap(), edited, "the user's key survives a second Lip Sync All, mood and all");
+    }
+
+    /// An edited mouth key survives Lip Sync All run again.
+    #[test]
+    fn an_edited_mouth_key_survives_lip_sync_all() {
+        let (mut scene, folder) = raju_talking();
+        let fps = scene.stage().frame_rate;
+        let track = VisemeTrack { frames: vec![Viseme::Ai; 60], fps };
+        let lines = vec![SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "hello there".into(), start: 0.3, end: 1.2 }];
+        lip_sync_all(&mut scene, &track, 0, &lines);
+
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(&scene, &ch, 0).unwrap();
+        let face = buzz_act::face::face_of(&scene, &view).unwrap();
+        let spot = face.mouth.unwrap();
+        let edit_frame = {
+            let stack = scene.library_mut().layers_mut(spot.symbol).unwrap();
+            let starts: Vec<u32> = stack.get(spot.layer).unwrap().frames.keyframes().iter().map(|k| k.start).filter(|s| *s > 0).collect();
+            assert!(!starts.is_empty());
+            let frame = starts[0];
+            stack.update(spot.layer, |l| {
+                let k = l.frames.keyframes_mut().iter_mut().find(|k| k.start == frame).unwrap();
+                if let Some(o) = Arc::make_mut(&mut k.objects).first_mut()
+                    && let buzz_scene::ObjectKind::Instance(i) = &mut Arc::make_mut(o).kind
+                {
+                    i.first_frame = 999; // a mouth shape the lip sync would never pick
+                }
+            });
+            frame
+        };
+        let edited = scene.library().get(spot.symbol).unwrap().layers.get(spot.layer).unwrap().frames.keyframe_at(edit_frame).unwrap().clone();
+        assert!(!edited.is_untouched());
+
+        lip_sync_all(&mut scene, &track, 0, &lines);
+
+        let after = scene.library().get(spot.symbol).unwrap().layers.get(spot.layer).unwrap().frames.keyframe_at(edit_frame).unwrap();
+        assert_eq!(*after, edited, "the hand-picked mouth shape survives a re-run");
+    }
+
+    // -- A3/A4 (KEEP_EDITS_AND_ACTING_PLAN) -----------------------------------------------------
+
+    /// A second character ("Mina") lifted onto `scene` alongside whoever is
+    /// already on it: her own `MinaHips`/`Head` rig, but no face (no Mouth
+    /// or Eyelid chart) — just enough for a rig to be recognised and for
+    /// `Talk`/`Idle` to move her hips. For A4's "redo for one character
+    /// leaves the other untouched".
+    pub(crate) fn mina_standing(scene: &mut Scene) -> LayerId {
+        use buzz_geom::Shape as _;
+        let mut asset = Scene::default();
+        for id in asset.stage_layers().iter().map(|l| l.id).collect::<Vec<_>>() {
+            asset.remove_layer(id);
+        }
+        let head = asset.add_symbol("Mina head", SymbolKind::Graphic, None);
+        let hips = asset.add_layer("MinaHips", LayerKind::Normal);
+        asset.add_shape(hips, ShapeData::filled(buzz_geom::Rect::new(0.0, 100.0, 20.0, 140.0).to_path(1e-9), peniko::Color::BLACK));
+        let head_layer = asset.add_layer("Head", LayerKind::Normal);
+        asset.add_instance_at(head_layer, 0, head, Affine::translate((0.0, 40.0)));
+        asset.set_follows(head_layer, Some(hips), 0);
+        let layers = asset.stage_layers().clone();
+        let pose = asset.add_symbol("Mina", SymbolKind::Graphic, None);
+        *asset.library_mut().layers_mut(pose).unwrap() = layers;
+        let lifted = buzz_act::pose::lift_character(scene, &asset, pose, pose, "Cast/Series/Mina").expect("lifts");
+        for l in &lifted.layers {
+            scene.update_layer(*l, |layer| {
+                while layer.frames.length() < 60 {
+                    let n = layer.frames.length();
+                    layer.frames.insert_frame(n);
+                }
+            });
+        }
+        lifted.folder
+    }
+
+    /// **A3**: a character with a body key after frame 0 and not one stamp
+    /// is asked about once; Keep puts it back exactly, Replace writes over
+    /// it as today — and the report says how many of the user's keys Keep
+    /// put back.
+    #[test]
+    fn keep_or_replace_on_unmarked_keys() {
+        let build = || {
+            let (mut scene, folder) = raju_talking();
+            let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+            let view = rig_of(&scene, &ch, 0).unwrap();
+            // A key with no stamp at all: looks exactly like a hand edit, or
+            // an older version's own output — the two cannot be told apart.
+            scene.update_layer(view.root, |l| {
+                l.frames.insert_keyframe(20);
+            });
+            scene.update_object_at(20, view.body, |o| o.transform = buzz_geom::Affine::translate((77.0, 0.0)) * o.transform);
+            (scene, view.root)
+        };
+
+        let (scene, root) = build();
+        assert!(!scene.layers().get(root).unwrap().frames.keyframe_at(20).unwrap().is_untouched(), "no stamp: looks hand-edited");
+        assert_eq!(unmarked_characters(&scene, &HashSet::new(), None), vec!["Raju".to_string()], "asked about once");
+        let before = scene.layers().get(root).unwrap().frames.keyframe_at(20).unwrap().clone();
+
+        let fps = scene.stage().frame_rate;
+        let track = VisemeTrack { frames: vec![Viseme::Ai; 60], fps };
+        let lines = vec![SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "hello there".into(), start: 0.3, end: 1.2 }];
+
+        let (mut kept, kept_root) = build();
+        let report = lip_sync_all_except(&mut kept, &track, 0, &lines, &HashSet::new(), buzz_scene::Existing::Keep, None, None, None);
+        assert_eq!(*kept.layers().get(kept_root).unwrap().frames.keyframe_at(20).unwrap(), before, "Keep it: the hand key survives exactly");
+        assert!(report.user_keys_kept > 0, "the status line can say how many of the user's keys were kept");
+
+        let (mut replaced, replaced_root) = build();
+        lip_sync_all_except(&mut replaced, &track, 0, &lines, &HashSet::new(), buzz_scene::Existing::Replace, None, None, None);
+        assert_ne!(*replaced.layers().get(replaced_root).unwrap().frames.keyframe_at(20).unwrap(), before, "Replace it: today's result, written over");
+    }
+
+    /// **A4**: Redo Lip Sync for Selection limited to one character leaves
+    /// every other character's own keyframes exactly as they were — even
+    /// when a plain re-run would have written something different for
+    /// them (here, Mina's line moves to a different stretch of the sound;
+    /// a redo scoped to Raju must not hear it).
+    #[test]
+    fn a_redo_scoped_to_one_character_leaves_the_other_untouched() {
+        let (mut scene, raju_folder) = raju_talking();
+        let mina_folder = mina_standing(&mut scene);
+        let fps = scene.stage().frame_rate;
+        let track = VisemeTrack { frames: vec![Viseme::Ai; 60], fps };
+        let first_run = vec![
+            SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "hello there".into(), start: 0.3, end: 1.2 },
+            SpokenLine { speaker: Some("Mina".into()), narrator: false, text: "hi there".into(), start: 1.5, end: 2.3 },
+        ];
+        lip_sync_all(&mut scene, &track, 0, &first_run);
+
+        let mina_ch = stage_characters(&scene).into_iter().find(|c| c.folder == mina_folder).unwrap();
+        let mina_root = rig_of(&scene, &mina_ch, 0).unwrap().root;
+        let before = scene.layers().get(mina_root).unwrap().frames.keyframes().to_vec();
+        assert!(before.iter().any(|k| k.start > 0), "Mina got her own talk from the first run");
+
+        // A changed hearing: Mina's line now falls much later. Heard in
+        // full, this moves her talk; scoped to Raju, it must not.
+        let redo = vec![
+            SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "hello there".into(), start: 0.3, end: 1.2 },
+            SpokenLine { speaker: Some("Mina".into()), narrator: false, text: "hi there".into(), start: 0.1, end: 0.3 },
+        ];
+        let full_rerun_moves_her = {
+            let mut copy = scene.clone();
+            lip_sync_all(&mut copy, &track, 0, &redo);
+            copy.layers().get(mina_root).unwrap().frames.keyframes().to_vec() != before
+        };
+        assert!(full_rerun_moves_her, "the changed hearing would move Mina if it reached her");
+
+        let only: HashSet<LayerId> = [raju_folder].into_iter().collect();
+        lip_sync_all_except(&mut scene, &track, 0, &redo, &HashSet::new(), buzz_scene::Existing::Replace, Some(&only), None, None);
+
+        let after = scene.layers().get(mina_root).unwrap().frames.keyframes().to_vec();
+        assert_eq!(after, before, "Mina's own keys are untouched by a redo scoped to Raju");
+    }
+
+    /// **A4**: Redo Lip Sync for Selection limited to a frame range leaves
+    /// every keyframe outside it — on the body and on the mouth chart —
+    /// exactly as it was.
+    #[test]
+    fn a_redo_scoped_to_a_range_leaves_outside_untouched() {
+        let (mut scene, folder) = raju_talking();
+        let fps = scene.stage().frame_rate;
+        let track = VisemeTrack { frames: (0..60).map(|i| if i % 8 < 4 { Viseme::Ai } else { Viseme::MBP }).collect(), fps };
+        let first_run = vec![
+            SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "hello".into(), start: 0.2, end: 0.8 },
+            SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "there".into(), start: 1.6, end: 2.2 },
+        ];
+        lip_sync_all(&mut scene, &track, 0, &first_run);
+
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(&scene, &ch, 0).unwrap();
+        let face = buzz_act::face::face_of(&scene, &view).unwrap();
+        let mouth_spot = face.mouth.unwrap();
+
+        let hi = 30u32;
+        let before_body: Vec<_> = scene.layers().get(view.root).unwrap().frames.keyframes().iter().filter(|k| k.start > hi).cloned().collect();
+        let before_drawn = drawn(&scene, folder, hi..60);
+        let before_mouth: Vec<_> = scene.library().get(mouth_spot.symbol).unwrap().layers.get(mouth_spot.layer).unwrap().frames.keyframes().iter().filter(|k| k.start >= hi).cloned().collect();
+        assert!(!before_body.is_empty() && !before_mouth.is_empty(), "there is something at or after frame 30 to prove untouched");
+        // S2 (mouth/lid charts): a chart just holds its last key's value
+        // forward, so the drawing itself — not only which frames hold a
+        // keyframe of their own — is the real bar for "untouched"; sampled
+        // here, before either run touches anything past `hi`.
+        let drawn_mouth = |s: &Scene| -> Vec<Vec<buzz_scene::Object>> {
+            (hi..58)
+                .map(|f| s.library().get(mouth_spot.symbol).unwrap().layers.get(mouth_spot.layer).unwrap().frames.resolved_at(f).iter().cloned().collect())
+                .collect()
+        };
+        let drawn_mouth_before = drawn_mouth(&scene);
+
+        // A changed hearing: the second line now falls later. Heard in
+        // full, this moves the tail; scoped to frames before 30, it must
+        // not.
+        let redo = vec![
+            SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "hello".into(), start: 0.2, end: 0.8 },
+            SpokenLine { speaker: Some("Raju".into()), narrator: false, text: "there".into(), start: 2.0, end: 2.6 },
+        ];
+        let full_rerun_moves_the_tail = {
+            let mut copy = scene.clone();
+            lip_sync_all(&mut copy, &track, 0, &redo);
+            let body: Vec<_> = copy.layers().get(view.root).unwrap().frames.keyframes().iter().filter(|k| k.start >= hi).cloned().collect();
+            body != before_body
+        };
+        assert!(full_rerun_moves_the_tail, "the changed hearing would move the tail if it reached past frame 30");
+
+        lip_sync_all_except(&mut scene, &track, 0, &redo, &HashSet::new(), buzz_scene::Existing::Replace, None, Some((0, hi)), None);
+
+        let after_body: Vec<_> = scene.layers().get(view.root).unwrap().frames.keyframes().iter().filter(|k| k.start > hi).cloned().collect();
+        let after_mouth: Vec<_> = scene.library().get(mouth_spot.symbol).unwrap().layers.get(mouth_spot.layer).unwrap().frames.keyframes().iter().filter(|k| k.start >= hi).cloned().collect();
+        // Frame 30 itself gets a key holding what was drawn there (S2).
+        assert_eq!(after_body, before_body, "no key after frame 30 changes on the body");
+        assert!(apart(&before_drawn, &drawn(&scene, folder, hi..60)) < 1e-3, "nor does the body draw anything different");
+        assert_eq!(after_mouth, before_mouth, "nor on the mouth chart's own keys");
+        assert_eq!(drawn_mouth(&scene), drawn_mouth_before, "nor does the mouth chart draw anything different");
+    }
+
+    // -- acting (KEEP_EDITS_AND_ACTING_PLAN B2, B3) ----------------------------------------------
+
+    fn says(who: &str, text: &str, start: f64, end: f64) -> SpokenLine {
+        SpokenLine { speaker: Some(who.into()), narrator: false, text: text.into(), start, end }
+    }
+
+    /// A recording with a strong beat every half second.
+    fn beats() -> Vec<f32> {
+        (0..60).map(|f| if f % 12 == 6 { 0.9 } else { 0.25 }).collect()
+    }
+
+    fn babble(scene: &Scene) -> VisemeTrack {
+        VisemeTrack { frames: (0..60).map(|i| if i % 8 < 4 { Viseme::Ai } else { Viseme::MBP }).collect(), fps: scene.stage().frame_rate }
+    }
+
+    fn sync(scene: &mut Scene, lines: &[SpokenLine], only: Option<&HashSet<LayerId>>, range: Option<(u32, u32)>, acting: bool) {
+        let (track, levels) = (babble(scene), beats());
+        lip_sync_all_except(scene, &track, 0, lines, &HashSet::new(), buzz_scene::Existing::Replace, only, range, acting.then_some(levels.as_slice()));
+    }
+
+    /// Where each part of a character is drawn on the stage, frame by frame.
+    pub(crate) fn drawn(scene: &Scene, folder: LayerId, frames: std::ops::Range<u32>) -> Vec<Vec<[f64; 6]>> {
+        let ch = stage_characters(scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(scene, &ch, 0).unwrap();
+        frames
+            .map(|f| {
+                view.parts
+                    .iter()
+                    .map(|&(_, layer, object)| {
+                        let own = scene.layers().get(layer).unwrap().frames.resolved_at(f).iter().find(|o| o.id == object).expect("drawn").transform;
+                        (scene.layers().inherited_transform(layer, f) * own).as_coeffs()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn apart(a: &[Vec<[f64; 6]>], b: &[Vec<[f64; 6]>]) -> f64 {
+        a.iter().flatten().flatten().zip(b.iter().flatten().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_line_is_acted_and_the_acting_is_kept_and_repeats() {
+        let (mut plain, folder) = raju_talking();
+        let mut acted = plain.clone();
+        let lines = [says("Raju", "Namaste, sab log kaise ho", 0.2, 2.2)];
+        sync(&mut plain, &lines, None, None, false);
+        sync(&mut acted, &lines, None, None, true);
+        assert!(plain.layers().get(folder).unwrap().acting.is_none());
+        let kept = SavedActing::of(&acted, folder).expect("kept on the character");
+        assert!(kept.track.moves.iter().any(|m| m.action != Action::Talk), "a gesture: {:?}", kept.track.moves);
+        assert!(!kept.track.accents.is_empty(), "beats");
+        let (a, b) = (drawn(&plain, folder, 0..60), drawn(&acted, folder, 0..60));
+        assert!(apart(&a, &b) > 0.02, "it shows: {}", apart(&a, &b));
+        assert_eq!(mouth(&plain, folder), mouth(&acted, folder), "the mouth says the same");
+        let once = drawn(&acted, folder, 0..60);
+        sync(&mut acted, &lines, None, None, true);
+        assert!(apart(&once, &drawn(&acted, folder, 0..60)) < 1e-9, "the same again on a second run");
+    }
+
+    #[test]
+    fn acting_turned_off_is_plain_lip_sync_key_for_key() {
+        let (mut never, folder) = raju_talking();
+        let mut was_on = never.clone();
+        let lines = [says("Raju", "Namaste, sab log kaise ho", 0.2, 2.2)];
+        sync(&mut never, &lines, None, None, false);
+        sync(&mut never, &lines, None, None, false);
+        sync(&mut was_on, &lines, None, None, true);
+        sync(&mut was_on, &lines, None, None, false);
+        assert!(was_on.layers().get(folder).unwrap().acting.is_none());
+        for (a, b) in was_on.layers().iter().zip(never.layers().iter()) {
+            let brief = |l: &Layer| l.frames.keyframes().iter().map(|k| (k.start, k.generated, k.stamp, k.tween, k.objects.iter().map(|o| (o.transform.as_coeffs(), o.pivot)).collect::<Vec<_>>())).collect::<Vec<_>>();
+            assert_eq!(brief(a), brief(b), "{}", a.name);
+        }
+        assert!(was_on.layers() == never.layers());
+    }
+
+    #[test]
+    fn a_hand_edit_survives_a_run_with_acting() {
+        let (mut scene, folder) = raju_talking();
+        let lines = [says("Raju", "Namaste, sab log kaise ho", 0.2, 2.2)];
+        sync(&mut scene, &lines, None, None, true);
+        let ch = stage_characters(&scene).into_iter().find(|c| c.folder == folder).unwrap();
+        let view = rig_of(&scene, &ch, 0).unwrap();
+        let (_, layer, object) = view.parts[1];
+        let at = scene.layers().get(layer).unwrap().frames.keyframes().iter().map(|k| k.start).find(|s| *s >= 20).expect("a key");
+        scene.update_object_at(at, object, |o| o.transform = o.transform * Affine::rotate(0.7));
+        let mine = scene.layers().get(layer).unwrap().frames.keyframe_at(at).unwrap().objects[0].transform;
+        sync(&mut scene, &lines, None, None, true);
+        assert_eq!(scene.layers().get(layer).unwrap().frames.keyframe_at(at).unwrap().objects[0].transform, mine);
+    }
+
+    #[test]
+    fn a_mood_keeps_the_acting_and_normal_brings_it_back() {
+        let (mut scene, folder) = raju_talking();
+        let mut unacted = scene.clone();
+        let lines = [says("Raju", "Namaste, sab log kaise ho", 0.2, 1.9)];
+        sync(&mut scene, &lines, None, None, true);
+        sync(&mut unacted, &lines, None, None, false);
+        let before = drawn(&scene, folder, 0..60);
+        apply_mood(&mut scene, folder, 0, 60, Mood::Sad).unwrap();
+        apply_mood(&mut unacted, folder, 0, 60, Mood::Sad).unwrap();
+        let sad = drawn(&scene, folder, 0..60);
+        assert!(apart(&sad, &before) > 0.02, "the mood shows");
+        assert!(apart(&sad, &drawn(&unacted, folder, 0..60)) > 0.02, "and so does the acting under it");
+        apply_mood(&mut scene, folder, 0, 60, Mood::Normal).unwrap();
+        assert!(apart(&drawn(&scene, folder, 0..60), &before) < 1e-6, "{}", apart(&drawn(&scene, folder, 0..60), &before));
+    }
+
+    #[test]
+    fn a_listener_leans_to_the_side_the_speaker_is_on() {
+        for (x, mirrored) in [(400.0, false), (-400.0, false), (400.0, true), (-400.0, true)] {
+            let (mut acted, _) = raju_talking();
+            let mina = mina_standing(&mut acted);
+            let view = {
+                let ch = stage_characters(&acted).into_iter().find(|c| c.folder == mina).unwrap();
+                rig_of(&acted, &ch, 0).unwrap()
+            };
+            let flip = if mirrored { Affine::scale_non_uniform(-1.0, 1.0) } else { Affine::IDENTITY };
+            acted.update_object_at(0, view.body, |o| o.transform = Affine::translate((x, 0.0)) * flip * o.transform);
+            let mut plain = acted.clone();
+            let lines = [says("Raju", "main kal bazaar gaya tha", 0.2, 2.2)];
+            sync(&mut plain, &lines, None, None, false);
+            sync(&mut acted, &lines, None, None, true);
+            let head = view.parts[1].1;
+            // Which way the top of the head goes on screen, against no reaction.
+            let top = |s: &Scene| {
+                let (_, layer, object) = view.parts[1];
+                let own = s.layers().get(layer).unwrap().frames.resolved_at(24).iter().find(|o| o.id == object).unwrap().transform;
+                let m = s.layers().inherited_transform(layer, 24) * own;
+                (m * buzz_geom::Point::new(0.0, -100.0) - m * buzz_geom::Point::ZERO).x
+            };
+            assert!(acted.layers().get(head).is_some());
+            let lean = top(&acted) - top(&plain);
+            let to_raju = -x.signum();
+            assert!(lean * to_raju > 1.0, "mina at {x}, mirrored {mirrored}: her head went {lean}");
+        }
+    }
+
+    #[test]
+    fn a_redo_for_one_character_leaves_the_listener_alone() {
+        let (mut scene, raju) = raju_talking();
+        let mina = mina_standing(&mut scene);
+        sync(&mut scene, &[says("Raju", "main kal bazaar gaya tha", 0.2, 2.2)], None, None, true);
+        let before = drawn(&scene, mina, 0..60);
+        let kept = scene.layers().get(mina).unwrap().acting.clone();
+        assert!(kept.is_some(), "she reacts");
+        sync(&mut scene, &[says("Raju", "nahi, kabhi nahi", 0.8, 1.6)], Some(&HashSet::from([raju])), None, true);
+        assert!(apart(&before, &drawn(&scene, mina, 0..60)) == 0.0);
+        assert_eq!(scene.layers().get(mina).unwrap().acting, kept);
+    }
+
+    #[test]
+    fn a_redo_of_a_range_leaves_what_is_drawn_after_it() {
+        for acting in [false, true] {
+            let (mut scene, folder) = raju_talking();
+            sync(&mut scene, &[says("Raju", "Namaste, sab log kaise ho", 0.2, 2.2)], None, None, acting);
+            for hi in [29, 30, 31] {
+                let mut redone = scene.clone();
+                let before = drawn(&redone, folder, hi..60);
+                let start = drawn(&redone, folder, 0..hi);
+                sync(&mut redone, &[says("Raju", "haan", 0.6, 1.0)], None, Some((0, hi)), acting);
+                assert!(apart(&before, &drawn(&redone, folder, hi..60)) < 1e-3, "acting {acting}, to {hi}: {}", apart(&before, &drawn(&redone, folder, hi..60)));
+                assert!(apart(&start, &drawn(&redone, folder, 0..hi)) > 1e-3, "and the range itself was made again");
+            }
+        }
+    }
+
+    #[test]
+    fn acting_out_of_step_with_the_mouth_is_not_performed() {
+        let (mut scene, folder) = raju_talking();
+        sync(&mut scene, &[says("Raju", "Namaste, sab log kaise ho", 0.2, 1.0)], None, None, true);
+        assert!(acting_for(&scene, folder, &[5..24], 0, 60).is_some());
+        assert!(acting_for(&scene, folder, &[36..58], 0, 60).is_none(), "the line was moved since");
+    }
+
+    #[test]
+    fn a_redone_range_of_acting_replaces_only_that_range() {
+        let m = |from, to, action| acting::Move { from, to, action, amount: 0.9, tempo: 1.0 };
+        let old = SavedActing {
+            track: ActingTrack { moves: vec![m(0, 20, Action::Talk), m(20, 40, Action::Point), m(50, 70, Action::Wave)], leans: vec![acting::Lean { from: 30, to: 60, toward: 0, amount: 1.0, back: false }], ..Default::default() },
+            sides: vec![-1.0],
+        };
+        let new = SavedActing { track: ActingTrack { moves: vec![m(0, 100, Action::Talk)], leans: vec![acting::Lean { from: 0, to: 100, toward: 0, amount: 1.0, back: false }], ..Default::default() }, sides: vec![1.0] };
+        let out = new.over(Some(old), 10, 45);
+        let got: Vec<_> = out.track.moves.iter().map(|m| (m.from, m.to, m.action)).collect();
+        assert_eq!(got, [(0, 10, Action::Talk), (10, 45, Action::Talk), (50, 70, Action::Wave)]);
+        let leans: Vec<_> = out.track.leans.iter().map(|l| (l.from, l.to, out.sides[l.toward])).collect();
+        assert_eq!(leans, [(10, 45, 1.0), (45, 60, -1.0)]);
     }
 }

@@ -102,6 +102,11 @@ pub struct SequenceMenuInfo {
     /// if `active_shot` is `None`, has no setup on record, or is the first
     /// shot of its setup in the cut.
     pub continue_from_choices: Vec<(buzz_doc::SceneKey, String)>,
+    /// A Cast character or a character symbol is selected (A4, Redo Lip
+    /// Sync for Selection): greyed out without one.
+    pub redo_lip_sync_enabled: bool,
+    /// Lip sync also acts the lines (gestures, reactions).
+    pub act_while_talking: bool,
 }
 
 /// Draw the menu bar. Returns whatever the user chose.
@@ -778,6 +783,17 @@ pub fn build_menus(ui: &mut MenuUi<'_>, state: &MenuState<'_>) -> Vec<Command> {
             item(ui, Command::ReapplyMasterAudio, sequence.master_audio_mode, &mut raised);
             ui.separator();
             item(ui, Command::LipSyncAllCharacters, true, &mut raised);
+            item(ui, Command::RedoLipSyncForSelection, sequence.redo_lip_sync_enabled, &mut raised);
+            let mark = if sequence.act_while_talking { "\u{2713} " } else { "" };
+            if ui
+                .button(format!("{mark}{}", Command::ToggleActWhileTalking.label()))
+                .on_hover_text("Lip sync also gives gestures, stronger beats and listeners who react")
+                .clicked()
+            {
+                raised.push(Command::ToggleActWhileTalking);
+                ui.close();
+            }
+            item(ui, Command::CheckScene, true, &mut raised);
             ui.separator();
             item(ui, Command::MakeSetupFromScene, true, &mut raised);
             ui.add_enabled_ui(!sequence.setups.is_empty(), |ui| {
@@ -889,6 +905,9 @@ pub fn build_menus(ui: &mut MenuUi<'_>, state: &MenuState<'_>) -> Vec<Command> {
             // thing: one wraps a selection, the other starts from nothing.
             item(ui, Command::ConvertToSymbol, has_selection, &mut raised);
             item(ui, Command::AddLifeToAllCharacters, true, &mut raised);
+            // I1: a rule-based in-between pass over a rig character's keyed
+            // poses (IMPROVEMENTS_PLAN.md).
+            item(ui, Command::AnimateBetweenSelection, true, &mut raised);
             ui.menu_button("Symbol", |ui| {
                 // The selected instance's symbol, else the Library's.
                 item(ui, Command::DuplicateSymbol, true, &mut raised);
@@ -899,6 +918,22 @@ pub fn build_menus(ui: &mut MenuUi<'_>, state: &MenuState<'_>) -> Vec<Command> {
             ui.menu_button("Timeline", |ui| {
                 item(ui, Command::DistributeToLayers, has_selection, &mut raised);
                 item(ui, Command::DistributeToKeyframes, has_selection, &mut raised);
+                ui.separator();
+                // I3: scale/ease the selected frame range (IMPROVEMENTS_PLAN.md).
+                item(ui, Command::RetimeSelection, has_selection, &mut raised);
+                ui.menu_button("Spacing", |ui| {
+                    for preset in [
+                        buzz_scene::retime::Spacing::Even,
+                        buzz_scene::retime::Spacing::EaseIn,
+                        buzz_scene::retime::Spacing::EaseOut,
+                        buzz_scene::retime::Spacing::EaseBoth,
+                        buzz_scene::retime::Spacing::FavourFirst,
+                        buzz_scene::retime::Spacing::FavourLast,
+                        buzz_scene::retime::Spacing::HoldEnds,
+                    ] {
+                        item(ui, Command::SpacingSelection(preset), has_selection, &mut raised);
+                    }
+                });
                 ui.separator();
                 item(ui, Command::CleanUpLayers, true, &mut raised);
                 item(ui, Command::ArrangeLayers, true, &mut raised);
@@ -1133,14 +1168,99 @@ pub fn menu_shape(state: &MenuState<'_>, jsfl: &crate::jsfl_menu::JsflMenu) -> V
 /// Actions panel or a tall timeline takes that height away — which is
 /// exactly the case the column-count decision below exists for.
 pub fn tool_bar(ui: &mut Ui, active: ToolId, style: &mut DrawStyle) -> Option<ToolId> {
-    tool_bar_with_keys(ui, active, style, &|tool: ToolId| tool.shortcut().map(|key| key.name().to_string()).into_iter().collect())
+    tool_bar_with_keys(ui, active, style, &|tool: ToolId| tool.shortcut().map(|key| key.name().to_string()).into_iter().collect(), None)
+}
+
+/// The tool rows drawn in a strip `room` points tall whose colour wells take
+/// `footer` of them, section by section, and the tools of the rows that do not
+/// fit. The last rows go first; the Camera's row goes last of all (user
+/// 2026-12-12: the Camera must stay one click away).
+fn tool_rows_that_fit(room: f32, footer: f32) -> (Vec<Vec<&'static [ToolId]>>, Vec<ToolId>) {
+    let mut shown: Vec<Vec<&'static [ToolId]>> = crate::tools::TOOL_ROWS.iter().map(|s| s.to_vec()).collect();
+    let height = |sections: &[Vec<&'static [ToolId]>]| {
+        let rows: usize = sections.iter().map(Vec::len).sum();
+        let used = sections.iter().filter(|s| !s.is_empty()).count();
+        rows as f32 * (Metrics::TOOL_BUTTON + Tokens::SPACE_1) + used.saturating_sub(1) as f32 * TOOL_DIVIDER_H
+    };
+    let mut hidden: Vec<&'static [ToolId]> = Vec::new();
+    while height(&shown) + footer > room {
+        let last = |keep_camera: bool| {
+            shown.iter().enumerate().rev().find_map(|(s, rows)| {
+                rows.iter().rposition(|row| !(keep_camera && row.contains(&ToolId::Camera))).map(|r| (s, r))
+            })
+        };
+        let Some((s, r)) = last(true).or_else(|| last(false)) else { break };
+        hidden.push(shown[s].remove(r));
+    }
+    // In the strip's own order, not the order they were given up in.
+    let mut tools: Vec<ToolId> = hidden.concat();
+    let order: Vec<ToolId> = crate::tools::TOOL_ROWS.iter().flat_map(|s| s.iter()).flat_map(|r| r.iter().copied()).collect();
+    tools.sort_by_key(|t| order.iter().position(|o| o == t));
+    (shown, tools)
+}
+
+/// The divider between two sections of the strip: its gap, its line, and the
+/// spacing after it.
+const TOOL_DIVIDER_H: f32 = Tokens::SPACE_1 + 6.0 + Tokens::SPACE_1;
+
+/// What the strip last left out, for its "..." menu: the tools with the keys
+/// that select them, and the tool in hand.
+#[derive(Clone, Default)]
+struct ToolsLeftOut {
+    tools: Vec<(ToolId, Vec<String>)>,
+    active: Option<ToolId>,
+}
+
+fn tools_left_out_id() -> egui::Id {
+    egui::Id::new("tool-strip-left-out")
+}
+
+/// The tools the strip has no room for, as buttons for its "..." menu; the one
+/// clicked. Draws nothing when every tool is on the strip.
+pub fn tools_left_out_menu(ui: &mut Ui) -> Option<ToolId> {
+    let left: ToolsLeftOut = ui.data(|d| d.get_temp(tools_left_out_id())).unwrap_or_default();
+    if left.tools.is_empty() {
+        return None;
+    }
+    let mut picked = None;
+    ui.label(RichText::new("More tools").small().weak());
+    let keys = |tool: ToolId| left.tools.iter().find(|(t, _)| *t == tool).map(|(_, k)| k.clone()).unwrap_or_default();
+    for line in left.tools.chunks(4) {
+        ui.horizontal(|ui| {
+            for (tool, _) in line {
+                if tool_button(ui, *tool, left.active == Some(*tool), &keys).clicked() {
+                    picked = Some(*tool);
+                }
+            }
+        });
+    }
+    ui.separator();
+    picked
 }
 
 /// [`tool_bar`], each tool's tooltip naming the keys that really select it
 /// (`keys`: the user's keymap, so a tool moved to another key, or given a
 /// second one, says so; none when it has no key).
-pub fn tool_bar_with_keys(ui: &mut Ui, active: ToolId, style: &mut DrawStyle, keys: &dyn Fn(ToolId) -> Vec<String>) -> Option<ToolId> {
+///
+/// `room`: the height the strip has to itself, when it stands alone in its
+/// column. The rows that do not fit go into its "..." menu
+/// ([`tools_left_out_menu`]) and the strip never scrolls (user 2026-12-23).
+/// `None` draws every tool.
+pub fn tool_bar_with_keys(
+    ui: &mut Ui,
+    active: ToolId,
+    style: &mut DrawStyle,
+    keys: &dyn Fn(ToolId) -> Vec<String>,
+    room: Option<f32>,
+) -> Option<ToolId> {
     let mut chosen = None;
+    // The colour wells' height is the one measured last frame, so it is right
+    // whichever way they are laid out.
+    let wells_id = egui::Id::new("tool-strip-wells-height");
+    let wells = ui.data(|d| d.get_temp::<f32>(wells_id)).unwrap_or_else(tool_strip_footer_height);
+    let (sections, left_out) = tool_rows_that_fit(room.unwrap_or(f32::INFINITY), wells);
+    let left_out = ToolsLeftOut { tools: left_out.into_iter().map(|t| (t, keys(t))).collect(), active: Some(active) };
+    ui.data_mut(|d| d.insert_temp(tools_left_out_id(), left_out));
 
     // **No scroll area of its own.** The dock column it sits in already
     // scrolls, and a vertical scroll area inside another one is told it has
@@ -1165,7 +1285,7 @@ pub fn tool_bar_with_keys(ui: &mut Ui, active: ToolId, style: &mut DrawStyle, ke
         // and a third button under it reads as cut off.
         let three = 3.0 * Metrics::TOOL_BUTTON + 2.0 * Tokens::SPACE_1 + Tokens::SPACE_1;
         let one_per_line = ui.available_width() < three;
-        for (i, section) in crate::tools::TOOL_ROWS.iter().enumerate() {
+        for (i, section) in sections.iter().filter(|s| !s.is_empty()).enumerate() {
             if i > 0 {
                 ui.add_space(Tokens::SPACE_1);
                 ui.separator();
@@ -1186,10 +1306,16 @@ pub fn tool_bar_with_keys(ui: &mut Ui, active: ToolId, style: &mut DrawStyle, ke
         }
         draw_family_flyouts(ui, active, &anchors, &mut chosen, keys);
 
+        let wells_top = ui.cursor().top();
         ui.add_space(Tokens::SPACE_2);
         ui.separator();
         ui.add_space(Tokens::SPACE_1);
         color_wells(ui, style, one_per_line);
+        let drawn = ui.cursor().top() - wells_top;
+        if (drawn - wells).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(wells_id, drawn));
+            ui.ctx().request_repaint();
+        }
     });
 
     chosen
@@ -2199,7 +2325,7 @@ fn instance_properties(
         return false;
     };
     let (symbol_name, symbol_kind, symbol_length) =
-        (symbol.name.clone(), symbol.kind, symbol.length());
+        (symbol.name.clone(), instance.kind_in(symbol), symbol.length());
     // Where something changes inside the symbol, for the Frame Picker's
     // "Keyframes only": a mouth chart is a handful of drawings held for
     // dozens of frames each, and those few are the frames worth picking.
@@ -2230,6 +2356,7 @@ fn instance_properties(
     let shows = instance.frame_shown(symbol_kind, at.frame, elapsed, symbol_length);
     let first_shown = if follows_root { shows } else { instance.first_frame };
     let mut new_first_frame = first_shown;
+    let mut new_last_frame = instance.last_frame;
     let mut new_loop = instance.loop_mode;
     let mut new_color = instance.color;
     let mut new_symbol = instance.symbol;
@@ -2590,18 +2717,38 @@ fn instance_properties(
                 new_first_frame = shown.saturating_sub(1);
                 edited = true;
             }
+            // Animate's Last: play to a frame before the symbol's end.
+            if symbol_kind.follows_parent_timeline() && new_loop != LoopMode::SingleFrame && symbol_length > 1 {
+                let mut to_a_frame = new_last_frame.is_some();
+                if ui
+                    .checkbox(&mut to_a_frame, "Last")
+                    .on_hover_text("Play to this frame instead of the symbol's end, then start again or stop")
+                    .changed()
+                {
+                    new_last_frame = to_a_frame.then_some(symbol_length - 1);
+                    edited = true;
+                }
+                if let Some(last) = &mut new_last_frame {
+                    let mut shown = *last + 1;
+                    if ui.add(egui::DragValue::new(&mut shown).range(1..=symbol_length)).changed() {
+                        *last = shown - 1;
+                        edited = true;
+                    }
+                }
+            }
         });
 
-        // **The symbol's type, changeable here** — Animate's Symbol
-        // Properties ▸ Type. It belongs to the symbol, so every instance
-        // changes with it; a graphic plays on the timeline it sits in and gets
-        // the Looping control below, a movie clip shows its first frame.
+        // **What this copy is placed as** — Animate's instance behaviour, and
+        // this copy's alone (2026-12-24): the symbol keeps its own type in the
+        // Library, and so does every other copy. A graphic plays on the
+        // timeline it sits in and gets the Looping control, a movie clip shows
+        // its first frame.
         property_row(
             ui,
             "Type",
             Some(
                 "Graphic: plays on the timeline it is placed in (Loop, Play Once, Single Frame, Reverse). \
-                 Movie Clip: shows its first frame. Changes every instance of this symbol.",
+                 Movie Clip: shows its first frame. Changes this copy only; the Library changes the symbol itself.",
             ),
             |ui| {
                 egui::ComboBox::from_id_salt("instance-symbol-kind")
@@ -2671,7 +2818,11 @@ fn instance_properties(
     if edited {
         // A frame chosen by hand is the one it shows: it stops following the
         // root, unless it holds that single frame.
-        if follows_root && new_first_frame != first_shown && new_loop != LoopMode::SingleFrame {
+        // So does one given a last frame, which the root's count would pass over.
+        if follows_root
+            && (new_first_frame != first_shown || new_last_frame != instance.last_frame)
+            && new_loop != LoopMode::SingleFrame
+        {
             new_sync_to_root = false;
         }
         // **A swap to a longer symbol shows the frame it is on** (user
@@ -2706,6 +2857,7 @@ fn instance_properties(
                 if set_first {
                     i.first_frame = new_first_frame;
                 }
+                i.last_frame = new_last_frame;
                 i.loop_mode = new_loop;
                 i.color = new_color;
                 i.sync_to_root = new_sync_to_root;
@@ -2730,8 +2882,13 @@ fn instance_properties(
         }
     }
 
-    if new_kind != symbol_kind {
-        edited |= scene.set_symbol_kind(instance.symbol, new_kind);
+    if new_kind != symbol_kind && let Some(own) = scene.library().get(new_symbol).map(|s| s.kind) {
+        scene.update_object_where(at, id, |o| {
+            if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind {
+                i.place_as(new_kind, own);
+            }
+        });
+        edited = true;
     }
 
     // The set actions, each its own edit. A pick keys the layer at the
@@ -3205,6 +3362,160 @@ fn eyedropper_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
     swatch_strips(ui, scene, style);
 }
 
+/// Does this tool have settings of its own that "Reset to defaults" puts back?
+pub fn tool_has_resettable_settings(tool: ToolId) -> bool {
+    matches!(
+        tool,
+        ToolId::Brush
+            | ToolId::Pencil
+            | ToolId::Line
+            | ToolId::Pen
+            | ToolId::InkBottle
+            | ToolId::Rectangle
+            | ToolId::Oval
+            | ToolId::PolyStar
+            | ToolId::Eraser
+            | ToolId::PaintBucket
+            | ToolId::MagicWand
+    )
+}
+
+type EndsControl = fn(&mut Ui, &str, &mut buzz_scene::StrokeEnds);
+
+/// Animate's Cap, Join and Miter, and the lengths of a dashed or dotted line:
+/// what each is called, what it does, and the control for it.
+fn stroke_ends_controls(kind: StrokeKind) -> Vec<(&'static str, &'static str, EndsControl)> {
+    use buzz_scene::{StrokeCap, StrokeJoin};
+    fn length(ui: &mut Ui, value: &mut f64) {
+        ui.add(
+            egui::DragValue::new(value)
+                .range(0.0..=1000.0)
+                .speed(0.2)
+                .custom_formatter(|v, _| if v <= 0.0 { "Auto".to_owned() } else { format!("{v:.1}") }),
+        );
+    }
+    let mut all: Vec<(&'static str, &'static str, EndsControl)> = vec![
+        ("Cap", "How a line ends: round, cut off where it ends, or square past it", |ui, salt, ends| {
+            let name = |c: StrokeCap| match c {
+                StrokeCap::Round => "Round",
+                StrokeCap::None => "None",
+                StrokeCap::Square => "Square",
+            };
+            egui::ComboBox::from_id_salt((salt, "cap")).width(64.0).selected_text(name(ends.cap)).show_ui(ui, |ui| {
+                for c in [StrokeCap::None, StrokeCap::Round, StrokeCap::Square] {
+                    ui.selectable_value(&mut ends.cap, c, name(c));
+                }
+            });
+        }),
+        ("Join", "How a line turns a corner: rounded, to a point, or cut across", |ui, salt, ends| {
+            let name = |j: StrokeJoin| match j {
+                StrokeJoin::Round => "Round",
+                StrokeJoin::Miter => "Miter",
+                StrokeJoin::Bevel => "Bevel",
+            };
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt((salt, "join")).width(64.0).selected_text(name(ends.join)).show_ui(ui, |ui| {
+                    for j in [StrokeJoin::Miter, StrokeJoin::Round, StrokeJoin::Bevel] {
+                        ui.selectable_value(&mut ends.join, j, name(j));
+                    }
+                });
+                if ends.join == StrokeJoin::Miter {
+                    ui.add(egui::DragValue::new(&mut ends.miter).range(1.0..=60.0).speed(0.1))
+                        .on_hover_text("Miter: a corner sharper than this is cut across");
+                }
+            });
+        }),
+    ];
+    match kind {
+        StrokeKind::Solid => {}
+        StrokeKind::Dashed => {
+            all.push(("Dash", "Length of each dash; Auto goes with the line's width", |ui, _, ends| length(ui, &mut ends.dash[0])));
+            all.push(("Gap", "Space between dashes; Auto goes with the line's width", |ui, _, ends| length(ui, &mut ends.dash[1])));
+        }
+        StrokeKind::Dotted => {
+            all.push(("Dot space", "Space between dots; Auto goes with the line's width", |ui, _, ends| length(ui, &mut ends.dash[1])));
+        }
+    }
+    all
+}
+
+fn stroke_ends_rows(ui: &mut Ui, salt: &str, kind: StrokeKind, ends: &mut buzz_scene::StrokeEnds) {
+    for (label, hint, control) in stroke_ends_controls(kind) {
+        property_row(ui, label, Some(hint), |ui| control(ui, salt, ends));
+    }
+}
+
+/// **Put one tool's own settings back to how they came.** Colours and the other
+/// tools are untouched.
+pub fn reset_tool_settings(tool: ToolId, style: &mut DrawStyle) {
+    let d = DrawStyle::default();
+    let stroke = |style: &mut DrawStyle| {
+        style.stroke_width = d.stroke_width;
+        style.stroke_kind = d.stroke_kind;
+        style.stroke_ends = d.stroke_ends;
+        style.hairline = d.hairline;
+    };
+    match tool {
+        ToolId::Brush => {
+            let stamp = style.brush.custom_stamp.take();
+            style.brush = d.brush.clone();
+            style.brush.custom_stamp = stamp;
+            style.brush_zoom_size = d.brush_zoom_size;
+            let m = &mut style.drawing_modes;
+            let dm = d.drawing_modes;
+            m.fluid = dm.fluid;
+            m.normal = dm.normal;
+            m.raster = dm.raster;
+            m.pattern = dm.pattern;
+            m.art = dm.art;
+            m.effect = dm.effect;
+            m.wave = dm.wave;
+        }
+        ToolId::Pencil => {
+            style.pencil_mode = d.pencil_mode;
+            style.pencil_smoothing = d.pencil_smoothing;
+            stroke(style);
+            style.drawing_modes.pencil = d.drawing_modes.pencil;
+        }
+        ToolId::Line => {
+            stroke(style);
+            style.drawing_modes.line = d.drawing_modes.line;
+        }
+        ToolId::Pen => {
+            stroke(style);
+            style.drawing_modes.pen = d.drawing_modes.pen;
+        }
+        ToolId::InkBottle => stroke(style),
+        ToolId::Rectangle => {
+            stroke(style);
+            style.rect_corner_radius = d.rect_corner_radius;
+            style.drawing_modes.rectangle = d.drawing_modes.rectangle;
+        }
+        ToolId::Oval => {
+            stroke(style);
+            style.drawing_modes.oval = d.drawing_modes.oval;
+        }
+        ToolId::PolyStar => {
+            stroke(style);
+            style.polystar = d.polystar;
+            style.drawing_modes.polystar = d.drawing_modes.polystar;
+        }
+        ToolId::Eraser => {
+            style.eraser_size = d.eraser_size;
+            style.eraser_zoom_size = d.eraser_zoom_size;
+            style.eraser_mode = d.eraser_mode;
+        }
+        ToolId::PaintBucket => {
+            style.gap_size = d.gap_size;
+            style.bucket_colour_in = d.bucket_colour_in;
+            style.fill_texture_scale = d.fill_texture_scale;
+            style.fill_texture_rotation = d.fill_texture_rotation;
+        }
+        ToolId::MagicWand => style.wand = d.wand,
+        _ => {}
+    }
+}
+
 /// **Settings for the tool in hand**, and nothing else.
 ///
 /// # Why this is its own panel
@@ -3243,6 +3554,22 @@ pub fn tool_options_panel(
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         crate::icons::tool_icon(ui.painter(), rect, tool, accent);
         ui.heading(RichText::new(tool.name()).color(accent));
+        // **Reset to defaults** for the tool in hand — only its own settings,
+        // on the heading's own row so the panel gets no taller.
+        if tool_has_resettable_settings(tool) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Reset to defaults")
+                    .on_hover_text("Put this tool's settings back to how they came")
+                    .clicked()
+                {
+                    reset_tool_settings(tool, style);
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("tool_options_reset_status"), format!("{} settings reset to defaults", tool.name()));
+                    });
+                }
+            });
+        }
     });
     // A rule in the accent colour rather than the frame's own separator, for
     // the same reason: this is the live section.
@@ -4719,6 +5046,7 @@ pub fn properties_panel_with(
                     }
                 });
         });
+        stroke_ends_rows(ui, "stroke", style.stroke_kind, &mut style.stroke_ends);
     });
 
     ui.add_space(Tokens::SPACE_2);
@@ -4785,7 +5113,7 @@ fn drawn_stroke_properties(
     at: EditAt,
 ) -> bool {
     let mut brushes: Vec<(buzz_scene::ObjectId, buzz_geom::BrushProfile)> = Vec::new();
-    let mut lines: Vec<(buzz_scene::ObjectId, f64, bool, buzz_scene::StrokeDash)> = Vec::new();
+    let mut lines: Vec<(buzz_scene::ObjectId, f64, bool, buzz_scene::StrokeDash, buzz_scene::StrokeEnds)> = Vec::new();
     for id in selection.iter() {
         let Some((_, object)) = scene.find_object(id) else {
             continue;
@@ -4795,7 +5123,7 @@ fn drawn_stroke_properties(
         } else if let buzz_scene::ObjectKind::Shape(s) = &object.kind
             && let Some(stroke) = &s.stroke
         {
-            lines.push((id, stroke.width, stroke.hairline, stroke.dash));
+            lines.push((id, stroke.width, stroke.hairline, stroke.dash, stroke.ends));
         }
     }
     if brushes.is_empty() && lines.is_empty() {
@@ -4890,8 +5218,8 @@ fn drawn_stroke_properties(
             }
         }
 
-        if let Some(&(_, first_width, first_hairline, first_dash)) = lines.first() {
-            let (mut width, mut hairline, mut dash) = (first_width, first_hairline, first_dash);
+        if let Some(&(_, first_width, first_hairline, first_dash, first_ends)) = lines.first() {
+            let (mut width, mut hairline, mut dash, mut ends) = (first_width, first_hairline, first_dash, first_ends);
             property_row(ui, "Line width", Some("Width of the selected lines"), |ui| {
                 ui.add_enabled(
                     !hairline,
@@ -4912,8 +5240,9 @@ fn drawn_stroke_properties(
                     });
                 dash = kind.into();
             });
-            if width != first_width || hairline != first_hairline || dash != first_dash {
-                for (id, _, _, _) in &lines {
+            stroke_ends_rows(ui, "drawn-stroke", dash.into(), &mut ends);
+            if width != first_width || hairline != first_hairline || dash != first_dash || ends != first_ends {
+                for (id, _, _, _, _) in &lines {
                     scene.update_object_where(at, *id, |o| {
                         if let buzz_scene::ObjectKind::Shape(s) = &mut o.kind
                             && let Some(stroke) = s.stroke.as_mut()
@@ -4924,6 +5253,20 @@ fn drawn_stroke_properties(
                             stroke.hairline = hairline;
                             if dash != first_dash {
                                 stroke.dash = dash;
+                            }
+                            // Only what was changed: lines picked together
+                            // keep whatever else is their own.
+                            if ends.cap != first_ends.cap {
+                                stroke.ends.cap = ends.cap;
+                            }
+                            if ends.join != first_ends.join {
+                                stroke.ends.join = ends.join;
+                            }
+                            if ends.miter != first_ends.miter {
+                                stroke.ends.miter = ends.miter;
+                            }
+                            if ends.dash != first_ends.dash {
+                                stroke.ends.dash = ends.dash;
                             }
                         }
                     });
@@ -5008,18 +5351,17 @@ fn stroke_paint_controls(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle, id: 
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Width");
-            ui.add_enabled(
-                !style.hairline,
-                egui::DragValue::new(&mut style.stroke_width)
-                    .range(0.0..=200.0)
-                    .speed(0.1),
-            )
-            .on_hover_text("In document units. A hairline ignores this.");
-            ui.end_row();
-
-            ui.label("Hairline");
-            ui.checkbox(&mut style.hairline, "")
-                .on_hover_text("One pixel wide at every zoom, as Animate's hairline is");
+            ui.horizontal(|ui| {
+                ui.add_enabled(
+                    !style.hairline,
+                    egui::DragValue::new(&mut style.stroke_width)
+                        .range(0.0..=200.0)
+                        .speed(0.1),
+                )
+                .on_hover_text("In document units. A hairline ignores this.");
+                ui.checkbox(&mut style.hairline, "Hairline")
+                    .on_hover_text("One pixel wide at every zoom, as Animate's hairline is");
+            });
             ui.end_row();
 
             ui.label("Style");
@@ -5030,6 +5372,15 @@ fn stroke_paint_controls(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle, id: 
                         ui.selectable_value(&mut style.stroke_kind, kind, kind.label());
                     }
                 });
+            ui.end_row();
+
+            // On one row, so the swatches below stay in sight.
+            ui.label("Cap, join").on_hover_text("How a line ends and turns, and the lengths of a dashed or dotted one");
+            ui.horizontal(|ui| {
+                for (_, hint, control) in stroke_ends_controls(style.stroke_kind) {
+                    ui.scope(|ui| control(ui, "tool-stroke", &mut style.stroke_ends)).response.on_hover_text(hint);
+                }
+            });
             ui.end_row();
         });
     true
@@ -7897,6 +8248,24 @@ mod layout_tests {
             used < 1200.0,
             "the tool strip took {used:.0} points of column"
         );
+    }
+
+    /// Every tool is either on the strip or in its menu, at any height, and
+    /// the Camera is the last to go.
+    #[test]
+    fn the_strip_and_its_menu_hold_every_tool_between_them() {
+        let all: std::collections::HashSet<ToolId> = crate::tools::all_tools().into_iter().collect();
+        let mut before = usize::MAX;
+        for room in (0..1000).rev().step_by(7) {
+            let (shown, hidden) = tool_rows_that_fit(room as f32, 100.0);
+            let on_strip: Vec<ToolId> = shown.concat().concat();
+            assert_eq!(on_strip.len() + hidden.len(), all.len(), "none twice, at {room}");
+            assert_eq!(on_strip.iter().chain(&hidden).copied().collect::<std::collections::HashSet<_>>(), all);
+            assert!(on_strip.len() <= before, "less room, never more tools");
+            assert!(on_strip.is_empty() || on_strip.contains(&ToolId::Camera), "at {room}");
+            before = on_strip.len();
+        }
+        assert_eq!(tool_rows_that_fit(f32::INFINITY, 100.0).1, Vec::<ToolId>::new());
     }
 
     /// Defects brief item 1b: every tool gets its own button, laid out as

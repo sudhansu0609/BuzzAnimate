@@ -1728,6 +1728,8 @@ struct SilLeaf {
     /// (a stroke's width is in document units, so its outline is not the
     /// placed outline of an identity-space stroke). `None`: a fill.
     stroke: Option<f64>,
+    /// It can be seen through, which a filter has to know.
+    faint: bool,
 }
 
 #[derive(Debug)]
@@ -1856,15 +1858,17 @@ fn record_leaves(
     if !object.visible || depth >= MAX_SYMBOL_DEPTH {
         return true;
     }
-    let leaf = |chain: &[Affine], path: buzz_geom::BezPath, stroke: Option<f64>| SilLeaf {
+    let leaf = |chain: &[Affine], path: buzz_geom::BezPath, stroke: Option<f64>, faint: bool| SilLeaf {
         chain: chain.into(),
         path,
         stroke,
+        faint,
     };
     match &object.kind {
         ObjectKind::Shape(shape) => {
-            if shape.fill.is_some() {
-                out.push(leaf(chain, shape.path.clone(), None));
+            if let Some(fill) = &shape.fill {
+                let faint = see_through(&fill.paint, 1.0).is_some();
+                out.push(leaf(chain, shape.seen_path().into_owned(), None, faint));
             }
             if let Some(stroke) = &shape.stroke
                 && stroke.width > 0.0
@@ -1874,12 +1878,14 @@ fn record_leaves(
                 // branch) already carries the gaps rather than needing to
                 // know about them again.
                 let path = stroke.dashed(&shape.path, stroke.width).into_owned();
-                out.push(leaf(chain, path, Some(stroke.width)));
+                out.push(leaf(chain, path, Some(stroke.width), see_through(&stroke.paint, 1.0).is_some()));
             }
             true
         }
         ObjectKind::Warp(warp) => {
-            out.push(leaf(chain, warp.warped().path, None));
+            let warped = warp.warped();
+            let faint = warped.fill.as_ref().is_some_and(|f| see_through(&f.paint, 1.0).is_some());
+            out.push(leaf(chain, warped.path, None, faint));
             true
         }
         ObjectKind::Group(children) => {
@@ -1914,10 +1920,12 @@ fn record_leaves(
                 return false;
             }
             let frame = instance.resolve_frame(symbol.kind, 0, symbol.length());
+            let first = out.len();
             for layer in symbol.layers.drawable_at(frame) {
                 if !layer.visible || layer.kind.is_mask() {
                     continue;
                 }
+                let first = out.len();
                 let follows = symbol.layers.inherited_transform(layer.id, frame);
                 for child in symbol.layers.resolved_at_rigged(layer.id, frame).iter() {
                     // Live modifiers move it with time (the live walk runs
@@ -1934,6 +1942,12 @@ fn record_leaves(
                         return false;
                     }
                 }
+                if layer.color_effect().compose(&keyframe_effect(layer, frame, Default::default())).multiply[3] < SOLID {
+                    out[first..].iter_mut().for_each(|leaf| leaf.faint = true);
+                }
+            }
+            if instance.color.multiply[3] < SOLID {
+                out[first..].iter_mut().for_each(|leaf| leaf.faint = true);
             }
             true
         }
@@ -2846,6 +2860,9 @@ pub struct SymKey {
     stage_height_bits: u64,
     /// Built with thin line art held to a pixel (the stage) or not.
     hold_lines: bool,
+    /// A breath (or bend) baked into the encoding, in the build's own space:
+    /// a hash of it, 0 for none. See `try_stamp_symbol`.
+    deform_bits: u64,
 }
 
 /// Pack a [`buzz_scene::ColorTransform`]'s eight channels into exact bits for
@@ -4020,7 +4037,7 @@ fn draw_layers(
                     None,
                 )
             {
-                open = open_mask(builder, layers, mask_id, &masks, time, path);
+                open = open_mask(builder, layers, mask_id, path);
             }
         }
 
@@ -4297,18 +4314,22 @@ fn grow_mask_path(path: &buzz_geom::BezPath, builder: &SceneBuilder<'_>) -> buzz
     grown
 }
 
+/// The box round a path; nothing for an empty one.
+fn kurbo_bounds(path: &buzz_geom::BezPath) -> buzz_geom::Rect {
+    if path.elements().is_empty() { buzz_geom::Rect::ZERO } else { buzz_geom::Shape::bounding_box(path) }
+}
+
 /// Begin a mask group, whichever way round it works.
 ///
 /// An ordinary mask is a clip and costs nothing to bound. An inverted one is a
-/// group that gets a hole punched in it, and a group is a render target — so
-/// it has to be bounded by what the masked layers actually draw. When they
-/// draw nothing there is nothing to hide, and the group is skipped entirely.
+/// group that gets a hole punched in it, and a group is a render target: it is
+/// everything in view. It used to be cut to what the masked layers measured,
+/// which took symbols for specks and knew nothing of the camera, a parent or
+/// the symbol it was inside, so the artwork it was cut round was lost.
 fn open_mask(
     builder: &mut SceneBuilder<'_>,
     layers: &buzz_scene::LayerStack,
     mask: buzz_scene::LayerId,
-    masks: &std::collections::BTreeMap<buzz_scene::LayerId, buzz_scene::LayerId>,
-    at: impl buzz_scene::AtTime,
     path: buzz_geom::BezPath,
 ) -> Option<OpenMask> {
     let inverted = layers.get(mask).is_some_and(|l| l.kind.is_inverted_mask());
@@ -4317,18 +4338,7 @@ fn open_mask(
         builder.push_clip(&grown);
         return Some(OpenMask { mask, punch: None });
     }
-
-    let covered = masks
-        .iter()
-        .filter(|(_, m)| **m == mask)
-        .filter_map(|(id, _)| layers.get(*id))
-        .filter_map(|l| l.bounds_at(at.frame()))
-        .reduce(|a, b| a.union(b))?;
-
-    // A margin, because a stroke is drawn about its path and a filter reaches
-    // past the artwork it blurs; a group cut exactly to the bounds would clip
-    // both off at the edge.
-    builder.push_inverse_clip(covered.inflate(64.0, 64.0));
+    builder.push_inverse_clip(builder.clip_bounds());
     // The same growth applies to the punch: it is the exact-path clip's
     // inverse, so the seam it would otherwise open is the same seam.
     let grown = grow_mask_path(&path, builder);
@@ -5019,6 +5029,7 @@ fn draw_layer(
                     .min(frame),
             tint,
             faded,
+            lettering: false,
             ghost: layer_alpha,
             // The keyframe's own alpha — part of the film, unlike the layer's
             // above — composed into the colour effect every object is drawn
@@ -5316,7 +5327,15 @@ fn draw_layer(
             .then(|| rig.key())
             .flatten()
             .and_then(|key| {
-                let at = layer.bounds_at(frame).map(|b| b.center())?;
+                let at = {
+                    let table = scene.cached_bounds_table();
+                    layer
+                        .objects_at(frame)
+                        .iter()
+                        .map(|o| scene.resolved_bounds_with(o, &table))
+                        .reduce(|a, b| a.union(b))
+                        .map(|b| b.center())?
+                };
                 buzz_light::rim_glow(key, at, layer.depth)
             });
 
@@ -5370,6 +5389,9 @@ fn draw_layer(
                 Some(hit) => Some(hit),
                 None => {
                     let mut silhouette = buzz_geom::BezPath::new();
+                    // Only for filters: a rim of light is round everything.
+                    let mut faint = SeenThrough { own: false, ..SeenThrough::new() };
+                    let mut faint = (!layer.filters.is_empty()).then_some(&mut faint);
                     for (object, eval) in resolved.iter().zip(&evals) {
                         // The silhouette must be made from the same evaluated object
                         // that the paint pass draws. In particular, spring poses and
@@ -5388,6 +5410,7 @@ fn draw_layer(
                                 ctx.stage_frame,
                                 false,
                                 Some(&mut cache.silhouette),
+                                faint.as_deref_mut(),
                             ),
                             None => append_silhouette(
                                 object,
@@ -5400,32 +5423,31 @@ fn draw_layer(
                                 ctx.stage_frame,
                                 false,
                                 Some(&mut cache.silhouette),
+                                faint.as_deref_mut(),
                             ),
                         }
                     }
-                    let mut filters: Vec<buzz_fx::Filter> =
-                        Vec::with_capacity(layer.filters.len() + 1);
-                    if let Some(rim) = rim {
-                        filters.push(buzz_fx::Filter::new(buzz_fx::FilterKind::Glow {
-                            x: rim.reach,
-                            y: rim.reach,
-                            // The strength is already in the colour's alpha, so that a
-                            // rim which has fallen off across the stage arrives fainter
-                            // rather than narrower.
-                            strength: 1.0,
-                            color: rim.color,
-                            // Outside the line: what a hand-drawn rim is, and the only
-                            // thing lighting does here that can be brighter than the
-                            // picture around it.
-                            inner: false,
-                            knockout: false,
-                            quality: buzz_fx::Quality::default(),
-                        }));
+                    let parts = faint.map(|f| std::mem::take(&mut f.parts)).unwrap_or_default();
+                    let whole = rim.is_some().then(|| {
+                        let mut whole = silhouette.clone();
+                        for part in &parts {
+                            whole.extend(part.path.elements().iter().copied());
+                        }
+                        whole
+                    });
+                    let mut fx = filters_round(&layer.filters, silhouette, parts);
+                    if let (Some(rim), Some(silhouette)) = (rim, whole) {
+                        // Outside the line: what a hand-drawn rim is, and the only
+                        // thing lighting does here that can be brighter than the
+                        // picture around it. The strength is already in the colour's
+                        // alpha, so that a rim which has fallen off across the stage
+                        // arrives fainter rather than narrower. Under the layer's own
+                        // filters, so one set by hand still sits over the rim.
+                        let reach = (rim.reach, rim.reach);
+                        let ring = buzz_fx::soft_edge(&silhouette, rim.color, reach, buzz_fx::Quality::default());
+                        fx.behind.splice(0..0, ring);
                     }
-                    // The layer's own filters last, so one set by hand still sits over
-                    // the rim rather than under it.
-                    filters.extend(layer.filters.iter().cloned());
-                    let fx = Arc::new(buzz_fx::build(&filters, &silhouette));
+                    let fx = Arc::new(fx);
                     if let Some((hash, identity)) = signature {
                         cache.layer_fx.insert(
                             layer.id,
@@ -5710,7 +5732,7 @@ fn combine_blur(
     dof: Option<f64>,
 ) -> Option<(f64, f64, buzz_fx::Quality)> {
     match (filter, dof) {
-        (Some((rx, ry, q)), Some(d)) => Some((rx.max(d), ry.max(d), q)),
+        (Some((rx, ry, q)), Some(d)) => Some((rx.max(d / q.reach()), ry.max(d / q.reach()), q)),
         (Some(blur), None) => Some(blur),
         (None, Some(d)) => Some((d, d, buzz_fx::Quality::Medium)),
         (None, None) => None,
@@ -5760,6 +5782,9 @@ struct DrawCtx<'a> {
     tint: Option<Color>,
     /// Guide layer.
     faded: bool,
+    /// **Letters**, which stand apart: growing each by half a pixel to close
+    /// the seam with its neighbour only made all writing heavier than its font.
+    lettering: bool,
     /// Onion-skin ghost alpha.
     ghost: Option<f64>,
     /// Accumulated colour effect from every enclosing instance.
@@ -6760,7 +6785,7 @@ fn draw_gloom_edge(
 /// [`DrawCtx::brush_projection`], for callers that have a projection and no
 /// context — the light pools, which belong to the frame rather than to any one
 /// layer's draw walk.
-fn brush_projection(projection: &Projection, bounds: buzz_geom::Rect) -> Affine {
+pub(crate) fn brush_projection(projection: &Projection, bounds: buzz_geom::Rect) -> Affine {
     if let Some(a) = projection.as_affine() {
         return a;
     }
@@ -6880,6 +6905,7 @@ fn draw_filtered(
     // The subject's outline, in document space — the space the filter ops are
     // built in and projected from.
     let mut silhouette = buzz_geom::BezPath::new();
+    let mut faint = SeenThrough::new();
     append_silhouette(
         object,
         doc,
@@ -6891,6 +6917,7 @@ fn draw_filtered(
         ctx.stage_frame,
         ctx.synced,
         Some(&mut cache.silhouette),
+        Some(&mut faint),
     );
     // The filter's numbers are in the space of the timeline the object sits
     // on, the silhouette is in document space: carry them through `doc`, so a
@@ -6906,7 +6933,37 @@ fn draw_filtered(
         }
         None => &object.filters,
     };
-    let painted = buzz_fx::build(filters, &silhouette);
+    let mut painted = filters_round(filters, silhouette, faint.parts);
+
+    // **A colour effect goes over what the filters made**, as Animate has it:
+    // a copy at 40% has a glow at 40%, and does not show it through itself.
+    // Without filters there is nothing to tell apart, and nothing to group.
+    let mut faded = 1.0;
+    let mut under = ctx.effect;
+    let mut plain = None;
+    if !(painted.behind.is_empty() && painted.over.is_empty()) {
+        let own = object.instance().map(|i| i.color).unwrap_or_default();
+        let whole = own.compose(&ctx.effect);
+        if !whole.is_identity() {
+            let hues = buzz_scene::ColorTransform {
+                multiply: [whole.multiply[0], whole.multiply[1], whole.multiply[2], 1.0],
+                add: [whole.add[0], whole.add[1], whole.add[2], 0.0],
+            };
+            recolour(&mut painted.behind, &hues);
+            recolour(&mut painted.over, &hues);
+        }
+        if whole.multiply[3] < 1.0 && whole.add[3] == 0.0 {
+            faded = whole.multiply[3].max(0.0);
+            under.multiply[3] = 1.0;
+            if own.multiply[3] != 1.0 {
+                let mut copy = object.clone();
+                if let ObjectKind::Instance(i) = &mut copy.kind {
+                    i.color.multiply[3] = 1.0;
+                }
+                plain = Some(copy);
+            }
+        }
+    }
 
     // A blend mode needs a group to blend against; so does anything the filter
     // paints outside the artwork, or the group would clip it away.
@@ -6916,16 +6973,28 @@ fn draw_filtered(
         .map(|f| f.kind.reach())
         .fold(0.0f64, f64::max);
     let grouped = object.blend.needs_group();
-    if grouped {
-        let obj_bounds =
-            buzz_scene::object::transform_rect(doc * object.transform, object.bounds())
-                .inflate(reach + 2.0, reach + 2.0);
+    if grouped || faded < 1.0 {
+        // Where it is drawn: `resolved_bounds` is already through the object's
+        // own transform, and measures a symbol by what is in it. This cut every
+        // blended symbol, and every blended thing that had been moved, away
+        // (2026-12-24). Half as big again each way, for what moves inside it (a
+        // breath, hair on a wind) past the drawing it was measured from.
+        let own = ctx.scene.resolved_bounds(object);
+        let seen = buzz_scene::object::transform_rect(doc, own.inflate(own.width() * 0.5, own.height() * 0.5))
+            .inflate(reach + 2.0, reach + 2.0);
+        // And through the camera, which is where the group is cut.
+        let obj_bounds = kurbo_bounds(&ctx.projection.map_path(&buzz_geom::Shape::to_path(&seen, 1e-3), builder.tolerance()));
         let bounds = if obj_bounds.is_zero_area() {
             builder.clip_bounds()
         } else {
             obj_bounds.intersect(builder.clip_bounds())
         };
-        builder.push_blend(bounds, object.blend);
+        if grouped {
+            builder.push_blend(bounds, object.blend);
+        }
+        if faded < 1.0 {
+            builder.push_alpha_group(bounds, faded);
+        }
     }
 
     let alpha = ctx.ghost.unwrap_or(1.0);
@@ -6936,15 +7005,55 @@ fn draw_filtered(
             adjust: painted.adjust.or(ctx.adjust),
             gradient_map: painted.gradient_map.or(ctx.gradient_map),
             blur: painted.blur.or(ctx.blur),
+            effect: under,
             ..ctx.clone()
         };
-        draw_object_inner(builder, object, owner, doc, &inner, cache);
+        match &plain {
+            Some(copy) => draw_object_inner(builder, copy, None, doc, &inner, cache),
+            None => draw_object_inner(builder, object, owner, doc, &inner, cache),
+        }
     }
 
     crate::filters::draw_ops(builder, &painted.over, &ctx.projection, alpha);
 
+    if faded < 1.0 {
+        builder.pop_isolation();
+    }
     if grouped {
         builder.pop_isolation();
+    }
+}
+
+/// What `filters` paint round artwork of which `faint` can be seen through.
+fn filters_round(
+    filters: &[buzz_fx::Filter],
+    mut solid: buzz_geom::BezPath,
+    mut faint: Vec<buzz_fx::Faint>,
+) -> buzz_fx::Painted {
+    // Each see-through part is a blur of its own. A drawing of hundreds of them
+    // is one shape to the eye, and is taken as one.
+    const MANY: usize = 48;
+    if faint.len() > MANY {
+        for part in faint.drain(..) {
+            solid.extend(part.path.elements().iter().copied());
+        }
+    }
+    buzz_fx::build_seen(filters, &solid, &faint)
+}
+
+/// Lay a colour effect over what a filter paints, leaving what it rubs out.
+fn recolour(ops: &mut [buzz_fx::Op], effect: &buzz_scene::ColorTransform) {
+    let mut open = Vec::new();
+    for op in ops {
+        match op {
+            buzz_fx::Op::PushErase(_) => open.push(true),
+            buzz_fx::Op::PushGroup(_) | buzz_fx::Op::PushClip(_) => open.push(false),
+            buzz_fx::Op::PopClip => {
+                open.pop();
+            }
+            _ if !open.contains(&true) => *op = op.recoloured(|c| effect.apply(c)),
+            _ => {}
+        }
     }
 }
 
@@ -7039,6 +7148,14 @@ fn draw_object_inner(
 
     match &object.kind {
         ObjectKind::Group(children) => {
+            // Text with more than one look is a group of its letters.
+            let letters;
+            let ctx = if object.text.is_some() && !ctx.lettering {
+                letters = DrawCtx { lettering: true, ..ctx.clone() };
+                &letters
+            } else {
+                ctx
+            };
             for child in children {
                 draw_object(builder, child, Some(child), doc, ctx, cache);
             }
@@ -7087,7 +7204,7 @@ fn draw_object_inner(
             // frozen symbol holding it began to show it (`held`), on its own
             // clock rather than the stage's.
             let held_loop = instance.loop_mode == buzz_scene::LoopMode::LoopWhileShown
-                && symbol.kind.follows_parent_timeline();
+                && instance.kind_in(symbol).follows_parent_timeline();
             let synced = !held_loop && (ctx.synced || instance.sync_to_root);
             let inner = if held_loop {
                 instance
@@ -7139,6 +7256,9 @@ fn draw_object_inner(
             draw_symbol_contents(builder, symbol, inner, doc, &inner_ctx, cache);
         }
 
+        ObjectKind::Shape(shape) if object.text.is_some() && !ctx.lettering => {
+            draw_shape(builder, owner, 0, shape, doc, &DrawCtx { lettering: true, ..ctx.clone() }, cache);
+        }
         ObjectKind::Shape(shape) => draw_shape(builder, owner, 0, shape, doc, ctx, cache),
     }
 }
@@ -7204,6 +7324,7 @@ fn append_layer_child_silhouette(
     stage_frame: u32,
     synced: bool,
     memo: Option<&mut SilhouetteMemo>,
+    faint: Option<&mut SeenThrough>,
 ) {
     let elapsed = layer
         .frames
@@ -7222,6 +7343,7 @@ fn append_layer_child_silhouette(
             stage_frame,
             synced,
             memo,
+            faint,
         ),
         Some(eval) => {
             let deform = eval.deform.map(|d| nested_deform(d, placed, breath));
@@ -7237,6 +7359,7 @@ fn append_layer_child_silhouette(
                 synced,
                 // Moving artwork has no outline to remember.
                 None,
+                faint,
             );
         }
     }
@@ -7312,7 +7435,7 @@ fn draw_symbol_contents(
                     inner_ctx.breath.as_ref(),
                 )
             {
-                open = open_mask(builder, &symbol.layers, mask_id, &masks, inner, path);
+                open = open_mask(builder, &symbol.layers, mask_id, path);
             }
         }
 
@@ -7352,6 +7475,7 @@ fn draw_symbol_contents(
         let layer_fx = (!layer.filters.is_empty()).then(|| {
             let placed = doc * follows;
             let mut silhouette = buzz_geom::BezPath::new();
+            let mut faint = SeenThrough { own: false, ..SeenThrough::new() };
             for child in resolved.iter() {
                 append_layer_child_silhouette(
                     inner_ctx.scene,
@@ -7366,13 +7490,14 @@ fn draw_symbol_contents(
                     inner_ctx.stage_frame,
                     inner_ctx.synced,
                     None,
+                    Some(&mut faint),
                 );
             }
             let filters: Vec<buzz_fx::Filter> = match filter_placement_scale(placed) {
                 Some((sx, sy)) => layer.filters.iter().map(|f| f.scaled(sx, sy)).collect(),
                 None => layer.filters.clone(),
             };
-            buzz_fx::build(&filters, &silhouette)
+            filters_round(&filters, silhouette, faint.parts)
         });
         if let Some(fx) = &layer_fx {
             crate::filters::draw_ops(builder, &fx.behind, &inner_ctx.projection, inner_ctx.ghost.unwrap_or(1.0));
@@ -7817,6 +7942,30 @@ fn try_stamp_symbol(
     // as it always did, counted as `neutral_ctx`.
     let lit = ctx.lighting.is_some();
 
+    // **A breath that is one affine map over all of this instance** (user
+    // 2026-12-21): a head, raised arms or legs lie wholly above the shoulders
+    // or below the hips, where a breath only carries and widens the artwork
+    // as one piece (`Deform::affine_over`). Then the cached picture, built
+    // without the breath, is laid down through that map — so a breathing
+    // character no longer redraws every path point of itself every frame,
+    // and the entry still hits while it breathes, the map being applied on
+    // append rather than baked in. The band between hips and shoulders, and
+    // any bend, still draws live below.
+    //
+    // Across that band the breath bends, but over one part so little that an
+    // affine fit stays within a quarter of a device pixel at the scale it is
+    // seen — below what antialiasing shows — and then the part is stamped
+    // through the fit. Zoomed in until the fit is off by more, it draws live
+    // and exact, as it always did.
+    let breath_after: Option<Affine> = ctx.breath.as_ref().and_then(|d| {
+        let device_per_doc = builder.split.scale
+            * ctx.projection.as_affine().map_or(0.0, |p| p.determinant().abs().sqrt());
+        if !(device_per_doc.is_finite() && device_per_doc > 0.0) {
+            return None;
+        }
+        d.affine_over(buzz_scene::object::transform_rect(doc, resolved_bounds), 0.25 / device_per_doc)
+    });
+
     // Colour, overlay and lighting must all be neutral; otherwise the cached
     // artwork — encoded once, shared by every instance — would be wrong here.
     if ctx.tint.is_some()
@@ -7834,11 +7983,41 @@ fn try_stamp_symbol(
         // there is nothing here worth keeping anyway. Without this the symbol
         // would be stamped from the first frame's encoding and the character
         // would simply stop breathing.
-        || ctx.breath.is_some()
     {
         cache.symbol_scenes.refused_neutral_ctx += 1;
         return false;
     }
+    // **A breath the fit cannot follow is baked into the encoding** (user
+    // 2026-12-21). It is the same from one redraw of a still frame to the
+    // next, so the entry is keyed on it and hits there; while playing it
+    // changes every frame, and the never-sighted-before rule below keeps each
+    // such state drawn live rather than built once and thrown away. Inside
+    // another stamp's build it simply draws live into that build.
+    let baked: Option<buzz_scene::Deform> = match (ctx.breath.as_ref(), breath_after) {
+        (Some(d), None) => {
+            if ctx.in_stamp_build {
+                cache.symbol_scenes.refused_neutral_ctx += 1;
+                return false;
+            }
+            Some(*d)
+        }
+        _ => None,
+    };
+    // Where the breath puts the instance, in document space: what its
+    // silhouette and shadow are measured from, as the live walk measures the
+    // breathed path.
+    let breathed_doc = breath_after.map_or(doc, |m| m * doc);
+    // The same map in the projected space the stamp is placed in.
+    let after = match (breath_after, ctx.projection.as_affine()) {
+        (Some(m), Some(p)) => match buzz_scene::invert_affine(p) {
+            Some(back) => Some(p * m * back),
+            None => {
+                cache.symbol_scenes.refused_neutral_ctx += 1;
+                return false;
+            }
+        },
+        _ => None,
+    };
 
     // The placement must be a *similarity* — a uniform scale composed with an
     // orthogonal linear part (rotation, optionally mirrored) — so a stroke
@@ -8011,6 +8190,25 @@ fn try_stamp_symbol(
         return false;
     }
     let child_stroke_scale = ctx.stroke_scale / ps;
+    // The baked deformation, carried from document space into the space the
+    // child's own geometry is built in (`build_doc` · local), so the build
+    // bends exactly the points the live walk would.
+    let baked_local: Option<buzz_scene::Deform> = match baked {
+        None => None,
+        Some(d) => match buzz_scene::invert_affine(doc) {
+            Some(back) => Some(deform_into(&d, build_doc * back)),
+            None => {
+                cache.symbol_scenes.refused_neutral_ctx += 1;
+                return false;
+            }
+        },
+    };
+    let deform_bits = baked_local.map_or(0, |d| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{d:?}").hash(&mut h);
+        h.finish() | 1
+    });
     let key = SymKey {
         fingerprint,
         inner,
@@ -8027,6 +8225,7 @@ fn try_stamp_symbol(
         light_depth_bits: ctx.lighting.map_or(0, |(_, depth)| depth.to_bits()),
         stage_height_bits: ctx.lighting.map_or(0, |(height, _)| height.to_bits()),
         hold_lines: builder.holds_lines(),
+        deform_bits,
     };
     let generation = cache.symbol_scenes.frame;
 
@@ -8159,7 +8358,7 @@ fn try_stamp_symbol(
             // instance's own document transform. A lit similarity stamp always
             // carries them; one that does not (never expected) draws live.
             match &silhouette {
-                Some(pieces) => cache.lights.add_stamp_silhouette(doc, pieces),
+                Some(pieces) => cache.lights.add_stamp_silhouette(breathed_doc, pieces),
                 None => {
                     cache.symbol_scenes.refused_lit_silhouette += 1;
                     return false;
@@ -8170,7 +8369,7 @@ fn try_stamp_symbol(
         if lit {
             cache.symbol_scenes.stamps_lit += 1;
         }
-        stamp_scene(builder, &scene, a, r, anchor, lines);
+        stamp_scene(builder, &scene, a, r, anchor, lines, after);
         return true;
     }
 
@@ -8192,7 +8391,10 @@ fn try_stamp_symbol(
         });
         // E3: inside a stamp build the rule is skipped, so nested misses
         // always build and the stamp's bytes depend only on its key.
-        if !sighted_before && !static_miss && !sc.build_on_first_sighting && !ctx.in_stamp_build {
+        // A baked breath builds only on a true second sighting, whatever
+        // else asks for builds: while playing, every frame is a new state.
+        let baked_first = baked.is_some() && !sighted_before;
+        if baked_first || (!sighted_before && !static_miss && !sc.build_on_first_sighting && !ctx.in_stamp_build) {
             sc.first_sightings += 1;
             return false;
         }
@@ -8275,6 +8477,7 @@ fn try_stamp_symbol(
             effect: inner_ctx.effect,
             tint: None,
             faded: false,
+            lettering: false,
             ghost: None,
             adjust: None,
             gradient_map: None,
@@ -8294,6 +8497,10 @@ fn try_stamp_symbol(
             lens_pen: 1.0,
             // E3: everything nested in this build builds on a miss.
             in_stamp_build: true,
+            // A breath fitted by `after` is applied whole on append, never
+            // inside the encoding; one that is not is baked in, in the
+            // child's own space, and keyed (`deform_bits`).
+            breath: baked_local,
             ..inner_ctx.clone()
         };
         draw_symbol_contents(&mut child, symbol, inner, build_doc, &neutral, cache);
@@ -8323,7 +8530,7 @@ fn try_stamp_symbol(
                 None => sc.seen_off_screen.remove(&key),
             };
         }
-        stamp_scene(builder, &scene, a, r, anchor, child_lines);
+        stamp_scene(builder, &scene, a, r, anchor, child_lines, after);
         return true;
     }
     {
@@ -8363,9 +8570,9 @@ fn try_stamp_symbol(
     // (a lit similarity build only: `silhouette` is `None` otherwise, and a
     // lit non-similar build is never reached while one is being gathered).
     if let Some(pieces) = &silhouette {
-        cache.lights.add_stamp_silhouette(doc, pieces);
+        cache.lights.add_stamp_silhouette(breathed_doc, pieces);
     }
-    stamp_scene(builder, &scene, a, r, anchor, child_lines);
+    stamp_scene(builder, &scene, a, r, anchor, child_lines, after);
     true
 }
 
@@ -8375,6 +8582,17 @@ fn try_stamp_symbol(
 /// when the caller has none better, or `try_stamp_symbol`'s quantised-scale
 /// `r` when the child was encoded at `child_scale` rather than at `a`'s full
 /// scale. See `symbol_stamp`.
+/// `d`, carried by `to` from the space it is applied in to another: the same
+/// bend of the same points, expressed where they now are. The enclosing
+/// breath goes with it.
+fn deform_into(d: &buzz_scene::Deform, to: Affine) -> buzz_scene::Deform {
+    let mut out = d.placed(to);
+    if let Some(outer) = &mut out.outer {
+        outer.space = to * outer.space;
+    }
+    out
+}
+
 fn stamp_scene(
     builder: &mut SceneBuilder<'_>,
     child: &crate::vello::Scene,
@@ -8382,15 +8600,33 @@ fn stamp_scene(
     r: [f64; 4],
     anchor: buzz_geom::Point,
     lines: u64,
+    after: Option<Affine>,
 ) {
-    let stamp = symbol_stamp(
-        builder.split.gpu_view,
-        a,
-        r,
-        anchor,
-        builder.split.scale,
-        builder.split.anchor,
-    );
+    let stamp = match after {
+        None => symbol_stamp(
+            builder.split.gpu_view,
+            a,
+            r,
+            anchor,
+            builder.split.scale,
+            builder.split.anchor,
+        ),
+        // **A breath's affine map after the placement** (`try_stamp_symbol`).
+        // The stamp without `gpu_view` takes an encoded point to
+        // `X = scale·(a·p − cam)`; the breathed point is
+        // `scale·(after·(a·p) − cam)`, which is `D·X` with
+        // `D = scale(s)·translate(−cam)·after·translate(cam)·scale(1/s)`.
+        Some(after) => {
+            let s = builder.split.scale;
+            let cam = builder.split.anchor.to_vec2();
+            let d = Affine::scale(s)
+                * Affine::translate(-cam)
+                * after
+                * Affine::translate(cam)
+                * Affine::scale(1.0 / s);
+            builder.split.gpu_view * d * symbol_stamp(Affine::IDENTITY, a, r, anchor, s, builder.split.anchor)
+        }
+    };
     // Only glyph runs set encoding flags, and nothing here draws text; a child
     // with an unbalanced clip stack would corrupt the parent's. Both hold today
     // and these pin them for whoever adds text rendering.
@@ -8466,7 +8702,50 @@ fn layer_stamp(
     builder.lines += lines;
 }
 
+/// What counts as solid: less than this and what is behind can be told.
+const SOLID: f32 = 0.98;
+
+/// The see-through parts of what a filter is laid round, gathered beside the
+/// outline of the solid ones.
+struct SeenThrough {
+    parts: Vec<buzz_fx::Faint>,
+    /// How solid the copies being walked are: a pane at 40% in a symbol at 50%.
+    alpha: f32,
+    /// Still at the object the filter is on, whose own colour effect is laid
+    /// over the filter's work rather than under it.
+    own: bool,
+}
+
+impl SeenThrough {
+    fn new() -> Self {
+        Self { parts: Vec::new(), alpha: 1.0, own: true }
+    }
+}
+
+/// How `paint` under `alpha` can be seen through: how solid it is, and along
+/// what gradient. `None` when it is solid.
+#[allow(clippy::type_complexity, reason = "one caller takes it apart")]
+fn see_through(paint: &buzz_scene::Paint, alpha: f32) -> Option<(f64, Option<(peniko::Gradient, Affine)>)> {
+    let flat = |seen: f32| (seen < SOLID).then_some((f64::from(seen.max(0.0)), None));
+    match paint {
+        buzz_scene::Paint::Solid(c) => flat(c.components[3] * alpha),
+        buzz_scene::Paint::Gradient(g) => {
+            let of = |s: &buzz_scene::GradientStop| s.color.components[3];
+            if g.stops().iter().all(|s| (of(s) - of(&g.stops()[0])).abs() < 0.004) {
+                return flat(of(&g.stops()[0]) * alpha);
+            }
+            Some((f64::from(alpha), Some((crate::gradient_brush(g), g.transform))))
+        }
+        buzz_scene::Paint::Image(fill) => {
+            flat(fill.visible_outline().map_or(1.0, |(_, solid)| solid as f32) * alpha)
+        }
+    }
+}
+
 /// Collect an object's filled outlines into one path, through `transform`.
+///
+/// `faint`, when given, takes the parts that can be seen through instead of
+/// `out`; without it everything is an outline like any other.
 ///
 /// Concatenated rather than unioned: filled non-zero, overlapping subpaths
 /// merge visually, which is what a silhouette means — and a union would be a
@@ -8491,11 +8770,26 @@ fn append_silhouette(
     stage_frame: u32,
     synced: bool,
     mut memo: Option<&mut SilhouetteMemo>,
+    mut faint: Option<&mut SeenThrough>,
 ) {
     if !object.visible || depth >= MAX_SYMBOL_DEPTH {
         return;
     }
     let world = transform * object.transform;
+    let own = faint.as_deref_mut().is_some_and(|f| std::mem::take(&mut f.own));
+    let take = |out: &mut buzz_geom::BezPath, path: &buzz_geom::BezPath, paint: Option<&buzz_scene::Paint>, faint: &mut Option<&mut SeenThrough>| {
+        let path = buzz_geom::wound_forward(path);
+        if let (Some(faint), Some(paint)) = (faint.as_deref_mut(), paint)
+            && let Some((seen, fade)) = see_through(paint, faint.alpha)
+        {
+            if seen > 0.004 {
+                let fade = fade.map(|(gradient, placed)| (gradient, world * placed));
+                faint.parts.push(buzz_fx::Faint { path: path.into_owned(), seen, fade });
+            }
+            return;
+        }
+        out.extend(path.elements().iter().copied());
+    };
     match &object.kind {
         ObjectKind::Shape(shape) => {
             if let Some(memo) = memo.as_deref_mut() {
@@ -8507,9 +8801,14 @@ fn append_silhouette(
             // characters and makes their shadow diverge from the artwork.
             let transformed = world * shape.path.clone();
             let path = breath.map(|b| b.path(&transformed)).unwrap_or(transformed);
-            if shape.fill.is_some() {
-                for element in buzz_geom::wound_forward(&path).elements() {
-                    out.push(*element);
+            if let Some(fill) = &shape.fill {
+                match shape.seen_path() {
+                    std::borrow::Cow::Borrowed(_) => take(out, &path, Some(&fill.paint), &mut faint),
+                    std::borrow::Cow::Owned(seen) => {
+                        let seen = world * seen;
+                        let seen = breath.map(|b| b.path(&seen)).unwrap_or(seen);
+                        take(out, &seen, Some(&fill.paint), &mut faint);
+                    }
                 }
             }
             if let Some(stroke) = &shape.stroke {
@@ -8538,12 +8837,10 @@ fn append_silhouette(
                     // (2026-12-01).
                     let outline = buzz_geom::outline_stroke(
                         stroke_path.as_ref(),
-                        buzz_geom::StrokeStyle::new(stroke.width * stroke_placement_scale(world)),
+                        stroke.ends.pen(stroke.width * stroke_placement_scale(world)),
                         0.1,
                     );
-                    for element in buzz_geom::wound_forward(&outline).elements() {
-                        out.push(*element);
-                    }
+                    take(out, &outline, Some(&stroke.paint), &mut faint);
                 }
             }
         }
@@ -8560,6 +8857,7 @@ fn append_silhouette(
                     stage_frame,
                     synced,
                     memo.as_deref_mut(),
+                    faint.as_deref_mut(),
                 );
             }
         }
@@ -8568,9 +8866,7 @@ fn append_silhouette(
                 memo.live += 1;
             }
             let warped = warp.warped();
-            for element in buzz_geom::wound_forward(&(world * warped.path)).elements() {
-                out.push(*element);
-            }
+            take(out, &(world * warped.path), warped.fill.as_ref().map(|f| &f.paint), &mut faint);
         }
         ObjectKind::Armature(rig) => {
             for (slot, part) in rig.parts.iter().zip(rig.posed()) {
@@ -8584,6 +8880,8 @@ fn append_silhouette(
                     && let Some(memo) = memo.as_deref_mut()
                     && memo.enabled
                     && let Some(leaves) = memo.leaves_for(scene, &slot.artwork, depth + 1)
+                    && !(faint.is_some() && leaves.iter().any(|leaf| leaf.faint))
+                    && faint.as_deref().is_none_or(|f| f.alpha >= SOLID)
                 {
                     // `append_silhouette(&part, world, ..)`, replayed: the
                     // part's placement, then each leaf's chain in the order
@@ -8632,6 +8930,7 @@ fn append_silhouette(
                     stage_frame,
                     synced,
                     memo.as_deref_mut(),
+                    faint.as_deref_mut(),
                 );
             }
         }
@@ -8646,9 +8945,15 @@ fn append_silhouette(
             } else {
                 instance.resolve_frame(symbol.kind, time.floor() as u32, symbol.length())
             };
+            let alpha = faint.as_deref().map_or(1.0, |f| f.alpha);
+            let copy = if own { 1.0 } else { instance.color.multiply[3].clamp(0.0, 1.0) };
             for layer in symbol.layers.drawable_at(frame) {
                 if !layer.visible || layer.kind.is_mask() {
                     continue;
+                }
+                if let Some(faint) = faint.as_deref_mut() {
+                    let over = layer.color_effect().compose(&keyframe_effect(layer, frame, Default::default()));
+                    faint.alpha = alpha * copy * over.multiply[3].clamp(0.0, 1.0);
                 }
                 let follows = symbol.layers.inherited_transform(layer.id, frame);
                 // Match draw_symbol_contents exactly: nested layer modifiers
@@ -8673,11 +8978,115 @@ fn append_silhouette(
                         stage_frame,
                         follows_root,
                         memo.as_deref_mut(),
+                        faint.as_deref_mut(),
                     );
                 }
             }
+            if let Some(faint) = faint {
+                faint.alpha = alpha;
+            }
         }
     }
+}
+
+/// `ctx`'s blur, in the space of a shape placed by `doc`.
+///
+/// A blur is so wide **on the timeline the filter is on**, however the copies
+/// under it are scaled: Animate blurs a prop three times its size, one at a
+/// tenth and one turned on its side all alike (measured, 2026-12-24). It was
+/// taken in the shape's own units, so a prop scaled up went to fog and one
+/// scaled down stayed sharp. `None` when no blur of the shape's own is that
+/// one: turned, and wider one way than the other.
+fn blur_in(doc: Affine, (rx, ry): (f64, f64)) -> Option<(f64, f64)> {
+    let [a, b, c, d, _, _] = doc.as_coeffs();
+    let (sx, sy) = (a.hypot(b), c.hypot(d));
+    if !(sx > 1e-9 && sy > 1e-9 && sx.is_finite() && sy.is_finite()) {
+        return Some((rx, ry));
+    }
+    let none = 1e-3 * (sx + sy);
+    if b.abs() < none && c.abs() < none {
+        return Some((rx / sx, ry / sy));
+    }
+    if a.abs() < none && d.abs() < none {
+        return Some((ry / sx, rx / sy));
+    }
+    let square = (a * c + b * d).abs() < 1e-2 * sx * sy && (sx - sy).abs() < 1e-2 * (sx + sy);
+    (square && (rx - ry).abs() < 1e-2 * (rx + ry)).then_some((rx / sx, ry / sy))
+}
+
+/// `path`, in its own space, filled with `color` and blurred by `ctx`'s blur.
+#[allow(clippy::too_many_arguments, reason = "one call path; a struct would only move the arguments")]
+fn draw_blurred(
+    builder: &mut SceneBuilder<'_>,
+    owner: Option<&Arc<Object>>,
+    index: u16,
+    path: &buzz_geom::BezPath,
+    color: Color,
+    doc: Affine,
+    ctx: &DrawCtx<'_>,
+    cache: &mut DrawCache,
+) {
+    let Some((rx, ry, quality)) = ctx.blur else { return };
+    let turned;
+    let (path, own, doc) = match blur_in(doc, (rx, ry)) {
+        Some(own) => (path, own, doc),
+        None => {
+            turned = doc * path.clone();
+            (&turned, (rx, ry), Affine::IDENTITY)
+        }
+    };
+    // **Painted small and blurred there**, where that is a small picture: it is
+    // the exact blur, corners and thin parts and all. A figure of overlapping
+    // parts too, at up to most of a screen: it was a boolean for every band.
+    // A wide shape with a slight blur is strokes and an eraser, which cost
+    // nothing and look the same.
+    let reach = quality.reach();
+    let frame = path.bounding_box().inflate(own.0 * reach, own.1 * reach);
+    let placed = ctx.project(&(doc * frame.to_path(1e-9)), builder.tolerance());
+    let seen = placed.bounding_box();
+    let pixels = seen.width() * seen.height() * builder.view_scale().powi(2);
+    let along = |side: f64, r: f64| if r > 1e-6 { (side * 6.0 / r).max(24.0) } else { 1024.0 };
+    let texels = along(frame.width(), own.0) * along(frame.height(), own.1);
+    let plain = buzz_fx::is_plain_outline(path);
+    if own.0.max(own.1) > 0.0
+        && pixels < if plain { 400_000.0 } else { 2_000_000.0 }
+        && (!plain || texels < 65_000.0)
+        && let Some(soft) = crate::soft_fill::blurred(path, &buzz_scene::FillSpec::solid(color.with_alpha(1.0)), own, quality)
+        && let Some(fill) = &soft.fill
+    {
+        let to_doc = ctx.brush_projection((doc * frame.to_path(1e-9)).bounding_box()) * doc;
+        builder.fill_shape_faded(&placed, &fill.paint, to_doc, color.components[3]);
+        return;
+    }
+    let ops = cache.filters.blur(owner, index, path, color, own, quality, builder.tolerance());
+    crate::filters::draw_ops(builder, &ops, &ctx.projection.pre_affine(doc), 1.0);
+}
+
+/// A shape's line under a blur, softened as its own outline, so a blurred
+/// drawing keeps its lines instead of losing them.
+fn draw_blurred_line(
+    builder: &mut SceneBuilder<'_>,
+    shape: &buzz_scene::ShapeData,
+    stroke: &buzz_scene::StrokeSpec,
+    lit: Option<Color>,
+    doc: Affine,
+    ctx: &DrawCtx<'_>,
+    cache: &mut DrawCache,
+) {
+    // Dashed in the shape's own space, same as everywhere else, before the
+    // outline (and then the blur) is built from it. `ctx.stroke_scale` is
+    // always 1.0 here in practice — a filtered shape makes its whole symbol
+    // ineligible for the stamp cache (`SymbolInfo::cacheable_content`) — but
+    // applied anyway, so this cannot drift from the drawn stroke.
+    let dash_width = if stroke.hairline { 1.0 } else { stroke.width };
+    let dashed = stroke.dashed(&shape.path, dash_width);
+    let outline = buzz_geom::outline_stroke(
+        dashed.as_ref(),
+        stroke.ends.pen((stroke.width * ctx.stroke_scale / ctx.lens_pen).max(f64::MIN_POSITIVE)),
+        builder.tolerance(),
+    );
+    let color = ctx.colour(lit.unwrap_or(stroke.color()));
+    draw_blurred(builder, None, 0, &outline, color, doc, ctx, cache);
 }
 
 /// Paint one shape's fill and stroke, lit.
@@ -8735,6 +9144,85 @@ fn projection_scale(projection: &Projection, at: buzz_geom::Point) -> f64 {
     }
 }
 
+/// **A drawing with far more points than pixels, without the points nobody can
+/// see** (2026-12-24: a tree of thousands of leaves, each a full drawing three
+/// pixels wide, was 20 million segments in one frame — seven seconds to draw,
+/// and past what the graphics card will take at all, so exporting it crashed).
+///
+/// `per_unit` is device pixels per unit of the path. A point closer than a
+/// seventh of a pixel to the last one kept is dropped, and a curve shorter than
+/// half a pixel becomes a line. Only a path of many points packed closer than
+/// one to a pixel is touched; everything else is returned as it is, so ordinary
+/// artwork is drawn to the last digit as before.
+fn thinned(path: &buzz_geom::BezPath, per_unit: f64) -> std::borrow::Cow<'_, buzz_geom::BezPath> {
+    use buzz_geom::PathEl;
+    let elements = path.elements();
+    if elements.len() < 48 || !(per_unit.is_finite() && per_unit > 0.0) {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let around = path.control_box();
+    if (around.width() + around.height()) * per_unit > elements.len() as f64 {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let near = 0.15 / per_unit;
+    let mut out: Vec<PathEl> = Vec::with_capacity(elements.len() / 4);
+    // Where the open run began in `out`, and the last point kept.
+    let mut began = 0;
+    let mut last = buzz_geom::Point::ORIGIN;
+    let mut start = buzz_geom::Point::ORIGIN;
+    // A run of nothing but its first point draws nothing.
+    let settle = |out: &mut Vec<PathEl>, began: usize| {
+        if out.len() == began + 1 {
+            out.pop();
+        }
+    };
+    for el in elements {
+        match *el {
+            PathEl::MoveTo(p) => {
+                settle(&mut out, began);
+                began = out.len();
+                out.push(PathEl::MoveTo(p));
+                (last, start) = (p, p);
+            }
+            PathEl::LineTo(p) => {
+                if (p - last).hypot() >= near {
+                    out.push(PathEl::LineTo(p));
+                    last = p;
+                }
+            }
+            PathEl::QuadTo(c, p) => {
+                let long = (c - last).hypot() + (p - c).hypot();
+                if long >= near {
+                    out.push(if long < 3.0 * near { PathEl::LineTo(p) } else { *el });
+                    last = p;
+                }
+            }
+            PathEl::CurveTo(c, d, p) => {
+                let long = (c - last).hypot() + (d - c).hypot() + (p - d).hypot();
+                if long >= near {
+                    out.push(if long < 3.0 * near { PathEl::LineTo(p) } else { *el });
+                    last = p;
+                }
+            }
+            PathEl::ClosePath => {
+                if out.len() > began + 1 {
+                    out.push(PathEl::ClosePath);
+                } else {
+                    settle(&mut out, began);
+                }
+                began = out.len();
+                last = start;
+            }
+        }
+    }
+    settle(&mut out, began);
+    // Not worth a different picture for less than a quarter off.
+    if out.len() * 4 > elements.len() * 3 {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    std::borrow::Cow::Owned(buzz_geom::BezPath::from_vec(out))
+}
+
 fn draw_shape(
     builder: &mut SceneBuilder<'_>,
     owner: Option<&Arc<Object>>,
@@ -8753,7 +9241,39 @@ fn draw_shape(
     // silhouette, its shadow — is measured against the shape as it is actually
     // drawn. A breath is a deformation of the artwork rather than a placement
     // of it, so it lands here on the document-space path and not on `doc`.
-    let placed = ctx.breathe(doc * shape.path.clone());
+    //
+    // **Blurred, a picture or a gradient is a picture** (see [`crate::soft_fill`]):
+    // drawn as one, lit and recoloured as one. Its line is blurred below, as any.
+    if let Some((rx, ry, quality)) = ctx.blur
+        && ctx.tint.is_none()
+        && let Some(fill) = &shape.fill
+        && !matches!(fill.paint, buzz_scene::Paint::Solid(_))
+    {
+        let sharp = DrawCtx { blur: None, ..ctx.clone() };
+        let soft = match blur_in(doc, (rx, ry)) {
+            Some(own) => crate::soft_fill::blurred(&shape.path, fill, own, quality).map(|s| (s, doc)),
+            None => {
+                let placed = buzz_scene::FillSpec { paint: fill.paint.transformed(doc), ..fill.clone() };
+                crate::soft_fill::blurred(&(doc * shape.path.clone()), &placed, (rx, ry), quality).map(|s| (s, Affine::IDENTITY))
+            }
+        };
+        if let Some((mut soft, doc)) = soft {
+            soft.blend = shape.blend;
+            draw_shape(builder, None, index, &soft, doc, &sharp, cache);
+        }
+        if shape.stroke.is_some() {
+            let line = buzz_scene::ShapeData { fill: None, ..shape.clone() };
+            draw_shape(builder, None, index, &line, doc, ctx, cache);
+        }
+        return;
+    }
+
+    // **Far more points than pixels, and most of them go** (see [`thinned`]).
+    let per_unit = doc.determinant().abs().sqrt()
+        * projection_scale(&ctx.projection, doc.translation().to_point())
+        * builder.view_scale();
+    let source = thinned(&shape.path, per_unit);
+    let placed = ctx.breathe(doc * source.as_ref().clone());
     let path = ctx.project(&placed, builder.tolerance());
 
     // **The stroke's own path**, dashed or dotted in the shape's own space —
@@ -8765,7 +9285,7 @@ fn draw_shape(
     let stroke_path: Option<std::borrow::Cow<'_, buzz_geom::BezPath>> =
         shape.stroke.as_ref().map(|stroke| {
             let dash_width = if stroke.hairline { 1.0 } else { stroke.width };
-            match stroke.dashed(&shape.path, dash_width) {
+            match stroke.dashed(source.as_ref(), dash_width) {
                 std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(&path),
                 std::borrow::Cow::Owned(dashed) => {
                     let placed = ctx.breathe(doc * dashed);
@@ -8816,7 +9336,10 @@ fn draw_shape(
     // space the crescent cache is keyed on. Costs nothing at all unless a
     // figure is being collected, which is only while one is being built.
     if shape.fill.is_some() && cache.lights.collecting() {
-        cache.lights.add_silhouette(&placed);
+        match shape.seen_path() {
+            std::borrow::Cow::Borrowed(_) => cache.lights.add_silhouette(&placed),
+            std::borrow::Cow::Owned(seen) => cache.lights.add_silhouette(&ctx.breathe(doc * seen)),
+        }
     }
 
     if let Some(fill) = &shape.fill {
@@ -8881,7 +9404,7 @@ fn draw_shape(
                     // the artwork beside it and must not leave a pale line along
                     // the join; a bitmap's edges are exactly where it stops being
                     // opaque and must never be grown. See `fill_shape_paint_sealed`.
-                    sealed: !fill.paint.is_image(),
+                    sealed: !fill.paint.is_image() && !ctx.lettering,
                 },
                 ctx,
                 cache,
@@ -8927,43 +9450,10 @@ fn draw_shape(
             // A blur replaces the fill rather than joining it: the artwork *is*
             // the soft stack of copies, and drawing the sharp shape as well would
             // put a hard edge back in the middle of it.
-            if let Some((rx, ry, quality)) = ctx.blur {
-                let ops = cache.filters.blur(
-                    owner,
-                    index,
-                    &shape.path,
-                    color,
-                    (rx, ry),
-                    quality,
-                    builder.tolerance(),
-                );
-                crate::filters::draw_ops(builder, &ops, &ctx.projection.pre_affine(doc), 1.0);
+            if ctx.blur.is_some() {
+                draw_blurred(builder, owner, index, &shape.path, color, doc, ctx, cache);
                 if let Some(stroke) = &shape.stroke {
-                    // A stroke under a blur is softened as its own outline, so a
-                    // blurred drawing keeps its lines instead of losing them.
-                    // `ctx.stroke_scale` in practice is always 1.0 here — a
-                    // filtered shape makes its whole symbol ineligible for the
-                    // stamp cache (`SymbolInfo::cacheable_content`) — but
-                    // applied anyway so this cannot silently drift out of step
-                    // with the drawn stroke below. See `DrawCtx::stroke_scale`.
-                    // Dashed in the shape's own space, same as everywhere else,
-                    // before the outline (and then the blur) is built from it.
-                    let dash_width = if stroke.hairline { 1.0 } else { stroke.width };
-                    let dashed_path = stroke.dashed(&shape.path, dash_width);
-                    let outline = buzz_geom::outline_stroke(
-                        dashed_path.as_ref(),
-                        buzz_geom::StrokeStyle::new(
-                            (stroke.width * ctx.stroke_scale / ctx.lens_pen).max(f64::MIN_POSITIVE),
-                        ),
-                        builder.tolerance(),
-                    );
-                    let colour = ctx.colour(match &light {
-                        Some(light) => light.apply(stroke.color()),
-                        None => stroke.color(),
-                    });
-                    let ops =
-                        buzz_fx::blur_ops(&outline, colour, (rx, ry), quality, builder.tolerance());
-                    crate::filters::draw_ops(builder, &ops, &ctx.projection.pre_affine(doc), 1.0);
+                    draw_blurred_line(builder, shape, stroke, light.as_ref().map(|l| l.apply(stroke.color())), doc, ctx, cache);
                 }
                 return;
             }
@@ -8976,7 +9466,7 @@ fn draw_shape(
                 // covering a seam — a darker rim round every stroke, which is the
                 // one thing that mode exists to avoid.
                 builder.fill_shape_paint_additive(&path, &paint, brush_to_doc);
-            } else if cache.detail().seals() {
+            } else if cache.detail().seals() && !ctx.lettering {
                 // Sealed: artwork that shares a boundary with the shape beside it
                 // must not leave a pale line along the join. See
                 // `SceneBuilder::fill_shape_paint_sealed`.
@@ -9160,6 +9650,11 @@ fn draw_shape(
     }
 
     if let Some(stroke) = &shape.stroke {
+        // Line art with no fill was drawn sharp under a blur (2026-12-24).
+        if ctx.blur.is_some() {
+            draw_blurred_line(builder, shape, stroke, light.as_ref().map(|l| l.apply(stroke.color())), doc, ctx, cache);
+            return;
+        }
         // A stroke is lit but never shaded: a terminator across a one-pixel
         // line is noise, and an outline that changed width with the light
         // would read as a drawing mistake.
@@ -9181,8 +9676,9 @@ fn draw_shape(
             // `scaleMode="normal"` stroke (every stroke barish1 has): a symbol
             // shrunk to a tenth has outlines a tenth as wide. See
             // [`stroke_placement_scale`].
-            builder.stroke_shape_paint(
+            builder.stroke_shape_with(
                 drawn,
+                &stroke.ends,
                 &paint,
                 stroke.width * stroke_placement_scale(doc) * ctx.stroke_scale,
                 brush_to_doc,
@@ -10674,7 +11170,7 @@ impl Caster {
     ) {
         if self.measuring {
             use buzz_geom::Shape as _;
-            let mut bounds = ctx.breathe(doc * shape.path.clone()).bounding_box();
+            let mut bounds = ctx.breathe(doc * shape.seen_path().into_owned()).bounding_box();
             if let Some(stroke) = &shape.stroke {
                 if !stroke.hairline {
                     let [a, b, c, d, _, _] = doc.as_coeffs();
@@ -10692,10 +11188,15 @@ impl Caster {
         // character's shadow breathes with it, which is what makes the shadow
         // read as its own.
         let cast = shadow * ctx.breathe(doc * shape.path.clone());
+        // A cut-out picture throws the shape of what is in it, not its frame.
+        let cut_out = match shape.seen_path() {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(seen) => Some(shadow * ctx.breathe(doc * seen)),
+        };
         if let Some(kept) = &mut self.kept {
             // The same three rules as below, stopped short of the camera.
             if shape.fill.is_some() {
-                kept.fill(&buzz_geom::wound_forward(&cast));
+                kept.fill(&buzz_geom::wound_forward(cut_out.as_ref().unwrap_or(&cast)));
             }
             match &shape.stroke {
                 Some(stroke) if stroke.hairline => kept.hairline(cast),
@@ -10720,7 +11221,8 @@ impl Caster {
             // opposite ways cancel where they overlap and leave a hole at the
             // join, which is the same defect this exists to remove. A path's
             // own holes survive; see [`buzz_geom::turns_backwards`].
-            for element in buzz_geom::wound_forward(&drawn).elements() {
+            let seen = cut_out.map(|seen| ctx.project(&seen, builder.tolerance()));
+            for element in buzz_geom::wound_forward(seen.as_ref().unwrap_or(&drawn)).elements() {
                 self.fills.push(*element);
             }
         }
@@ -10979,6 +11481,28 @@ mod tests {
     use super::*;
     use buzz_geom::{Camera, Point, Rect, Shape, Size};
     use buzz_scene::{LightKind, ShapeData};
+
+    /// Points packed closer than the screen can show are dropped; the outline
+    /// stays where it was, and ordinary artwork is not touched at all.
+    #[test]
+    fn only_points_too_close_to_see_are_dropped() {
+        let ring = |n: u32| {
+            let mut path = buzz_geom::BezPath::new();
+            for i in 0..n {
+                let (y, x) = (f64::from(i) / f64::from(n) * std::f64::consts::TAU).sin_cos();
+                let p = Point::new(100.0 + 50.0 * x, 100.0 + 50.0 * y);
+                if i == 0 { path.move_to(p) } else { path.line_to(p) }
+            }
+            path.close_path();
+            path
+        };
+        let dense = ring(20_000);
+        let kept = thinned(&dense, 0.5);
+        assert!(kept.elements().len() < 2_000, "{}", kept.elements().len());
+        assert!((kept.area() - dense.area()).abs() < dense.area() * 0.01);
+        assert!(matches!(thinned(&ring(200), 1.0), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(thinned(&dense, 200.0), std::borrow::Cow::Borrowed(_)), "seen that close, every point tells");
+    }
 
     /// **A character alone on its layer is measured by what it draws.** The
     /// reach a layer's ground shadow is culled to came from the instance's
@@ -11714,7 +12238,7 @@ mod symbol_scene {
             };
             let object = Object::shape(ObjectId(1), shape);
             let mut out = buzz_geom::BezPath::new();
-            append_silhouette(&object, Affine::IDENTITY, None, 0.0, &mut out, 0, None, 0, true, None);
+            append_silhouette(&object, Affine::IDENTITY, None, 0.0, &mut out, 0, None, 0, true, None, None);
             out.area().abs()
         };
 
@@ -12590,6 +13114,48 @@ mod symbol_scene {
         assert_eq!(below(&draw(&scene, &mut cache)), [255, 255, 255], "turned off");
     }
 
+    /// A cut-out picture stands on its own feet and throws its own shape: a
+    /// picture of a post, with nothing round it, threw the shadow of its frame
+    /// from the bottom of its frame (2026-12-24).
+    #[test]
+    fn a_cut_out_picture_throws_the_shape_of_what_is_in_it() {
+        let Some(mut gpu) = GpuHarness::new() else {
+            return;
+        };
+        let camera = Camera::new(Point::new(128.0, 128.0), 1.0, Size::new(256.0, 256.0));
+        let mut scene = Scene::default();
+        let ground = scene.add_layer("Ground", buzz_scene::LayerKind::Normal);
+        scene.add_shape(ground, ShapeData::filled(Rect::new(0.0, 0.0, 256.0, 256.0).to_path(1e-9), Color::WHITE));
+        // 100 across, the post in the middle fifth, ending a fifth from the bottom.
+        let mut pixels = Vec::new();
+        for y in 0..100 {
+            for x in 0..100 {
+                pixels.extend([48, 96, 192, if (40..60).contains(&x) && (10..80).contains(&y) { 255 } else { 0 }]);
+            }
+        }
+        let picture = buzz_scene::ImageAsset::from_pixels(buzz_scene::ImageId(5), "post", 100, 100, Arc::new(pixels));
+        let frame = Rect::new(78.0, 70.0, 178.0, 170.0);
+        let mut shape = ShapeData::filled(frame.to_path(1e-9), Color::WHITE);
+        shape.fill.as_mut().unwrap().paint = buzz_scene::Paint::Image(Box::new(buzz_scene::ImageFill::new(Arc::new(picture), frame)));
+        let stage = scene.add_layer("Stage", buzz_scene::LayerKind::Normal);
+        scene.add_object_at(stage, 0, Object::shape(ObjectId(900), shape)).expect("placed");
+        let shadow = buzz_scene::ObjectShadow { angle: 90.0, length: 1.0, softness: 0.0, darkness: 1.0, follow_light: false, ..Default::default() };
+        scene.shadow_layer_mut().enabled = true;
+        scene.shadow_layer_mut().set_shadow(0, ObjectId(900), shadow, true);
+        let mut vs = crate::vello::Scene::new();
+        let mut builder = SceneBuilder::new(&mut vs, &camera);
+        let mut cache = DrawCache::new();
+        cache.begin();
+        draw_frame_within(&mut builder, &scene, 0, Affine::IDENTITY, &FrameOptions::default(), &mut cache);
+        cache.end();
+        let px = gpu.render_rgba(&vs, 256, 256);
+        let at = |x: usize, y: usize| px[(y * 256 + x) * 4];
+        // The post's feet are at 150, and its shadow starts there.
+        assert!(at(128, 156) < 60, "under its feet: {}", at(128, 156));
+        assert_eq!(at(90, 185), 255, "nothing beside it");
+        assert_eq!(at(166, 185), 255, "nothing beside it");
+    }
+
     /// **A character's parts throw one shadow, from its feet** (user
     /// 2026-12-11: "if a character sits, the shadow shall also sit… it shall
     /// touch the end of the character, not far away from it"). A two-part
@@ -12953,6 +13519,81 @@ mod symbol_scene {
             (low.1 as i64 - high.1 as i64 - (low.0 as i64 - high.0 as i64)).abs() <= 1,
             "the pupil's window moves with the head: {rows:?}"
         );
+    }
+
+    /// **A breathing character comes from the cache and looks the same**
+    /// (user 2026-12-21: a breathing DeepakFront holding a whole scene redrew
+    /// 1.2 million path points every frame, 230 ms, and the app stalled).
+    /// Parts wholly above the shoulders or below the hips, and parts the
+    /// breath bends by under a quarter pixel, are stamped through an affine
+    /// fit; the rest is baked per breath state on a still frame. Every phase
+    /// must match the live drawing, and a still frame's third redraw must be
+    /// stamped without building.
+    #[test]
+    fn a_breathing_character_is_drawn_from_the_cache_and_looks_the_same() {
+        let Some(mut gpu) = GpuHarness::new() else {
+            return;
+        };
+        let mut root = Scene::default();
+        let part = |root: &mut Scene, name: &str, rect: Rect, rgb: (u8, u8, u8)| {
+            let id = root.add_symbol(name, SymbolKind::Graphic, None);
+            root.enter_symbol(id);
+            let layer = root.add_layer("art", buzz_scene::LayerKind::Normal);
+            root.add_shape(layer, ShapeData::filled(rect.to_path(1e-9), Color::from_rgb8(rgb.0, rgb.1, rgb.2)));
+            // A curve too, so the bend is not only of straight edges.
+            root.add_shape(layer, ShapeData::filled(kurbo::Ellipse::from_rect(rect.inset(-4.0)).to_path(1e-3), Color::from_rgb8(rgb.2, rgb.0, rgb.1)));
+            root.exit_symbol();
+            id
+        };
+        let head = part(&mut root, "head", Rect::new(-20.0, 0.0, 20.0, 40.0), (0xC0, 0x40, 0x40));
+        let torso = part(&mut root, "torso", Rect::new(-30.0, 50.0, 30.0, 120.0), (0x40, 0xC0, 0x40));
+        let legs = part(&mut root, "legs", Rect::new(-25.0, 130.0, 25.0, 220.0), (0x40, 0x40, 0xC0));
+        let tree = part(&mut root, "tree", Rect::new(150.0, 10.0, 190.0, 220.0), (0x90, 0x70, 0x20));
+        let body = root.add_symbol("body", SymbolKind::Graphic, None);
+        root.enter_symbol(body);
+        let parts = root.add_layer("parts", buzz_scene::LayerKind::Normal);
+        for (i, id) in [head, torso, legs, tree].into_iter().enumerate() {
+            root.add_object_at(parts, 0, Object::instance_of(ObjectId(600 + i as u64), id)).expect("placed");
+        }
+        root.exit_symbol();
+        let stage = root.add_layer("Stage", buzz_scene::LayerKind::Normal);
+        let mut object = Object::instance_of(ObjectId(500), body);
+        object.modifiers.push(buzz_scene::Modifier::Breathe { rate: 20.0, depth: 4.0 });
+        root.add_object_at(stage, 0, object).expect("placed");
+        root.update_layer(stage, |l| {
+            l.frames.insert_frame(72);
+        });
+
+        let camera = Camera::new(Point::new(80.0, 110.0), 2.0, Size::new(512.0, 512.0));
+        let draw = |frame: u32, cache: &mut DrawCache| {
+            let mut vs = crate::vello::Scene::new();
+            let mut builder = SceneBuilder::new(&mut vs, &camera);
+            cache.begin();
+            draw_frame_within(&mut builder, &root, frame, Affine::IDENTITY, &FrameOptions::default(), cache);
+            cache.end();
+            vs
+        };
+        let mut cache = DrawCache::new();
+        for frame in [0u32, 9, 18, 27, 40, 55] {
+            draw(frame, &mut cache);
+            draw(frame, &mut cache);
+            let (builds, stamps) = (cache.symbol_scenes.builds, cache.symbol_scenes.stamps);
+            let cached = draw(frame, &mut cache);
+            assert_eq!(cache.symbol_scenes.builds, builds, "frame {frame}: a still frame's third redraw builds nothing");
+            // The whole body as one stamp, or its parts one by one: either
+            // way nothing is walked and drawn live on a still frame.
+            assert!(cache.symbol_scenes.stamps > stamps, "frame {frame}: drawn from the cache");
+            let mut live_cache = DrawCache::new();
+            live_cache.symbol_scenes.enabled = false;
+            let live = draw(frame, &mut live_cache);
+            assert_pixels_match(
+                &gpu.render_rgba(&live, 512, 512),
+                &gpu.render_rgba(&cached, 512, 512),
+                512,
+                512,
+                &format!("breathing, frame {frame}"),
+            );
+        }
     }
 
     /// **A symbol opened in place draws its outlines as wide as the root
@@ -14297,6 +14938,7 @@ mod symbol_scene {
             light_depth_bits: 0,
             stage_height_bits: 0,
             hold_lines: false,
+            deform_bits: 0,
         }
     }
 
@@ -14618,6 +15260,7 @@ mod symbol_scene {
                     light_depth_bits: 0,
                     stage_height_bits: 0,
                     hold_lines: false,
+                    deform_bits: 0,
                 },
                 SymEntry {
                     scene: Arc::clone(&dummy),

@@ -50,6 +50,7 @@ fn data_samples() -> Vec<(&'static str, Value)> {
         ("match_size", json!({"mode": "both"})),
         ("nudge", json!({"dx": 1, "dy": 0})),
         ("move_frames", json!({"to": 3, "rows": 1, "copy": false})),
+        ("spacing_selection", json!({"preset": "ease_both"})),
     ]
 }
 
@@ -1749,18 +1750,22 @@ fn edit_list_rig_poses_bones_and_rest_pose() {
     let r = edit(app, &rig, "poses", "add", json!({"item": {"name": "rest"}}));
     assert_eq!((items_of(&r).len(), steps(&r)), (1, 1), "{:?}", r.value);
     assert_eq!(items_of(&r)[0]["bones"], json!(bones.len()));
+    // It stands in that pose already: nothing changes, nothing to undo.
     let r = edit(app, &rig, "poses", "set", json!({"index": 0}));
-    assert_eq!(steps(&r), 1, "{:?}", r.value);
+    assert_eq!(steps(&r), 0, "{:?}", r.value);
     let r = edit(app, &rig, "poses", "remove", json!({"index": 0}));
     assert_eq!((items_of(&r).len(), steps(&r)), (0, 1));
 
     // Mirror, reset, and adopting the pose as the rest pose.
+    // One step each, or none where it stands so already.
+    let mut made = 2;
     for op in ["mirror_pose", "reset_pose", "set_rest_pose"] {
         let r = edit(app, &rig, "rig", op, json!({}));
-        assert_eq!(steps(&r), 1, "{op}: {:?}", r.value);
+        assert!(steps(&r) <= 1, "{op}: {:?}", r.value);
+        made += steps(&r) as usize;
     }
-    assert_eq!(undo_depth(app), depth + 6);
-    undo_n(app, 6);
+    assert_eq!(undo_depth(app), depth + made as u64);
+    undo_n(app, made);
     assert_eq!(undo_depth(app), depth);
 
     // Reparent: a bone to the root, and a cycle is refused.

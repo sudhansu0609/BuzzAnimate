@@ -162,6 +162,7 @@ impl Remapper<'_> {
                 ease_curve: k.ease_curve.clone(),
                 color: k.color,
                 generated: k.generated,
+                stamp: k.stamp,
                 // Sound ids are remapped by the caller alongside symbol ids;
                 // a merge that kept the source's id would point at whichever
                 // local sound happened to share the number.

@@ -127,6 +127,11 @@ impl History {
         self.undo.iter().map(|s| s.label.as_str()).collect()
     }
 
+    /// Would an edit named `label`, made now, join the last step?
+    pub fn continues(&self, label: &UndoLabel) -> bool {
+        self.undo.last().is_some_and(|last| last.label == *label && Instant::now().duration_since(last.at) <= COALESCE_WINDOW)
+    }
+
     /// Record the state *before* an edit.
     ///
     /// Call this with the pre-edit snapshot, then apply the edit. Recording
@@ -138,10 +143,7 @@ impl History {
 
         // Coalesce a continuing gesture: keep the *earliest* pre-edit state so
         // one Ctrl+Z reverses the whole drag rather than one mouse move of it.
-        if let Some(last) = self.undo.last()
-            && last.label == label
-            && now.duration_since(last.at) <= COALESCE_WINDOW
-        {
+        if self.continues(&label) {
             if let Some(last) = self.undo.last_mut() {
                 last.at = now;
             }

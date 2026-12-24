@@ -159,6 +159,9 @@ fn dense_symbol_scene(instances: usize) -> Editor {
         let mut path = BezPath::new();
         for s in 0..segments {
             let t = s as f64 / f64::from(segments) * std::f64::consts::TAU;
+            // In and out, so that no point is too close to the last to be
+            // seen: those are not drawn (`thinned`).
+            let r = if s % 2 == 0 { r } else { r * 0.6 };
             let p = Point::new(r * t.cos(), r * t.sin());
             if s == 0 {
                 path.push(PathEl::MoveTo(p));

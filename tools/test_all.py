@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,11 +49,15 @@ def build():
 def run(program):
     exe, crate, target, cwd = program
     start = time.time()
-    try:
-        p = subprocess.run([exe, "-q"], cwd=cwd, capture_output=True, text=True, timeout=1800)
-        out, code = p.stdout + p.stderr, p.returncode
-    except subprocess.TimeoutExpired:
-        out, code = "", "timed out after 30 min"
+    # Into a file, not a pipe: a program a test wakes up (LM Studio, by `lms`) keeps
+    # a pipe open after the test has ended, and the run then waits for it for ever.
+    with tempfile.TemporaryFile() as said:
+        try:
+            code = subprocess.run([exe, "-q"], cwd=cwd, stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT, timeout=1800).returncode
+        except subprocess.TimeoutExpired:
+            code = "timed out after 30 min"
+        said.seek(0)
+        out = said.read().decode("utf-8", "replace").replace("\r\n", "\n")
     counts = [0, 0, 0]
     for m in re.finditer(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", out):
         for i in range(3):

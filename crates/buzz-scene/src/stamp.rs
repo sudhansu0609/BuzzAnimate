@@ -337,6 +337,7 @@ fn transformed_shape(shape: &ShapeData, transform: Affine) -> ShapeData {
             hairline: s.hairline,
             swatch: None,
             dash: s.dash,
+            ends: s.ends,
         }),
         blend: shape.blend,
     }

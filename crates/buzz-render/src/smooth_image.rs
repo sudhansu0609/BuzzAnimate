@@ -40,6 +40,54 @@ pub fn factor_for(width: u32, height: u32, m: f64) -> Option<u32> {
     }
 }
 
+/// **How far enlarging this picture still shows**: the biggest step between two
+/// neighbouring pixels, in levels of 255. Enlarged that many times each step is
+/// one level, the finest a screen can tell, and any further is the same picture
+/// in more memory.
+///
+/// Every picture of a frame shares one sheet of the graphics card's memory, and
+/// one that does not fit is not drawn. Ten 30-pixel puffs of fog seen close up
+/// were enlarged to eight million pixels each, filled the sheet, and the fog
+/// was simply missing (2026-12-24, an imported film against Animate's own
+/// picture of it).
+pub fn steps_worth_showing(asset: &ImageAsset) -> u32 {
+    static KNOWN: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(steps) = known.lock().ok().and_then(|k| k.get(&asset.blob_id()).copied()) {
+        return steps;
+    }
+    let (w, h) = (asset.width as usize, asset.height as usize);
+    let px = asset.pixels.as_slice();
+    // As laid on the picture beneath it: colour by how solid it is.
+    let at = |x: usize, y: usize| {
+        let p = &px[(y * w + x) * 4..][..4];
+        let a = i32::from(p[3]);
+        [i32::from(p[0]) * a / 255, i32::from(p[1]) * a / 255, i32::from(p[2]) * a / 255, a]
+    };
+    let mut steps = 1;
+    'all: for y in 0..h {
+        for x in 0..w {
+            let here = at(x, y);
+            for next in [(x + 1 < w).then(|| at(x + 1, y)), (y + 1 < h).then(|| at(x, y + 1))].into_iter().flatten() {
+                steps = (0..4).map(|c| (here[c] - next[c]).abs()).max().unwrap_or(0).max(steps);
+            }
+            // A crisp picture is enlarged all the way, whatever else is in it.
+            if steps >= 128 {
+                steps = i32::MAX;
+                break 'all;
+            }
+        }
+    }
+    let steps = steps as u32;
+    if let Ok(mut k) = known.lock() {
+        if k.len() > 4096 {
+            k.clear();
+        }
+        k.insert(asset.blob_id(), steps);
+    }
+    steps
+}
+
 /// The enlarged copy of `asset` by `k`, built once per picture and factor.
 pub fn enlarged(asset: &ImageAsset, k: u32, tile: bool) -> Arc<ImageAsset> {
     type Key = (u64, u32, bool);
@@ -121,4 +169,21 @@ fn upscale(asset: &ImageAsset, k: u32, tile: bool) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod worth_showing {
+    use super::*;
+
+    /// A soft puff is enlarged only as far as its colours have steps to show;
+    /// a crisp picture all the way.
+    #[test]
+    fn a_soft_picture_needs_few_steps_and_a_crisp_one_all() {
+        let picture = |at: fn(u32) -> u8| {
+            let pixels: Vec<u8> = (0..64 * 64u32).flat_map(|i| [255, 255, 255, at(i % 64)]).collect();
+            ImageAsset::from_pixels(buzz_scene::ImageId(1), "p", 64, 64, std::sync::Arc::new(pixels))
+        };
+        assert!(steps_worth_showing(&picture(|x| (x * 4) as u8)) <= 8);
+        assert!(steps_worth_showing(&picture(|x| if x < 32 { 0 } else { 255 })) >= 128);
+    }
 }

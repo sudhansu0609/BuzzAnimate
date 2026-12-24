@@ -20,7 +20,7 @@
 use peniko::Color;
 
 /// The built-in procedural textures. Each bakes to a seamless tile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TextureKind {
     /// Soft, low-contrast fibre — a sheet of paper.
     Paper,
@@ -232,7 +232,7 @@ impl TextureKind {
 /// texture re-editable rather than a one-way bake: change a colour or coarsen
 /// the pattern and the same asset is re-baked, so every shape already wearing it
 /// follows. It is also all a saved document needs to store.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TextureRecipe {
     pub kind: TextureKind,
     /// The pattern's colour — the ink, the brick, the thread.

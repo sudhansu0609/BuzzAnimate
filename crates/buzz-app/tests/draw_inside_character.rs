@@ -27,7 +27,7 @@ fn inside(follow: bool) -> (Editor, LayerId) {
     e.style.brush.size = 12.0;
     e.style.stroke_width = 4.0;
     let mut child = LayerId(0);
-    e.doc.edit_view(|s| {
+    e.doc.edit("Fixture", |s| {
         let id = s.add_symbol("Character", buzz_scene::SymbolKind::Graphic, None);
         let place = Affine::translate((330.0, 220.0)) * Affine::rotate(0.35) * Affine::scale(0.3);
         assert!(s.enter_symbol_in_place(id, place));

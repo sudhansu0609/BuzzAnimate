@@ -13,6 +13,14 @@
 //! The stage area is discovered *during* the egui pass, so the camera viewport
 //! is updated there — before chrome is drawn — rather than a frame late.
 
+mod check_scene_window;
+#[cfg(test)]
+mod timing_and_redo_tests;
+#[cfg(test)]
+mod real_film_sweep;
+#[cfg(test)]
+mod animate_timeline_parity;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1095,6 +1103,9 @@ enum AiResult {
         secs: f64,
         /// Between two keyframes (user 2026-12-17): keys only inside it.
         span: Option<(u32, u32)>,
+        /// The film, scene and symbol the mouth's layer is in, when the user
+        /// was taken back out of it (a talking command).
+        inside: Option<(u64, usize, buzz_scene::SymbolId)>,
     },
     /// A talking command over the talk ranges, with the dialogue under them
     /// heard by Rhubarb: keys as Animate visemes from `start`.
@@ -1103,6 +1114,7 @@ enum AiResult {
     LipSyncAllHeard {
         lines: Vec<crate::scene_life::SpokenLine>,
         visemes: buzz_audio::VisemeTrack,
+        levels: Vec<f32>,
         rhubarb: Option<Vec<(u32, usize)>>,
         scripted: bool,
         start: u32,
@@ -1632,6 +1644,14 @@ pub struct App {
     symbol_dialog: Option<crate::symbol_dialog::SymbolDialog>,
     /// Move Stage Frames…: the frames to move and where to, while it is open.
     move_stage: Option<MoveStageFrames>,
+    /// Modify ▸ Timeline ▸ Retime…: the range and its new length, while it
+    /// is open (IMPROVEMENTS_PLAN I3).
+    retime_window: Option<RetimeWindow>,
+    /// Sequence > Check Scene…: its window, and the check behind it.
+    check_scene: check_scene_window::CheckScene,
+    /// Animate Between Poses…: the options, while it is open
+    /// (IMPROVEMENTS_PLAN I1).
+    animate_between_window: Option<buzz_act::between::BetweenOptions>,
     /// Mark Talk Range…, while it is open.
     talk_range_dialog: Option<TalkRangeDialog>,
     /// Right-click ▸ Mood ▸ Character Traits…, while it is open.
@@ -1650,6 +1670,20 @@ pub struct App {
     script_alert: Option<(String, String)>,
     /// Lip Sync All Characters, heard and waiting on the Who's who window.
     who_is_who: Option<WhoIsWho>,
+    /// Lip Sync All Characters, waiting on the ask-once window (A3): some
+    /// characters it would write already have unmarked movement.
+    unmarked_existing: Option<PendingExisting>,
+    /// Redo Lip Sync for Selection's own cache of the last hearing (A4): the
+    /// key is a hash of the sound's own samples, the script text, the fps
+    /// and the character names, so a redo does not listen again when
+    /// nothing it was heard from has changed.
+    last_hearing: Option<(u64, PendingLipSyncAll)>,
+    /// Left by whichever of `lip_sync_all_start` / `redo_lip_sync_start` is
+    /// off hearing the dialogue, for `AiResult::LipSyncAllHeard` to read when
+    /// it comes back: the cache key, and — only for a redo — its scope.
+    /// Taken (never read twice), so a cancelled or failed hearing cannot
+    /// leak its scope into a later, unrelated one.
+    lip_sync_pending_scope: Option<(u64, Option<std::collections::HashSet<buzz_scene::LayerId>>, Option<(u32, u32)>, Option<buzz_scene::Existing>)>,
     /// The export presets, built-in and the user's own, for the Export dialog.
     presets: crate::presets::PresetLibrary,
     /// Lighting geometry kept between frames.
@@ -2065,6 +2099,9 @@ pub struct App {
     /// frame, set by the section header just before the panel is drawn and
     /// taken by it. `None` draws them in their own strip under the grid.
     timeline_tools_slot: Option<egui::Rect>,
+    /// The height the tool strip has to itself this frame, when it stands
+    /// alone in the left column — see `panels::tool_bar_with_keys`.
+    tool_strip_room: Option<f32>,
     /// When the current highlight began.
     highlight_since: Option<(buzz_ui::PanelId, f64)>,
     /// Floating windows to put at a point on the next frame — the point a
@@ -2214,12 +2251,18 @@ impl App {
             quit_prompt: false,
             symbol_dialog: None,
             move_stage: None,
+            retime_window: None,
+            check_scene: Default::default(),
+            animate_between_window: None,
             talk_range_dialog: None,
             traits_dialog: None,
             viseme_thumbs: None,
             talk_range_start: None,
             script_alert: None,
             who_is_who: None,
+            unmarked_existing: None,
+            last_hearing: None,
+            lip_sync_pending_scope: None,
             presets: crate::presets::PresetLibrary::load(),
             lights: fresh_light_cache(),
             pipeline: crate::encode_ahead::Pipeline::for_app(Arc::clone(&jobs)),
@@ -2350,6 +2393,7 @@ impl App {
             window_carry: None,
             highlight_frame: None,
             timeline_tools_slot: None,
+            tool_strip_room: None,
             highlight_since: None,
             place_floats: Vec::new(),
             dock_room: 0.0,
@@ -2927,7 +2971,10 @@ impl Ahead<'_> {
         {
             return false;
         }
-        if !self.editor.scene().lights().is_active() {
+        // Lamps that only cast shadows never have shading to wait for: a film
+        // with one never drew ahead, and played with frames missing.
+        let lights = self.editor.scene().lights();
+        if !lights.is_active() || lights.shadows_only {
             return true;
         }
         let cold = light_cache_empty_of(self.pipeline, self.lights)
@@ -3030,14 +3077,15 @@ impl Ahead<'_> {
         let mut stand_in = fresh_light_cache();
         stand_in.set_scale(self.lights.scale());
         stand_in.set_max_scale(self.lights.max_scale());
-        // A heavy, unlit scene is drawn on several threads, each with its own
+        // A heavy scene with nothing shaded is drawn on several threads, each with its own
         // cache, starting where the home cache is. Nothing is pinned: unlit,
         // every light detail level draws the same picture, and the buffer
         // scale sizes the GPU buffers (the render thread grows to each frame's
         // before drawing it), not the picture. A pin would also stop the
         // ladder growing the scale, and a busier frame would end the run.
         let interval_ms = 1000.0 / f64::from(self.editor.scene().stage().frame_rate.max(1.0));
-        let heavy = !self.editor.scene().lights().is_active() && last_encode_ms > 0.5 * interval_ms;
+        let lights = self.editor.scene().lights();
+        let heavy = (!lights.is_active() || lights.shadows_only) && last_encode_ms > 0.5 * interval_ms;
         let mut extras = Vec::new();
         if heavy {
             let (home_scale, home_max, home_detail) =
@@ -4334,7 +4382,12 @@ fn rig_parts_for_symbol(
             let id = scene.next_object_id();
             std::sync::Arc::new(buzz_scene::Object::group(id, objects.iter().cloned().collect()))
         };
-        let bounds = layer.bounds().unwrap_or_else(|| object.bounds());
+        // Parts that are symbols by what is in them.
+        let bounds = layer
+            .all_objects()
+            .map(|o| scene.resolved_bounds(o))
+            .reduce(|a, b| a.union(b))
+            .unwrap_or_else(|| scene.resolved_bounds(&object));
         parts.push(buzz_ai::rerig::VectorPartCandidate {
             name: layer.name.clone(),
             bounds,
@@ -4895,6 +4948,11 @@ impl App {
         self.follow_selection_with_panels();
         // A texture Size or Rotate moved last frame, carried onto the stage.
         self.editor.sync_texture_turn();
+        // The tool settings, kept for next time.
+        {
+            let down = ui.input(|i| i.pointer.any_down());
+            self.editor.save_tool_settings(down, false);
+        }
         // L3: Focus selection, when the active layer has changed.
         self.editor.focus_folders_if_changed();
         // K2: Protect Other Keyframes status lines and held Auto Keyframe.
@@ -5397,6 +5455,7 @@ impl App {
             self.drag_docking(ui.ctx(), window_carry.as_deref(), &mut requests);
 
             let floated: Vec<(buzz_ui::PanelId, (f32, f32))> = requests.floats.clone();
+            commands.extend(requests.tool.map(Command::SelectTool));
             requests.apply(&mut self.editor.workspace);
             for (id, (x, y)) in floated {
                 if let Some(slot) = self.editor.workspace.slot(id) {
@@ -5543,12 +5602,16 @@ impl App {
         self.close_prompt_dialog(&ctx);
         self.symbol_dialog_ui(&ctx);
         self.move_stage_frames_dialog(&ctx);
+        self.retime_dialog(&ctx);
+        self.animate_between_dialog(&ctx);
         self.bring_character_dialog(&ctx);
         self.talk_range_dialog_ui(&ctx);
         self.traits_dialog_ui(&ctx);
         self.script_alert_ui(&ctx);
         self.cast_windows_ui(&ctx);
         self.who_is_who_dialog(&ctx);
+        self.unmarked_existing_dialog(&ctx);
+        self.check_scene_window(&ctx);
         self.export_dialog(&ctx);
         self.lip_sync_dialog(&ctx);
         self.staging_dialog(&ctx);
@@ -7993,10 +8056,19 @@ impl App {
         // (egui's default), which is wider than the slim strip and pushed its
         // buttons off-centre, and slim body margins to match its slim frame.
         let tools_only = dock == buzz_ui::Dock::Left && workspace.left_is_tools_only();
+        // **And no scroll bar** (user 2026-12-23: "all shall be in the tools
+        // three dots"): the tools that do not fit are in its "..." menu.
+        let column_height = ui.available_height();
         egui::ScrollArea::both()
             .id_salt(("column", sections.first().map(|s| s.front)))
             .min_scrolled_width(if tools_only { 0.0 } else { 64.0 })
+            .scroll_bar_visibility(if tools_only {
+                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+            } else {
+                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+            })
             .show(ui, |ui| {
+                let column_top = ui.cursor().top();
                 for (index, section) in sections.iter().enumerate() {
                     if index > 0 {
                         ui.separator();
@@ -8025,9 +8097,13 @@ impl App {
                         } else {
                             egui::Margin::same(buzz_ui::theme::Tokens::SPACE_2 as i8)
                         };
+                        self.tool_strip_room = tools_only.then(|| {
+                            column_height - (ui.cursor().top() - column_top) - 2.0 * buzz_ui::theme::Tokens::SPACE_2
+                        });
                         egui::Frame::new()
                             .inner_margin(margin)
                             .show(ui, |ui| self.draw_panel(ui, section.front, commands));
+                        self.tool_strip_room = None;
                     }
                     // The section's top to the top of the view: what a scroll
                     // aims at, and what a dragged panel can be dropped on.
@@ -8469,7 +8545,7 @@ impl App {
                 let keys = |tool: buzz_ui::ToolId| -> Vec<String> {
                     workspace.shortcuts_for(Command::SelectTool(tool)).iter().map(|s| ctx.format_shortcut(s)).collect()
                 };
-                if let Some(tool) = panels::tool_bar_with_keys(ui, active, &mut self.editor.style, &keys)
+                if let Some(tool) = panels::tool_bar_with_keys(ui, active, &mut self.editor.style, &keys, self.tool_strip_room.take())
                 {
                     commands.push(Command::SelectTool(tool));
                 }
@@ -8488,6 +8564,9 @@ impl App {
                     &mut editor.workspace.rig,
                     &mut editor.workspace.pan_speed,
                 );
+                if let Some(status) = ui.ctx().data_mut(|d| d.remove_temp::<String>(egui::Id::new("tool_options_reset_status"))) {
+                    self.commands_ui.status = status;
+                }
                 // **Smooth, Straighten and Curvier** with the Selection tool,
                 // as Animate has them: raised as the commands, so the buttons,
                 // Modify ▸ Shape and the keys are one thing.
@@ -9149,6 +9228,9 @@ impl App {
         if let Some(easing) = response.set_easing {
             editor.set_ease_curve(easing);
         }
+        if let Some(turned) = tween.and_then(|t| buzz_ui::tween_turns(ui, t)) {
+            editor.set_tween_turns(turned.extra_rotations, turned.orient_to_path);
+        }
     }
 
     /// **The Sequence strip.** See `docs/SEQUENCE_SETUPS_PLAN.md` "The
@@ -9280,7 +9362,7 @@ impl App {
         if let Some(key) = response.set.filter(|_| !locked) {
             self.editor.doc.edit("Camera", |scene| {
                 scene.camera_mut().enabled = true;
-                scene.camera_mut().set_key(key.clamped());
+                scene.camera_mut().set_key_by_hand(key.clamped());
             });
         }
 
@@ -9337,7 +9419,7 @@ impl App {
                     let mut key = angle.state;
                     key.frame = frame;
                     scene.camera_mut().enabled = true;
-                    scene.camera_mut().set_key(key.clamped());
+                    scene.camera_mut().set_key_by_hand(key.clamped());
                 }
             });
             self.editor.doc.end_gesture();
@@ -9735,14 +9817,37 @@ impl App {
                 return;
             }
         };
+        self.run_shelf_source(name, source, answers);
+    }
+
+    /// [`Self::run_shelf_command`], with the command's text in hand.
+    fn run_shelf_source(&mut self, name: &str, source: String, answers: Option<Vec<String>>) {
         // Talk ranges marked: a command that asks for its end frame runs over
         // each of them, for each character marked, instead of once here.
         if answers.is_none() && asks_for_end_frame(&source) && !self.editor.talk_ranges_here().is_empty() {
             self.talk_ranges_start(name, source);
             return;
         }
+        // Frames selected in the timeline are the line: from the first to the
+        // last of them, with nothing to ask (user 2026-12-24).
+        let picked = if answers.is_none() && asks_for_end_frame(&source) { self.selected_frames() } else { None };
+        let answers = match picked {
+            Some((first, last)) => {
+                self.start_command_on(first);
+                Some(vec![last.to_string()])
+            }
+            None => answers,
+        };
         let asked = answers.is_some();
+        let last_answer = answers.as_ref().and_then(|a| a.first()).and_then(|a| a.trim().parse::<u32>().ok());
+        let (home, frame, selected) = (self.editor.doc.scene().edit_view(), self.editor.current_frame, self.editor.selection.ids());
         let outcome = self.editor.run_script_source(name, &source, answers.unwrap_or_default(), true);
+        // The mouth's frames: those the command asked for, or its whole line
+        // when it ends by sending the user to Animate's Lip Syncing button.
+        let mouth_frames = outcome.context.lip_sync.or_else(|| {
+            let last = last_answer.filter(|l| *l > frame && outcome.changed && leaves_the_mouth_to_the_button(&source))?;
+            Some((frame, last))
+        });
         if !asked && !outcome.prompts.is_empty() && outcome.error.is_none() {
             self.commands_ui.ask(name, outcome.prompts.clone());
             return;
@@ -9751,10 +9856,12 @@ impl App {
         // as carrying a matched frame down into the head.
         let summary = self.editor.status.clone().unwrap_or_else(|| outcome.summary());
         let mut status = format!("{name}: {summary}");
-        if let Some(alert) = outcome.alerts.first() {
+        // "Now click Lip Syncing" is not said when it is done for them.
+        let alerts_shown = mouth_frames.is_none() || outcome.error.is_some();
+        if let Some(alert) = outcome.alerts.first().filter(|_| alerts_shown) {
             status.push_str(&format!(" \u{2014} {alert}"));
         }
-        if !outcome.alerts.is_empty() {
+        if !outcome.alerts.is_empty() && alerts_shown {
             self.script_alert = Some((name.to_string(), outcome.alerts.join("\n\n")));
         }
         if let Some(error) = &outcome.error {
@@ -9766,11 +9873,49 @@ impl App {
         // The lip sync it asked for (`fl.buzzAnimate.lipSync`), on the mouth
         // it left selected: what its Animate twin leaves to the Lip Syncing
         // button.
-        if let Some((start, end)) = outcome.context.lip_sync
+        if let Some((start, end)) = mouth_frames
             && outcome.error.is_none()
         {
             self.lip_sync_range(start, end);
+            // **Back where the user was** (user 2026-12-24: "it waits on the
+            // mouth symbol"): left inside the head, the body around it
+            // stands still on one frame, so the hands looked as if they had
+            // not been animated at all.
+            self.editor.doc.edit_view(|scene| scene.restore_edit_view(&home));
+            self.editor.after_context_change();
+            self.editor.set_frame(frame);
+            self.editor.selection.set(selected);
+            self.editor.selection.prune(self.editor.doc.scene());
+            self.editor.selection.ensure_active_layer(self.editor.doc.scene());
         }
+    }
+
+    /// The frames selected in the open timeline, first and last, when it is
+    /// more than one: what a lip sync or a talking command keeps to.
+    fn selected_frames(&self) -> Option<(u32, u32)> {
+        self.editor.selection.timeline().filter(|t| t.last_frame > t.first_frame).map(|t| (t.first_frame, t.last_frame))
+    }
+
+    /// Put the playhead on `first` for a command about to run there, with
+    /// the character picked: the one selected, else the one symbol standing on
+    /// the selected frames' layers.
+    fn start_command_on(&mut self, first: u32) {
+        let scene = self.editor.doc.scene();
+        let mut ids: Vec<buzz_scene::ObjectId> = self.editor.selection.ids().into_iter().filter(|id| scene.find_object_at(first, *id).is_some()).collect();
+        if ids.is_empty()
+            && let Some(t) = self.editor.selection.timeline()
+        {
+            ids = t
+                .layers
+                .iter()
+                .filter_map(|l| scene.layers().get(*l))
+                .flat_map(|l| l.objects_at(first).iter())
+                .filter(|o| o.instance().is_some())
+                .map(|o| o.id)
+                .collect();
+        }
+        self.editor.set_frame(first);
+        self.editor.selection.set(ids);
     }
 
     /// The talk ranges as the ruler draws them: on the scene's main timeline
@@ -10324,8 +10469,8 @@ impl App {
                 self.editor.lip_sync.open = open;
                 match self.editor.lip_sync_inputs() {
                     Some((_, _, mouth, layer, placement)) => {
-                        let slice = crate::scene_life::rhubarb_slice(keys, *heard_from, from, to);
-                        self.lip_sync_keys(&slice, to.saturating_sub(from), from, mouth, layer, placement);
+                        let slice = crate::scene_life::rhubarb_slice(keys, *heard_from, from, to + 1);
+                        self.lip_sync_keys_in(&slice, (to + 1).saturating_sub(from), from, mouth, layer, placement, Some((from, to)));
                         mouthed += 1;
                     }
                     None => warnings.push(format!("{at}: no mouth found, so it is not lip-synced")),
@@ -10363,6 +10508,12 @@ impl App {
             return;
         }
         self.lip_sync_with_rhubarb_over(Some((start, end)));
+        // Nothing to hear, or no mouth: said, not left in a closed window.
+        if !self.editor.status.as_deref().is_some_and(|s| s.starts_with("Lip Sync: listening"))
+            && let Some(why) = self.editor.lip_sync.result.clone()
+        {
+            self.editor.status = Some(format!("No lip sync: {why}"));
+        }
     }
 
     /// Bring an Animate keymap over: its keys for menus and tools, and for the
@@ -14197,7 +14348,29 @@ impl App {
                 };
                 self.move_stage = Some(MoveStageFrames { first: first + 1, last: last + 1, to: last + 2, copy: false });
             }
+            // I3: the timeline's own frame selection, seeded at 100%.
+            Command::RetimeSelection => {
+                let Some(t) = self.editor.selection.timeline() else {
+                    self.editor.status = Some("Retime: select a frame range in the timeline first".into());
+                    return;
+                };
+                let (first, last) = (t.first_frame, t.last_frame);
+                let old_len = last.saturating_sub(first) + 1;
+                self.retime_window = Some(RetimeWindow { first, last, old_len, new_len: old_len, percent: 100.0 });
+            }
+            // I1: the dialog's own Apply calls `animate_between_selection`,
+            // which works out the character and the frame range itself.
+            Command::AnimateBetweenSelection => {
+                self.animate_between_window = Some(buzz_act::between::BetweenOptions::default());
+            }
             Command::LipSyncAllCharacters => self.lip_sync_all_start(),
+            Command::RedoLipSyncForSelection => self.redo_lip_sync_start(),
+            Command::CheckScene => self.check_scene_start(),
+            Command::ToggleActWhileTalking => {
+                let on = !self.editor.workspace.act_while_talking;
+                self.editor.workspace.act_while_talking = on;
+                self.editor.status = Some(if on { "Act While Talking is on: the next lip sync adds gestures and reactions" } else { "Act While Talking is off: the next lip sync is plain talk and breath" }.into());
+            }
             Command::MarkTalkRange => self.talk_range_button(),
             Command::ToggleMasterAudioMode => self.toggle_master_audio_mode(),
             Command::ImportCaptions => self.ask_for_path(
@@ -14212,7 +14385,12 @@ impl App {
             ),
             Command::ImportVideoReference => self.video_reference_dialog(),
             Command::ImportSequenceFolder => self.sequence_folder_dialog(),
-            Command::LipSync => self.open_lip_sync(),
+            Command::LipSync => {
+                // Frames selected in the timeline: only those (user 2026-12-24).
+                let span = self.selected_frames();
+                self.open_lip_sync();
+                self.editor.lip_sync.span = span;
+            }
             Command::ExportFla => self.export_fla_dialog(),
             Command::ExportImage => self.open_export(buzz_ui::ExportKind::Image),
             Command::ExportSequence => self.open_export(buzz_ui::ExportKind::Sequence),
@@ -16337,8 +16515,18 @@ impl App {
                     (transcript.load_ms + transcript.run_ms) as f64 / 1000.0
                 ));
             }
-            AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs, span } => {
-                self.lip_sync_keys_in(&keys, length, start, mouth, layer, placement, span);
+            AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs, span, inside } => {
+                match inside {
+                    Some((doc, scene, _)) if self.editor.doc.uid() != doc || self.editor.doc.active_scene() != scene => {
+                        self.editor.status = Some("Lip Sync: another film or scene is open now, so the mouth was left as it was".into());
+                        return;
+                    }
+                    Some((_, _, symbol)) => {
+                        self.fill_visemes(mouth);
+                        self.editor.apply_lip_sync_keys_inside(Some(symbol), &keys, length, start, mouth, layer, placement, span);
+                    }
+                    None => self.lip_sync_keys_in(&keys, length, start, mouth, layer, placement, span),
+                }
                 if let Some(status) = self.editor.status.as_mut() {
                     status.push_str(&format!(" \u{2014} heard by {} in {secs:.1} s", crate::mouths::ear()));
                 }
@@ -16346,9 +16534,22 @@ impl App {
             AiResult::TalkRangesHeard { pending, keys, start, secs } => {
                 self.talk_ranges_run(pending, Some((keys, start)), Some(secs));
             }
-            AiResult::LipSyncAllHeard { lines, visemes, rhubarb, scripted, start, notes, secs, model } => {
-                let pending = PendingLipSyncAll { lines, visemes, rhubarb, start, notes, secs, model, had_script: scripted };
-                self.lip_sync_all_heard(pending);
+            AiResult::LipSyncAllHeard { lines, visemes, levels, rhubarb, scripted, start, notes, secs, model } => {
+                let pending = PendingLipSyncAll { lines, visemes, levels, rhubarb, start, notes, secs, model, had_script: scripted };
+                // A4: whichever of `lip_sync_all_start` / `redo_lip_sync_start` asked
+                // for this hearing left the cache key, and the scope when it was a
+                // redo, here — consumed exactly once, for this one result.
+                match self.lip_sync_pending_scope.take() {
+                    Some((key, Some(only), range, forced_existing)) => {
+                        self.last_hearing = Some((key, pending.clone()));
+                        self.redo_lip_sync_heard(pending, only, range, forced_existing);
+                    }
+                    Some((key, None, _, _)) => {
+                        self.last_hearing = Some((key, pending.clone()));
+                        self.lip_sync_all_heard(pending);
+                    }
+                    None => self.lip_sync_all_heard(pending),
+                }
             }
             AiResult::PoseSheet(images) => {
                 // Uploaded as textures by `draw_ai_panel`, which has a `Ui`.
@@ -17034,6 +17235,17 @@ impl App {
             self.editor.status = Some("Lip Sync All Characters: there is no character on the stage (cast one in, or place a character symbol)".into());
             return;
         }
+        // Frames selected in the timeline: everybody, but only there (user
+        // 2026-12-24).
+        if self.editor.doc.scene().edit_path().is_empty()
+            && let Some((first, last)) = self.selected_frames()
+        {
+            let everybody = crate::scene_life::talkers(self.editor.doc.scene()).iter().flat_map(|t| t.layers.iter().copied()).collect();
+            if let Err(e) = self.redo_lip_sync_run(everybody, Some((first, last + 1)), None) {
+                self.editor.status = Some(format!("Lip Sync All Characters: {e}"));
+            }
+            return;
+        }
         // The script, from the Episode window, when it holds one: who says what.
         let text = if self.episode.screenplay_text.trim().is_empty() {
             std::fs::read_to_string(self.episode.screenplay_path.trim()).unwrap_or_default()
@@ -17043,20 +17255,145 @@ impl App {
         let script = buzz_act::screenplay::Screenplay::parse(&text);
         let scripted = !script.scenes.is_empty();
         let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
+        let key = crate::scene_life::hearing_key(&clip, &text, fps, &names);
         let (send, receive) = crossbeam_channel::bounded(1);
         let id = self.tasks.spawn_thread(crate::tasks::TaskKind::Ai, "Lip Sync All Characters", move |ctx| {
             let progress = ctx.progress.clone();
             let cancel = ctx.cancel.clone();
             match crate::scene_life::hear_dialogue(&clip, &script, &names, fps, &mut |d, t| progress.set(d as u64, t as u64), &|| cancel.is_cancelled()) {
                 Ok(h) => {
-                    let _ = send.send(AiResult::LipSyncAllHeard { lines: h.lines, visemes: h.visemes, rhubarb: h.rhubarb, scripted, start, notes: h.notes, secs: h.secs, model: h.model });
+                    let _ = send.send(AiResult::LipSyncAllHeard { lines: h.lines, visemes: h.visemes, levels: h.levels, rhubarb: h.rhubarb, scripted, start, notes: h.notes, secs: h.secs, model: h.model });
                     crate::tasks::TaskOutcome::Finished(String::new())
                 }
                 Err(e) => crate::tasks::TaskOutcome::Failed(format!("Lip Sync All Characters: {e}")),
             }
         });
+        self.lip_sync_pending_scope = Some((key, None, None, None));
         self.track_ai(id, receive);
         self.editor.status = Some("Lip Sync All Characters: listening to the dialogue\u{2026}".into());
+    }
+
+    /// **Sequence > Redo Lip Sync for Selection** (KEEP_EDITS_AND_ACTING_PLAN
+    /// A4): the selected Cast characters, and character symbols, only —
+    /// inside the selected frame range when more than one frame is
+    /// selected, else the whole scene.
+    fn redo_lip_sync_start(&mut self) {
+        let scene = self.editor.doc.scene();
+        let talkers = crate::scene_life::talkers(scene);
+        let chosen = crate::scene_life::selected_talkers(scene, &talkers, &self.editor.selection.ids(), self.editor.selection.selected_layers());
+        if chosen.is_empty() {
+            self.editor.status = Some("Redo Lip Sync for Selection: select a Cast character or a character symbol first".into());
+            return;
+        }
+        let only: std::collections::HashSet<buzz_scene::LayerId> = chosen.iter().flat_map(|&i| talkers[i].layers.iter().copied()).collect();
+        let range = self.editor.selection.timeline().filter(|t| t.last_frame > t.first_frame).map(|t| (t.first_frame, t.last_frame + 1));
+        if let Err(e) = self.redo_lip_sync_run(only, range, None) {
+            self.editor.status = Some(format!("Redo Lip Sync for Selection: {e}"));
+        }
+    }
+
+    /// The agent verb `redo_lip_sync {characters?, from?, to?, existing?}`
+    /// (A4): like [`Self::redo_lip_sync_start`], but headless — the
+    /// characters and the frame range are given directly, not read off the
+    /// selection (a headless run has none), and it never opens the
+    /// ask-once window (A3): `existing` (default Keep) is used straight
+    /// away. `from`/`to` are frames counted from 1, as the timeline shows
+    /// them. Runs the hearing straight away (no cache hit) rather than on
+    /// a background job, since there is no one for the Tasks panel to show
+    /// progress to.
+    pub(crate) fn agent_redo_lip_sync(
+        &mut self,
+        characters: Option<Vec<String>>,
+        from: Option<u32>,
+        to: Option<u32>,
+        existing: buzz_scene::Existing,
+    ) -> Result<serde_json::Value, String> {
+        let scene = self.editor.doc.scene();
+        let talkers = crate::scene_life::talkers(scene);
+        if talkers.is_empty() {
+            return Err("there is no character on the stage".into());
+        }
+        let chosen: Vec<usize> = match &characters {
+            Some(names) if !names.is_empty() => {
+                let found: Vec<usize> = (0..talkers.len()).filter(|&i| names.iter().any(|n| talkers[i].names.iter().any(|tn| tn.eq_ignore_ascii_case(n)))).collect();
+                if found.is_empty() {
+                    return Err(format!("no character on the stage named {}", names.join(" or ")));
+                }
+                found
+            }
+            _ => (0..talkers.len()).collect(),
+        };
+        let only: std::collections::HashSet<buzz_scene::LayerId> = chosen.iter().flat_map(|&i| talkers[i].layers.iter().copied()).collect();
+        let range = match (from, to) {
+            (Some(f), Some(t)) if t > f => Some((f - 1, t)),
+            (Some(_), Some(_)) => return Err("'to' must come after 'from'".into()),
+            _ => None,
+        };
+        match self.redo_lip_sync_run(only, range, Some(existing)) {
+            Ok(true) => {
+                let job = self.agent_track_last_job("redo_lip_sync").ok_or("the task did not start")?;
+                Ok(crate::agent::jobs::started("redo_lip_sync", job, "listening to the dialogue off the UI thread"))
+            }
+            Ok(false) => Ok(serde_json::json!({
+                "id": "redo_lip_sync",
+                "status": self.editor.status,
+                "can_undo": self.editor.doc.can_undo(),
+            })),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The shared core of Redo Lip Sync for Selection (A4), once `only`/
+    /// `range` are known (from the selection, or the agent verb's own
+    /// args). `forced_existing` is `Some` only for a headless run, which
+    /// never opens the ask-once window (A3) — it is used directly.
+    /// Reuses the last hearing (kept in `self.last_hearing`, A4's cache)
+    /// when nothing it came from has changed. Returns whether a background
+    /// job had to be started to hear it again.
+    fn redo_lip_sync_run(
+        &mut self,
+        only: std::collections::HashSet<buzz_scene::LayerId>,
+        range: Option<(u32, u32)>,
+        forced_existing: Option<buzz_scene::Existing>,
+    ) -> Result<bool, String> {
+        let scene = self.editor.doc.scene();
+        let Some((_, start, clip)) = self.editor.sound.stage_track_trimmed(scene) else {
+            return Err("the scene has no dialogue sound (Sequence > Set Master Audio)".into());
+        };
+        let names: Vec<String> = crate::scene_life::talkers(scene).iter().flat_map(|t| t.names.clone()).collect();
+        let text = if self.episode.screenplay_text.trim().is_empty() {
+            std::fs::read_to_string(self.episode.screenplay_path.trim()).unwrap_or_default()
+        } else {
+            self.episode.screenplay_text.clone()
+        };
+        let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
+        let key = crate::scene_life::hearing_key(&clip, &text, fps, &names);
+        if let Some((cached_key, pending)) = &self.last_hearing
+            && *cached_key == key
+        {
+            let pending = pending.clone();
+            self.redo_lip_sync_heard(pending, only, range, forced_existing);
+            return Ok(false);
+        }
+        let script = buzz_act::screenplay::Screenplay::parse(&text);
+        let scripted = !script.scenes.is_empty();
+        let (send, receive) = crossbeam_channel::bounded(1);
+        self.last_ai_task = None;
+        let id = self.tasks.spawn_thread(crate::tasks::TaskKind::Ai, "Redo Lip Sync for Selection", move |ctx| {
+            let progress = ctx.progress.clone();
+            let cancel = ctx.cancel.clone();
+            match crate::scene_life::hear_dialogue(&clip, &script, &names, fps, &mut |d, t| progress.set(d as u64, t as u64), &|| cancel.is_cancelled()) {
+                Ok(h) => {
+                    let _ = send.send(AiResult::LipSyncAllHeard { lines: h.lines, visemes: h.visemes, levels: h.levels, rhubarb: h.rhubarb, scripted, start, notes: h.notes, secs: h.secs, model: h.model });
+                    crate::tasks::TaskOutcome::Finished(String::new())
+                }
+                Err(e) => crate::tasks::TaskOutcome::Failed(format!("Redo Lip Sync for Selection: {e}")),
+            }
+        });
+        self.lip_sync_pending_scope = Some((key, Some(only), range, forced_existing));
+        self.track_ai(id, receive);
+        self.editor.status = Some("Redo Lip Sync for Selection: listening to the dialogue\u{2026}".into());
+        Ok(true)
     }
 
     /// The panel's edited transcript → captions and lip sync.
@@ -20267,14 +20604,16 @@ impl App {
             return;
         };
         let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
-        // **Between two keyframes** (user 2026-12-17): the Lip Sync window's
-        // own run (no talk range) hears only the stretch of sound under the
-        // span; a span the sound does not reach changes nothing.
-        let span = if range.is_none() { self.editor.lip_sync.span } else { None };
-        let range = match span {
+        // **Only these frames**: those a command or a talk range named, else
+        // the Lip Sync window's own (between two keyframes, or the frames
+        // selected). Frames the sound does not reach change nothing.
+        let span = range.or(self.editor.lip_sync.span);
+        let sound_end = start + clip.duration_frames(fps);
+        // What is heard: the span with half a second either side, so its
+        // first and last sounds are heard whole. What is keyed: the span.
+        let (clip, heard_from, keyed) = match span {
             Some((first, last)) => {
-                let from = first.max(start);
-                let to = (last + 1).min(start + clip.duration_frames(fps));
+                let (from, to) = (first.max(start), (last + 1).min(sound_end));
                 if to <= from {
                     let message = format!(
                         "Lip sync: the sound does not cover frames {}\u{2013}{}, so nothing was changed",
@@ -20285,27 +20624,29 @@ impl App {
                     self.editor.status = Some(message);
                     return;
                 }
-                Some((from, to))
-            }
-            None => range,
-        };
-        let (clip, start) = match range {
-            Some((from, to)) if to > from.max(start) => {
-                let from = from.max(start);
+                let around = (fps * 0.5).round() as u32;
+                let (a, b) = (from.saturating_sub(around).max(start), (to + around).min(sound_end));
                 let seconds = |frame: u32| ((frame - start) as f64 / fps) as f32;
-                (std::sync::Arc::new(clip.trimmed(seconds(from), Some(seconds(to)))), from)
+                (std::sync::Arc::new(clip.trimmed(seconds(a), Some(seconds(b)))), a, Some((from, to)))
             }
-            _ => (clip, start),
+            None => (clip, start, None),
         };
-        let length = clip.duration_frames(fps);
+        let (start, length) = keyed.map_or((start, clip.duration_frames(fps)), |(from, to)| (from, to - from));
+        let inside = range
+            .and(self.editor.doc.scene().editing_symbol())
+            .map(|symbol| (self.editor.doc.uid(), self.editor.doc.active_scene(), symbol));
         let (send, receive) = crossbeam_channel::bounded(1);
         let id = self.tasks.spawn_thread(crate::tasks::TaskKind::Ai, "Lip Sync", move |ctx| {
             let cancel = ctx.cancel.clone();
             let began = std::time::Instant::now();
             match crate::mouths::heard_keys(&clip, fps, &|| cancel.is_cancelled()) {
                 Ok(keys) => {
+                    let keys = match keyed {
+                        Some((from, to)) => crate::scene_life::rhubarb_slice(&keys, heard_from, from, to),
+                        None => keys,
+                    };
                     let secs = began.elapsed().as_secs_f64();
-                    let _ = send.send(AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs, span });
+                    let _ = send.send(AiResult::LipSyncHeard { keys, length, start, mouth, layer, placement, secs, span, inside });
                     crate::tasks::TaskOutcome::Finished(String::new())
                 }
                 Err(e) => crate::tasks::TaskOutcome::Failed(format!("Lip Sync: {e}")),
@@ -20648,6 +20989,159 @@ impl App {
         }
     }
 
+    /// **Modify ▸ Timeline ▸ Retime…** (IMPROVEMENTS_PLAN I3): new length in
+    /// frames, or percent — the two kept in step. Enter applies, Esc cancels;
+    /// Apply calls `Editor::retime_selection`, which reads the timeline's own
+    /// frame selection at that moment.
+    fn retime_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.retime_window.take() else {
+            return;
+        };
+        // It retimes what is selected, so it always says what that is.
+        if let Some((first, last)) = self.editor.selection.timeline().map(|t| (t.first_frame, t.last_frame))
+            && (first, last) != (state.first, state.last)
+        {
+            let old_len = last.saturating_sub(first) + 1;
+            state = RetimeWindow { first, last, old_len, new_len: old_len, percent: 100.0 };
+        }
+        let mut open = true;
+        let (mut run, mut cancel) = (false, false);
+        egui::Window::new("Retime")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Frames {}\u{2013}{} ({} frame{})",
+                    state.first + 1,
+                    state.last + 1,
+                    state.old_len,
+                    if state.old_len == 1 { "" } else { "s" }
+                ));
+                egui::Grid::new("retime-grid").num_columns(2).show(ui, |ui| {
+                    ui.label("New length (frames)");
+                    let mut new_len = state.new_len;
+                    if ui.add(egui::DragValue::new(&mut new_len).range(1..=100_000)).changed() {
+                        state.new_len = new_len;
+                        state.percent = f64::from(state.new_len) / f64::from(state.old_len.max(1)) * 100.0;
+                    }
+                    ui.end_row();
+                    ui.label("Percent");
+                    let mut percent = state.percent;
+                    if ui.add(egui::DragValue::new(&mut percent).range(1.0..=1_000_000.0).suffix("%")).changed() {
+                        state.percent = percent;
+                        state.new_len = ((f64::from(state.old_len) * state.percent / 100.0).round() as i64).clamp(1, 100_000) as u32;
+                    }
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            let _ = self.editor.retime_selection(state.new_len.clamp(1, 100_000));
+        } else if open && !cancel {
+            self.retime_window = Some(state);
+        }
+    }
+
+    /// **Animate Between Poses…** (IMPROVEMENTS_PLAN I1). No live preview in
+    /// this round: Apply calls `Editor::animate_between_selection` and shows
+    /// the result; Enter applies, Esc cancels.
+    fn animate_between_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut options) = self.animate_between_window.take() else {
+            return;
+        };
+        let mut open = true;
+        let (mut run, mut cancel) = (false, false);
+        let ease_label = |preset: buzz_scene::retime::Spacing| -> &'static str {
+            use buzz_scene::retime::Spacing::*;
+            match preset {
+                Even => "Even",
+                EaseIn => "Ease In",
+                EaseOut => "Ease Out",
+                EaseBoth => "Ease Both",
+                FavourFirst => "Favour First",
+                FavourLast => "Favour Last",
+                HoldEnds => "Hold Ends",
+            }
+        };
+        egui::Window::new("Animate Between Poses")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Writes the motion between the character's keyed poses. No live preview yet \u{2014} press Apply to see it.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                egui::Grid::new("animate-between-grid").num_columns(2).show(ui, |ui| {
+                    ui.label("Ease");
+                    egui::ComboBox::from_id_salt("animate-between-ease")
+                        .selected_text(ease_label(options.ease))
+                        .show_ui(ui, |ui| {
+                            // Hold Ends is structural (an easing has no
+                            // meaning for it here), so it is left off this list.
+                            for preset in [
+                                buzz_scene::retime::Spacing::Even,
+                                buzz_scene::retime::Spacing::EaseIn,
+                                buzz_scene::retime::Spacing::EaseOut,
+                                buzz_scene::retime::Spacing::EaseBoth,
+                                buzz_scene::retime::Spacing::FavourFirst,
+                                buzz_scene::retime::Spacing::FavourLast,
+                            ] {
+                                ui.selectable_value(&mut options.ease, preset, ease_label(preset));
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Overlap (frames)");
+                    ui.add(egui::DragValue::new(&mut options.overlap).range(0..=8));
+                    ui.end_row();
+                    ui.label("Arcs");
+                    ui.checkbox(&mut options.arcs, "");
+                    ui.end_row();
+                    ui.label("Arc strength");
+                    let mut arc_pct = options.arc_strength * 100.0;
+                    if ui.add(egui::DragValue::new(&mut arc_pct).range(0.0..=50.0).suffix("%")).changed() {
+                        options.arc_strength = arc_pct / 100.0;
+                    }
+                    ui.end_row();
+                    ui.label("Anticipation");
+                    let mut anticipation_pct = options.anticipation * 100.0;
+                    if ui.add(egui::DragValue::new(&mut anticipation_pct).range(0.0..=20.0).suffix("%")).changed() {
+                        options.anticipation = anticipation_pct / 100.0;
+                    }
+                    ui.end_row();
+                    ui.label("Settle");
+                    ui.checkbox(&mut options.settle, "");
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            let _ = self.editor.animate_between_selection(&options);
+        } else if open && !cancel {
+            self.animate_between_window = Some(options);
+        }
+    }
+
     /// **The dialogue heard**: each line given to whoever says it — by the
     /// answer remembered for that speaker, else by name — and any speaker it
     /// cannot place asked about in the Who's who window first.
@@ -20687,7 +21181,7 @@ impl App {
             }
         }
         if rows.is_empty() {
-            self.lip_sync_all_finish(pending, &talkers, &cast, None);
+            self.lip_sync_all_finish(pending, &talkers, &cast, None, None, None, None);
         } else {
             self.editor.status = Some(format!("Lip Sync All Characters: who says these lines? ({} to answer)", rows.len()));
             self.who_is_who = Some(WhoIsWho { pending, talkers, rows });
@@ -20761,9 +21255,47 @@ impl App {
             self.editor.workspace.speaker_cast = cast.clone();
             self.editor.workspace.save();
             let WhoIsWho { pending, talkers, .. } = who;
-            self.lip_sync_all_finish(pending, &talkers, &cast, unnamed.flatten());
+            self.lip_sync_all_finish(pending, &talkers, &cast, unnamed.flatten(), None, None, None);
         } else if open && !cancel {
             self.who_is_who = Some(who);
+        } else {
+            self.editor.status = Some("Lip Sync All Characters: cancelled, nothing was changed".into());
+        }
+    }
+
+    /// **A3 — unmarked body keys: ask once.** "These characters already have
+    /// movement": Keep it (default) counts every one of their body keys as
+    /// the user's own; Replace it is today's result. Closing the window
+    /// without choosing writes nothing.
+    fn unmarked_existing_dialog(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.unmarked_existing.take() else {
+            return;
+        };
+        let mut open = true;
+        let (mut keep, mut replace) = (false, false);
+        egui::Window::new("Already animated")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!("These characters already have movement: {}.", state.names.join(", ")));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Keep it").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        keep = true;
+                    }
+                    if ui.button("Replace it").clicked() {
+                        replace = true;
+                    }
+                });
+            });
+        if keep || replace {
+            let existing = if keep { buzz_scene::Existing::Keep } else { buzz_scene::Existing::Replace };
+            let PendingExisting { pending, talkers, owner, performed, skip, command, only, range, .. } = state;
+            self.lip_sync_all_write(pending, talkers, owner, performed, skip, command, existing, only, range);
+        } else if open {
+            self.unmarked_existing = Some(state);
         } else {
             self.editor.status = Some("Lip Sync All Characters: cancelled, nothing was changed".into());
         }
@@ -20795,6 +21327,9 @@ impl App {
         talkers: &[crate::scene_life::Talker],
         cast: &std::collections::BTreeMap<String, String>,
         unnamed: Option<usize>,
+        only: Option<std::collections::HashSet<buzz_scene::LayerId>>,
+        range: Option<(u32, u32)>,
+        forced_existing: Option<buzz_scene::Existing>,
     ) {
         // Each line's character, by index; the lines rewritten to name it, so
         // the built-in writer reads them the same way.
@@ -20818,29 +21353,109 @@ impl App {
         }
         let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
         let command = self.talking_command();
-        // Who the command performs: a character symbol stands for them.
+        // Who the command performs: a character symbol stands for them, on
+        // one of its own lines — inside `range` when this is a redo (A4),
+        // and only when it is itself in `only`.
         let performed: Vec<usize> = (0..talkers.len())
+            .filter(|i| only.as_ref().is_none_or(|o| talkers[*i].layers.iter().any(|l| o.contains(l))))
             .filter(|i| {
                 owner.iter().zip(&pending.lines).any(|(o, l)| {
-                    *o == Some(*i) && crate::scene_life::character_instance_at(self.editor.doc.scene(), &talkers[*i], pending.start + (l.start * fps).round() as u32).is_some()
+                    if *o != Some(*i) {
+                        return false;
+                    }
+                    let at = pending.start + (l.start * fps).round() as u32;
+                    if range.is_some_and(|(lo, hi)| at < lo || at >= hi) {
+                        return false;
+                    }
+                    crate::scene_life::character_instance_at(self.editor.doc.scene(), &talkers[*i], at).is_some()
                 })
             })
             .collect();
         let skip: std::collections::HashSet<buzz_scene::LayerId> = performed.iter().filter_map(|i| talkers[*i].folder).collect();
 
+        // **A3**: a character the built-in writer would touch, with a body
+        // key after frame 0 and not one stamp on its rig, was either
+        // hand-animated or written by an older version; ask once rather
+        // than guess — except a headless/agent run (`forced_existing`
+        // `Some`), which never opens a window and uses it straight away.
+        match forced_existing {
+            Some(existing) => self.lip_sync_all_write(pending, talkers.to_vec(), owner, performed, skip, command, existing, only, range),
+            None => {
+                let unmarked = crate::scene_life::unmarked_characters(self.editor.doc.scene(), &skip, only.as_ref());
+                if unmarked.is_empty() {
+                    self.lip_sync_all_write(pending, talkers.to_vec(), owner, performed, skip, command, buzz_scene::Existing::Replace, only, range);
+                } else {
+                    self.editor.status = Some(format!(
+                        "Lip Sync All Characters: these characters already have movement: {} \u{2014} Keep it or Replace it?",
+                        unmarked.join(", ")
+                    ));
+                    self.unmarked_existing = Some(PendingExisting { pending, talkers: talkers.to_vec(), owner, performed, skip, command, names: unmarked, only, range });
+                }
+            }
+        }
+    }
+
+    /// [`Self::lip_sync_all_finish`], for Redo Lip Sync for Selection (A4):
+    /// `only` and `range` are the scope `redo_lip_sync_start` (or the
+    /// agent verb) worked out; nothing is asked about a speaker this
+    /// hearing could not place — an unresolved line is narration, exactly
+    /// as a cancelled Who's who would leave it.
+    fn redo_lip_sync_heard(
+        &mut self,
+        pending: PendingLipSyncAll,
+        only: std::collections::HashSet<buzz_scene::LayerId>,
+        range: Option<(u32, u32)>,
+        forced_existing: Option<buzz_scene::Existing>,
+    ) {
+        let talkers = crate::scene_life::talkers(self.editor.doc.scene());
+        if talkers.is_empty() {
+            self.editor.status = Some("Redo Lip Sync for Selection: there is no character on the stage".into());
+            return;
+        }
+        let cast = self.editor.workspace.speaker_cast.clone();
+        self.lip_sync_all_finish(pending, &talkers, &cast, None, Some(only), range, forced_existing);
+    }
+
+    /// [`Self::lip_sync_all_finish`]'s own write, once `existing` (A3) is
+    /// known — either there was nothing to ask, or the ask-once window
+    /// answered.
+    fn lip_sync_all_write(
+        &mut self,
+        pending: PendingLipSyncAll,
+        talkers: Vec<crate::scene_life::Talker>,
+        owner: Vec<Option<usize>>,
+        performed: Vec<usize>,
+        skip: std::collections::HashSet<buzz_scene::LayerId>,
+        command: Option<(String, String)>,
+        existing: buzz_scene::Existing,
+        only: Option<std::collections::HashSet<buzz_scene::LayerId>>,
+        range: Option<(u32, u32)>,
+    ) {
+        // A4: a redo (either scope given) keeps everything outside it
+        // untouched, bit for bit, and says so; a plain Lip Sync All
+        // Characters (both `None`) is exactly today's whole-scene write.
+        let redo = only.is_some() || range.is_some();
+        let label = if redo { "Redo Lip Sync for Selection" } else { "Lip Sync All Characters" };
+        let fps = self.editor.doc.scene().stage().frame_rate.max(1.0);
         let frame = self.editor.current_frame;
         let checkpoint = self.editor.doc.run_checkpoint();
         let mut warnings: Vec<String> = Vec::new();
-        let report = match self.editor.lip_sync_all_apply(&pending.lines, &pending.visemes, pending.start, &skip) {
+        let acting = self.editor.workspace.act_while_talking.then_some(pending.levels.as_slice());
+        let report = match if redo {
+            self.editor.redo_lip_sync_apply(&pending.lines, &pending.visemes, pending.start, &skip, only.as_ref(), range, existing, acting)
+        } else {
+            self.editor.lip_sync_all_apply(&pending.lines, &pending.visemes, pending.start, &skip, existing, acting)
+        } {
             Ok(r) => r,
             Err(e) => {
-                self.editor.status = Some(format!("Lip Sync All Characters: {e}"));
+                self.editor.status = Some(format!("{label}: {e}"));
                 return;
             }
         };
         warnings.extend(report.warnings.iter().cloned());
 
-        // The command, line by line, on whoever says it.
+        // The command, line by line, on whoever says it — on the frames
+        // inside `range` alone, for a redo (A4).
         let mut performed_lines = 0usize;
         let mut mouthed_lines = 0usize;
         for &i in &performed {
@@ -20851,8 +21466,15 @@ impl App {
                 if *o != Some(i) {
                     continue;
                 }
-                let a = pending.start + (l.start * fps).round() as u32;
-                let b = (pending.start + (l.end * fps).round() as u32).max(a + 2);
+                let mut a = pending.start + (l.start * fps).round() as u32;
+                let mut b = (pending.start + (l.end * fps).round() as u32).max(a + 2);
+                if let Some((lo, hi)) = range {
+                    a = a.max(lo);
+                    b = b.min(hi);
+                    if a >= b {
+                        continue;
+                    }
+                }
                 match spans.last_mut() {
                     Some(last) if a <= last.end + 8 => last.end = last.end.max(b),
                     _ => spans.push(a..b),
@@ -20907,13 +21529,13 @@ impl App {
             self.editor.doc.edit_view(|scene| scene.edit_document());
             self.editor.after_context_change();
         }
-        self.editor.doc.collapse_run(checkpoint, "Lip Sync All Characters");
+        self.editor.doc.collapse_run(checkpoint, label);
         self.editor.set_frame(frame);
         self.editor.selection.clear();
 
         let given = owner.iter().filter(|o| o.is_some()).count();
         let mut say = format!(
-            "Lip Sync All Characters: {given} of {} lines given to characters ({}, {:.1} s)",
+            "{label}: {given} of {} lines given to characters ({}, {:.1} s)",
             pending.lines.len(),
             pending.model,
             pending.secs
@@ -24081,6 +24703,7 @@ impl ApplicationHandler<UserEvent> for App {
                     eprintln!("frame failed: {e:?}");
                 }
                 if self.editor.should_quit {
+                    self.editor.save_tool_settings(false, true);
                     // Stop anything still running and wait for it, so a
                     // cancelled export removes its `.part` before the process
                     // is gone.
@@ -24223,6 +24846,8 @@ fn _mouse_types(_: MouseButton, _: ElementState, _: MouseScrollDelta) {}
 /// workspace that no longer describes it.
 #[derive(Default)]
 struct DockRequests {
+    /// A tool taken from the tool strip's "..." menu.
+    tool: Option<buzz_ui::ToolId>,
     moves: Vec<(buzz_ui::PanelId, buzz_ui::Dock)>,
     reorders: Vec<(buzz_ui::PanelId, i32)>,
     /// Bring a tab to the front of its section.
@@ -24890,6 +25515,11 @@ fn section_header(
                     egui::Button::new(egui::RichText::new(PANEL_MENU).small()),
                 )
                 .ui(ui, |ui| {
+                    // The tools the strip has no room for come first.
+                    if bare && let Some(tool) = panels::tools_left_out_menu(ui) {
+                        out.tool = Some(tool);
+                        ui.close();
+                    }
                     if locked {
                         ui.label(egui::RichText::new("The layout is locked").small().weak());
                         ui.separator();
@@ -27662,6 +28292,7 @@ mod idle_tests {
         let pending = PendingLipSyncAll {
             lines: vec![crate::scene_life::SpokenLine { speaker: Some("DOODHWALA".into()), narrator: false, text: "Doodh le lo".into(), start: 0.0, end: 1.0 }],
             visemes: buzz_audio::VisemeTrack { frames: Vec::new(), fps: 24.0 },
+            levels: Vec::new(),
             rhubarb: None,
             start: 0,
             notes: Vec::new(),
@@ -31341,7 +31972,9 @@ mod idle_tests {
             let mut path = BezPath::new();
             for s in 0..3000 {
                 let t = f64::from(s) / 3000.0 * std::f64::consts::TAU;
-                let p = Point::new(25.0 * t.cos(), 25.0 * t.sin());
+                // In and out: points too close together to be seen are dropped.
+                let r = if s % 2 == 0 { 25.0 } else { 15.0 };
+                let p = Point::new(r * t.cos(), r * t.sin());
                 path.push(if s == 0 { PathEl::MoveTo(p) } else { PathEl::LineTo(p) });
             }
             path.push(PathEl::ClosePath);
@@ -33313,6 +33946,45 @@ mod encode_ahead_tests {
         app.stop_encode_ahead();
     }
 
+    /// **A lamp that only casts shadows does not stop the stage being drawn
+    /// ahead**, on several threads when it is heavy (2026-12-24, alaxmi5 lost
+    /// one frame in five), and what is drawn ahead is what is drawn directly.
+    #[test]
+    fn a_stage_with_only_shadows_is_drawn_ahead_and_the_same() {
+        let mut app = animated_app();
+        app.editor.doc.edit("lamp", |s| {
+            let layer = s.layers().iter().next().unwrap().id;
+            s.update_layer(layer, |l| l.casts_shadow = true);
+            s.add_light(buzz_scene::LightKind::Sun { azimuth: 0.4, elevation: 0.5 });
+            s.lights_mut().shadows_only = true;
+            assert!(s.lights().is_active());
+        });
+        let direct: Vec<_> = (1..=10u32)
+            .map(|f| {
+                app.editor.current_frame = f;
+                let mut vello = VelloScene::new();
+                stage::build_scene(&mut vello, &app.editor, area(), 1.0, &mut fresh_light_cache());
+                (vello.encoding().path_tags.len(), vello.encoding().draw_data.clone())
+            })
+            .collect();
+        app.editor.current_frame = 0;
+        let mut vello = VelloScene::new();
+        stage::build_scene(&mut vello, &app.editor, area(), 1.0, &mut app.lights);
+        app.stage_stamp = Some(stamp_of(&app));
+        let stamp = app.stage_stamp.clone();
+        // Unsettled, as a moving lamp is, and slow enough to be called heavy.
+        app.ahead().start(stamp.as_ref(), area(), 1.0, false, 100.0);
+        assert!(app.pipeline.is_running());
+        for f in 1..=10u32 {
+            let PipeSource::Ready(p) = take(&mut app, f) else { panic!("frame {f} not ready") };
+            assert_eq!(p.frame, f);
+            let drawn = p.scene.encoding();
+            assert_eq!((drawn.path_tags.len(), drawn.draw_data.clone()), direct[f as usize - 1], "frame {f}");
+            app.pipeline.recycle(p.scene);
+        }
+        app.stop_encode_ahead();
+    }
+
     #[test]
     fn an_edit_during_play_shows_no_old_epoch_frame() {
         let mut app = animated_app();
@@ -33616,7 +34288,7 @@ mod every_menu_command_tests {
     /// picker on the user's screen, a background AI job, a second OS window,
     /// or a write into the user's own templates and snapshots. Everything
     /// else a menu can raise is run.
-    const REACHES_OUTSIDE: &[Command] = &[
+    pub(super) const REACHES_OUTSIDE: &[Command] = &[
         Command::Open,
         Command::Save,
         Command::SaveAs,
@@ -33649,7 +34321,7 @@ mod every_menu_command_tests {
     /// The whole menu catalogue, plus one of every data-carrying command the
     /// menus build on the fly — every panel, theme, size, preset, tool and
     /// camera move.
-    fn every_command() -> Vec<Command> {
+    pub(super) fn every_command() -> Vec<Command> {
         let mut all = buzz_ui::command::palette_commands();
         all.extend(buzz_ui::PanelId::ALL.map(Command::TogglePanel));
         all.extend(buzz_ui::theme::Theme::ALL.map(Command::SetTheme));
@@ -33751,7 +34423,6 @@ mod every_menu_command_tests {
         let mut failures = Vec::new();
         for command in &commands {
             for with_art in [true, false] {
-                eprintln!("TMPMENU {command:?} art={with_art} t={:?}", std::time::Instant::now());
                 buzz_doc::autosave::forget_crash_snapshot();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     window.open(with_art);
@@ -36281,6 +36952,8 @@ struct PanelFollow {
 struct PendingLipSyncAll {
     lines: Vec<crate::scene_life::SpokenLine>,
     visemes: buzz_audio::VisemeTrack,
+    /// How loud the recording is, frame by frame from `start`.
+    levels: Vec<f32>,
     rhubarb: Option<Vec<(u32, usize)>>,
     start: u32,
     notes: Vec<String>,
@@ -36312,6 +36985,25 @@ struct WhoIsWho {
     pending: PendingLipSyncAll,
     talkers: Vec<crate::scene_life::Talker>,
     rows: Vec<WhoRow>,
+}
+
+/// **A3: these characters already have movement** (KEEP_EDITS_AND_ACTING_PLAN), waiting on
+/// an answer in the ask-once window: everything [`App::lip_sync_all_finish`] had already
+/// worked out, kept so writing can carry straight on once Keep/Replace is chosen.
+#[derive(Debug, Clone)]
+struct PendingExisting {
+    pending: PendingLipSyncAll,
+    talkers: Vec<crate::scene_life::Talker>,
+    owner: Vec<Option<usize>>,
+    performed: Vec<usize>,
+    skip: std::collections::HashSet<buzz_scene::LayerId>,
+    command: Option<(String, String)>,
+    /// The characters asked about, for the window's own text.
+    names: Vec<String>,
+    /// A4's own scope, when this came from Redo Lip Sync for Selection;
+    /// `None`/`None` for a plain Lip Sync All Characters.
+    only: Option<std::collections::HashSet<buzz_scene::LayerId>>,
+    range: Option<(u32, u32)>,
 }
 
 /// What Move Stage Frames… is set to while it is open, in frames counted
@@ -36351,12 +37043,30 @@ fn asks_for_end_frame(source: &str) -> bool {
     question.to_lowercase().contains("end frame")
 }
 
+/// Does this command stop at the mouth and tell the user to press Animate's
+/// Lip Syncing button? Here the lip sync follows by itself.
+fn leaves_the_mouth_to_the_button(source: &str) -> bool {
+    asks_for_end_frame(source) && source.contains("Lip Syncing")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct MoveStageFrames {
     first: u32,
     last: u32,
     to: u32,
     copy: bool,
+}
+
+/// Modify ▸ Timeline ▸ Retime…, while it is open (IMPROVEMENTS_PLAN I3):
+/// the range being retimed, its old length, and the new length/percent
+/// (kept in step with each other).
+#[derive(Debug, Clone, Copy)]
+struct RetimeWindow {
+    first: u32,
+    last: u32,
+    old_len: u32,
+    new_len: u32,
+    percent: f64,
 }
 
 impl PanelFollow {
@@ -37886,6 +38596,210 @@ mod talk_range_tests {
         assert_eq!(app.editor.talk_ranges.len(), 1, "the first scene's range is kept");
     }
 
+    /// A talking command as written for Animate: opens the character, then its
+    /// head, keys a hand, picks the mouth and says to press Lip Syncing.
+    const STOPS_AT_THE_MOUTH: &str = r#"
+        var doc = fl.getDocumentDOM();
+        var t = doc.getTimeline();
+        var from = t.currentFrame;
+        var end = parseInt(prompt("Confirm the END frame number for the talking range:", "0"), 10);
+        doc.enterEditMode("inPlace");
+        t = doc.getTimeline();
+        var arm = t.layers[0].name === "leftArm" ? 0 : 1;
+        t.setSelectedLayers(arm);
+        t.insertKeyframe(from + 1);
+        doc.selection = [t.layers[1 - arm].frames[from].elements[0]];
+        doc.enterEditMode("inPlace");
+        t = doc.getTimeline();
+        doc.selection = [t.layers[0].frames[from].elements[0]];
+        alert("Click 'Lip Syncing...' " + from + "-" + end);
+    "#;
+
+    /// Ramesh on the stage: a body with a head and an arm, the head holding a
+    /// mouth keyed every ten frames. The layer of the stage, the instance,
+    /// and the head, mouth chart and mouth layer.
+    fn ramesh_with_a_mouth() -> (App, buzz_scene::ObjectId, buzz_scene::SymbolId, buzz_scene::SymbolId, buzz_scene::LayerId) {
+        use buzz_scene::{Object, Scene, SymbolKind};
+        let mut scene = Scene::default();
+        let chart = buzz_act::lipsync::placeholder_mouth(&mut scene, "mouth chart");
+        let head = scene.add_symbol("Ramesh head", SymbolKind::Graphic, None);
+        let mouths: Vec<_> = (0..10).map(|_| scene.next_object_id()).collect();
+        let mut mouth_layer = None;
+        scene.library_mut().update(head, |s| {
+            let first = s.layers.iter().next().unwrap().id;
+            mouth_layer = Some(first);
+            s.layers.update(first, |l| {
+                l.name = "mouth".into();
+                l.frames.insert_frame(99);
+                for (i, id) in mouths.iter().enumerate() {
+                    let at = i as u32 * 10;
+                    l.frames.insert_keyframe(at);
+                    let mut o = Object::instance_of(*id, chart);
+                    if let buzz_scene::ObjectKind::Instance(inst) = &mut o.kind {
+                        inst.first_frame = i as u32 % 4;
+                        inst.loop_mode = buzz_scene::LoopMode::SingleFrame;
+                    }
+                    l.frames.set_objects(at, vec![std::sync::Arc::new(o)]);
+                }
+            });
+        });
+        let body = scene.add_symbol("Ramesh", SymbolKind::Graphic, None);
+        let (h, a) = (scene.next_object_id(), scene.next_object_id());
+        scene.with_symbol_open(body, |scene| {
+            let head_layer = scene.layers().iter().next().unwrap().id;
+            let arm = scene.add_layer("leftArm", buzz_scene::LayerKind::Normal);
+            for (layer, name, o) in [(head_layer, "head", Object::instance_of(h, head)), (arm, "leftArm", Object::instance_of(a, chart))] {
+                scene.add_object_at(layer, 0, o);
+                scene.update_layer(layer, |l| {
+                    l.name = name.into();
+                    l.frames.insert_frame(99);
+                });
+            }
+        });
+        let stage = scene.layers().iter().next().unwrap().id;
+        let who = scene.next_object_id();
+        scene.add_object_at(stage, 0, Object::instance_of(who, body));
+        scene.update_layer(stage, |l| {
+            l.frames.insert_frame(99);
+        });
+        let app = App::new(GpuPreference::Automatic).with_document(Document::new(scene));
+        (app, who, head, chart, mouth_layer.unwrap())
+    }
+
+    fn mouth_keys(app: &App, head: buzz_scene::SymbolId, layer: buzz_scene::LayerId) -> Vec<(u32, u32)> {
+        let scene = app.editor.doc.scene();
+        let l = scene.library().get(head).unwrap().layers.get(layer).unwrap();
+        l.frames.keyframes().iter().filter_map(|k| Some((k.start, k.objects.first()?.instance()?.first_frame))).collect()
+    }
+
+    /// **A talking command that stops at the mouth comes back to the stage**
+    /// (user 2026-12-24: "hand and body movements no longer work, the lip sync
+    /// waits on the mouth symbol"): run on the frames selected, with nothing
+    /// asked, the user is where they were, with the same character picked and
+    /// no "click Lip Syncing" in the way.
+    #[test]
+    fn a_talking_command_does_not_leave_the_user_at_the_mouth() {
+        let (mut app, who, _, _, _) = ramesh_with_a_mouth();
+        let stage = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        app.editor.selection.set([who]);
+        app.editor.selection.set_timeline(buzz_ui::TimelineSelection::new([stage], 20, 45, stage, 20));
+        assert_eq!(app.selected_frames(), Some((20, 45)));
+        app.run_shelf_source("talk", STOPS_AT_THE_MOUTH.to_string(), None);
+        assert!(app.editor.doc.scene().edit_path().is_empty(), "back on the stage: {:?}", app.editor.status);
+        assert_eq!(app.editor.current_frame, 20, "on the first frame of the line");
+        assert_eq!(app.editor.selection.ids(), vec![who], "the character still picked");
+        assert!(app.script_alert.is_none(), "nothing to click");
+        let body = app.editor.doc.scene().library().find_by_name("Ramesh").map(|s| s.id).unwrap();
+        let arm = app.editor.doc.scene().library().get(body).unwrap().layers.iter().find(|l| l.name == "leftArm").unwrap();
+        assert!(arm.frames.keyframes().iter().any(|k| k.start == 21), "the hand it keyed is there");
+    }
+
+    /// **Only the frames asked for are lip-synced**: keys heard for 20–45 go
+    /// into the head while the stage is open, and every frame outside shows
+    /// what it showed.
+    #[test]
+    fn lip_sync_keys_only_the_range_inside_the_head() {
+        let (mut app, _, head, chart, layer) = ramesh_with_a_mouth();
+        let before = mouth_keys(&app, head, layer);
+        let shown = |keys: &[(u32, u32)], f: u32| keys.iter().rev().find(|k| k.0 <= f).unwrap().1;
+        app.editor.lip_sync.visemes = Some([7; 12]);
+        app.editor.apply_lip_sync_keys_inside(Some(head), &[(0, 1), (9, 0)], 26, 20, chart.0, layer.0, buzz_geom::Affine::IDENTITY, Some((20, 45)));
+        assert!(app.editor.doc.scene().edit_path().is_empty(), "the user is not moved");
+        let after = mouth_keys(&app, head, layer);
+        for f in 0..100 {
+            if (20..=45).contains(&f) {
+                assert_eq!(shown(&after, f), 7, "frame {f} is synced: {after:?}");
+            } else {
+                assert_eq!(shown(&after, f), shown(&before, f), "frame {f} is untouched: {after:?}");
+            }
+        }
+        app.editor.run(Command::Undo);
+        assert_eq!(mouth_keys(&app, head, layer), before, "one undo step");
+    }
+
+    /// Commands ▸ Lip Sync… with frames selected offers only those.
+    #[test]
+    fn the_lip_sync_window_keeps_to_the_frames_selected() {
+        let (mut app, who, _, _, _) = ramesh_with_a_mouth();
+        let stage = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        app.editor.selection.set([who]);
+        app.editor.selection.set_timeline(buzz_ui::TimelineSelection::new([stage], 20, 45, stage, 20));
+        app.dispatch(Command::LipSync);
+        assert_eq!(app.editor.lip_sync.span, Some((20, 45)));
+        let (mut app, who, _, _, _) = ramesh_with_a_mouth();
+        app.editor.selection.set([who]);
+        app.dispatch(Command::LipSync);
+        assert_eq!(app.editor.lip_sync.span, None, "nothing selected: the whole sound");
+    }
+
+    /// The whole run on a real film: `BUZZ_TALK_PROBE=doc.buzz|script.jsfl|
+    /// layer|first|last|out.buzz` (frames 0-based). The character on `layer`
+    /// is picked, the script run over the frames, the dialogue heard, and the
+    /// mouth keys printed. The film itself is not written.
+    #[test]
+    #[ignore = "needs a real film, named by BUZZ_TALK_PROBE"]
+    fn talk_probe() {
+        let Ok(spec) = std::env::var("BUZZ_TALK_PROBE") else { return };
+        let v: Vec<&str> = spec.split('|').collect();
+        let (first, last): (u32, u32) = (v[3].parse().unwrap(), v[4].parse().unwrap());
+        let doc = Document::open(std::path::Path::new(v[0])).expect("opens");
+        let mut app = App::new(GpuPreference::Automatic).with_document(doc);
+        let (layer, who) = app
+            .editor
+            .doc
+            .scene()
+            .layers()
+            .iter()
+            .filter(|l| l.name == v[2])
+            .find_map(|l| l.objects_at(first).iter().find(|o| o.instance().is_some()).map(|o| (l.id, o.id)))
+            .expect("a character on that layer");
+        let mouths = |app: &App| -> Vec<(u64, u64, Vec<(u32, u32)>)> {
+            let mut out = Vec::new();
+            for s in app.editor.doc.scene().library().iter() {
+                for l in s.layers.iter().filter(|l| l.name == "mouth") {
+                    out.push((s.id.0, l.id.0, l.frames.keyframes().iter().filter_map(|k| Some((k.start, k.objects.first()?.instance()?.first_frame))).collect()));
+                }
+            }
+            out
+        };
+        let scene = app.editor.doc.scene().clone();
+        app.editor.sound.sync_with(&scene);
+        let before = mouths(&app);
+        app.editor.selection.set([who]);
+        app.editor.selection.set_timeline(buzz_ui::TimelineSelection::new([layer], first, last, layer, first));
+        let source = std::fs::read_to_string(v[1]).unwrap();
+        let t = std::time::Instant::now();
+        app.run_shelf_source("autoTalkingAnimation", source, None);
+        eprintln!("ran in {:.1} s: {:?}", t.elapsed().as_secs_f64(), app.editor.status);
+        assert!(app.editor.doc.scene().edit_path().is_empty(), "back on the stage");
+        while !app.editor.status.as_deref().is_some_and(|s| s.contains("heard by") || s.contains("No lip sync")) && t.elapsed().as_secs() < 90 {
+            app.poll_tasks();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        eprintln!("mouth done at {:.1} s: {:?}", t.elapsed().as_secs_f64(), app.editor.status);
+        assert!(app.editor.doc.scene().edit_path().is_empty() && app.editor.selection.ids() == vec![who]);
+        let shown = |keys: &[(u32, u32)], f: u32| keys.iter().rev().find(|k| k.0 <= f).map(|k| k.1);
+        for ((id, layer, was), (_, _, now)) in before.iter().zip(mouths(&app).iter()) {
+            if was == now {
+                continue;
+            }
+            let end = was.last().map_or(0, |k| k.0) + 50;
+            let outside: Vec<u32> = (0..end).filter(|f| (*f < first || *f > last) && shown(was, *f) != shown(now, *f)).collect();
+            let keys: Vec<_> = now.iter().filter(|k| k.0 >= first && k.0 <= last + 1).collect();
+            eprintln!("symbol {id} layer {layer}: {} -> {} keys; frames changed outside the range: {outside:?}\n   {keys:?}", was.len(), now.len());
+            assert!(outside.is_empty());
+        }
+        if let Some(out) = v.get(5) {
+            app.editor.doc.save_as(std::path::Path::new(out)).expect("the copy saves");
+        }
+    }
+
+    #[test]
+    fn a_command_that_sends_you_to_the_button_is_known() {
+        assert!(leaves_the_mouth_to_the_button(STOPS_AT_THE_MOUTH));
+        assert!(!leaves_the_mouth_to_the_button(TALKING), "it has no mouth to do");
+    }
+
     /// Only the commands whose question is the end frame run over ranges:
     /// the talking ones, not a one-key hand move or Rename Symbol.
     #[test]
@@ -38219,6 +39133,123 @@ mod slim_tools_and_flyout_tests {
         );
     }
 
+    /// One frame of a window `height` tall, `events` arriving, at `time`.
+    fn frame_of(app: &mut App, ctx: &egui::Context, height: f32, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, height))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.build_ui(ui);
+            },
+        )
+    }
+
+    /// What accesskit calls every widget of `role` on screen, and where it is.
+    fn widgets(out: &egui::FullOutput, role: egui::accesskit::Role) -> Vec<(String, egui::Rect)> {
+        let tree = out.platform_output.accesskit_update.as_ref().expect("accesskit is on");
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| n.role() == role)
+            .filter_map(|(_, n)| n.bounds().map(|b| (n.label().unwrap_or_default().to_owned(), b)))
+            .map(|(l, b)| (l, egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))))
+            .collect()
+    }
+
+    /// **The tool strip has no scroll bar** (user 2026-12-23): in a window of
+    /// any height, at any width of the strip, everything on it fits the
+    /// column, the Camera among it.
+    #[test]
+    fn the_tool_strip_never_scrolls_and_always_shows_the_camera() {
+        for width in [buzz_ui::workspace::TOOLS_ONLY_LEFT_MIN, buzz_ui::workspace::TOOL_ROWS_WIDTH] {
+            for height in [560.0, 640.0, 760.0, 900.0, 1400.0] {
+                let (mut app, ctx) = app();
+                ctx.enable_accesskit();
+                app.editor.workspace.left_width = width;
+                let mut out = frame_of(&mut app, &ctx, height, 0.0, vec![]);
+                for i in 1..5 {
+                    out = frame_of(&mut app, &ctx, height, i as f64 * 0.1, vec![]);
+                }
+                let left = app.dock_rects.iter().find(|(d, _)| *d == buzz_ui::Dock::Left).map(|(_, r)| *r).unwrap();
+                let inside = |r: &egui::Rect| r.center().x > left.min.x && r.center().x < left.max.x && r.center().y > left.min.y;
+                let bars: Vec<_> = widgets(&out, egui::accesskit::Role::ScrollBar).into_iter().filter(|(_, r)| inside(r) && r.max.x <= left.max.x + 1.0 && r.min.y < left.max.y).collect();
+                assert!(bars.is_empty(), "{width}x{height}: {bars:?}");
+                let buttons: Vec<_> = widgets(&out, egui::accesskit::Role::Button).into_iter().filter(|(_, r)| inside(r) && r.min.y < left.max.y + 400.0 && r.max.x <= left.max.x + 1.0).collect();
+                let lowest = buttons.iter().filter(|(l, _)| l.starts_with("Swap")).map(|(_, r)| r.max.y).fold(0.0, f32::max);
+                assert!(lowest > 0.0 && lowest <= left.max.y, "{width}x{height}: the colour wells end at {lowest}, the column at {}", left.max.y);
+                assert!(buttons.iter().any(|(l, r)| l.starts_with("Camera") && r.max.y <= left.max.y), "{width}x{height}: no Camera");
+            }
+        }
+    }
+
+    /// The tools a short strip leaves out are in its "..." menu, and a click
+    /// there takes the tool.
+    #[test]
+    fn a_tool_left_off_the_strip_is_taken_from_its_three_dots() {
+        let (mut app, ctx) = app();
+        ctx.enable_accesskit();
+        app.editor.workspace.left_width = buzz_ui::workspace::TOOLS_ONLY_LEFT_MIN;
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 0.1;
+            frame_of(app, &ctx, 560.0, t, events)
+        };
+        for _ in 0..4 {
+            frame(&mut app, vec![]);
+        }
+        let out = frame(&mut app, vec![]);
+        let left = app.dock_rects.iter().find(|(d, _)| *d == buzz_ui::Dock::Left).map(|(_, r)| *r).unwrap();
+        assert!(!widgets(&out, egui::accesskit::Role::Button).iter().any(|(l, _)| l.starts_with("Zoom Tool") || l == "Zoom"), "Zoom is off the short strip");
+        let dots = texts(&out).into_iter().find(|(s, r)| s == PANEL_MENU && left.contains(r.center())).expect("its menu").1.center();
+        let press = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+        frame(&mut app, vec![egui::Event::PointerMoved(dots)]);
+        frame(&mut app, vec![press(dots, true)]);
+        frame(&mut app, vec![press(dots, false)]);
+        let out = frame(&mut app, vec![]);
+        let out = if texts(&out).iter().any(|(s, _)| s == "More tools") { out } else { frame(&mut app, vec![]) };
+        assert!(texts(&out).iter().any(|(s, _)| s == "More tools"), "the menu lists them");
+        let buttons = widgets(&out, egui::accesskit::Role::Button);
+        let zoom = buttons.iter().find(|(l, _)| l.starts_with("Zoom")).unwrap_or_else(|| panic!("{buttons:?}")).1.center();
+        frame(&mut app, vec![egui::Event::PointerMoved(zoom)]);
+        frame(&mut app, vec![press(zoom, true)]);
+        frame(&mut app, vec![press(zoom, false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.editor.tool(), buzz_ui::ToolId::Zoom);
+    }
+
+    /// **The timeline's scroll bars are the stage's** (user 2026-12-23): six
+    /// points of thumb in the stage's colour, with no track painted behind.
+    #[test]
+    fn the_timelines_scroll_bars_look_like_the_stages() {
+        let (mut app, ctx) = app();
+        ctx.enable_accesskit();
+        let out = frames(&mut app, &ctx, 4);
+        let bottom = app.dock_rects.iter().find(|(d, _)| *d == buzz_ui::Dock::Bottom).map(|(_, r)| *r).expect("the timeline");
+        let bars: Vec<egui::Rect> = widgets(&out, egui::accesskit::Role::ScrollBar).into_iter().map(|(_, r)| r).filter(|r| bottom.contains(r.center())).collect();
+        assert!(!bars.is_empty(), "the timeline has scroll bars");
+        fn rects(s: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+            match s {
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+                _ => {}
+            }
+        }
+        let mut painted = Vec::new();
+        out.shapes.iter().for_each(|c| rects(&c.shape, &mut painted));
+        let thumb = buzz_ui::Palette::scroll_thumb();
+        for bar in bars {
+            let thumbs: Vec<_> = painted.iter().filter(|(r, fill)| *fill == thumb && bar.expand(1.0).contains_rect(*r) && r.width().min(r.height()) > 1.0).collect();
+            assert_eq!(thumbs.len(), 1, "one thumb in {bar:?}");
+            let r = thumbs[0].0;
+            assert!((r.width().min(r.height()) - 6.0).abs() < 0.6, "{r:?}");
+            let track = buzz_ui::Palette::input_bg();
+            assert!(!painted.iter().any(|(r, fill)| *fill == track && bar.expand(1.0).contains_rect(*r) && r.area() > 100.0), "a track is painted in {bar:?}");
+        }
+    }
+
     /// **The Camera tool is one click away on the slimmest tool strip** (user
     /// 2026-12-12: "the camera controls are no more available and seen"). One
     /// button wide, each line of tools folds to one button; Camera folded
@@ -38402,4 +39433,70 @@ struct TraitsDialog {
     folder: buzz_scene::LayerId,
     name: String,
     traits: buzz_scene::mood::CharacterTraits,
+}
+
+/// **Opening a big scene must not freeze the window** (user 2026-12-21:
+/// opening alaxmi5 / alaxmi6 hung the app for a while; "the latency shall not
+/// go above 20 ms or so"). A measurement on the user's own file, so ignored:
+/// `BUZZ_OPEN_PROBE=<path> [BUZZ_OPEN_PROBE_FRAME=<n>] cargo test ...
+/// open_probe -- --ignored --nocapture` prints the UI and stage cost of the
+/// opening frames, of redrawing frame `n` while paused, and of playing on
+/// from it.
+#[cfg(test)]
+mod open_probe_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "measures a real document named by BUZZ_OPEN_PROBE"]
+    fn open_probe() {
+        let Ok(path) = std::env::var("BUZZ_OPEN_PROBE") else { return };
+        let path = std::path::PathBuf::from(path);
+        let t = Instant::now();
+        let doc = Document::open(&path).expect("opens");
+        eprintln!("read (off the UI thread): {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+
+        let mut app = App::new(GpuPreference::Automatic);
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let area = buzz_geom::Rect::new(0.0, 0.0, 1600.0, 520.0);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0))),
+            ..Default::default()
+        };
+        let stage_ms = |app: &mut App| {
+            let t = Instant::now();
+            let mut vello = VelloScene::new();
+            stage::build_scene(&mut vello, &app.editor, area, 1.0, &mut app.lights);
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let frame = |app: &mut App, label: &str| {
+            let t = Instant::now();
+            let _ = ctx.run_ui(input(), |ui| {
+                app.build_ui(ui);
+            });
+            let ui_ms = t.elapsed().as_secs_f64() * 1e3;
+            eprintln!("{label}: ui {ui_ms:.1} ms, stage {:.1} ms", stage_ms(app));
+        };
+        frame(&mut app, "empty frame");
+        let t = Instant::now();
+        app.open_document_in_new_tab(doc);
+        let synced = app.sync_opened_with_cast();
+        eprintln!("open + cast sync on the UI thread: {:.0} ms ({synced:?})", t.elapsed().as_secs_f64() * 1e3);
+        for i in 0..5 {
+            frame(&mut app, &format!("frame {i}"));
+        }
+        let Some(at) = std::env::var("BUZZ_OPEN_PROBE_FRAME").ok().and_then(|f| f.parse::<u32>().ok()) else { return };
+        app.editor.set_frame(at);
+        for i in 0..6 {
+            frame(&mut app, &format!("paused at {at}, redraw {i}"));
+        }
+        let mut times: Vec<f64> = (at + 1..at + 25)
+            .map(|f| {
+                app.editor.set_frame(f);
+                stage_ms(&mut app)
+            })
+            .collect();
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("playing on from {at}: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
+    }
 }

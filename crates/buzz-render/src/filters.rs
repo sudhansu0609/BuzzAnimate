@@ -35,6 +35,9 @@ struct Key {
     /// Where the artwork sits, quantised to a tenth of a unit. A shape nudged
     /// by a hundredth of a pixel does not need its blur rebuilding.
     place: (i64, i64),
+    /// The ops carry their colour: without it here, a blurred thing that faded
+    /// or was lit went on in the colour it was first drawn in.
+    colour: [u32; 4],
 }
 
 struct Entry {
@@ -121,6 +124,7 @@ impl FilterCache {
                 (bounds.x0 * 10.0).round() as i64,
                 (bounds.y0 * 10.0).round() as i64,
             ),
+            colour: color.components.map(f32::to_bits),
         };
 
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -215,8 +219,29 @@ pub fn draw_ops(builder: &mut SceneBuilder<'_>, ops: &[Op], projection: &Project
                     pen,
                 );
             }
+            Op::Fade { path, gradient, transform } => {
+                let bounds = buzz_geom::Shape::bounding_box(path);
+                let to_view = projection.as_affine().unwrap_or_else(|| crate::document::brush_projection(projection, bounds));
+                let mut gradient = (**gradient).clone();
+                if alpha != 1.0 {
+                    for stop in gradient.stops.0.iter_mut() {
+                        stop.color = fade(stop.color.to_alpha_color(), alpha).into();
+                    }
+                }
+                builder.fill_shape_gradient(&projection.map_path(path, tolerance), &gradient, to_view * *transform);
+            }
             Op::PushClip(path) => {
                 builder.push_clip(&projection.map_path(path, tolerance));
+                open += 1;
+            }
+            Op::PushGroup(room) | Op::PushErase(room) => {
+                let seen = projection.map_path(&buzz_geom::Shape::to_path(room, 1e-3), tolerance);
+                let seen = buzz_geom::Shape::bounding_box(&seen);
+                if matches!(op, Op::PushErase(_)) {
+                    builder.push_erase(seen);
+                } else {
+                    builder.push_isolation(seen);
+                }
                 open += 1;
             }
             Op::PopClip => {

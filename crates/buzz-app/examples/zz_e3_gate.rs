@@ -89,9 +89,11 @@ fn main() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&json!({"model": hearing.model, "hear_secs": hear_secs, "audio_secs": clip.duration_seconds(), "notes": hearing.notes, "lines": lines_json}))?);
         return Ok(());
     }
+    // PLAIN=1: talk and breath only, without the acting.
+    let acting = std::env::var("PLAIN").is_err().then_some(hearing.levels.as_slice());
     let undo_before = editor.doc.can_undo();
     let layers_before = editor.doc.scene().layers().len();
-    let report = editor.lip_sync_all_apply(&hearing.lines, &hearing.visemes, start, &Default::default())?;
+    let report = editor.lip_sync_all_apply(&hearing.lines, &hearing.visemes, start, &Default::default(), buzz_scene::Existing::Replace, acting)?;
     let layers_after = editor.doc.scene().layers().len();
     // One undo step: undoing once removes everything it wrote; redo restores it.
     editor.doc.undo();
@@ -99,7 +101,7 @@ fn main() -> anyhow::Result<()> {
     editor.doc.redo();
     let one_undo_step = layers_undone == layers_before && editor.doc.scene().layers().len() == layers_after;
     // Re-running replaces what it wrote (no second caption layer, same layer count).
-    let again = editor.lip_sync_all_apply(&hearing.lines, &hearing.visemes, start, &Default::default())?;
+    let again = editor.lip_sync_all_apply(&hearing.lines, &hearing.visemes, start, &Default::default(), buzz_scene::Existing::Replace, acting)?;
     let rerun_replaces = editor.doc.scene().layers().len() == layers_after && again.matched == report.matched;
     let scene = editor.doc.scene().clone();
     let mut ex = Exporter::new(&GpuPreference::Automatic)?;

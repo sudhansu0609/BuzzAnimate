@@ -1021,6 +1021,7 @@ impl Document {
     /// collapse into one undo step, so a drag is one Ctrl+Z rather than two
     /// hundred.
     pub fn edit(&mut self, label: impl Into<UndoLabel>, f: impl FnOnce(&mut Scene)) {
+        let label = label.into();
         let slot = &mut self.scenes[self.active];
         let before = slot.scene.clone();
         f(&mut slot.scene);
@@ -1035,6 +1036,14 @@ impl Document {
 
         // Nothing actually changed, so there is nothing to undo.
         if slot.scene.revision() == before.revision() {
+            return;
+        }
+        // Touched, and left exactly as it was (Bring to Front on the thing in
+        // front, Remove Tween where there is none): not a step either, or the
+        // next Ctrl+Z seemed to do nothing. Asked once, as a step would
+        // begin; not at every move of a drag.
+        if !slot.history.continues(&label) && slot.scene.is_the_same_film_as(&before) {
+            slot.scene = before;
             return;
         }
         // Equal Layer Lengths, inside this same undo step: undoing the edit
@@ -1126,6 +1135,11 @@ impl Document {
     /// End the current gesture so the next edit starts a fresh undo step.
     pub fn end_gesture(&mut self) {
         self.active_slot_mut().history.break_coalescing();
+    }
+
+    /// How many undo steps the open scene has.
+    pub fn undo_depth(&self) -> usize {
+        self.active_slot().history.undo_depth()
     }
 
     pub fn can_undo(&self) -> bool {

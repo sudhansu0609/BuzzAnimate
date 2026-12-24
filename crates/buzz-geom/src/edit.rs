@@ -49,7 +49,7 @@ impl StrokeStyle {
         }
     }
 
-    fn to_kurbo(self) -> Stroke {
+    pub fn to_kurbo(self) -> Stroke {
         Stroke::new(self.width.max(0.0))
             .with_join(self.join)
             .with_start_cap(self.start_cap)
@@ -101,11 +101,16 @@ pub fn dash_path(path: &BezPath, pattern: DashPattern, width: f64) -> BezPath {
     if pattern == DashPattern::Solid || !width.is_finite() || width <= 0.0 || path.elements().is_empty() {
         return path.clone();
     }
-    let (mut on, mut off) = match pattern {
+    let (on, off) = match pattern {
         DashPattern::Solid => unreachable!("returned above"),
         DashPattern::Dashed => (3.0 * width, 4.0 * width),
         DashPattern::Dotted => (0.01 * width, 2.0 * width - 0.01 * width),
     };
+    dash_lengths(path, on, off)
+}
+
+/// `path` in pieces `on` long with `off` between them, in its own units.
+pub fn dash_lengths(path: &BezPath, mut on: f64, mut off: f64) -> BezPath {
     let period = on + off;
     if period > 0.0 {
         let length = path_length(path, period / 1000.0);

@@ -125,7 +125,7 @@ pub fn bring(scene: &mut Scene, from: Option<&Scene>, candidate: &Candidate, at:
     let mut inside = None;
     if let ObjectKind::Instance(instance) = &mut object.kind
         && let Some(def) = scene.library().get(instance.symbol)
-        && def.kind.follows_parent_timeline()
+        && instance.kind_in(def).follows_parent_timeline()
         && !instance.sync_to_root
         && at < def.length()
     {

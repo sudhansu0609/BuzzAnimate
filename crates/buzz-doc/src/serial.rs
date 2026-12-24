@@ -237,7 +237,13 @@ use serde::{Deserialize, Serialize};
 ///   Absent in every older file and in any document that never added it.
 /// * **55** — a stroke's `dash` (Solid, Dashed, Dotted). Absent means Solid,
 ///   which is every stroke in every older file.
-pub const FORMAT_VERSION: u32 = 55;
+/// * **56** — an instance's `placed_as`: Graphic, Movie Clip or Button, where
+///   the copy is placed as something its symbol is not. Absent means as the
+///   symbol is, which is every instance in every older file. Its `last_frame`,
+///   and a stroke's `ends`, likewise only where they are not the default.
+///   From here a filter's numbers mean what Animate means by them; an older
+///   film's are turned into those that draw it as before (`drawn_as_before`).
+pub const FORMAT_VERSION: u32 = 56;
 
 /// Anything that can go wrong converting to or from the document model.
 #[derive(Debug, thiserror::Error)]
@@ -1161,10 +1167,74 @@ impl FilterDto {
         };
 
         Ok(buzz_scene::Filter {
-            kind,
+            kind: if OLD_FILTERS.get() { drawn_as_before(kind) } else { kind },
             enabled: self.enabled,
         })
     }
+}
+
+thread_local! {
+    /// Is the file being read from before version 56? See [`drawn_as_before`].
+    static OLD_FILTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the file being read as old or not, and puts back what was marked.
+struct ReadingOldFilters(bool);
+
+impl ReadingOldFilters {
+    fn while_reading(version: u32) -> Self {
+        Self(OLD_FILTERS.replace(version < 56))
+    }
+}
+
+impl Drop for ReadingOldFilters {
+    fn drop(&mut self) {
+        OLD_FILTERS.set(self.0);
+    }
+}
+
+/// **A filter from a file before version 56, in the numbers that draw it as it
+/// was drawn then.** From 56 a filter's numbers mean what Animate means by
+/// them; films made before were looked at and adjusted with the old meaning,
+/// and must not change by being opened.
+///
+/// Then, a blur always reached Blur X past the edge, whatever its quality; a
+/// glow was full at the edge, not half; a bevel's sides were swapped; and
+/// Brightness was a percentage.
+fn drawn_as_before(kind: buzz_scene::FilterKind) -> buzz_scene::FilterKind {
+    use buzz_scene::FilterKind::*;
+    let mut kind = kind;
+    // Full at the edge is twice Animate's half, and never more than its colour.
+    let full = |strength: &mut f64, color: &mut Color| {
+        *color = color.multiply_alpha(strength.clamp(0.0, 1.0) as f32);
+        *strength = 2.0;
+    };
+    match &mut kind {
+        Blur { x, y, quality } => {
+            *x /= quality.reach();
+            *y /= quality.reach();
+        }
+        Glow { x, y, strength, color, inner, quality, .. } | DropShadow { x, y, strength, color, inner, quality, .. } => {
+            *x /= quality.reach();
+            *y /= quality.reach();
+            if !*inner {
+                full(strength, color);
+            }
+        }
+        Bevel { x, y, angle, quality, .. } => {
+            *x /= quality.reach();
+            *y /= quality.reach();
+            *angle += std::f64::consts::PI;
+        }
+        Adjust(adjust) => {
+            adjust.brightness = (adjust.brightness * 2.55).clamp(-100.0, 100.0);
+            if adjust.saturation > 0.0 {
+                adjust.saturation /= 3.0;
+            }
+        }
+        GradientMap(_) => {}
+    }
+    kind
 }
 
 /// An object's facing in space. Version 11.
@@ -1488,6 +1558,9 @@ pub struct LayerDto {
     /// The moods set on a character (see `Layer::moods`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moods: Vec<buzz_scene::mood::MoodSpan>,
+    /// How a character acts its lines (see `Layer::acting`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acting: Option<String>,
     /// A character's own traits (see `Layer::traits`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traits: Option<buzz_scene::mood::CharacterTraits>,
@@ -1570,6 +1643,14 @@ pub struct KeyframeDto {
     /// Written by the automation (breathing, a mood), not by hand.
     #[serde(default, skip_serializing_if = "is_false")]
     pub generated: bool,
+    /// Proof this keyframe is still exactly what the automation wrote
+    /// (KEEP_EDITS_AND_ACTING_PLAN A1). Stored as the runtime type, the same
+    /// judgement `tween`/`ease_curve` above make. `None`, and skipped, for
+    /// every keyframe a person's own edit ever touched — which is every
+    /// keyframe in a document saved before this existed, so such a document
+    /// saves byte-identically to today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<buzz_scene::GeneratedStamp>,
 }
 
 fn one_f32() -> f32 {
@@ -1616,6 +1697,10 @@ fn tween_is_absent(tween: &Tween) -> bool {
 
 fn is_normal_blend(blend: &PaintBlend) -> bool {
     *blend == PaintBlend::Normal
+}
+
+fn are_plain_ends(ends: &buzz_scene::StrokeEnds) -> bool {
+    *ends == buzz_scene::StrokeEnds::default()
 }
 
 fn is_solid_dash(dash: &buzz_scene::StrokeDash) -> bool {
@@ -1682,6 +1767,7 @@ fn camera_key_to_dto(k: &buzz_scene::CameraKey) -> CameraKeyDto {
         pitch: k.pitch,
         yaw: k.yaw,
         ease: k.ease,
+        tween: Some(k.tween),
     }
 }
 
@@ -1694,6 +1780,7 @@ fn camera_key_from_dto(dto: &CameraKeyDto) -> buzz_scene::CameraKey {
         pitch: dto.pitch,
         yaw: dto.yaw,
         ease: dto.ease,
+        tween: dto.tween.unwrap_or(true),
     }
 }
 
@@ -1719,6 +1806,11 @@ pub struct CameraKeyDto {
     /// which is what every camera written before this one did.
     #[serde(default, skip_serializing_if = "is_linear")]
     pub ease: buzz_scene::Easing,
+    /// Whether the camera moves on to the next key (user 2026-12-21: the
+    /// camera tweens only when tweened). Absent in older files: they moved
+    /// between every pair of keys, so absent reads as tweened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tween: Option<bool>,
 }
 
 fn is_linear(easing: &buzz_scene::Easing) -> bool {
@@ -2281,6 +2373,14 @@ pub enum ObjectKindDto {
         /// the instance playing as it always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sync_to_root: bool,
+        /// What this copy is placed as, when that differs from its symbol's
+        /// own type. Version 56; absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placed_as: Option<buzz_scene::SymbolKind>,
+        /// The frame it plays to, where that is not the symbol's end. Version
+        /// 56; absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_frame: Option<u32>,
     },
     /// Artwork rigged to a skeleton. Version 6.
     ///
@@ -2615,6 +2715,10 @@ pub struct StrokeDto {
     /// here so an old file round-trips byte-identical.
     #[serde(default, skip_serializing_if = "is_solid_dash")]
     pub dash: buzz_scene::StrokeDash,
+    /// Caps, corners and dash lengths; absent for a plain round line, which
+    /// is every line in every older file.
+    #[serde(default, skip_serializing_if = "are_plain_ends")]
+    pub ends: buzz_scene::StrokeEnds,
 }
 
 // ---------------------------------------------------------------------------
@@ -2903,6 +3007,7 @@ fn stroke_to_dto(s: &StrokeSpec) -> StrokeDto {
         hairline: s.hairline,
         swatch: s.swatch.map(|id| id.0),
         dash: s.dash,
+        ends: s.ends,
     }
 }
 
@@ -2921,6 +3026,7 @@ fn stroke_from_dto(
         hairline: s.hairline,
         swatch: s.swatch.map(buzz_scene::SwatchId),
         dash: s.dash,
+        ends: s.ends,
     })
 }
 
@@ -2961,6 +3067,7 @@ impl LayerDto {
             main_sound: layer.main_sound,
             cast_source: layer.cast_source.clone(),
             moods: layer.moods.clone(),
+            acting: layer.acting.clone(),
             traits: layer.traits,
             filters: layer.filters.iter().map(FilterDto::from_filter).collect(),
             length: layer.frames.length(),
@@ -2981,6 +3088,7 @@ impl LayerDto {
                     color: (!k.color.is_identity()).then_some(k.color),
                     alpha: 1.0,
                     generated: k.generated,
+                    stamp: k.stamp,
                     sound: k.sound.map(|s| SoundDto {
                         sound: s.sound.0,
                         sync: s.sync,
@@ -3038,6 +3146,7 @@ impl LayerDto {
         layer.main_sound = self.main_sound;
         layer.cast_source = self.cast_source.clone();
         layer.moods = self.moods.clone();
+        layer.acting = self.acting.clone();
         layer.traits = self.traits;
         layer.brightness = self.brightness;
         if let Some(t) = &self.tint {
@@ -3062,6 +3171,7 @@ impl LayerDto {
                 color: None,
                 alpha: 1.0,
                 generated: false,
+                stamp: None,
             }]
         } else {
             self.keyframes.clone()
@@ -3081,6 +3191,7 @@ impl LayerDto {
                 ease_curve: k.ease_curve.clone(),
                 color: k.color.unwrap_or_else(|| buzz_scene::ColorTransform::alpha(k.alpha)),
                 generated: k.generated,
+                stamp: k.stamp,
                 sound: k.sound.map(|s| buzz_scene::SoundRef {
                     sound: buzz_scene::SoundId(s.sound),
                     sync: s.sync,
@@ -3398,6 +3509,7 @@ impl DocumentDto {
             });
         }
 
+        let _filters = ReadingOldFilters::while_reading(self.format_version);
         let mut scene = Scene::empty();
         // Installed before anything is converted, so a fill can resolve
         // against it as the layers are read.
@@ -3663,6 +3775,8 @@ impl ObjectDto {
                 first_frame: i.first_frame,
                 loop_mode: i.loop_mode,
                 sync_to_root: i.sync_to_root,
+                placed_as: i.placed_as,
+                last_frame: i.last_frame,
                 // The identity is the common case; leaving it out keeps a
                 // document full of plain instances readable.
                 color: (!i.color.is_identity()).then_some(ColorTransformDto {
@@ -3830,11 +3944,15 @@ impl ObjectDto {
                 loop_mode,
                 color,
                 sync_to_root,
+                placed_as,
+                last_frame,
             } => ObjectKind::Instance(SymbolInstance {
                 symbol: SymbolId(*symbol),
                 first_frame: *first_frame,
                 loop_mode: *loop_mode,
                 sync_to_root: *sync_to_root,
+                placed_as: *placed_as,
+                last_frame: *last_frame,
                 color: color.map_or_else(ColorTransform::default, |c| ColorTransform {
                     multiply: c.multiply,
                     add: c.add,
@@ -4043,6 +4161,21 @@ fn extra_views(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A camera key's tween flag survives a save; a key from an older file,
+    /// with no flag, reads as tweened (user 2026-12-21).
+    #[test]
+    fn a_camera_keys_tween_flag_is_saved_and_old_keys_read_tweened() {
+        let held = buzz_scene::CameraKey::new(4, buzz_geom::Point::new(1.0, 2.0));
+        let moved = buzz_scene::CameraKey { tween: true, ..held };
+        for key in [held, moved] {
+            let json = serde_json::to_string(&camera_key_to_dto(&key)).unwrap();
+            let back = camera_key_from_dto(&serde_json::from_str(&json).unwrap());
+            assert_eq!(back, key);
+        }
+        let old: CameraKeyDto = serde_json::from_str(r#"{"frame":0,"x":1.0,"y":2.0,"zoom":1.0,"rotation":0.0}"#).unwrap();
+        assert!(camera_key_from_dto(&old).tween);
+    }
     use buzz_geom::{Point, Shape as _};
     use buzz_scene::Tween;
     use kurbo::{Circle, Rect};
@@ -4197,6 +4330,31 @@ mod tests {
         assert_eq!(back.shadow_layer(), scene.shadow_layer());
     }
 
+    /// Caps, corners and dash lengths come back; a plain line writes none.
+    #[test]
+    fn a_strokes_ends_round_trip_and_a_plain_line_writes_nothing() {
+        use buzz_scene::{StrokeCap, StrokeEnds, StrokeJoin};
+        let mut scene = Scene::empty();
+        let layer = scene.add_layer("Art", LayerKind::Normal);
+        let mut shape = ShapeData::stroked(Rect::new(0.0, 0.0, 50.0, 50.0).to_path(1e-9), Color::BLACK, 3.0);
+        scene.add_shape(layer, shape.clone());
+        assert!(!serde_json::to_string(&DocumentDto::from_scene(&scene)).unwrap().contains("\"ends\""));
+        let ends = StrokeEnds { cap: StrokeCap::None, join: StrokeJoin::Miter, miter: 7.5, dash: [12.0, 8.0] };
+        shape.stroke.as_mut().unwrap().ends = ends;
+        scene.add_shape(layer, shape);
+        let back = DocumentDto::from_scene(&scene).to_scene().unwrap();
+        let found: Vec<StrokeEnds> = back
+            .layers()
+            .iter()
+            .flat_map(|l| l.objects_at(0))
+            .filter_map(|o| match &o.kind {
+                buzz_scene::ObjectKind::Shape(s) => s.stroke.as_ref().map(|s| s.ends),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, [StrokeEnds::default(), ends]);
+    }
+
     /// A Solid stroke writes no `dash` key at all — old files stay
     /// byte-identical — and Dashed/Dotted round-trip to the same kind.
     #[test]
@@ -4298,6 +4456,57 @@ mod tests {
         assert_eq!(frames.color_at(16), buzz_scene::ColorTransform::brightness(-0.5));
     }
 
+    /// **A2's stamp survives save and load** (KEEP_EDITS_AND_ACTING_PLAN A1,
+    /// `wrote` added by R4), and a document with no stamped keyframe at all —
+    /// every document saved before this existed — writes nothing new for it.
+    #[test]
+    fn a_keyframes_stamp_round_trips() {
+        let mut scene = Scene::empty();
+        let layer = scene.add_layer("Arm", LayerKind::Normal);
+        scene.update_layer(layer, |l| {
+            l.frames.insert_frame(19);
+            l.frames.insert_keyframe(10);
+        });
+        let plain = DocumentDto::from_scene(&scene);
+        for key in plain.layers.iter().flat_map(|l| l.keyframes.iter()) {
+            let json = serde_json::to_string(key).unwrap();
+            assert!(!json.contains("stamp"), "a plain keyframe writes no stamp: {json}");
+        }
+
+        let stamp = buzz_scene::GeneratedStamp {
+            hash: 0xABCD_1234,
+            placed: Some([1.0, 0.0, 0.0, 1.0, 5.0, -2.0]),
+            wrote: Some([1.0, 0.0, 0.0, 1.0, 3.0, -1.0]),
+        };
+        scene.update_layer(layer, |l| {
+            let k = l.frames.keyframes_mut().iter_mut().find(|k| k.start == 10).unwrap();
+            k.generated = true;
+            k.stamp = Some(stamp);
+        });
+        let dto = DocumentDto::from_scene(&scene);
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(json.contains("\"stamp\""), "a stamped keyframe writes one: {json}");
+        assert!(json.contains("\"wrote\""), "and its wrote field: {json}");
+        let back = dto.to_scene().unwrap();
+        let back_key = back.layers().get(layer).unwrap().frames.keyframe_at(10).unwrap();
+        assert!(back_key.generated);
+        assert_eq!(back_key.stamp, Some(stamp));
+
+        // No `wrote` at all (A1-era stamp, or a non-root/body key) saves
+        // without it, same as `placed` already did.
+        let no_wrote = buzz_scene::GeneratedStamp { wrote: None, ..stamp };
+        scene.update_layer(layer, |l| {
+            let k = l.frames.keyframes_mut().iter_mut().find(|k| k.start == 10).unwrap();
+            k.stamp = Some(no_wrote);
+        });
+        let dto = DocumentDto::from_scene(&scene);
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(!json.contains("\"wrote\""), "no wrote field when there is none: {json}");
+        let back = dto.to_scene().unwrap();
+        let back_key = back.layers().get(layer).unwrap().frames.keyframe_at(10).unwrap();
+        assert_eq!(back_key.stamp, Some(no_wrote));
+    }
+
     /// A keyframe written by the alpha-only build of the same day opens with
     /// that alpha as its colour effect.
     #[test]
@@ -4345,6 +4554,19 @@ mod tests {
         let layer = back.layers().get(folder).unwrap();
         assert_eq!(layer.moods, scene.layers().get(folder).unwrap().moods);
         assert_eq!(layer.traits, scene.layers().get(folder).unwrap().traits);
+    }
+
+    /// Acting is kept with its character, and a document without any says nothing about it.
+    #[test]
+    fn a_characters_acting_round_trips_and_is_silent_when_absent() {
+        let mut scene = Scene::empty();
+        let folder = scene.add_layer("Raju", buzz_scene::LayerKind::Folder);
+        let plain = serde_json::to_string(&DocumentDto::from_scene(&scene)).unwrap();
+        assert!(!plain.contains("acting"), "{plain}");
+        scene.update_layer(folder, |l| l.acting = Some("{\"track\":{}}".into()));
+        let text = serde_json::to_string(&DocumentDto::from_scene(&scene)).unwrap();
+        let back: DocumentDto = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.to_scene().unwrap().layers().get(folder).unwrap().acting.as_deref(), Some("{\"track\":{}}"));
     }
 
     #[test]
@@ -5202,6 +5424,37 @@ mod tests {
         assert_eq!(back.layers().get(layer).unwrap().filters.len(), 1);
     }
 
+    /// **A film made before filters were Animate's keeps its look**: the same
+    /// softness and the same full edge, in the new numbers — once, not again
+    /// when it has been saved as a new file.
+    #[test]
+    fn an_older_films_filters_are_read_as_they_were_drawn() {
+        use buzz_scene::{Filter, FilterKind, Quality};
+        let mut scene = Scene::default();
+        let layer = scene.layers().iter().next().unwrap().id;
+        scene.update_layer(layer, |l| {
+            l.filters = vec![
+                Filter::new(FilterKind::Blur { x: 3.0, y: 2.0, quality: Quality::Low }),
+                Filter::new(FilterKind::Glow { x: 9.0, y: 9.0, strength: 0.5, color: Color::WHITE, inner: false, knockout: false, quality: Quality::High }),
+            ];
+        });
+        let filters = |s: &Scene| s.layers().get(layer).unwrap().filters.clone();
+        let mut dto = DocumentDto::from_scene(&scene);
+        assert_eq!(filters(&dto.to_scene().unwrap()), filters(&scene), "a new file is read as it is");
+        dto.format_version = 55;
+        let old = dto.to_scene().unwrap();
+        assert_eq!(filters(&old)[0].kind, FilterKind::Blur { x: 6.0, y: 4.0, quality: Quality::Low });
+        assert!((filters(&old)[0].kind.reach() - 3.0).abs() < 1e-9 && (filters(&old)[1].kind.reach() - 9.0).abs() < 1e-9);
+        let FilterKind::Glow { strength, color, .. } = &filters(&old)[1].kind else { panic!() };
+        assert!(*strength == 2.0 && (color.components[3] - 0.5).abs() < 0.01);
+        // Saved as a new file it is written as it now is, and not read twice
+        // over. (A colour is kept to a 255th, so it is compared once saved.)
+        let saved = DocumentDto::from_scene(&old).to_scene().unwrap();
+        assert_eq!(filters(&saved)[0], filters(&old)[0]);
+        assert_eq!(filters(&DocumentDto::from_scene(&saved).to_scene().unwrap()), filters(&saved));
+        assert!((filters(&saved)[1].kind.reach() - 9.0).abs() < 1e-9);
+    }
+
     /// A document from before filters existed has no such field, and must load
     /// with none rather than refusing.
     #[test]
@@ -5391,6 +5644,7 @@ mod tests {
             for object in l.frames.objects_at_mut(0).expect("keyframe 0 exists") {
                 if let ObjectKind::Instance(i) = &mut Arc::make_mut(object).kind {
                     i.first_frame = 3;
+                    i.last_frame = Some(9);
                     i.loop_mode = LoopMode::PlayOnce;
                     i.color = ColorTransform::alpha(0.4);
                 }
@@ -5436,7 +5690,7 @@ mod tests {
         let (_, object) = back.find_object(instance).expect("instance preserved");
         let i = object.instance().expect("still an instance");
         assert_eq!(i.symbol, symbol);
-        assert_eq!(i.first_frame, 3);
+        assert_eq!((i.first_frame, i.last_frame), (3, Some(9)));
         assert_eq!(i.loop_mode, LoopMode::PlayOnce);
         assert!(!i.color.is_identity(), "the colour effect was dropped");
 

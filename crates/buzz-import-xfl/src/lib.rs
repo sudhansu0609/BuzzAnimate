@@ -28,6 +28,8 @@
 //! what did not come across instead of hunting for it.
 
 pub mod edge;
+mod filters;
+mod text;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -471,6 +473,9 @@ fn build_with_media(
     mut read_media: impl FnMut(MediaRoot, &str) -> Result<Option<Vec<u8>>, ImportError>,
 ) -> Result<(Scene, ImportReport), ImportError> {
     let mut scene = Scene::empty();
+    // The film opens looking as it was drawn: BuzzAnimate's own shadows under
+    // characters start off here. The Lights panel turns them on.
+    scene.lights_mut().no_character_shadows = true;
     let mut report = ImportReport::default();
     let mut ids = IdSource::default();
     // Decode each bitmap once; stage and symbol placements share its pixels.
@@ -603,17 +608,25 @@ fn build_with_media(
     // So names and ids are collected first, from every file, and only then are
     // the timelines read — by which point every symbol can see every other,
     // whatever order the archive happens to store them in.
-    let mut by_name: HashMap<String, SymbolId> = HashMap::new();
+    let mut by_name = SymbolsByName::new();
     let mut pending: Vec<(&String, &String, SymbolId)> = Vec::new();
     for (path, xml) in library_files {
-        let id = SymbolId(ids.take());
-        for key in library_keys(xml, path) {
-            // First writer wins: a name that appears twice keeps the symbol
-            // whose own file is named after it, rather than a later
-            // like-named one from another folder.
-            by_name.entry(key).or_insert(id);
+        pending.push((path, xml, SymbolId(ids.take())));
+    }
+    // **Every symbol's own path before anybody's short name** (2026-12-24).
+    // Pasting between films makes Animate keep a second `leaf1` in a
+    // "Duplicate Items Folder"; read first, that one took the bare name
+    // `leaf1` as its short form, and every use of the real `leaf1` in the
+    // main library drew the other artwork. The short form is only for a
+    // document that refers to a symbol by it, when nothing is called that.
+    let keys: Vec<(LibraryKeys, SymbolKind)> =
+        pending.iter().map(|(path, xml, _)| (library_keys(xml, path), library_kind(xml))).collect();
+    for rank in 0..3 {
+        for ((key, kind), (_, _, id)) in keys.iter().zip(&pending) {
+            for name in &key[rank] {
+                by_name.entry(name.clone()).or_insert((*id, *kind));
+            }
         }
-        pending.push((path, xml, id));
     }
 
     for (path, xml, id) in pending {
@@ -644,6 +657,33 @@ fn build_with_media(
         more.reserve_ids_above(ids.next);
     }
     Ok((scene, report))
+}
+
+/// Every library symbol by each name it answers to, with its own type.
+type SymbolsByName = HashMap<String, (SymbolId, SymbolKind)>;
+
+/// The `symbolType` of a library symbol or of a placed copy; a movie clip when
+/// Animate writes none.
+fn symbol_kind(attrs: &HashMap<String, String>) -> SymbolKind {
+    match attrs.get("symbolType").map(String::as_str) {
+        Some("button") => SymbolKind::Button,
+        Some("graphic") => SymbolKind::Graphic,
+        _ => SymbolKind::MovieClip,
+    }
+}
+
+/// A library file's own `symbolType`, read from its first element.
+fn library_kind(xml: &str) -> SymbolKind {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.name().as_ref() == b"DOMSymbolItem" => {
+                return symbol_kind(&attributes(&e));
+            }
+            Ok(Event::Start(_) | Event::Empty(_) | Event::Eof) | Err(_) => return SymbolKind::MovieClip,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// The name of every top-level `<DOMTimeline>` — Animate's scenes — in order.
@@ -780,6 +820,38 @@ fn attr_u32(attrs: &HashMap<String, String>, key: &str, default: u32) -> u32 {
 }
 
 /// A style's `index` attribute. XFL numbers styles from one.
+/// `path` with every part that ends where it began closed.
+fn closed_up(path: buzz_geom::BezPath) -> buzz_geom::BezPath {
+    use buzz_geom::PathEl;
+    let mut out = buzz_geom::BezPath::new();
+    let mut start = None;
+    let mut last = None;
+    let end = |out: &mut buzz_geom::BezPath, start: Option<buzz_geom::Point>, last: Option<buzz_geom::Point>| {
+        if let (Some(a), Some(b)) = (start, last)
+            && a.distance(b) < 0.03
+        {
+            out.close_path();
+        }
+    };
+    for el in path.elements() {
+        match el {
+            PathEl::MoveTo(p) => {
+                end(&mut out, start, last);
+                start = Some(*p);
+                last = None;
+            }
+            PathEl::ClosePath => last = None,
+            el => last = el.end_point(),
+        }
+        out.push(*el);
+    }
+    end(&mut out, start, last);
+    out
+}
+
+/// Solid, dashed or dotted, and its caps, corners and dash lengths.
+type LineLook = (buzz_scene::StrokeDash, buzz_scene::StrokeEnds);
+
 fn attr_index(attrs: &HashMap<String, String>) -> u32 {
     attrs
         .get("index")
@@ -1110,11 +1182,12 @@ fn parse_motion_object(xml: &str, report: &mut ImportReport) -> MotionObject {
 /// skewX = radians(Rotation_Z + Skew_X)      skewY = radians(Rotation_Z + Skew_Y)
 /// a = (Scale_X/100)·cos(skewY)   b = (Scale_X/100)·sin(skewY)
 /// c = -(Scale_Y/100)·sin(skewX)  d =  (Scale_Y/100)·cos(skewX)
-/// tx = instance.tx + Motion_X    ty = instance.ty + Motion_Y
 /// ```
 ///
+/// and the transformation point lands on `instance · point + (Motion_X, Motion_Y)`.
+///
 /// `Motion_X`/`Motion_Y` are 0 at every span's own rest keyframe in both
-/// evidence files, so `instance.tx, instance.ty` is exactly the anchor
+/// evidence files, so the instance's own placement is exactly what
 /// `Motion_X`/`Motion_Y` measures its own move from.
 fn bake_motion_object(
     frame: &PendingFrame,
@@ -1124,7 +1197,6 @@ fn bake_motion_object(
     let Some(base) = frame.objects.first() else {
         return Vec::new();
     };
-    let base_coeffs = base.transform.as_coeffs();
     let frame_count = frame.duration.max(1);
     let ticks_per_frame = if frame_count > 0 && motion.ticks_total > 0.0 {
         motion.ticks_total / frame_count as f64
@@ -1138,6 +1210,11 @@ fn bake_motion_object(
         report.note_unsupported("motion tween Z-depth (3D)");
     }
 
+    // Turned and scaled **about the transformation point**, which stays where
+    // the instance has it (2026-12-24, measured against Animate): about the
+    // symbol's own corner, a turned eyebrow slid up the forehead.
+    let pivot = base.pivot.unwrap_or(buzz_geom::Point::ORIGIN);
+    let anchor = base.transform * pivot;
     let compose = |tick: f64| -> Affine {
         let motion_x = motion.value_at("Motion_X", tick, 0.0);
         let motion_y = motion.value_at("Motion_Y", tick, 0.0);
@@ -1148,14 +1225,15 @@ fn bake_motion_object(
         let scale_y = motion.value_at("Scale_Y", tick, 100.0) / 100.0;
         let angle_x = (rotation + skew_x).to_radians();
         let angle_y = (rotation + skew_y).to_radians();
-        Affine::new([
+        let shape = Affine::new([
             scale_x * angle_y.cos(),
             scale_x * angle_y.sin(),
             -scale_y * angle_x.sin(),
             scale_y * angle_x.cos(),
-            base_coeffs[4] + motion_x,
-            base_coeffs[5] + motion_y,
-        ])
+            0.0,
+            0.0,
+        ]);
+        Affine::translate((anchor.x + motion_x, anchor.y + motion_y)) * shape * Affine::translate(-pivot.to_vec2())
     };
 
     let one_keyframe = |start: u32, tick: f64, label: Option<String>, sound: Option<SoundRef>, tween: Tween| {
@@ -1165,6 +1243,7 @@ fn bake_motion_object(
             // Animate has no keyframe colour effect; every imported keyframe is plain.
             color: buzz_scene::ColorTransform::default(),
             generated: false,
+            stamp: None,
             start,
             objects: std::sync::Arc::new(vec![std::sync::Arc::new(object)]),
             label,
@@ -1294,7 +1373,7 @@ impl CameraCapture {
 fn parse_document(
     xml: &str,
     scene: &mut Scene,
-    symbols: &HashMap<String, SymbolId>,
+    symbols: &SymbolsByName,
     bitmaps: &BitmapMap,
     sounds: &SoundMap,
     ids: &mut IdSource,
@@ -1314,6 +1393,7 @@ fn parse_document(
         ..Default::default()
     };
     let mut camera = CameraCapture::default();
+    let mut depth = DepthCapture::default();
     let mut open_elements = 0usize;
     // Symbol timelines live in LIBRARY and are parsed separately. Here each
     // top-level `<DOMTimeline>` is one of Animate's scenes, and only the
@@ -1358,6 +1438,7 @@ fn parse_document(
                             if mine {
                                 let attrs = attributes(e);
                                 camera.enabled = attr_bool(&attrs, "cameraLayerEnabled", false);
+                                depth.enabled = attr_bool(&attrs, "layerDepthEnabled", false);
                             }
                         }
                     } else if is_start {
@@ -1377,6 +1458,7 @@ fn parse_document(
                             attr_f64(&attrs, "height", 400.0),
                         );
                         stage.frame_rate = attr_f64(&attrs, "frameRate", 24.0);
+                        depth.angle = attrs.get("viewAngle3D").and_then(|v| v.parse().ok());
                         // Animate leaves the attribute off for its default
                         // white stage (sampleNaming.fla); black opened it dark.
                         stage.background = if attrs.contains_key("backgroundColor") {
@@ -1389,6 +1471,7 @@ fn parse_document(
                         timeline_depth += 1;
                         if timeline_depth == 1 {
                             camera.enabled = attr_bool(&attrs, "cameraLayerEnabled", false);
+                                depth.enabled = attr_bool(&attrs, "layerDepthEnabled", false);
                         }
                     }
                     "DOMLayer" if timeline_depth <= 1 => {
@@ -1409,6 +1492,9 @@ fn parse_document(
                                 attrs.get("tweenType").map(String::as_str) == Some("motion");
                         } else {
                             context.begin_frame(&attrs, report);
+                            // The layer being read is pushed when it ends.
+                            let z = attr_f64(&attrs, "frameZDepth", 0.0);
+                            depth.frames.push((layers.len(), attr_u32(&attrs, "index", 0), z));
                         }
                     }
                     // **A Motion Tween's own nested document.** Parsed with a
@@ -1423,6 +1509,9 @@ fn parse_document(
                             let motion = parse_motion_object(&xml[start..start + rel_end], report);
                             context.begin_motion_object(motion);
                         }
+                    }
+                    "characters" if timeline_depth <= 1 => {
+                        context.read_characters(xml, reader.buffer_position() as usize);
                     }
                     _ if timeline_depth <= 1 => {
                         if camera.active {
@@ -1453,6 +1542,9 @@ fn parse_document(
                 }
                 // A custom ease's points are only complete once its own
                 // closing tag arrives.
+                if matches!(name.as_str(), "DOMStaticText" | "DOMDynamicText" | "DOMInputText") && timeline_depth <= 1 {
+                    context.finish_text(ids);
+                }
                 if name == "CustomEase" && timeline_depth <= 1 {
                     context.end_custom_ease();
                 }
@@ -1469,6 +1561,9 @@ fn parse_document(
     if !camera.keys.is_empty() {
         let track = scene.camera_mut();
         track.enabled = camera.enabled;
+        // Animate's camera thickens lines as it closes in; without this the
+        // stripes on a car came out a third of their width in a close shot.
+        track.lines_follow_zoom = true;
 
         // **A camera keyframe that is not tweened holds until the next one.**
         // Ours interpolate between every pair of keys, which is right for a
@@ -1480,7 +1575,8 @@ fn parse_document(
         // rather than in a rule somebody has to remember.
         for (index, (key, tweened)) in camera.keys.iter().enumerate() {
             report.camera_keys += 1;
-            track.set_key(*key);
+            // The file's own tween flag, now that a camera key carries one.
+            track.set_key(buzz_scene::CameraKey { tween: *tweened, ..*key });
 
             let Some((next, _)) = camera.keys.get(index + 1) else {
                 continue;
@@ -1493,7 +1589,7 @@ fn parse_document(
         }
     }
 
-    resolve_layer_parents(&mut layers, report);
+    resolve_layer_parents(&mut layers, &symbols.values().copied().collect(), report);
 
     // **The file's order is the timeline's order, top first.** This was read
     // backwards for five phases and the list was being reversed, which put
@@ -1516,11 +1612,103 @@ fn parse_document(
             rig_prop_by_frame: Vec::new(),
         });
     }
+    let mut drawn: Vec<Layer> = Vec::with_capacity(layers.len());
+    let followed: std::collections::HashSet<LayerId> = layers.iter().filter_map(|p| p.layer.follows).collect();
     for (index, pending) in layers.into_iter().enumerate() {
         report.layers += 1;
-        scene.edit_layers().insert(index, pending.layer);
+        depth.place(index, pending.layer, &followed, &mut drawn, ids, report);
+    }
+    if drawn.iter().any(|l| l.depth != 0.0) {
+        scene.camera_mut().lines_follow_zoom = true;
+        // Nearer is in front there, wherever the layer is in the list: fog
+        // below the people in the timeline still drifts over them.
+        scene.stage_mut().sort_by_depth = true;
+        // How strongly depth tells: the distance the eye stands from the stage,
+        // which Animate keeps as the angle the stage's width fills.
+        let half = depth.angle.filter(|a: &f64| *a > 1.0 && *a < 179.0).map(|a| (a.to_radians() / 2.0).tan());
+        if let Some(half) = half {
+            scene.camera_mut().focal_distance = scene.stage().size.width / 2.0 / half;
+        }
+    }
+    for (index, layer) in drawn.into_iter().enumerate() {
+        scene.edit_layers().insert(index, layer);
     }
     Ok(())
+}
+
+/// **Animate's Layer Depth** (2026-12-24: read for the first time; a figure
+/// pushed towards the camera arrived a sixth too small and in the wrong place).
+///
+/// Animate keeps the depth on every keyframe, and ours is one number for the
+/// whole layer. A layer whose keyframes stand at several depths therefore
+/// becomes one layer per depth, together in the same place in the stack, each
+/// holding the keyframes that stand there — so every frame is drawn at its own.
+#[derive(Default)]
+struct DepthCapture {
+    /// The timeline's own switch: with it off Animate ignores the numbers.
+    enabled: bool,
+    /// The document's `viewAngle3D`, in degrees.
+    angle: Option<f64>,
+    /// Layer (in document order), keyframe, depth.
+    frames: Vec<(usize, u32, f64)>,
+}
+
+impl DepthCapture {
+    fn place(
+        &self,
+        index: usize,
+        mut layer: Layer,
+        followed: &std::collections::HashSet<LayerId>,
+        out: &mut Vec<Layer>,
+        ids: &mut IdSource,
+        report: &mut ImportReport,
+    ) {
+        let at = |frame: u32| {
+            self.frames.iter().filter(|f| f.0 == index && f.1 <= frame).max_by_key(|f| f.1).map_or(0.0, |f| f.2)
+        };
+        // Each depth something is drawn at, and how many frames stand there.
+        let mut depths: Vec<(f64, u32)> = Vec::new();
+        let keys = layer.frames.keyframes();
+        for (i, key) in keys.iter().enumerate() {
+            if !self.enabled || key.objects.is_empty() {
+                continue;
+            }
+            let long = keys.get(i + 1).map_or(layer.frames.length(), |n| n.start).saturating_sub(key.start);
+            let z = at(key.start);
+            match depths.iter_mut().find(|d| (d.0 - z).abs() < 1e-6) {
+                Some(d) => d.1 += long,
+                None => depths.push((z, long)),
+            }
+        }
+        // A mask claims the layers under it, and a parent carries the ones
+        // hung off it: neither can be two layers, so it stands where it
+        // stands longest.
+        let whole = matches!(layer.kind, LayerKind::Normal | LayerKind::Masked) && !followed.contains(&layer.id);
+        if depths.len() > 1 && !whole {
+            report.note_unsupported(format!("layer depth that changes on {}", layer.name));
+        }
+        if depths.len() < 2 || !whole {
+            layer.depth = depths.iter().max_by_key(|d| d.1).map_or(0.0, |d| d.0);
+            out.push(layer);
+            return;
+        }
+        for (n, (z, _)) in depths.into_iter().enumerate() {
+            let mut one = layer.clone();
+            one.depth = z;
+            if n > 0 {
+                one.id = LayerId(ids.take());
+                one.name = format!("{} depth {}", layer.name, z.round());
+                report.layers += 1;
+            }
+            for key in one.frames.keyframes_mut() {
+                if key.objects.is_empty() && n == 0 || !key.objects.is_empty() && (at(key.start) - z).abs() < 1e-6 {
+                    continue;
+                }
+                *key = buzz_scene::Keyframe::new(key.start);
+            }
+            out.push(one);
+        }
+    }
 }
 
 /// A layer, plus the links it was written with, which cannot be resolved
@@ -1564,13 +1752,14 @@ struct PendingLayer {
 /// above it, exactly as a layer in a folder points at the folder. Waiting for
 /// `layerType="masked"` meant every mask in every real document claimed
 /// nothing and clipped nothing.
-fn resolve_layer_parents(layers: &mut [PendingLayer], report: &mut ImportReport) {
+fn resolve_layer_parents(layers: &mut [PendingLayer], kinds: &HashMap<SymbolId, SymbolKind>, report: &mut ImportReport) {
     let ids: Vec<LayerId> = layers.iter().map(|p| p.layer.id).collect();
     let is_folder: Vec<bool> = layers
         .iter()
         .map(|p| p.layer.kind == LayerKind::Folder)
         .collect();
     let is_mask: Vec<bool> = layers.iter().map(|p| p.layer.kind.is_mask()).collect();
+    let is_guide: Vec<bool> = layers.iter().map(|p| p.layer.kind == LayerKind::Guide).collect();
 
     for (index, pending) in layers.iter_mut().enumerate() {
         let Some(parent) = pending.parent_index else {
@@ -1585,6 +1774,26 @@ fn resolve_layer_parents(layers: &mut [PendingLayer], report: &mut ImportReport)
             pending.layer.parent = Some(ids[parent]);
         } else if is_mask[parent] && pending.layer.kind == LayerKind::Normal {
             pending.layer.kind = LayerKind::Masked;
+        } else if is_guide[parent] && pending.layer.kind == LayerKind::Normal {
+            // The same again for a motion guide (2026-12-24): what followed
+            // one came in as an ordinary layer and went straight.
+            pending.layer.kind = LayerKind::Guided;
+        }
+    }
+
+    // With no guide to turn with, Orient to Path does nothing in Animate; ours
+    // would turn the object towards where it is going.
+    for pending in layers.iter_mut().filter(|p| p.layer.kind != LayerKind::Guided) {
+        let turning: Vec<(u32, Tween)> = pending
+            .layer
+            .frames
+            .keyframes()
+            .iter()
+            .filter(|k| k.tween.orient_to_path)
+            .map(|k| (k.start, Tween { orient_to_path: false, ..k.tween }))
+            .collect();
+        for (start, tween) in turning {
+            pending.layer.frames.set_tween(start, tween);
         }
     }
 
@@ -1614,7 +1823,17 @@ fn resolve_layer_parents(layers: &mut [PendingLayer], report: &mut ImportReport)
         }
     }
 
-    bake_rig_offsets(layers, report);
+    bake_rig_offsets(layers, kinds, report);
+
+    // A layer with its eye off is off here in the video too; Animate, as it
+    // comes, leaves it out of the stage and puts it in the video.
+    for hidden in layers.iter().filter(|p| !p.layer.visible) {
+        let drawn = matches!(hidden.layer.kind, LayerKind::Normal | LayerKind::Mask { .. })
+            && hidden.layer.frames.keyframes().iter().any(|k| !k.objects.is_empty());
+        if drawn {
+            report.note_unsupported("hidden layer kept hidden: Animate still puts it in the video, turn its eye on to do the same");
+        }
+    }
 }
 
 /// Turn Animate's *relative* rig transforms into absolute ones, frame by
@@ -1663,9 +1882,7 @@ fn resolve_layer_parents(layers: &mut [PendingLayer], report: &mut ImportReport)
 ///
 /// The upshot: the character arrives posed exactly as Animate drew it **and**
 /// still rigged, so dragging a parent layer carries its children.
-fn bake_rig_offsets(layers: &mut [PendingLayer], report: &mut ImportReport) {
-    use std::collections::HashMap;
-
+fn bake_rig_offsets(layers: &mut [PendingLayer], kinds: &HashMap<SymbolId, SymbolKind>, report: &mut ImportReport) {
     let follows: HashMap<LayerId, LayerId> = layers
         .iter()
         .filter_map(|p| p.layer.follows.map(|f| (p.layer.id, f)))
@@ -1830,13 +2047,181 @@ fn bake_rig_offsets(layers: &mut [PendingLayer], report: &mut ImportReport) {
         }
 
         let length = layers[index].layer.frames.length();
-        layers[index].layer.frames = buzz_scene::LayerTimeline::from_parts(moved, length);
+        let as_stored = std::mem::replace(
+            &mut layers[index].layer.frames,
+            buzz_scene::LayerTimeline::from_parts(moved, length),
+        );
+        if !retargeted_this_layer {
+            keep_what_is_not_passed_on(layers, index, &as_stored, kinds, &|layers, at| {
+                let parent_world = inherited(layers, parent, at)
+                    * first_transform(&layers[parent_index].layer.frames, at).unwrap_or(parent_rest);
+                (parent_world, prop_at(&props, parent, at), inherited(layers, layers[index].layer.id, at))
+            });
+            child_props = layers[index]
+                .layer
+                .frames
+                .keyframes()
+                .iter()
+                .map(|k| (k.start, prop_at(&props, parent, k.start) * own_prop(&layers[index], k.start)))
+                .collect();
+        }
         props.insert(layers[index].layer.id, child_props);
         // **The link stays**, so dragging a parent layer in the editor still
         // carries its children.
         if retargeted_this_layer {
             report.retargeted_rig_layers += 1;
         }
+    }
+}
+
+/// **A part gets keyframes of its own where its parent turns and Animate does
+/// not pass the turn on.**
+///
+/// Our layers hand a child everything their parent does; Animate hands its
+/// shape only what `rigPropagationMatrix` says. A body that leans while its
+/// head stays upright is one keyframe on the head there, and the head leaned
+/// with the body here: ten pixels off its place at every lean (2026-12-24, a
+/// film against Animate's own picture). So wherever the two part, the child is
+/// keyed at its parents' keyframes with what puts it right, tweened as the
+/// parent is.
+///
+/// `around(layers, frame)` is the parent's world, what it passes on, and what
+/// our layers hand this child, on `frame`.
+#[allow(clippy::type_complexity, reason = "one caller")]
+fn keep_what_is_not_passed_on(
+    layers: &mut [PendingLayer],
+    index: usize,
+    as_stored: &buzz_scene::LayerTimeline,
+    kinds: &HashMap<SymbolId, SymbolKind>,
+    around: &dyn Fn(&[PendingLayer], u32) -> (Affine, Affine, Affine),
+) {
+    use buzz_scene::{LoopMode, TweenKind};
+    let length = as_stored.length();
+    // The keyframes of everything it hangs off.
+    let mut turns: Vec<u32> = Vec::new();
+    let mut chain = Vec::new();
+    let mut above = layers[index].layer.follows;
+    while let Some(id) = above.filter(|id| !chain.contains(id)) {
+        chain.push(id);
+        let Some(at) = layers.iter().position(|p| p.layer.id == id) else { break };
+        turns.extend(layers[at].layer.frames.keyframes().iter().map(|k| k.start));
+        above = layers[at].layer.follows;
+    }
+    turns.sort_unstable();
+    turns.dedup();
+    // A parent's tween running from `at`, if there is one.
+    let moving = |layers: &[PendingLayer], at: u32| {
+        chain.iter().filter_map(|id| layers.iter().find(|p| p.layer.id == *id)).find_map(|p| {
+            let key = p.layer.frames.keyframes().iter().rev().find(|k| k.start <= at)?;
+            (key.tween.kind != TweenKind::None).then(|| (key.tween, key.ease_curve.clone()))
+        })
+    };
+
+    let mut out: Vec<buzz_scene::Keyframe> = Vec::new();
+    let baked = layers[index].layer.frames.clone();
+    let keys = baked.keyframes();
+    let mut added = false;
+    for (i, key) in keys.iter().enumerate() {
+        out.push(key.clone());
+        let end = keys.get(i + 1).map_or(length, |k| k.start);
+        let eased = key.ease_curve.is_some() || key.tween.easing != buzz_scene::Easing::Linear;
+        let own_tween = key.tween.kind != TweenKind::None;
+        let backwards = key.objects.iter().any(|o| {
+            o.instance().is_some_and(|i| matches!(i.loop_mode, LoopMode::LoopReverse | LoopMode::PlayOnceReverse))
+        });
+        if key.objects.is_empty() || key.tween.kind == TweenKind::Shape || (own_tween && eased) || backwards {
+            continue;
+        }
+        // Where Animate has it on `at`, in what our layers hand it.
+        let right = |layers: &[PendingLayer], at: u32| -> Option<Vec<(ObjectId, Affine, Affine, buzz_geom::Point)>> {
+            let (world, passed_on, runtime) = around(layers, at);
+            if runtime.determinant().abs() < 1e-12 {
+                return None;
+            }
+            let (stored, drawn) = (as_stored.resolved_at(at), baked.resolved_at(at));
+            stored
+                .iter()
+                .map(|o| {
+                    let now = drawn.iter().find(|d| d.id == o.id)?.transform;
+                    let to = runtime.inverse() * rig_compose(world, o.transform, o.pivot, passed_on);
+                    Some((o.id, now, to, o.pivot.unwrap_or_default()))
+                })
+                .collect()
+        };
+        let mut wanted: Vec<(u32, Vec<(ObjectId, Affine, Affine, buzz_geom::Point)>)> = Vec::new();
+        for &at in turns.iter().filter(|t| **t > key.start && **t < end) {
+            match right(layers, at) {
+                Some(places) => wanted.push((at, places)),
+                None => break,
+            }
+        }
+        // Its artwork is not read yet; a transformation point stands in the
+        // middle of it, near enough, so the artwork is about twice that far.
+        let off = |places: &[(ObjectId, Affine, Affine, buzz_geom::Point)]| {
+            places
+                .iter()
+                .flat_map(|(_, now, to, pivot)| {
+                    let (w, h) = (pivot.x.abs().max(20.0), pivot.y.abs().max(20.0));
+                    [(-w, -h), (w, -h), (w, h), (-w, h)].map(|(x, y)| {
+                        let p = *pivot + buzz_geom::Vec2::new(x, y);
+                        (*now * p - *to * p).hypot()
+                    })
+                })
+                .fold(0.0f64, f64::max)
+        };
+        if !wanted.iter().any(|(_, places)| off(places) > 0.75) {
+            continue;
+        }
+        added = true;
+        // Only where it changes: a key standing between two just like it says
+        // nothing.
+        let same = |a: &[(ObjectId, Affine, Affine, buzz_geom::Point)], b: &[(ObjectId, Affine, Affine, buzz_geom::Point)]| {
+            a.iter().zip(b).all(|(a, b)| (0..6).all(|n| (a.2.as_coeffs()[n] - b.2.as_coeffs()[n]).abs() < 1e-3))
+        };
+        let own: Vec<_> = key.objects.iter().map(|o| (o.id, o.transform, o.transform, o.pivot.unwrap_or_default())).collect();
+        let kept: Vec<usize> = (0..wanted.len())
+            .filter(|&n| {
+                let before = if n == 0 { &own } else { &wanted[n - 1].1 };
+                let after = wanted.get(n + 1).map(|w| &w.1);
+                own_tween || !same(before, &wanted[n].1) || after.is_some_and(|a| !same(a, &wanted[n].1))
+            })
+            .collect();
+        let carry_tween = |layers: &[PendingLayer], k: &mut buzz_scene::Keyframe| {
+            if !own_tween && let Some((tween, curve)) = moving(layers, k.start) {
+                k.tween = tween;
+                k.ease_curve = curve;
+            }
+        };
+        carry_tween(layers, out.last_mut().expect("pushed above"));
+        for n in kept {
+            let (at, places) = &wanted[n];
+            let objects = key
+                .objects
+                .iter()
+                .map(|o| {
+                    let mut o = (**o).clone();
+                    if let Some(place) = places.iter().find(|p| p.0 == o.id) {
+                        o.transform = place.2;
+                    }
+                    // It plays on across the new keyframe.
+                    if let buzz_scene::ObjectKind::Instance(i) = &mut o.kind
+                        && i.placed_as.or(kinds.get(&i.symbol).copied()).is_some_and(|k| k.follows_parent_timeline())
+                        && i.loop_mode != LoopMode::SingleFrame
+                    {
+                        i.first_frame += at - key.start;
+                    }
+                    std::sync::Arc::new(o)
+                })
+                .collect();
+            let mut more = buzz_scene::Keyframe::new(*at);
+            more.objects = std::sync::Arc::new(objects);
+            (more.tween, more.color) = (key.tween, key.color);
+            carry_tween(layers, &mut more);
+            out.push(more);
+        }
+    }
+    if added {
+        layers[index].layer.frames = buzz_scene::LayerTimeline::from_parts(out, length);
     }
 }
 
@@ -2105,6 +2490,12 @@ struct FrameContext {
     /// An instance's `<color>` is open: the `<Color>` inside it is that
     /// instance's colour effect (alpha, tint, brightness, advanced).
     reading_color: bool,
+    /// A `<filters>` is open, and belongs to the last thing placed.
+    reading_filters: bool,
+    /// The same, for the keyframe itself: a `<frameColor>` is open.
+    reading_frame_color: bool,
+    /// The text field being read, if one is open.
+    text: Option<text::PendingText>,
     /// The open frame's `<SoundEnvelope>` has given its volume already.
     /// `<SoundEnvelopePoint>` can appear more than once, to shape the volume
     /// over the clip's length; only the first is read for now, so later ones
@@ -2143,7 +2534,7 @@ const XFL_GRADIENT_HALF_BOX: f64 = 819.2;
 struct ShapeStyleTable {
     fills: HashMap<u32, Paint>,
     /// Index to (paint, weight, dash).
-    strokes: HashMap<u32, (Paint, f64, buzz_scene::StrokeDash)>,
+    strokes: HashMap<u32, (Paint, f64, LineLook)>,
     /// Which style the elements now arriving belong to.
     ///
     /// `SolidColor` appears under both `FillStyle` and `StrokeStyle`, so the
@@ -2215,7 +2606,7 @@ impl ShapeStyleTable {
                     .strokes
                     .get(&index)
                     .map(|(_, w, d)| (*w, *d))
-                    .unwrap_or((1.0, buzz_scene::StrokeDash::Solid));
+                    .unwrap_or((1.0, LineLook::default()));
                 self.strokes.insert(index, (paint, width, dash));
             }
             None => {}
@@ -2228,13 +2619,13 @@ impl ShapeStyleTable {
                 .strokes
                 .get(&index)
                 .map(|(p, _, d)| (p.clone(), *d))
-                .unwrap_or((Paint::Solid(Color::BLACK), buzz_scene::StrokeDash::Solid));
+                .unwrap_or((Paint::Solid(Color::BLACK), LineLook::default()));
             self.strokes.insert(index, (paint, width, dash));
         }
     }
 
     /// Record the dash/dot style against whichever stroke is being read.
-    fn set_stroke_dash(&mut self, dash: buzz_scene::StrokeDash) {
+    fn set_stroke_dash(&mut self, dash: LineLook) {
         if let Some(StyleSlot::Stroke(index)) = self.current {
             let (paint, width) = self
                 .strokes
@@ -2363,6 +2754,8 @@ struct PendingFrame {
     /// `None` for every other kind of frame. `finish_frame` bakes it into
     /// ordinary per-frame keyframes instead of pushing this one frame as is.
     motion_object: Option<MotionObject>,
+    /// The keyframe's own colour effect, over everything on it.
+    color: buzz_scene::ColorTransform,
 }
 
 impl FrameContext {
@@ -2413,7 +2806,7 @@ impl FrameContext {
         let mut made = 0usize;
         let mut push = |path: buzz_geom::BezPath,
                         fill: Option<Paint>,
-                        stroke: Option<(Paint, f64, buzz_scene::StrokeDash)>| {
+                        stroke: Option<(Paint, f64, LineLook)>| {
                 if path.elements().is_empty() {
                     return;
                 }
@@ -2426,12 +2819,13 @@ impl FrameContext {
                             rule: buzz_geom::FillMode::NonZero,
                             swatch: None,
                         }),
-                        stroke: stroke.map(|(paint, width, dash)| StrokeSpec {
+                        stroke: stroke.map(|(paint, width, (dash, ends))| StrokeSpec {
                             paint,
                             width,
                             hairline: false,
                             swatch: None,
                             dash,
+                            ends,
                         }),
                         // No source format expresses build-up paint, so imported
                         // artwork always composites normally.
@@ -2460,7 +2854,10 @@ impl FrameContext {
                 .strokes
                 .get(&index)
                 .cloned()
-                .unwrap_or((Paint::Solid(Color::BLACK), 1.0, buzz_scene::StrokeDash::Solid));
+                .unwrap_or((Paint::Solid(Color::BLACK), 1.0, LineLook::default()));
+            // A line that comes back to where it began has a corner there, not
+            // two ends. Round ones look the same either way.
+            let path = if dash.1.cap != buzz_scene::StrokeCap::Round || dash.1.join != buzz_scene::StrokeJoin::Round { closed_up(path) } else { path };
             push(path, None, Some((paint, width, dash)));
         }
 
@@ -2525,6 +2922,7 @@ impl FrameContext {
             rig_parent: frame_rig_parent,
             rig_prop: attrs.get("rigPropagationMatrix").and_then(|v| parse_rig_propagation(v)),
             motion_object: None,
+            color: buzz_scene::ColorTransform::default(),
         });
         report.keyframes += 1;
     }
@@ -2533,7 +2931,7 @@ impl FrameContext {
         &mut self,
         name: &str,
         attrs: &HashMap<String, String>,
-        symbols: &HashMap<String, SymbolId>,
+        symbols: &SymbolsByName,
         ids: &mut IdSource,
         report: &mut ImportReport,
     ) {
@@ -2598,11 +2996,27 @@ impl FrameContext {
             "SolidStroke" | "DashedStroke" | "DottedStroke" | "RaggedStroke" | "StippleStroke"
             | "HatchedStroke" => {
                 self.styles.set_stroke_width(attr_f64(attrs, "weight", 1.0));
-                self.styles.set_stroke_dash(match name {
-                    "DashedStroke" => buzz_scene::StrokeDash::Dashed,
-                    "DottedStroke" => buzz_scene::StrokeDash::Dotted,
-                    _ => buzz_scene::StrokeDash::Solid,
-                });
+                use buzz_scene::{StrokeCap, StrokeDash, StrokeEnds, StrokeJoin};
+                let (dash, lengths) = match name {
+                    "DashedStroke" => (StrokeDash::Dashed, [attr_f64(attrs, "dash1", 6.0), attr_f64(attrs, "dash2", 6.0)]),
+                    "DottedStroke" => (StrokeDash::Dotted, [0.0, attr_f64(attrs, "dotSpace", 3.0)]),
+                    _ => (StrokeDash::Solid, [0.0; 2]),
+                };
+                let ends = StrokeEnds {
+                    cap: match attrs.get("caps").map(String::as_str) {
+                        Some("none") => StrokeCap::None,
+                        Some("square") => StrokeCap::Square,
+                        _ => StrokeCap::Round,
+                    },
+                    join: match attrs.get("joints").map(String::as_str) {
+                        Some("miter") => StrokeJoin::Miter,
+                        Some("bevel") => StrokeJoin::Bevel,
+                        _ => StrokeJoin::Round,
+                    },
+                    miter: attr_f64(attrs, "miterLimit", 3.0),
+                    dash: lengths,
+                };
+                self.styles.set_stroke_dash((dash, ends));
                 if !matches!(name, "SolidStroke" | "DashedStroke" | "DottedStroke") {
                     report.note_unsupported("a decorated stroke, imported as a plain one");
                 }
@@ -2675,7 +3089,7 @@ impl FrameContext {
                 // whichever was read first.
                 let short = library_name.rsplit('/').next().unwrap_or(library_name);
                 match symbols.get(library_name).or_else(|| symbols.get(short)) {
-                    Some(symbol) => {
+                    Some((symbol, own_kind)) => {
                         let mut object = Object::instance_of(ObjectId(ids.take()), *symbol);
                         // **How this instance plays.** Animate keeps it on the
                         // instance, not on the symbol: the same drawing placed
@@ -2687,12 +3101,20 @@ impl FrameContext {
                         // right and the pose was wrong.
                         if let buzz_scene::ObjectKind::Instance(placed) = &mut object.kind {
                             placed.first_frame = attr_u32(attrs, "firstFrame", 0);
+                            placed.last_frame = attrs.get("lastFrame").and_then(|f| f.parse().ok());
                             // Loop is Animate's default, and what it writes
                             // for everything else.
                             placed.loop_mode = attrs
                                 .get("loop")
                                 .and_then(|name| buzz_scene::LoopMode::from_animate_name(name))
                                 .unwrap_or_default();
+                            // Graphic, Movie Clip or Button is the copy's own
+                            // too, whatever the symbol is in the library.
+                            placed.place_as(symbol_kind(attrs), *own_kind);
+                        }
+                        match filters::blend(attrs) {
+                            Ok(blend) => object.blend = blend,
+                            Err(other) => report.note_unsupported(format!("blend mode {other}")),
                         }
                         frame.objects.push(std::sync::Arc::new(object));
                         report.instances += 1;
@@ -2723,7 +3145,41 @@ impl FrameContext {
                 report.shapes += 1;
                 self.placing = true;
             }
-            "DOMStaticText" | "DOMDynamicText" | "DOMInputText" => report.note_unsupported("text"),
+            "DOMStaticText" | "DOMDynamicText" | "DOMInputText" => {
+                self.text = Some(text::PendingText::new(attrs));
+            }
+            "DOMTextAttrs" => {
+                if let Some(text) = self.text.as_mut() {
+                    text.looks(attrs, parse_color(attrs, "fillColor", "alpha"));
+                }
+            }
+            "frameColor" => self.reading_frame_color = true,
+            "Color" if self.reading_frame_color => {
+                self.reading_frame_color = false;
+                frame.color = parse_color_effect(attrs);
+            }
+            // A keyframe's filter goes round everything on it at once: one
+            // glow round a man and his mat, not one each. Several things
+            // become a group for it to sit on.
+            "frameFilters" => {
+                if frame.objects.len() > 1 {
+                    let together = std::mem::take(&mut frame.objects);
+                    frame.objects.push(std::sync::Arc::new(Object::group(ObjectId(ids.take()), together)));
+                }
+                self.reading_filters = !frame.objects.is_empty();
+            }
+            "filters" => {
+                self.reading_filters = self.text.is_none();
+                if self.text.is_some() {
+                    report.note_unsupported("a filter on text");
+                }
+            }
+            name if self.reading_filters && name.ends_with("Filter") => {
+                match (filters::read(name, attrs), frame.objects.last_mut()) {
+                    (Some(filter), Some(last)) => std::sync::Arc::make_mut(last).filters.push(filter),
+                    _ => report.note_unsupported(format!("filter {name}")),
+                }
+            }
             "DOMVideoInstance" => report.note_unsupported("video"),
             // `DOMSoundItem` is a library item, read by the sound pass in
             // `build_with_media` before any frame is open — never a stage
@@ -2802,6 +3258,11 @@ impl FrameContext {
                     std::sync::Arc::make_mut(last).pivot = Some(buzz_geom::Point::new(x, y));
                 }
             }
+            "Matrix" if self.text.is_some() => {
+                if let Some(text) = self.text.as_mut() {
+                    text.place(parse_matrix(attrs));
+                }
+            }
             "Matrix" if self.shape_wants_matrix => {
                 // **A grouped shape's own placement.** Animate writes the
                 // group's matrix on the `<DOMGroup>` and again, already
@@ -2855,6 +3316,26 @@ impl FrameContext {
         }
     }
 
+    /// The text field's closing tag: it becomes text here.
+    fn finish_text(&mut self, ids: &mut IdSource) {
+        if let (Some(text), Some(frame)) = (self.text.take(), self.current.as_mut())
+            && let Some(object) = text.finish(|| ObjectId(ids.take()))
+        {
+            frame.objects.push(std::sync::Arc::new(object));
+        }
+    }
+
+    /// The words of a text run, read raw: the reader trims what it hands over,
+    /// and the spaces between two runs are part of the text.
+    fn read_characters(&mut self, xml: &str, from: usize) {
+        if let Some(text) = self.text.as_mut()
+            && let Some(raw) = xml.get(from..).and_then(|rest| rest.split_once("</characters>"))
+            && let Ok(words) = quick_xml::escape::unescape(raw.0)
+        {
+            text.says(&words);
+        }
+    }
+
     fn finish_frame(&mut self, report: &mut ImportReport) {
         // A well-formed file has already closed every `<CustomEase>` by now;
         // this only matters for one that reads truncated, so its points are
@@ -2873,16 +3354,17 @@ impl FrameContext {
         // here, once, rather than carried as a kind of tween the renderer
         // would have to understand forever after.
         if let Some(motion) = &frame.motion_object {
-            for keyframe in bake_motion_object(&frame, motion, report) {
+            for mut keyframe in bake_motion_object(&frame, motion, report) {
+                keyframe.color = frame.color;
                 self.keyframes.push(keyframe);
             }
             return;
         }
 
         self.keyframes.push(buzz_scene::Keyframe {
-            // Animate has no keyframe colour effect; every imported keyframe is plain.
-            color: buzz_scene::ColorTransform::default(),
+            color: frame.color,
             generated: false,
+            stamp: None,
             start: frame.start,
             objects: std::sync::Arc::new(frame.objects),
             label: frame.label,
@@ -2997,27 +3479,24 @@ fn link_tweened_objects(keyframes: &mut [buzz_scene::Keyframe]) {
 /// while the attribute is not. Both are offered as keys, along with the last
 /// segment of each, since a document written before the symbol was moved into
 /// a folder refers to it by the bare name.
-fn library_keys(xml: &str, path: &str) -> Vec<String> {
+///
+/// Best first: the symbol's own library path, the file's, then the short forms.
+fn library_keys(xml: &str, path: &str) -> LibraryKeys {
     let from_path = path
         .trim_start_matches("LIBRARY/")
         .trim_start_matches("library/")
         .trim_end_matches(".xml")
         .to_string();
-
-    let mut keys: Vec<String> = Vec::new();
-    for full in [library_name_of(xml), Some(from_path)]
-        .into_iter()
-        .flatten()
-    {
-        let short = full.rsplit('/').next().unwrap_or(&full).to_string();
-        for key in [full.clone(), short] {
-            if !key.is_empty() && !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-    }
+    let own = library_name_of(xml);
+    let short = |full: &String| full.rsplit('/').next().unwrap_or(full).to_string();
+    let shorts = own.iter().chain([&from_path]).map(short).collect();
+    let mut keys = [own.into_iter().collect(), vec![from_path], shorts];
+    keys.iter_mut().for_each(|k: &mut Vec<String>| k.retain(|name| !name.is_empty()));
     keys
 }
+
+/// See [`library_keys`].
+type LibraryKeys = [Vec<String>; 3];
 
 /// The `name` attribute of the file's `DOMSymbolItem`, without reading the
 /// timeline underneath it.
@@ -3046,7 +3525,7 @@ fn parse_symbol(
     xml: &str,
     path: &str,
     id: SymbolId,
-    symbols: &HashMap<String, SymbolId>,
+    symbols: &SymbolsByName,
     bitmaps: &BitmapMap,
     sounds: &SoundMap,
     ids: &mut IdSource,
@@ -3088,12 +3567,7 @@ fn parse_symbol(
                             let short = n.rsplit('/').next().unwrap_or(n);
                             symbol.name = short.to_string();
                         }
-                        symbol.kind = match attrs.get("symbolType").map(String::as_str) {
-                            Some("button") => SymbolKind::Button,
-                            Some("graphic") => SymbolKind::Graphic,
-                            // Animate's default when unspecified.
-                            _ => SymbolKind::MovieClip,
-                        };
+                        symbol.kind = symbol_kind(&attrs);
                     }
                     "DOMLayer" => {
                         context.flush_layer(&mut layers, report);
@@ -3109,11 +3583,17 @@ fn parse_symbol(
                             context.begin_motion_object(motion);
                         }
                     }
+                    "characters" => context.read_characters(xml, reader.buffer_position() as usize),
                     _ => context.element(&name, &attrs, symbols, ids, report),
                 }
             }
             Ok(Event::End(e)) if e.name().as_ref() == b"DOMShape" => {
                 context.finish_shape(ids, report);
+            }
+            Ok(Event::End(e))
+                if matches!(e.name().as_ref(), b"DOMStaticText" | b"DOMDynamicText" | b"DOMInputText") =>
+            {
+                context.finish_text(ids);
             }
             Ok(Event::End(e)) if e.name().as_ref() == b"CustomEase" => {
                 context.end_custom_ease();
@@ -3139,7 +3619,7 @@ fn parse_symbol(
 
     // A symbol's timeline has layer folders and masks just as the document's
     // does, and the same top-first order.
-    resolve_layer_parents(&mut layers, report);
+    resolve_layer_parents(&mut layers, &symbols.values().copied().collect(), report);
 
     if layers.is_empty() {
         layers.push(PendingLayer {
@@ -3160,6 +3640,147 @@ fn parse_symbol(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document of `layers`, with a `Box` symbol (60 square, a movie clip as
+    /// Animate writes one with no type), read as Animate's file.
+    fn film(attrs: &str, layers: &str) -> (Scene, ImportReport) {
+        let document = format!(
+            r##"<DOMDocument width="600" height="400" {attrs}><timelines><DOMTimeline name="Scene 1" layerDepthEnabled="true"><layers>{layers}</layers></DOMTimeline></timelines></DOMDocument>"##
+        );
+        build(&document, &[("LIBRARY/Box.xml".to_string(), box_symbol("Box", 60))]).expect("it reads")
+    }
+
+    fn box_symbol(name: &str, side: u32) -> String {
+        format!(
+            r##"<DOMSymbolItem name="{name}"><timeline><DOMTimeline name="{name}"><layers><DOMLayer name="a"><frames><DOMFrame index="0" duration="12"><elements>{}</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>"##,
+            square(0, side)
+        )
+    }
+
+    fn square(at: u32, side: u32) -> String {
+        let (a, b) = (at * 20, (at + side) * 20);
+        format!(
+            r##"<DOMShape><fills><FillStyle index="1"><SolidColor color="#C05030"/></FillStyle></fills><edges><Edge fillStyle1="1" edges="!{a} {a}|{b} {a}!{b} {a}|{b} {b}!{b} {b}|{a} {b}!{a} {b}|{a} {a}"/></edges></DOMShape>"##
+        )
+    }
+
+    fn placed(attrs: &str, inner: &str) -> String {
+        format!(r##"<DOMSymbolInstance libraryItemName="Box" {attrs}><matrix><Matrix tx="50" ty="40"/></matrix>{inner}</DOMSymbolInstance>"##)
+    }
+
+    fn one_frame(name: &str, attrs: &str, elements: &str, after: &str) -> String {
+        format!(r##"<DOMLayer name="{name}"><frames><DOMFrame index="0" duration="12" {attrs}><elements>{elements}</elements>{after}</DOMFrame></frames></DOMLayer>"##)
+    }
+
+    /// Imported films arrive as Animate shows them: no shadows of ours added.
+    #[test]
+    fn a_film_from_animate_gets_no_shadows_it_did_not_have() {
+        assert!(film("", &one_frame("a", "", &square(0, 10), "")).0.lights().no_character_shadows);
+    }
+
+    /// **A copy keeps the type it was placed as**, and says nothing where it
+    /// is its symbol's own.
+    #[test]
+    fn a_movie_clip_placed_as_a_graphic_is_a_graphic_here() {
+        let both = placed(r##"symbolType="graphic" firstFrame="3""##, "") + &placed("", "");
+        let (scene, _) = film("", &one_frame("men", "", &both, ""));
+        let layer = scene.layers().iter().next().unwrap();
+        let kinds: Vec<_> = layer.objects_at(0).iter().map(|o| o.instance().unwrap().placed_as).collect();
+        assert_eq!(kinds, [Some(SymbolKind::Graphic), None]);
+        let copy = layer.objects_at(0)[0].instance().unwrap();
+        assert_eq!(copy.resolve_frame(SymbolKind::MovieClip, 4, 12), 7, "it plays with the stage");
+    }
+
+    /// A blend mode and filters come with a copy, with Animate's own values
+    /// where the file leaves them out; one that is off comes switched off.
+    #[test]
+    fn blends_and_filters_come_in() {
+        use buzz_scene::{Blend, FilterKind, Quality};
+        let inner = r##"<filters><GlowFilter blurX="20" color="#0033CC" quality="3"/><BlurFilter isEnabled="false"/></filters>"##;
+        let (scene, report) = film("", &one_frame("a", "", &placed(r##"blendMode="multiply""##, inner), ""));
+        let layer = scene.layers().iter().next().unwrap();
+        let o = &layer.objects_at(0)[0];
+        assert_eq!(o.blend, Blend::Multiply);
+        assert_eq!(o.filters.len(), 2, "{:?}", report.unsupported);
+        let FilterKind::Glow { x, y, strength, color, quality, .. } = &o.filters[0].kind else { panic!("{:?}", o.filters[0]) };
+        assert_eq!((*x, *y, *strength, *quality), (20.0, 5.0, 1.0, Quality::High));
+        assert_eq!(color.to_rgba8().to_u8_array(), [0, 0x33, 0xCC, 255]);
+        assert!(o.filters[0].enabled && !o.filters[1].enabled);
+        let (_, report) = film("", &one_frame("a", "", &placed(r##"blendMode="invert""##, ""), ""));
+        assert!(!report.unsupported.is_empty(), "a mode there is none of here is owned up to");
+    }
+
+    /// A filter on a keyframe goes round all that is on it at once.
+    #[test]
+    fn a_keyframes_filter_goes_round_everything_on_it() {
+        let glow = r##"<frameFilters><GlowFilter blurX="25" blurY="25"/></frameFilters>"##;
+        for (men, name) in [(1, "alone"), (3, "together")] {
+            let (scene, _) = film("", &one_frame("men", "", &placed("", "").repeat(men), glow));
+            let objects = scene.layers().iter().next().unwrap().objects_at(0).to_vec();
+            assert_eq!(objects.len(), 1, "{name}");
+            assert_eq!(objects[0].filters.len(), 1, "{name}");
+            if men > 1 {
+                assert!(matches!(&objects[0].kind, buzz_scene::ObjectKind::Group(g) if g.len() == men));
+            }
+        }
+    }
+
+    /// **Layer Depth**: kept per keyframe there, so a layer standing at two
+    /// depths is two layers here; nearer is in front whatever the list says,
+    /// lines grow as the camera nears, and the angle of view sets how strongly
+    /// depth tells.
+    #[test]
+    fn layer_depth_comes_with_every_keyframe() {
+        let men = format!(
+            r##"<DOMLayer name="men"><frames><DOMFrame index="0" duration="6"><elements>{a}</elements></DOMFrame><DOMFrame index="6" duration="6" frameZDepth="-80"><elements>{a}</elements></DOMFrame></frames></DOMLayer>"##,
+            a = square(0, 10)
+        );
+        let fog = one_frame("fog", r##"frameZDepth="-40""##, &square(0, 30), "");
+        let (scene, _) = film(r##"viewAngle3D="90""##, &(men + &fog));
+        let depths: Vec<(f64, bool, bool)> = scene.layers().iter().map(|l| (l.depth, !l.objects_at(0).is_empty(), !l.objects_at(6).is_empty())).collect();
+        assert_eq!(depths, [(0.0, true, false), (-80.0, false, true), (-40.0, true, true)]);
+        assert!(scene.stage().sort_by_depth && scene.camera().lines_follow_zoom);
+        assert!((scene.camera().focal_distance - 300.0).abs() < 1e-6, "{}", scene.camera().focal_distance);
+        let front = |frame| scene.layers().drawable_at_by_depth(frame).last().unwrap().name.clone();
+        assert_eq!(front(0), "fog");
+        assert!(front(6).starts_with("men"));
+    }
+
+    /// A tint, a dimming or a fade set on a keyframe reaches the layer.
+    #[test]
+    fn a_keyframes_colour_effect_comes_in() {
+        let dim = r##"<frameColor><Color brightness="-0.65"/></frameColor>"##;
+        let (dimmed, _) = film("", &one_frame("a", "", &placed("", ""), dim));
+        let (plain, _) = film("", &one_frame("a", "", &placed("", ""), ""));
+        let first = |s: &Scene| format!("{:?}", s.layers().iter().next().unwrap().frames.keyframes()[0]);
+        assert_ne!(first(&dimmed), first(&plain));
+    }
+
+    /// Static text arrives as text that can still be edited.
+    #[test]
+    fn text_comes_in_as_text() {
+        let field = r##"<DOMStaticText left="2" width="120" height="30"><matrix><Matrix tx="70" ty="90"/></matrix><textRuns><DOMTextRun><characters>POLICE</characters><textAttrs><DOMTextAttrs size="24" face="Arial-BoldMT" fillColor="#FFFFFF"/></textAttrs></DOMTextRun></textRuns></DOMStaticText>"##;
+        let (scene, _) = film("", &one_frame("a", "", field, ""));
+        let objects = scene.layers().iter().next().unwrap().objects_at(0).to_vec();
+        let Some(text) = objects.first().and_then(|o| o.text.as_ref()) else { panic!("{objects:?}") };
+        assert_eq!((text.content.as_str(), text.size), ("POLICE", 24.0));
+        let at = objects[0].transform.translation();
+        assert!((at.x - 72.0).abs() < 3.0 && at.y > 90.0 && at.y < 125.0, "{at:?}");
+    }
+
+    /// Two symbols of one name in two folders stay two.
+    #[test]
+    fn symbols_of_one_name_in_two_folders_are_told_apart() {
+        let place = |name: &str| format!(r##"<DOMSymbolInstance libraryItemName="{name}"/>"##);
+        let layers = one_frame("a", "", &(place("one/man") + &place("two/man")), "");
+        let document = format!(r##"<DOMDocument><timelines><DOMTimeline name="S"><layers>{layers}</layers></DOMTimeline></timelines></DOMDocument>"##);
+        let (scene, _) = build(&document, &[
+            ("LIBRARY/one/man.xml".to_string(), box_symbol("one/man", 10)),
+            ("LIBRARY/two/man.xml".to_string(), box_symbol("two/man", 90)),
+        ]).unwrap();
+        let wide: Vec<f64> = scene.layers().iter().next().unwrap().objects_at(0).iter().map(|o| scene.resolved_bounds(o).width().round()).collect();
+        assert_eq!(wide, [10.0, 90.0]);
+    }
 
     /// Zip a set of named entries into `.fla` bytes.
     fn zip_up(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -3914,6 +4535,77 @@ mod tests {
         );
     }
 
+    /// A body that turns while its head stays upright: Animate hands the head
+    /// the body's place and not its turn, `rigPropagationMatrix` being still.
+    /// The head has one keyframe in the file, and leaned with the body here.
+    #[test]
+    fn a_part_stays_upright_when_its_parent_turns_and_the_turn_is_not_passed_on() {
+        const RIG: &str = r##"<DOMSymbolItem xmlns="http://ns.adobe.com/xfl/2008/" name="figure" symbolType="graphic">
+  <timeline><DOMTimeline name="figure"><layers>
+    <DOMLayer name="head" layerRiggingIndex="9"><frames>
+      <DOMFrame index="0" duration="30" parentLayerIndex="5"><elements>
+        <DOMSymbolInstance libraryItemName="part" symbolType="graphic" loop="loop">
+          <matrix><Matrix tx="10" ty="-20"/></matrix>
+          <transformationPoint><Point x="50" y="50"/></transformationPoint>
+        </DOMSymbolInstance>
+      </elements></DOMFrame>
+    </frames></DOMLayer>
+    <DOMLayer name="body" layerRiggingIndex="5"><frames>
+      <DOMFrame index="0" duration="10" tweenType="motion"><elements>
+        <DOMSymbolInstance libraryItemName="part" symbolType="graphic" loop="loop"><matrix><Matrix tx="300" ty="400"/></matrix></DOMSymbolInstance>
+      </elements></DOMFrame>
+      <DOMFrame index="10" duration="20"><elements>
+        <DOMSymbolInstance libraryItemName="part" symbolType="graphic" loop="loop"><matrix><Matrix a="0.8" b="0.6" c="-0.6" d="0.8" tx="300" ty="400"/></matrix></DOMSymbolInstance>
+      </elements></DOMFrame>
+    </frames></DOMLayer>
+  </layers></DOMTimeline></timeline>
+</DOMSymbolItem>"##;
+        const PART: &str = r##"<DOMSymbolItem xmlns="http://ns.adobe.com/xfl/2008/" name="part" symbolType="graphic"><timeline><DOMTimeline name="part"><layers>
+             <DOMLayer name="Layer_1"><frames><DOMFrame index="0" duration="40"/></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>"##;
+        let (scene, _) = build(
+            MINIMAL_DOCUMENT,
+            &[
+                ("LIBRARY/figure.xml".to_string(), RIG.to_string()),
+                ("LIBRARY/part.xml".to_string(), PART.to_string()),
+            ],
+        )
+        .unwrap();
+        let figure = scene.library().find_by_name("figure").unwrap();
+        let head = figure.layers.iter().find(|l| l.name == "head").unwrap();
+        let drawn = |at: u32| figure.layers.inherited_transform(head.id, at) * head.frames.resolved_at(at).iter().next().unwrap().transform;
+        for at in [0u32, 10, 20, 29] {
+            let c = drawn(at).as_coeffs();
+            assert!((c[0] - 1.0).abs() < 1e-3 && c[1].abs() < 1e-3, "the head stays upright on frame {at}: {c:?}");
+        }
+        // Its joint, (60, 30) in the body, goes where the body takes it.
+        let joint = drawn(20) * buzz_geom::Point::new(50.0, 50.0);
+        assert!((joint - buzz_geom::Point::new(330.0, 460.0)).hypot() < 1e-3, "{joint:?}");
+        // On the way there it is upright too, near enough.
+        assert!(drawn(5).as_coeffs()[1].abs() < 0.02, "{:?}", drawn(5));
+        // And its own frames run on across the keyframe that was added.
+        let added = head.frames.keyframes().iter().find(|k| k.start == 10).expect("keyed with the body");
+        assert_eq!(added.objects[0].instance().unwrap().first_frame, 10);
+    }
+
+    /// Eyes that are off in the file stay off, and the import says what
+    /// Animate would do with them.
+    #[test]
+    fn a_hidden_layer_with_artwork_is_mentioned() {
+        let film = |visible: &str| {
+            format!(
+                r##"<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="550" height="400"><timelines><DOMTimeline name="Scene 1"><layers>
+                <DOMLayer name="ears" {visible}><frames><DOMFrame index="0" duration="1"><elements><DOMShape>
+                <fills><FillStyle index="1"><SolidColor color="#3366CC"/></FillStyle></fills>
+                <edges><Edge fillStyle1="1" edges="!0 0|2000 0!2000 0|2000 2000!2000 2000|0 2000!0 2000|0 0"/></edges>
+                </DOMShape></elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>"##
+            )
+        };
+        let (_, hidden) = build(&film(r#"visible="false""#), &[]).unwrap();
+        assert!(hidden.unsupported.iter().any(|u| u.contains("hidden layer")), "{:?}", hidden.unsupported);
+        let (_, shown) = build(&film(""), &[]).unwrap();
+        assert!(shown.is_complete(), "{:?}", shown.unsupported);
+    }
+
     /// **An imported rig draws where Animate draws it, on every frame.**
     ///
     /// The one that matters: a parent that *moves*. Baking the parent's rest
@@ -4494,7 +5186,7 @@ mod tests {
     fn unsupported_features_are_reported() {
         let with_bitmap = MINIMAL_DOCUMENT.replace(
             "<DOMSymbolInstance libraryItemName=\"hero\">",
-            "<DOMBitmapInstance libraryItemName=\"photo.png\"/><DOMStaticText/>\
+            "<DOMBitmapInstance libraryItemName=\"photo.png\"/><DOMVideoInstance/>\
              <DOMSymbolInstance libraryItemName=\"hero\">",
         );
         let (_, report) = build(&with_bitmap, &[]).unwrap();
@@ -4505,7 +5197,7 @@ mod tests {
             "bitmaps should be reported: {:?}",
             report.unsupported
         );
-        assert!(report.unsupported.iter().any(|u| u.contains("text")));
+        assert!(report.unsupported.iter().any(|u| u.contains("video")));
     }
 
     #[test]
@@ -4703,6 +5395,48 @@ mod tests {
             Some(mask.id),
             "the mask should still claim the layer beneath it"
         );
+    }
+
+    /// As Animate writes them: a guided layer only points at its guide, and a
+    /// line's caps, corners and dashes sit on its style. A tween set to Orient
+    /// to Path with no guide over it does nothing there, so it does nothing here.
+    #[test]
+    fn a_motion_guide_and_a_lines_ends_come_in_as_animate_writes_them() {
+        use buzz_scene::{StrokeCap, StrokeDash, StrokeEnds, StrokeJoin};
+        let line = |style: &str| {
+            format!(
+                r##"<DOMShape><strokes><StrokeStyle index="1">{style}</StrokeStyle></strokes><edges><Edge strokeStyle="1" edges="!0 0|2000 0!2000 0|2000 2000!2000 2000|0 0"/></edges></DOMShape>"##
+            )
+        };
+        let paint = r##"<fill><SolidColor color="#224488"/></fill>"##;
+        let lines = line(&format!(r#"<SolidStroke caps="none" weight="6" joints="miter" miterLimit="10">{paint}</SolidStroke>"#))
+            + &line(&format!(r#"<DashedStroke dash1="12" dash2="8" weight="6">{paint}</DashedStroke>"#));
+        let layer = |name: &str, attrs: &str| {
+            format!(
+                r##"<DOMLayer name="{name}" {attrs}><frames><DOMFrame index="0" duration="5" tweenType="motion" motionTweenOrientToPath="true"><elements/></DOMFrame><DOMFrame index="5"><elements/></DOMFrame></frames></DOMLayer>"##
+            )
+        };
+        let xml = format!(
+            r##"<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="550" height="400"><timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="track" layerType="guide"><frames><DOMFrame index="0"><elements>{lines}</elements></DOMFrame></frames></DOMLayer>{}{}</layers></DOMTimeline></timelines></DOMDocument>"##,
+            layer("rider", r#"parentLayerIndex="0""#),
+            layer("free", ""),
+        );
+        let (scene, _) = build(&xml, &[]).unwrap();
+        let named = |n: &str| scene.layers().iter().find(|l| l.name == n).unwrap();
+        assert_eq!(named("rider").kind, LayerKind::Guided);
+        assert_eq!(scene.layers().guide_for(named("rider").id), Some(named("track").id));
+        assert!(named("rider").frames.tween_at(0).orient_to_path && !named("free").frames.tween_at(0).orient_to_path);
+        let strokes: Vec<_> = named("track")
+            .objects_at(0)
+            .iter()
+            .filter_map(|o| match &o.kind {
+                buzz_scene::ObjectKind::Shape(s) => s.stroke.as_ref().map(|k| (k.dash, k.ends, s.path.elements().last() == Some(&buzz_geom::PathEl::ClosePath))),
+                _ => None,
+            })
+            .collect();
+        let mitred = StrokeEnds { cap: StrokeCap::None, join: StrokeJoin::Miter, miter: 10.0, dash: [0.0; 2] };
+        assert_eq!(strokes[0], (StrokeDash::Solid, mitred, true), "a line that meets itself has a corner there");
+        assert_eq!((strokes[1].0, strokes[1].1.dash), (StrokeDash::Dashed, [12.0, 8.0]));
     }
 
     /// A corrupt or hand-edited file must not be able to make a layer its own

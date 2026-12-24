@@ -37,16 +37,19 @@ pub mod even_lines;
 pub mod gradient;
 mod group_empty;
 pub mod image;
+mod seen;
 pub mod index;
 pub mod layer;
 pub mod lineup;
 pub mod looping;
 pub mod merge;
 pub mod modifier;
+mod motion_guide;
 pub mod mood;
 pub mod object;
 pub mod post;
 pub mod raster;
+pub mod retime;
 pub mod rig;
 pub mod sound;
 pub mod stamp;
@@ -110,8 +113,8 @@ pub use merge::{ImportTarget, MergeReport};
 pub use modifier::{Breath, Deform, Modifier, OuterDeform};
 pub use secondary::{ChainBend, PinSide};
 pub use object::{
-    FillSpec, Object, ObjectId, ObjectKind, Paint, PaintBlend, ShapeData, Spatial, StrokeDash, StrokeSpec,
-    TextData, TextRun, Turnaround, TurnaroundView, restyle_runs, shift_runs_for_edit,
+    FillSpec, Object, ObjectId, ObjectKind, Paint, PaintBlend, ShapeData, Spatial, StrokeCap, StrokeDash, StrokeEnds, StrokeJoin, StrokeSpec,
+    TextData, TextRun, Turnaround, TurnaroundView, partition_text_runs, restyle_runs, shift_runs_for_edit,
 };
 pub use post::{
     BloomSettings, GradeSettings, GrainSettings, HalftoneSettings, HatchingSettings, PostSettings,
@@ -132,7 +135,7 @@ pub use swatch::{Swatch, SwatchId, Swatches, default_palette, default_swatches};
 pub use symbol::{
     ColorEffect, ColorTransform, Library, LoopMode, POSE_HISTORY, Symbol, SymbolId, SymbolInstance, SymbolKind,
 };
-pub use timeline::{FrameKind, FrameSegment, Keyframe, LayerTimeline, ResolvedFrame, TweenSpan};
+pub use timeline::{Existing, FrameKind, FrameSegment, GeneratedStamp, Keyframe, LayerTimeline, ResolvedFrame, TweenSpan, is_user_key, merge_user_keys};
 pub use trace::{LineStyle, TraceMode, TraceOptions, TraceReport, adopt_texture_images, is_trace_texture, quantise, trace};
 pub use trace_tuning::{ColourTuning, InkTuning, TraceTuning};
 pub use trace_lines::is_ink_drawing;
@@ -523,6 +526,17 @@ pub struct FreshReport {
     pub skipped: usize,
 }
 
+/// A place in the document: the symbols open, and how each was opened
+/// ([`Scene::edit_view`]).
+#[derive(Debug, Clone, Default)]
+pub struct EditView {
+    editing: Vec<SymbolId>,
+    places: Vec<Affine>,
+    frames: Vec<u32>,
+    origins: Vec<Option<EditOrigin>>,
+    shot: Option<(u32, f64)>,
+}
+
 /// **The instance a symbol on the edit path was opened from**: the object
 /// clicked for *Edit in Place*, on its layer, in the keyframe showing at the
 /// playhead, all in the parent timeline (the stage for the outermost symbol).
@@ -590,6 +604,64 @@ fn origin_points_at(layers: &LayerStack, origin: &EditOrigin, symbol: SymbolId) 
                 o.id == origin.object && o.instance().is_some_and(|i| i.symbol == symbol)
             })
         })
+}
+
+/// The same thing: shared, or equal when looked at.
+pub(crate) fn shared_or_equal<T: PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
+    Arc::ptr_eq(a, b) || **a == **b
+}
+
+impl Scene {
+    /// **Is this film, and what is open in it, exactly `other`?** Whatever the
+    /// revision says: an edit can touch a thing and leave it as it was, and
+    /// then there is nothing to undo.
+    ///
+    /// Parts still shared are the same without looking. Every field is named
+    /// here, with no `..`: one added to [`Scene`] does not build until it is
+    /// compared, because an edit to a field left out would be thrown away as
+    /// no change at all.
+    pub fn is_the_same_film_as(&self, other: &Self) -> bool {
+        let Self {
+            stage,
+            camera,
+            shadows,
+            library,
+            sounds,
+            images,
+            lights,
+            looping,
+            swatches,
+            layers,
+            brief,
+            // Numbers handed out and never used, and the count of edits.
+            ids: _,
+            revision: _,
+            editing,
+            edit_places,
+            edit_frames,
+            edit_origins,
+            edit_shot,
+            // Worked out from the rest.
+            bounds_cache: _,
+            modifier_cache: _,
+        } = self;
+        layers.is_the_same_as(&other.layers)
+            && library.is_the_same_as(&other.library)
+            && *stage == other.stage
+            && *camera == other.camera
+            && *shadows == other.shadows
+            && sounds.is_shared_with(&other.sounds)
+            && images.is_shared_with(&other.images)
+            && *lights == other.lights
+            && *looping == other.looping
+            && *swatches == other.swatches
+            && *brief == other.brief
+            && *editing == other.editing
+            && *edit_places == other.edit_places
+            && *edit_frames == other.edit_frames
+            && *edit_origins == other.edit_origins
+            && *edit_shot == other.edit_shot
+    }
 }
 
 impl PartialEq for Scene {
@@ -891,6 +963,41 @@ impl Scene {
             self.edit_shot = None;
         }
         left
+    }
+
+    /// Where the user is: the symbols open and how each was opened, to come
+    /// back to with [`Self::restore_edit_view`].
+    pub fn edit_view(&self) -> EditView {
+        EditView {
+            editing: self.editing.clone(),
+            places: self.edit_places.clone(),
+            frames: self.edit_frames.clone(),
+            origins: self.edit_origins.clone(),
+            shot: self.edit_shot,
+        }
+    }
+
+    /// Go back to a place noted by [`Self::edit_view`]. Navigation, not an
+    /// edit. A symbol deleted since is where it stops.
+    pub fn restore_edit_view(&mut self, view: &EditView) {
+        let keep = view.editing.iter().take_while(|id| self.library.get(**id).is_some()).count();
+        self.editing = view.editing[..keep].to_vec();
+        self.edit_places = view.places[..keep].to_vec();
+        self.edit_frames = view.frames[..keep].to_vec();
+        self.edit_origins = view.origins[..keep].to_vec();
+        self.edit_shot = if keep == 0 { None } else { view.shot };
+    }
+
+    /// Run `f` with `symbol` open, then leave the user where they were.
+    /// `None` when there is no such symbol.
+    pub fn with_symbol_open<R>(&mut self, symbol: SymbolId, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        self.library.get(symbol)?;
+        let view = self.edit_view();
+        self.edit_document();
+        self.enter_symbol(symbol);
+        let out = f(self);
+        self.restore_edit_view(&view);
+        Some(out)
     }
 
     /// Return all the way to the main timeline.
@@ -3068,7 +3175,7 @@ impl Scene {
                 let shown = instance.frame_shown(kind, frame, frame - owner, length);
                 // Fitted to the new symbol: a loop wraps, anything that holds
                 // its last frame clamps.
-                let loops = target_kind.follows_parent_timeline()
+                let loops = instance.placed_as.unwrap_or(target_kind).follows_parent_timeline()
                     && instance.loop_mode == LoopMode::Loop;
                 if loops {
                     shown % new_length
@@ -3872,21 +3979,43 @@ impl Scene {
             return false;
         }
         let graphics = self.graphic_lengths();
+        self.insert_keyframe_as_shown(layer, frame, &graphics)
+    }
+
+    /// **F6**: [`LayerTimeline::insert_keyframe_carrying_on`] holding exactly
+    /// what the frame showed. A layer's own frames do not know what is above
+    /// them, so on their own a key put into a tween along a motion guide, or
+    /// under a rig parent that is stretched, jumped to where the tween would
+    /// have been without it.
+    pub fn insert_keyframe_as_shown(&mut self, layer: LayerId, frame: u32, graphics: &std::collections::HashMap<SymbolId, (SymbolKind, u32)>) -> bool {
+        let shown: Vec<Affine> = match self.layers().resolved_at_rigged(layer, frame) {
+            ResolvedFrame::Tweened(objects) => objects.iter().map(|o| o.transform).collect(),
+            ResolvedFrame::Stored(_) => Vec::new(),
+        };
         let mut made = false;
         self.update_layer(layer, |layer| {
-            made = layer.frames.insert_keyframe_carrying_on(frame, &graphics);
+            made = layer.frames.insert_keyframe_carrying_on(frame, graphics);
+            if made
+                && let Some(key) = layer.frames.keyframe_at_mut(frame)
+                && key.objects.len() == shown.len()
+            {
+                for (object, transform) in Arc::make_mut(&mut key.objects).iter_mut().zip(shown) {
+                    if object.transform != transform {
+                        Arc::make_mut(object).transform = transform;
+                    }
+                }
+            }
         });
         made
     }
 
-    /// Every graphic symbol's length, for
-    /// [`LayerTimeline::insert_keyframe_carrying_on`]: the symbols whose
-    /// instances play along with the timeline they are on.
-    pub fn graphic_lengths(&self) -> std::collections::HashMap<SymbolId, u32> {
+    /// Every symbol's type and length, for
+    /// [`LayerTimeline::insert_keyframe_carrying_on`]: an instance plays along
+    /// with the timeline it is on when it is placed as a graphic.
+    pub fn graphic_lengths(&self) -> std::collections::HashMap<SymbolId, (SymbolKind, u32)> {
         self.library
             .iter()
-            .filter(|s| s.kind.follows_parent_timeline())
-            .map(|s| (s.id, s.length()))
+            .map(|s| (s.id, (s.kind, s.length())))
             .collect()
     }
 
@@ -4010,10 +4139,31 @@ impl Scene {
     }
 
     /// Bounds of all artwork across every frame, ignoring the stage rectangle.
+    ///
+    /// Symbols measured by what is in them, and each layer where its parent
+    /// carries it: measured by themselves ([`Object::bounds`]) every
+    /// character on the stage was a speck, and Show All left them out.
     pub fn content_bounds(&self) -> Option<Rect> {
+        let table = self.cached_bounds_table();
         self.layers()
             .iter()
-            .filter_map(|l| l.bounds())
+            .flat_map(|l| l.frames.keyframes().iter().map(move |k| (l.id, k)))
+            .filter_map(|(layer, key)| {
+                let art = key.objects.iter().map(|o| self.resolved_bounds_with(o, &table)).reduce(|a, b| a.union(b))?;
+                Some(object::transform_rect(self.layers().inherited_transform(layer, key.start), art))
+            })
+            .reduce(|a, b| a.union(b))
+    }
+
+    /// Bounds of the artwork `layer` shows at `frame`, in the layer's own
+    /// space, symbols measured by what is in them.
+    pub fn layer_bounds_at(&self, layer: LayerId, frame: u32) -> Option<Rect> {
+        let table = self.cached_bounds_table();
+        self.layers()
+            .get(layer)?
+            .objects_at(frame)
+            .iter()
+            .map(|o| self.resolved_bounds_with(o, &table))
             .reduce(|a, b| a.union(b))
     }
 
@@ -4033,6 +4183,7 @@ impl Scene {
     pub fn index_entries_at(&self, frame: u32) -> Vec<IndexEntry> {
         let mut entries = Vec::new();
         let mut depth = 0usize;
+        let table = self.cached_bounds_table();
         for layer in self.layers().drawable_at(frame) {
             // A followed layer's artwork is drawn somewhere other than where
             // its geometry says it is, so the index has to agree — otherwise a
@@ -4045,7 +4196,7 @@ impl Scene {
                 entries.push(IndexEntry {
                     object: object.id,
                     layer: layer.id,
-                    bounds: crate::object::transform_rect(follows, object.bounds()),
+                    bounds: crate::object::transform_rect(follows, self.resolved_bounds_with(object, &table)),
                     depth,
                 });
                 depth += 1;

@@ -398,6 +398,14 @@ impl Gradient {
         self.kind == other.kind && self.stops.len() == other.stops.len()
     }
 
+    /// This gradient with every stop in one colour: a flat fill, as a ramp
+    /// that can be tweened with this one.
+    pub(crate) fn all_one(&self, color: Color) -> Self {
+        let mut flat = self.clone();
+        flat.stops.iter_mut().for_each(|s| s.color = color);
+        flat
+    }
+
     /// Interpolate towards `other`. Falls back to whichever end is nearer when
     /// the two do not correspond, rather than producing a gradient neither
     /// keyframe contains.

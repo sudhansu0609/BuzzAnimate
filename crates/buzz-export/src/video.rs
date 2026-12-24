@@ -176,12 +176,27 @@ pub struct VideoReport {
     pub audio_tracks: usize,
 }
 
+/// **A helper program, with no window of its own.** Started plainly from the
+/// app on Windows, a console program gets a black window for as long as it
+/// runs, and closing that window kills it: an export showed one to its end.
+pub fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut, reason = "only Windows has it to set")]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Resolve an `ffmpeg` command, trying `PATH` first and falling back to common
 /// macOS Homebrew and MacPorts install paths when running in environments where
 /// the user's interactive shell PATH is not inherited (such as macOS GUI apps).
 pub fn ffmpeg_cmd() -> Command {
     // 1. Try "ffmpeg" directly on PATH.
-    if Command::new("ffmpeg")
+    if quiet_command("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -190,10 +205,16 @@ pub fn ffmpeg_cmd() -> Command {
         .map(|s| s.success())
         .unwrap_or(false)
     {
-        return Command::new("ffmpeg");
+        return quiet_command("ffmpeg");
     }
 
-    // 2. On Unix/macOS, check common installation directories.
+    // 2. One put beside the app itself.
+    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX))));
+    if let Some(own) = beside.filter(|p| p.is_file()) {
+        return quiet_command(own);
+    }
+
+    // 3. On Unix/macOS, check common installation directories.
     #[cfg(unix)]
     {
         for path in [
@@ -202,12 +223,12 @@ pub fn ffmpeg_cmd() -> Command {
             "/opt/local/bin/ffmpeg",    // MacPorts
         ] {
             if std::path::Path::new(path).exists() {
-                return Command::new(path);
+                return quiet_command(path);
             }
         }
     }
 
-    Command::new("ffmpeg")
+    quiet_command("ffmpeg")
 }
 
 /// Is there an ffmpeg to drive?
@@ -486,7 +507,7 @@ pub fn export_video(
     }
 
     let tracks: &[AudioTrack] = if video.audio { audio } else { &[] };
-    let mut child = spawn_ffmpeg(&encoder, video, width, height, fps, tracks, &temporary)?;
+    let mut child = spawn_ffmpeg(&encoder, video, width, height, fps, tracks, u64::from(total), &temporary)?;
     let mut stdin = child
         .stdin
         .take()
@@ -559,6 +580,7 @@ fn spawn_ffmpeg(
     height: u32,
     fps: f64,
     audio: &[AudioTrack],
+    frames: u64,
     output: &Path,
 ) -> Result<Child> {
     let mut command = ffmpeg_cmd();
@@ -645,11 +667,12 @@ fn spawn_ffmpeg(
         command
             .args(["-c:a", "aac"])
             .args(["-b:a", "192k"])
-            // **The video decides the length.** Without this a soundtrack
-            // longer than the film leaves the last picture frozen on screen
-            // for the rest of the audio, which is not what anyone means by
-            // "export frames 1 to 100".
-            .arg("-shortest");
+            // **The picture decides the length**, said outright: a soundtrack
+            // longer than the film would leave the last picture frozen on
+            // screen for the rest of it. `-shortest`, which was here, cuts to
+            // whichever ends first, so a film longer than its sound lost
+            // everything after the last sound (2026-12-24).
+            .args(["-t", &format!("{:.6}", frames as f64 / fps.max(1e-6))]);
     }
 
     if video.container == VideoContainer::Mp4 && !video.codec.is_alpha() {

@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 mod geometry;
 
-pub use geometry::{Op, Painted, blur_ops, build, soft_edge};
+pub use geometry::{Faint, Op, Painted, blur_ops, build, build_seen, is_plain_outline, soft_edge};
 
 /// How many bands a soft edge is built from.
 ///
@@ -61,6 +61,16 @@ impl Quality {
             Self::Low => 4,
             Self::Medium => 8,
             Self::High => 14,
+        }
+    }
+
+    /// How far a blur of this quality reaches past an edge, in Blur X: Animate
+    /// averages over Blur X once, twice or three times.
+    pub fn reach(self) -> f64 {
+        match self {
+            Self::Low => 0.5,
+            Self::Medium => 1.0,
+            Self::High => 1.5,
         }
     }
 
@@ -130,18 +140,53 @@ impl Filter {
         }
     }
 
-    /// Interpolate two filters for a motion tween, as Animate does.
-    ///
-    /// Only filters of the **same kind** interpolate; anything else holds the
-    /// starting value. Animate has the same rule, and for the same reason:
-    /// there is no halfway point between a blur and a bevel, and inventing one
-    /// would look like a bug rather than an effect.
+    /// This filter doing nothing: where one that a keyframe lacks fades from
+    /// or to. A gradient map has no such state and stays as it is.
+    fn faded_out(&self) -> Self {
+        let mut out = self.clone();
+        match &mut out.kind {
+            FilterKind::Blur { x, y, .. } => (*x, *y) = (0.0, 0.0),
+            FilterKind::Glow { x, y, strength, .. } => (*x, *y, *strength) = (0.0, 0.0, 0.0),
+            FilterKind::DropShadow { x, y, strength, distance, .. } | FilterKind::Bevel { x, y, strength, distance, .. } => {
+                (*x, *y, *strength, *distance) = (0.0, 0.0, 0.0, 0.0);
+            }
+            FilterKind::Adjust(adjust) => *adjust = ColorAdjust::default(),
+            FilterKind::GradientMap(_) => {}
+        }
+        out
+    }
+
+    /// Interpolate two filters of the same kind for a tween. Different kinds
+    /// hold the first; [`tween_filters`] fades one out and the other in.
     pub fn lerp(&self, other: &Self, t: f64) -> Self {
         Self {
             kind: self.kind.lerp(&other.kind, t),
             enabled: self.enabled,
         }
     }
+}
+
+/// **The filters between two keyframes**, as Animate draws them (measured in
+/// 2023, 2026-12-24). They pair by their place in the list and their kind; one
+/// with no partner fades in from nothing, or out to it: its blur, strength and
+/// distance grow or shrink, its colour and angle stay.
+pub fn tween_filters(start: &[Filter], end: &[Filter], t: f64) -> Vec<Filter> {
+    let pair = |list: &[Filter], i: usize, own: &Filter| {
+        list.get(i).filter(|f| std::mem::discriminant(&f.kind) == std::mem::discriminant(&own.kind)).cloned()
+    };
+    let mut out = Vec::with_capacity(start.len().max(end.len()));
+    for i in 0..start.len().max(end.len()) {
+        if let Some(from) = start.get(i) {
+            let to = pair(end, i, from).unwrap_or_else(|| from.faded_out());
+            out.push(from.lerp(&to, t));
+        }
+        if let Some(to) = end.get(i).filter(|to| t > 0.0 && pair(start, i, to).is_none())
+            && !matches!(to.kind, FilterKind::GradientMap(_))
+        {
+            out.push(to.faded_out().lerp(to, t));
+        }
+    }
+    out
 }
 
 /// The filters Animate offers, with the parameters it offers for them.
@@ -496,25 +541,26 @@ impl FilterKind {
     /// whether a filtered object is on screen at all.
     pub fn reach(&self) -> f64 {
         match self {
-            Self::Blur { x, y, .. } => x.max(*y),
+            Self::Blur { x, y, quality } => x.max(*y) * quality.reach(),
             Self::DropShadow {
                 x,
                 y,
                 distance,
                 inner,
+                quality,
                 ..
             } => {
                 if *inner {
                     0.0
                 } else {
-                    x.max(*y) + distance.abs()
+                    x.max(*y) * quality.reach() + distance.abs()
                 }
             }
-            Self::Glow { x, y, inner, .. } => {
+            Self::Glow { x, y, inner, quality, .. } => {
                 if *inner {
                     0.0
                 } else {
-                    x.max(*y)
+                    x.max(*y) * quality.reach()
                 }
             }
             Self::Bevel {
@@ -522,10 +568,11 @@ impl FilterKind {
                 y,
                 distance,
                 kind,
+                quality,
                 ..
             } => match kind {
                 BevelKind::Inner => 0.0,
-                _ => x.max(*y) + distance.abs(),
+                _ => x.max(*y) * quality.reach() + distance.abs(),
             },
             Self::Adjust(_) => 0.0,
             Self::GradientMap(_) => 0.0,
@@ -657,28 +704,31 @@ impl ColorAdjust {
         let [r, g, b, a] = color.to_rgba8().to_u8_array();
         let (mut r, mut g, mut b) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
 
-        // Brightness: a straight offset, as Flash's is.
+        // The numbers below were read off Animate's own picture (2026-12-24)
+        // and are Flash's: Brightness is steps of 255, not a percentage.
         if self.brightness != 0.0 {
-            let offset = self.brightness.clamp(-100.0, 100.0) / 100.0;
+            let offset = self.brightness.clamp(-100.0, 100.0) / 255.0;
             r += offset;
             g += offset;
             b += offset;
         }
 
-        // Contrast: pivot about mid grey. The factor is the usual photographic
-        // one, so -100 collapses to flat grey and +100 is hard.
+        // Contrast: away from, or towards, a quarter-light grey, by a table
+        // that is gentle to start with and hard at the end.
         if self.contrast != 0.0 {
-            let c = self.contrast.clamp(-100.0, 100.0) * 2.55;
-            let factor = (259.0 * (c + 255.0)) / (255.0 * (259.0 - c));
-            r = (r - 0.5) * factor + 0.5;
-            g = (g - 0.5) * factor + 0.5;
-            b = (b - 0.5) * factor + 0.5;
+            let more = contrast_gain(self.contrast.clamp(-100.0, 100.0));
+            let pivot = 63.5 / 255.0;
+            r += (r - pivot) * more;
+            g += (g - pivot) * more;
+            b += (b - pivot) * more;
         }
 
-        // Saturation: mix towards or away from the luminance of the colour.
+        // Saturation: mix towards or away from the luminance of the colour,
+        // three times as fast away.
         if self.saturation != 0.0 {
-            let amount = 1.0 + self.saturation.clamp(-100.0, 100.0) / 100.0;
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let by = self.saturation.clamp(-100.0, 100.0) / 100.0;
+            let amount = 1.0 + if by > 0.0 { 3.0 * by } else { by };
+            let luma = 0.3086 * r + 0.6094 * g + 0.0820 * b;
             r = luma + (r - luma) * amount;
             g = luma + (g - luma) * amount;
             b = luma + (b - luma) * amount;
@@ -727,6 +777,25 @@ impl ColorAdjust {
             hue: mix(self.hue, other.hue),
         }
     }
+}
+
+/// What Flash's contrast table adds to a colour's distance from the pivot, for
+/// a Contrast of `-100..=100`.
+fn contrast_gain(contrast: f64) -> f64 {
+    const TABLE: [f64; 101] = [
+        0.0, 0.01, 0.02, 0.04, 0.05, 0.06, 0.07, 0.08, 0.1, 0.11, 0.12, 0.14, 0.15, 0.16, 0.17, 0.18, 0.20, 0.21, 0.22,
+        0.24, 0.25, 0.27, 0.28, 0.30, 0.32, 0.34, 0.36, 0.38, 0.40, 0.42, 0.44, 0.46, 0.48, 0.5, 0.53, 0.56, 0.59, 0.62,
+        0.65, 0.68, 0.71, 0.74, 0.77, 0.80, 0.83, 0.86, 0.89, 0.92, 0.95, 0.98, 1.0, 1.06, 1.12, 1.18, 1.24, 1.30, 1.36,
+        1.42, 1.48, 1.54, 1.60, 1.66, 1.72, 1.78, 1.84, 1.90, 1.96, 2.0, 2.12, 2.25, 2.37, 2.50, 2.62, 2.75, 2.87, 3.0,
+        3.2, 3.4, 3.6, 3.8, 4.0, 4.3, 4.7, 4.9, 5.0, 5.5, 6.0, 6.5, 6.8, 7.0, 7.3, 7.5, 7.8, 8.0, 8.4, 8.7, 9.0, 9.4,
+        9.6, 9.8, 10.0,
+    ];
+    if contrast <= 0.0 {
+        return contrast / 100.0;
+    }
+    let below = contrast.floor() as usize;
+    let next = (below + 1).min(100);
+    TABLE[below] + (TABLE[next] - TABLE[below]) * contrast.fract()
 }
 
 /// The shortest signed turn from `from` to `to`, in radians.
@@ -844,21 +913,26 @@ mod tests {
     }
 
     #[test]
-    fn contrast_pushes_away_from_mid_grey() {
-        let dark = Color::from_rgb8(100, 100, 100);
-        let harder = ColorAdjust {
-            contrast: 60.0,
-            ..Default::default()
-        }
-        .apply(dark);
-        assert!(harder.to_rgba8().r < 100, "{harder:?}");
+    fn contrast_pushes_away_from_its_pivot() {
+        let of = |grey: u8, contrast: f64| ColorAdjust { contrast, ..Default::default() }.apply(Color::from_rgb8(grey, grey, grey)).to_rgba8().r;
+        assert!(of(40, 60.0) < 40 && of(100, 60.0) > 100, "harder");
+        assert!(of(40, -60.0) > 40 && of(100, -60.0) < 100, "softer");
+    }
 
-        let softer = ColorAdjust {
-            contrast: -60.0,
-            ..Default::default()
+    /// **The four sliders give Animate's own colours** (its picture of
+    /// #C05030 under each, 2026-12-24).
+    #[test]
+    fn adjusted_colours_are_animates() {
+        let none = ColorAdjust::default();
+        for (adjust, want) in [
+            (ColorAdjust { brightness: 40.0, ..none }, [232, 120, 88]),
+            (ColorAdjust { contrast: 50.0, ..none }, [255, 97, 33]),
+            (ColorAdjust { saturation: -60.0, ..none }, [144, 99, 86]),
+            (ColorAdjust { hue: 90.0, ..none }, [48, 126, 11]),
+        ] {
+            let got = adjust.apply(Color::from_rgb8(0xC0, 0x50, 0x30)).to_rgba8().to_u8_array();
+            assert!((0..3).all(|c| i32::abs(i32::from(got[c]) - want[c]) <= 2), "{adjust:?}: {got:?}, Animate {want:?}");
         }
-        .apply(dark);
-        assert!(softer.to_rgba8().r > 100, "{softer:?}");
     }
 
     /// A full turn of hue comes back to where it started, near enough.
@@ -987,6 +1061,25 @@ mod tests {
 
     /// Two different filters have no halfway point; holding the start is what
     /// Animate does, and inventing one would look like a bug.
+    /// A filter only one keyframe has fades in or out; two of different kinds
+    /// do both at once, as Animate draws them.
+    #[test]
+    fn a_filter_on_one_keyframe_only_fades() {
+        let shadow = Filter { kind: FilterKind::drop_shadow(), enabled: true };
+        let blur = Filter { kind: FilterKind::blur(), enabled: true };
+        let half = |f: &[Filter]| match &f[0].kind {
+            FilterKind::DropShadow { x, strength, distance, angle, .. } => (*x, *strength, *distance, *angle),
+            other => panic!("{other:?}"),
+        };
+        let expected = (2.5, 0.5, 2.5, std::f64::consts::FRAC_PI_4);
+        assert_eq!(half(&tween_filters(&[], std::slice::from_ref(&shadow), 0.5)), expected);
+        assert_eq!(half(&tween_filters(std::slice::from_ref(&shadow), &[], 0.5)), expected);
+        assert!(tween_filters(&[], std::slice::from_ref(&shadow), 0.0).is_empty(), "nothing on the first keyframe itself");
+        let both = tween_filters(std::slice::from_ref(&shadow), std::slice::from_ref(&blur), 0.5);
+        assert_eq!(half(&both), expected);
+        assert!(matches!(both[1].kind, FilterKind::Blur { x, y, .. } if (x, y) == (2.5, 2.5)));
+    }
+
     #[test]
     fn different_filters_do_not_interpolate() {
         let blur = Filter::new(FilterKind::blur());

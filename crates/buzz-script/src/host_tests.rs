@@ -101,7 +101,9 @@ fn set_selected_frames_array_form_round_trips_and_clears_per_layer() {
         &format!("{T} t.setSelectedFrames([0, 0, 10, 1, 15, 25], true); fl.trace(JSON.stringify(t.getSelectedFrames())); t.clearKeyframes();"),
     );
     assert_eq!(out.trace, vec!["[0,0,10,1,15,25]"]);
-    assert_eq!(keys_of(&scene, top), vec![0, 25], "layer 0 loses its key at 5");
+    // Frames 0–9 hold its first two keyframes; the one left takes their
+    // frames, as in Animate 2023.
+    assert_eq!(keys_of(&scene, top), vec![0], "layer 0 loses its keys at 0 and 5");
     assert_eq!(keys_of(&scene, front), vec![0, 10, 30], "layer 1 loses its key at 20 (15..25)");
 }
 
@@ -137,13 +139,13 @@ fn insert_keyframe_on_a_later_frame_carries_the_artwork() {
     assert_eq!(l.frames.objects_at(0).len(), 1, "and frame 0 still does");
 }
 
-/// **`insertKeyframe()` with no frame uses the first selected frame, and with
-/// no selection at all the playhead.**
+/// **`insertKeyframe()` with no frame uses the playhead**, which selecting
+/// frames 8–11 left on the last of them (Animate 2023).
 #[test]
 fn insert_keyframe_without_argument_uses_selection_then_playhead() {
     let (mut scene, layer) = keyed(40, &[]);
     ok(&mut scene, &format!("{T} t.setSelectedLayers(0); t.setSelectedFrames(8, 12); t.insertKeyframe();"));
-    assert_eq!(keys_of(&scene, layer), vec![0, 8]);
+    assert_eq!(keys_of(&scene, layer), vec![0, 11]);
     let (mut scene, layer) = keyed(40, &[]);
     ok(&mut scene, &format!("{T} t.setSelectedLayers(0); t.currentFrame = 17; t.insertKeyframe();"));
     assert_eq!(keys_of(&scene, layer), vec![0, 17]);
@@ -200,7 +202,7 @@ fn insert_frames_on_a_keyframe_keeps_the_keyframe_and_shifts_later_ones() {
 }
 
 /// **`removeFrames(start, end)` removes `[start, end)`** and later keyframes
-/// shift back; with nothing selected it is an error, not a panic.
+/// shift back; with nothing selected it is the playhead's frame.
 #[test]
 fn remove_frames_takes_an_exclusive_range_and_needs_a_selection() {
     let (mut scene, layer) = keyed(30, &[10, 20]);
@@ -208,9 +210,9 @@ fn remove_frames_takes_an_exclusive_range_and_needs_a_selection() {
     let l = scene.layers().get(layer).unwrap();
     assert_eq!(l.frames.length(), 27);
     assert_eq!(keys_of(&scene, layer), vec![0, 10, 17]);
-    let (mut scene, _) = keyed(30, &[]);
-    let out = exec(&mut scene, &format!("{T} t.removeFrames();"));
-    assert!(out.error.as_deref().unwrap_or("").contains("no frames are selected"), "{:?}", out.error);
+    let (mut scene, layer) = keyed(30, &[]);
+    ok(&mut scene, &format!("{T} t.removeFrames();"));
+    assert_eq!(scene.layers().get(layer).unwrap().frames.length(), 29);
 }
 
 /// **`createMotionTween` makes the purple classic tween starting at the
@@ -219,7 +221,7 @@ fn remove_frames_takes_an_exclusive_range_and_needs_a_selection() {
 fn create_motion_tween_sets_a_classic_tween_on_the_selected_span() {
     let (mut scene, layer) = keyed(30, &[10]);
     let out = ok(&mut scene, &format!("{T} t.setSelectedLayers(0); t.setSelectedFrames(10, 20); t.createMotionTween(); fl.trace(t.layers[0].frames[10].tweenType); fl.trace(t.layers[0].frames[0].tweenType);"));
-    assert_eq!(out.trace, vec!["classic", "none"]);
+    assert_eq!(out.trace, vec!["motion", "none"], "Animate's own name for a classic tween");
     assert_eq!(scene.layers().get(layer).unwrap().frames.tween_at(10).kind, buzz_scene::TweenKind::Classic);
     let (mut scene, _) = keyed(30, &[]);
     let out = exec(&mut scene, &format!("{T} t.createMotionTween();"));
@@ -327,7 +329,7 @@ fn frame_objects_report_zero_based_start_and_duration() {
 fn frame_tween_type_and_easing_are_assignable() {
     let (mut scene, layer) = keyed(30, &[10]);
     let out = ok(&mut scene, &format!("{T} var fr = t.layers[0].frames[10]; fr.tweenType = 'classic'; fr.tweenEasing = -50; fl.trace(fr.tweenType + ' ' + fr.tweenEasing); fr.tweenType = 'none'; fl.trace(fr.tweenType);"));
-    assert_eq!(out.trace, vec!["classic -50", "none"]);
+    assert_eq!(out.trace, vec!["motion -50", "none"]);
     assert_eq!(scene.layers().get(layer).unwrap().frames.tween_at(10).kind, buzz_scene::TweenKind::None);
 }
 
@@ -592,7 +594,9 @@ fn instance_loop_and_first_frame() {
     let (mut scene, _) = scene_with_instance();
     let out = ok(&mut scene, &format!("{T} var e = t.layers[0].frames[0].elements[0];
         fl.trace(e.loop); e.loop = 'play once'; fl.trace(e.loop); e.loop = 'single frame'; e.firstFrame = 4; fl.trace(e.loop + ' ' + e.firstFrame);
-        e.loop = 'bogus'; fl.trace(e.loop);"));
+        e.loop = 'bogus'; fl.trace(e.loop);
+        fl.trace(e.lastFrame); e.lastFrame = 6; fl.trace(e.lastFrame); e.lastFrame = -1; fl.trace(e.lastFrame);"));
+    assert_eq!(out.trace[4..], ["-1", "6", "-1"], "the frame it plays to, -1 for the symbol's end");
     assert_eq!(out.trace[0], "loop");
     assert_eq!(out.trace[1], "play once");
     assert_eq!(out.trace[2], "single frame 4");
@@ -823,4 +827,19 @@ fn bad_colours_are_errors() {
     let mut scene = Scene::default();
     let out = exec(&mut scene, "var d = fl.getDocumentDOM(); d.setFillColor('not-a-colour'); d.addNewRectangle({left:0,top:0,right:10,bottom:10});");
     assert!(out.error.is_some(), "an unparseable fill colour must be reported");
+}
+
+/// `element.symbolType` is this copy's, as in Animate; the library's stays.
+#[test]
+fn a_script_sets_the_type_of_one_copy() {
+    let (mut scene, layer) = keyed(10, &[]);
+    let symbol = scene.add_symbol("man", SymbolKind::MovieClip, None);
+    for _ in 0..2 {
+        let id = scene.next_object_id();
+        scene.add_object_at(layer, 0, Object::instance_of(id, symbol));
+    }
+    ok(&mut scene, "var e = fl.getDocumentDOM().getTimeline().layers[0].frames[0].elements; e[0].symbolType = 'graphic'; if (e[0].symbolType != 'graphic' || e[1].symbolType != 'movie clip') throw 'not this copy alone';");
+    assert_eq!(scene.library().get(symbol).unwrap().kind, SymbolKind::MovieClip);
+    let placed: Vec<_> = scene.layers().get(layer).unwrap().objects_at(0).iter().map(|o| o.instance().unwrap().placed_as).collect();
+    assert_eq!(placed.iter().filter(|p| **p == Some(SymbolKind::Graphic)).count(), 1, "{placed:?}");
 }

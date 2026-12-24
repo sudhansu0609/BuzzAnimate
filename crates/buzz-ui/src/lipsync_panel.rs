@@ -60,8 +60,9 @@ pub struct LipSyncState {
     /// is a change, and goes onto the mouth (the app keeps it).
     pub visemes_kept: Option<[u32; 12]>,
     /// **Between two keyframes** (user 2026-12-17): first and last frame,
-    /// inclusive, the run keys inside. Set by Properties' Lip Sync… button;
-    /// `None` (Commands ▸ Lip Sync…) runs over the whole sound.
+    /// inclusive, the run keys inside. Set by Properties' Lip Sync… button,
+    /// or by the frames selected in the timeline (user 2026-12-24); `None`
+    /// runs over the whole sound.
     pub span: Option<(u32, u32)>,
 }
 
@@ -151,7 +152,7 @@ pub fn lip_sync_dialog(
             // the whole sound again.
             if let Some((first, last)) = state.span {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Between keyframes: frames {}\u{2013}{}", first + 1, last + 1)).small().strong());
+                    ui.label(RichText::new(format!("Only frames {}\u{2013}{}", first + 1, last + 1)).small().strong());
                     if ui
                         .add(egui::Button::new("\u{d7}").min_size(egui::vec2(24.0, 24.0)))
                         .on_hover_text("Clear: lip sync the whole sound")

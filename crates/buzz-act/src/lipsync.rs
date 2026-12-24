@@ -278,6 +278,12 @@ fn write_span(
     let ids: Vec<ObjectId> = (0..kept.len()).map(|_| scene.next_object_id()).collect();
     let silent = kept.iter().filter(|k| k.closed).count() as u32;
     scene.update_layer(layer, |target| {
+        // **Only these frames** (user 2026-12-24): what the mouth showed just
+        // after them goes on showing there. A keyframe inside the span that
+        // held past its end would otherwise take the frames after it along.
+        if last + 1 < target.frames.length() && !target.frames.keyframes().iter().any(|k| k.start == last + 1) {
+            target.frames.insert_keyframe(last + 1);
+        }
         while target.frames.length() <= last {
             target.frames.insert_frame(target.frames.length());
         }

@@ -451,7 +451,7 @@ pub fn placeable_symbols(scene: &Scene) -> Vec<SymbolId> {
         .library()
         .iter()
         .filter(|s| on_stage.contains(&s.id) || !nested.contains(&s.id))
-        .filter(|s| s.bounds().is_some_and(|b| b.width() > 1.0 && b.height() > 1.0))
+        .filter(|s| scene.symbol_bounds(s.id).is_some_and(|b| b.width() > 1.0 && b.height() > 1.0))
         .map(|s| s.id)
         .collect()
 }
@@ -465,7 +465,7 @@ pub fn placeable_candidates(scene: &Scene) -> Vec<LibraryAssetCandidate> {
             id: sym.id,
             name: sym.name.clone(),
             tags: sym.tags.clone(),
-            bounds: sym.bounds().unwrap_or(Rect::new(0.0, 0.0, 100.0, 100.0)),
+            bounds: scene.symbol_bounds(sym.id).unwrap_or(Rect::new(0.0, 0.0, 100.0, 100.0)),
             visual_embedding: None,
         })
         .collect()

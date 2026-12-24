@@ -499,10 +499,11 @@ pub(crate) struct State {
     /// convention for `getSelectedFrames`, kept here so a value it returned
     /// can be fed straight back into `setSelectedFrames`.
     pub selected_ranges: Vec<(i32, u32, u32)>,
-    /// What `copyFrames` last cut, for `pasteFrames` to lay back down: one
-    /// entry per copied range, each the keyframes inside it with their start
-    /// made relative to the range's own start.
-    pub frame_clip: Vec<(LayerId, Vec<(u32, buzz_scene::timeline::Keyframe)>)>,
+    /// What `copyFrames` last copied, for `pasteFrames` to lay back down: one
+    /// entry per copied range.
+    pub frame_clip: Vec<(LayerId, buzz_scene::timeline::FrameSegment)>,
+    /// `selected_ranges` came from picking layers, not frames: every frame.
+    pub whole_layers: bool,
     /// Set by `document.save()`; see [`ScriptOutcome::save_requested`].
     pub save_requested: bool,
     /// Which layer an element id was last seen on (filled by `frame.elements`),
@@ -649,6 +650,7 @@ pub fn run_film(
         selected_layer: None,
         selected_ranges: Vec::new(),
         frame_clip: Vec::new(),
+        whole_layers: false,
         save_requested: false,
         layer_hint: RefCell::new(std::collections::HashMap::new()),
         granted_files: Vec::new(),
@@ -747,6 +749,7 @@ impl State {
             selected_layer: self.selected_layer,
             selected_ranges: self.selected_ranges.clone(),
             frame_clip: self.frame_clip.clone(),
+            whole_layers: self.whole_layers,
             save_requested: self.save_requested,
             layer_hint: RefCell::new(self.layer_hint.borrow().clone()),
             granted_files: self.granted_files.clone(),

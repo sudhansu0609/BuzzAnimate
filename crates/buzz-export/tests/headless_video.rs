@@ -460,6 +460,43 @@ fn a_soundtrack_is_muxed_in_at_its_cue() {
         (seconds - 1.5).abs() < 0.2,
         "the sound should run to about 1.5 s with its half-second delay, got {seconds}"
     );
+    // **The picture is all there** after the sound has ended.
+    assert_eq!(probe(&path, "stream=nb_frames").as_deref(), Some("48"), "the film was cut where its sound ends");
+}
+
+/// A sound longer than the film ends with it, and every frame is written.
+#[test]
+fn a_long_soundtrack_does_not_outlast_the_film() {
+    if !can_run() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tone = dir.path().join("tone.wav");
+    let made = Command::new("ffmpeg")
+        .args(["-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5"])
+        .arg(&tone)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(made.success());
+    let scene = document();
+    let path = dir.path().join("long-sound.mp4");
+    let done = export_video(
+        &buzz_export::Reel::single(&scene),
+        0..48,
+        &path,
+        &ExportSettings::for_stage(&scene),
+        &VideoSettings::default(),
+        &GpuPreference::Automatic,
+        &[AudioTrack { path: tone, offset_seconds: 0.0, volume: 1.0 }],
+        |_, _| true,
+    );
+    if let Err(e) = done {
+        eprintln!("skipping: {e:#}");
+        return;
+    }
+    assert_eq!(probe(&path, "stream=nb_frames").as_deref(), Some("48"));
+    let whole: f64 = probe(&path, "format=duration").and_then(|d| d.lines().next().and_then(|l| l.parse().ok())).expect("a duration");
+    assert!((whole - 2.0).abs() < 0.1, "two seconds of film, {whole} s long");
 }
 
 /// Turning the soundtrack off in the settings really leaves it out, even when

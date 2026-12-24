@@ -2308,6 +2308,7 @@ fn shape_along(path: BezPath, filled: bool, style: &DrawStyle) -> ShapeData {
                 hairline,
                 swatch: None,
                 dash: stroke_kind.into(),
+                ends: style.stroke_ends,
             }),
     }
 }
@@ -2363,6 +2364,7 @@ fn pen_shape(anchors: &[PenAnchor], closed: bool, style: &DrawStyle) -> Option<S
             hairline: false,
             swatch: None,
             dash: style.stroke_kind.into(),
+            ends: style.stroke_ends,
         });
     }
     Some(shape)
@@ -2476,6 +2478,7 @@ fn pencil_shape(
             hairline,
             swatch: None,
             dash: stroke_kind.into(),
+            ends: style.stroke_ends,
         }),
         blend: buzz_scene::PaintBlend::Normal,
     })

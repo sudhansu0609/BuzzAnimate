@@ -23,3 +23,10 @@ buzz-text.workspace = true
 thiserror.workspace = true
 kurbo.workspace = true
 peniko.workspace = true
+# The acting plan (`acting::ActingTrack`) is saved on the character's folder
+# layer, and `Action` is tagged with a stable name (KEEP_EDITS_AND_ACTING_PLAN B1).
+serde.workspace = true
+
+[dev-dependencies]
+# Round-trip tests for the acting plan's own (de)serialisation.
+serde_json.workspace = true

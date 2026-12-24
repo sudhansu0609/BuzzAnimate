@@ -318,6 +318,86 @@ fn frame_sizes(scene: &Scene, chart: SymbolId) -> Vec<Option<(f64, f64)>> {
         .collect()
 }
 
+/// **What a mouth chart draws, whatever it is called or coloured**: how its
+/// drawings are made up, and the size of each frame. Two copies of one mouth
+/// have the same print; a mouth redrawn has another.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ChartPrint {
+    pub frames: u32,
+    /// The keyframes, objects and curves, counted in order. Counts, not
+    /// coordinates: those may move in the last digit between save and load.
+    pub made_of: u64,
+    /// Width and height of each frame's drawing (up to 32), 0 for a blank one.
+    pub sizes: Vec<[f32; 2]>,
+}
+
+impl ChartPrint {
+    /// `None` for a symbol that is not there, or draws nothing.
+    pub fn of(scene: &Scene, chart: SymbolId) -> Option<Self> {
+        let symbol = scene.library().get(chart)?;
+        let sizes: Vec<[f32; 2]> = frame_sizes(scene, chart).into_iter().map(|s| s.map_or([0.0; 2], |(w, h)| [w as f32, h as f32])).collect();
+        if sizes.iter().all(|s| *s == [0.0; 2]) {
+            return None;
+        }
+        let mut counts = Fnv(0xcbf2_9ce4_8422_2325);
+        count_layers(scene, &symbol.layers, 0, &mut counts);
+        Some(Self { frames: symbol.length(), made_of: counts.0, sizes })
+    }
+
+    pub fn same_as(&self, other: &Self) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.25 + 0.005 * a.abs().max(b.abs());
+        self.frames == other.frames
+            && self.made_of == other.made_of
+            && self.sizes.len() == other.sizes.len()
+            && self.sizes.iter().zip(&other.sizes).all(|(a, b)| near(a[0], b[0]) && near(a[1], b[1]))
+    }
+}
+
+/// FNV-1a: written to disk, so it must be the same in every build.
+struct Fnv(u64);
+
+impl Fnv {
+    fn add(&mut self, n: u64) {
+        for b in n.to_le_bytes() {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+fn count_layers(scene: &Scene, layers: &buzz_scene::LayerStack, depth: usize, out: &mut Fnv) {
+    fn object(scene: &Scene, o: &buzz_scene::Object, depth: usize, out: &mut Fnv) {
+        match &o.kind {
+            ObjectKind::Shape(s) => {
+                out.add(1);
+                out.add(s.path.elements().len() as u64);
+            }
+            ObjectKind::Group(children) => {
+                out.add(2);
+                out.add(children.len() as u64);
+                children.iter().for_each(|c| object(scene, c, depth, out));
+            }
+            ObjectKind::Instance(i) => {
+                out.add(3);
+                out.add(u64::from(i.first_frame));
+                if depth < 4
+                    && let Some(s) = scene.library().get(i.symbol)
+                {
+                    count_layers(scene, &s.layers, depth + 1, out);
+                }
+            }
+            _ => out.add(4),
+        }
+    }
+    out.add(layers.len() as u64);
+    for layer in layers.iter() {
+        for key in layer.frames.keyframes() {
+            out.add(u64::from(key.start));
+            out.add(key.objects.len() as u64);
+            key.objects.iter().for_each(|o| object(scene, o, depth, out));
+        }
+    }
+}
+
 /// **Which frame of this chart shows each viseme**, read from the drawings themselves: Rest is the most
 /// closed mouth drawn (the flattest), MBP the next flattest, Ai the widest open one, and the rest by how
 /// open, wide and round they are (E spread, O round, U small and round, WQ the narrowest, FV low and

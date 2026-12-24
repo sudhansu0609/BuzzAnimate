@@ -1730,6 +1730,8 @@ pub struct App {
     pub(crate) recovery: buzz_ui::RecoveryState,
     /// Properties coming forward when an object is picked on the stage.
     panel_follow: PanelFollow,
+    /// The film and scene whose mouths' visemes were last read into the store.
+    visemes_read: Option<(u64, usize)>,
     /// The Ctrl+K command palette's open state and query.
     command_palette: buzz_ui::CommandPaletteState,
     /// Named version snapshots of the document, and whether the list is open.
@@ -2278,6 +2280,7 @@ impl App {
             warm_stage: None,
             recovery: buzz_ui::RecoveryState::default(),
             panel_follow: PanelFollow::default(),
+            visemes_read: None,
             command_palette: buzz_ui::CommandPaletteState::default(),
             snapshots: buzz_doc::SnapshotLibrary::user(),
             show_snapshots: false,
@@ -4876,7 +4879,11 @@ impl App {
     /// was closed is reopened in its default place.
     fn follow_selection_with_panels(&mut self) {
         use buzz_ui::PanelId;
-        let picking = matches!(self.editor.tool(), buzz_ui::ToolId::Selection | buzz_ui::ToolId::Subselection);
+        // An object pressed or picked on the stage shows its properties with
+        // any tool that picks, and again when it is pressed again (user
+        // 2026-12-24: "if I select any object its properties shall open").
+        let pressed = self.editor.take_stage_pick();
+        let picking = pressed || matches!(self.editor.tool(), buzz_ui::ToolId::Selection | buzz_ui::ToolId::Subselection);
         let camera_selected = self.editor.camera_selected;
         let follow = &mut self.panel_follow;
         let workspace = &mut self.editor.workspace;
@@ -4888,9 +4895,10 @@ impl App {
         }
         let mut picked = selection.ids();
         picked.sort_unstable();
-        if picked == follow.last {
+        if picked == follow.last && !pressed {
             return;
         }
+        let changed = picked != follow.last;
         follow.last = picked;
         if follow.last.is_empty() {
             if follow.layers_rolled_up {
@@ -4901,15 +4909,17 @@ impl App {
         }
         // A frame clicked in the timeline selects its artwork too; the row is
         // already where it was clicked.
-        if selection.timeline().is_some() || camera_selected {
+        if !pressed && (selection.timeline().is_some() || camera_selected) {
             return;
         }
         // **Its layer, brought to the middle of the timeline** — with any
         // tool that picks on the stage.
-        follow.reveal = follow.last.first().and_then(|id| self.editor.doc.scene().find_object(*id)).map(|(layer, _)| layer);
-        // Picked with the Selection tools only: the Bone tool, Free
-        // Transform and the rest keep their own options (the Tool tab) in
-        // front, which is what they are being used for.
+        if changed {
+            follow.reveal = follow.last.first().and_then(|id| self.editor.doc.scene().find_object(*id)).map(|(layer, _)| layer);
+        }
+        // A selection a tool made for itself (Free Transform taking the
+        // layer's artwork as it is picked up, a bone clicked with the Bone
+        // tool) leaves the tool's own options in front.
         if !picking {
             return;
         }
@@ -4952,6 +4962,17 @@ impl App {
         {
             let down = ui.input(|i| i.pointer.any_down());
             self.editor.save_tool_settings(down, false);
+            // The visemes set for each mouth, likewise; and those a film just
+            // opened brings with it.
+            let open = (self.editor.doc.uid(), self.editor.doc.active_scene());
+            if self.visemes_read != Some(open) {
+                self.visemes_read = Some(open);
+                let mine = self.my_animate_mapping();
+                self.editor.viseme_store.learn(self.editor.doc.scene(), mine);
+            }
+            if !down {
+                self.editor.viseme_store.save();
+            }
         }
         // L3: Focus selection, when the active layer has changed.
         self.editor.focus_folders_if_changed();
@@ -20411,12 +20432,28 @@ impl App {
     /// The visemes the Lip Sync window shows for `mouth`: those set on it, else
     /// the animator's Animate mapping, else read from its drawings.
     fn visemes_for(&mut self, mouth: buzz_scene::SymbolId) -> [u32; 12] {
-        if let Some(set) = buzz_act::face::animate_chart_of(self.editor.doc.scene(), mouth) {
+        let mine = self.my_animate_mapping();
+        let scene = self.editor.doc.scene();
+        let store = &mut self.editor.viseme_store;
+        if let Some(set) = buzz_act::face::animate_chart_of(scene, mouth) {
+            // Left by a lip sync on its own, before the visemes were set by
+            // hand on another copy of this mouth: those are the ones wanted.
+            if crate::visemes::automatic(scene, mouth, set, mine)
+                && let Some(by_hand) = store.set_by_hand(scene, mouth)
+            {
+                return by_hand;
+            }
             return set;
+        }
+        // **Set once, for every copy of the mouth** (user 2026-12-24): on
+        // another copy, here or in another film.
+        store.learn(scene, mine);
+        if let Some(known) = store.known(scene, mouth) {
+            return known;
         }
         // The animator's own Animate mapping before any map this program
         // guessed from the drawings and left on the chart.
-        if let Some(mine) = self.my_animate_mapping() {
+        if let Some(mine) = mine {
             return mine;
         }
         let scene = self.editor.doc.scene();
@@ -20482,14 +20519,26 @@ impl App {
             return;
         };
         let name = self.editor.doc.scene().library().get(id).map(|s| s.name.clone()).unwrap_or_default();
-        if buzz_act::face::animate_chart_of(self.editor.doc.scene(), id) != Some(mapping) {
-            self.editor.doc.edit("Set Visemes", |scene| buzz_act::face::set_animate_chart(scene, id, mapping));
+        // On every copy of this mouth in the film, and remembered for the
+        // copies and films to come (user 2026-12-24: "it shall be done only
+        // once and saved").
+        let scene = self.editor.doc.scene();
+        let mut mouths = crate::visemes::copies_of(scene, id);
+        mouths.push(id);
+        mouths.retain(|m| buzz_act::face::animate_chart_of(scene, *m) != Some(mapping));
+        self.editor.viseme_store.set(scene, id, mapping);
+        if !mouths.is_empty() {
+            self.editor.doc.edit("Set Visemes", |scene| {
+                for mouth in &mouths {
+                    buzz_act::face::set_animate_chart(scene, *mouth, mapping);
+                }
+            });
         }
         self.editor.lip_sync.visemes_kept = Some(mapping);
         if done {
             self.editor.doc.end_gesture();
         }
-        self.editor.lip_sync.result = Some(format!("Visemes saved on {name}: every lip sync of it uses them"));
+        self.editor.lip_sync.result = Some(format!("Visemes saved for {name}: every copy of this mouth uses them, in this film and others"));
     }
 
     /// **The chosen mouth chart's frames, drawn small**, for Set Visemes to
@@ -24715,6 +24764,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.editor.should_quit {
                     self.editor.save_tool_settings(false, true);
+                    self.editor.viseme_store.save();
                     // Stop anything still running and wait for it, so a
                     // cancelled export removes its `.part` before the process
                     // is gone.
@@ -27901,6 +27951,121 @@ mod idle_tests {
         frame(&mut app);
         assert_eq!(app.editor.lip_sync.visemes, Some(changed), "shown again when the window opens");
         assert_eq!(app.visemes_for(chart), changed, "and what a lip sync without the window keys with");
+    }
+
+    /// **Set once, for every copy of the mouth** (user 2026-12-24: "I have to
+    /// set it again; it shall be done only once and saved"): a copy in the
+    /// film, one that arrives later, one in another film after a restart.
+    #[test]
+    fn visemes_set_on_one_mouth_serve_every_copy_and_film() {
+        use kurbo::Shape as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("visemes.json");
+        // A mouth of 12 drawings; `tall` makes it another mouth.
+        let mouth = |scene: &mut buzz_scene::Scene, name: &str, tall: f64, colour: peniko::Color| {
+            let id = scene.add_symbol(name, buzz_scene::SymbolKind::Graphic, None);
+            scene.library_mut().update(id, |s| {
+                let first = s.layers.iter().next().unwrap().id;
+                s.layers.update(first, |l| {
+                    for f in 0..12u32 {
+                        l.frames.insert_frame(f);
+                        l.frames.insert_keyframe(f);
+                        let shape = buzz_scene::ShapeData::filled(kurbo::Ellipse::new((0.0, 0.0), (20.0 + f64::from(f), tall + f64::from(f * 7 % 12)), 0.0).to_path(0.01), colour);
+                        l.frames.set_objects(f, vec![std::sync::Arc::new(buzz_scene::Object::shape(buzz_scene::ObjectId(500 + u64::from(f)), shape))]);
+                    }
+                });
+            });
+            id
+        };
+        let open = |scene: buzz_scene::Scene| {
+            let mut app = App::new(GpuPreference::Automatic).with_document(Document::new(scene));
+            app.recovery.found.clear();
+            app.splash.dismiss();
+            app.editor.viseme_store = crate::visemes::VisemeStore::open(&file);
+            app
+        };
+        let draw = |app: &mut App| {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                app.build_ui(ui);
+            });
+        };
+        let (black, brown) = (peniko::Color::BLACK, peniko::Color::from_rgb8(90, 40, 20));
+        let mut scene = buzz_scene::Scene::default();
+        let first = mouth(&mut scene, "man3MouthFront", 5.0, black);
+        let copy = mouth(&mut scene, "man3MouthFront 1", 5.0, black);
+        let other = mouth(&mut scene, "girlMouth", 25.0, black);
+        let mut app = open(scene);
+        let before = app.visemes_for(other);
+        let mine = [11, 1, 6, 6, 2, 0, 4, 1, 1, 6, 8, 5];
+        assert_ne!(app.visemes_for(copy), mine);
+
+        // Set in the window, on the first alone.
+        app.editor.lip_sync = buzz_ui::LipSyncState::opened();
+        app.editor.lip_sync.mouth = Some(first.0);
+        draw(&mut app);
+        app.editor.lip_sync.visemes = Some(mine);
+        draw(&mut app);
+        app.editor.lip_sync.close();
+        draw(&mut app);
+        let set = |app: &App, id| buzz_act::face::animate_chart_of(app.editor.doc.scene(), id);
+        assert_eq!((set(&app, first), set(&app, copy), set(&app, other)), (Some(mine), Some(mine), None), "both copies, and no other mouth");
+        assert_eq!(app.visemes_for(other), before, "another mouth keeps its own");
+        assert!(app.editor.doc.undo());
+        assert_eq!((set(&app, first), set(&app, copy)), (None, None), "one undo step");
+        assert!(app.editor.doc.redo());
+
+        // A copy that comes in later, under any name or colour.
+        let mut later = None;
+        app.editor.doc.edit("Paste", |s| later = Some(mouth(s, "Raju lips", 5.0, brown)));
+        assert_eq!(app.visemes_for(later.unwrap()), mine);
+
+        // Another film, after a restart; and Lip Sync All Characters there.
+        assert!(file.exists(), "kept on disk");
+        let mut scene = buzz_scene::Scene::default();
+        let there = mouth(&mut scene, "man3MouthFront 7", 5.0, black);
+        let redrawn = mouth(&mut scene, "man3MouthFront copy 2", 9.0, black);
+        let stranger = mouth(&mut scene, "girlMouth", 25.0, black);
+        let mut app = open(scene);
+        assert_eq!(app.visemes_for(there), mine);
+        assert_eq!(app.visemes_for(redrawn), mine, "the same mouth, touched up: known by its name");
+        assert_ne!(app.visemes_for(stranger), mine);
+        let mut scene = app.editor.doc.scene().clone();
+        app.editor.viseme_store.put_on_mouths(&mut scene);
+        assert_eq!(buzz_act::face::animate_chart_of(&scene, there), Some(mine));
+        assert_eq!(buzz_act::face::animate_chart_of(&scene, stranger), None);
+
+        // What a lip sync left on a copy by itself does not hide what was set
+        // by hand; what was set by hand on that very film does stay.
+        let guess = buzz_act::face::animate_from_map(&buzz_act::face::analyse_mouth_chart(app.editor.doc.scene(), there));
+        app.editor.doc.edit("Lip Sync", |s| buzz_act::face::set_animate_chart(s, there, guess));
+        assert_eq!(app.visemes_for(there), mine);
+        let film = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3];
+        app.editor.doc.edit("Set Visemes", |s| buzz_act::face::set_animate_chart(s, there, film));
+        assert_eq!(app.visemes_for(there), film);
+    }
+
+    /// **A film made before visemes were kept teaches them**: opened, the
+    /// mouth set in it serves the copies in it and in the next film.
+    #[test]
+    #[ignore = "reads a film of the user's: VISEME_FILM=<path>"]
+    fn visemes_in_the_users_film() {
+        let doc = buzz_doc::Document::open(std::path::Path::new(&std::env::var("VISEME_FILM").unwrap())).expect("opened");
+        let mut app = App::new(GpuPreference::Automatic).with_document(doc);
+        let t = std::time::Instant::now();
+        let mine = app.my_animate_mapping();
+        app.editor.viseme_store.learn(app.editor.doc.scene(), mine);
+        println!("learn {:?}; usual {mine:?}", t.elapsed());
+        let mut mouths: Vec<_> = app.editor.doc.scene().library().iter().filter(|s| mouthy(&s.name)).map(|s| (s.id, s.name.clone(), s.length())).collect();
+        mouths.sort_by_key(|m| m.0.0);
+        for (id, name, frames) in mouths {
+            let t = std::time::Instant::now();
+            let copies = crate::visemes::copies_of(app.editor.doc.scene(), id).len();
+            let took = t.elapsed();
+            let own = buzz_act::face::animate_chart_of(app.editor.doc.scene(), id).is_some();
+            println!("{name:34} {frames:3} frames, {copies} copies ({took:?}), own {own}: {:?}", app.visemes_for(id));
+        }
     }
 
     /// **Every lip sync keys the frames the Lip Sync window shows.** A
@@ -37889,11 +38054,15 @@ mod tool_follow_tests {
         frame(&mut app, vec![]);
         assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::ToolOptions), "open until it is closed");
 
-        // The Hand moves nothing, and nothing in the layout has moved.
-        app.strip_flyout = None;
-        app.editor.run(Command::SelectTool(ToolId::Hand));
-        frame(&mut app, vec![]);
-        assert!(app.strip_flyout.is_none(), "the Hand opens nothing");
+        // Any tool's options open, the Hand's too, and again when the tool
+        // in hand is chosen again; nothing in the layout has moved.
+        for _ in 0..2 {
+            app.strip_flyout = None;
+            app.editor.run(Command::SelectTool(ToolId::Hand));
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![]);
+            assert_eq!(app.strip_flyout.map(|(id, _)| id), Some(PanelId::ToolOptions), "the Hand's options open");
+        }
         let docks = |slots: &[buzz_ui::Slot]| slots.iter().map(|s| (s.id, s.dock)).collect::<Vec<_>>();
         assert_eq!(docks(&app.editor.workspace.slots), docks(&layout), "the layout is as it was");
     }
@@ -38379,6 +38548,77 @@ mod panel_follow_tests {
         frame(&mut app, &ctx);
         assert!(app.editor.workspace.is_open(PanelId::Properties), "Properties is back");
         assert!(front(&app, PanelId::Properties) && !app.editor.workspace.is_collapsed(PanelId::Properties));
+    }
+
+    /// **An object pressed on the stage shows its properties, a tool chosen
+    /// shows its options — every time** (user 2026-12-24), not only when the
+    /// selection or the tool changes.
+    #[test]
+    fn tools_and_objects_bring_their_own_properties_every_time() {
+        use buzz_app_click::*;
+        let (mut app, ctx, id) = app();
+        let ws = &mut app.editor.workspace;
+        for panel in [PanelId::ToolOptions, PanelId::Library, PanelId::Color] {
+            ws.group_with(panel, PanelId::Properties);
+        }
+        app.editor.camera.viewport = buzz_geom::Size::new(800.0, 600.0);
+        // An object big enough to be clicked clear of Free Transform's handles.
+        let layer = app.editor.scene().find_object(id).unwrap().0;
+        let mut drawn = None;
+        app.editor.doc.edit("Draw", |s| {
+            let square = kurbo::Shape::to_path(&kurbo::Rect::new(100.0, 100.0, 300.0, 260.0), 0.1);
+            drawn = s.add_shape(layer, buzz_scene::ShapeData::filled(square, peniko::Color::WHITE));
+        });
+        let id = drawn.unwrap();
+        let on = buzz_geom::Point::new(150.0, 140.0);
+        let choose = |app: &mut App, tool| {
+            app.editor.run(Command::SelectTool(tool));
+            frame(app, &ctx);
+            assert_eq!(app.editor.tool(), tool);
+        };
+        for tool in [buzz_ui::ToolId::Selection, buzz_ui::ToolId::Subselection, buzz_ui::ToolId::FreeTransform] {
+            // Twice: the tool in hand chosen again, the object selected
+            // already pressed again.
+            for round in 0..2 {
+                choose(&mut app, tool);
+                assert!(front(&app, PanelId::ToolOptions), "{tool:?}, round {round}: its options");
+                click(&mut app, on);
+                frame(&mut app, &ctx);
+                assert!(app.editor.selection.contains(id), "{tool:?}, round {round}: picked");
+                assert!(front(&app, PanelId::Properties), "{tool:?}, round {round}: the object's properties");
+            }
+        }
+        // Every tool, and drawing with one leaves its options in front.
+        for tool in [buzz_ui::ToolId::Brush, buzz_ui::ToolId::Eraser, buzz_ui::ToolId::PaintBucket, buzz_ui::ToolId::Rectangle, buzz_ui::ToolId::Hand, buzz_ui::ToolId::Zoom, buzz_ui::ToolId::Text] {
+            app.editor.workspace.select_tab(PanelId::Library);
+            choose(&mut app, tool);
+            assert!(front(&app, PanelId::ToolOptions), "{tool:?}");
+        }
+        choose(&mut app, buzz_ui::ToolId::Brush);
+        app.editor.pointer_down(app.editor.camera.doc_to_screen(on), Default::default());
+        app.editor.pointer_move(app.editor.camera.doc_to_screen(on + buzz_geom::Vec2::new(30.0, 5.0)), Default::default());
+        app.editor.pointer_up(app.editor.camera.doc_to_screen(on + buzz_geom::Vec2::new(30.0, 5.0)));
+        frame(&mut app, &ctx);
+        assert!(front(&app, PanelId::ToolOptions), "a stroke drawn is not an object picked");
+        // With the camera's row selected, a press on an object is the object's.
+        choose(&mut app, buzz_ui::ToolId::Selection);
+        app.editor.camera_selected = true;
+        click(&mut app, on);
+        frame(&mut app, &ctx);
+        assert!(!app.editor.camera_selected && front(&app, PanelId::Properties));
+        // A click on empty stage picks nothing and moves no panel.
+        choose(&mut app, buzz_ui::ToolId::Selection);
+        click(&mut app, buzz_geom::Point::new(-5000.0, -5000.0));
+        frame(&mut app, &ctx);
+        assert!(front(&app, PanelId::ToolOptions), "nothing picked");
+    }
+
+    mod buzz_app_click {
+        pub fn click(app: &mut super::App, at: buzz_geom::Point) {
+            let screen = app.editor.camera.doc_to_screen(at);
+            app.editor.pointer_down(screen, Default::default());
+            app.editor.pointer_up(screen);
+        }
     }
 
     #[test]

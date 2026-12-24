@@ -1158,6 +1158,46 @@ fn drop_zone(fraction: f32, is_folder: bool) -> DropZone {
     }
 }
 
+/// **A layer dragged over `layer`'s row** (`rect`): draws where it would land,
+/// and on release gives `(dragged, row, folder)` for
+/// [`buzz_scene::Scene::move_layers_to`]. The timeline's rows and the Layers
+/// panel's drop the same way.
+pub(crate) fn layer_drop(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    scene: &Scene,
+    layer: &buzz_scene::Layer,
+) -> Option<(LayerId, usize, Option<LayerId>)> {
+    let dragged = egui::DragAndDrop::payload::<crate::rig_panel::DraggedPart>(ui.ctx())?;
+    let crate::rig_panel::DraggedPart::Layer(dragged) = *dragged else { return None };
+    let pointer = ui.ctx().input(|i| i.pointer.hover_pos())?;
+    if dragged == layer.id || !rect.contains(pointer) {
+        return None;
+    }
+    let fraction = ((pointer.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+    let is_folder = layer.kind == LayerKind::Folder;
+    let row = scene.layer_index(layer.id).unwrap_or(0);
+    let zone = drop_zone(fraction, is_folder);
+    let (index, parent) = match zone {
+        DropZone::Above => (row, layer.parent),
+        DropZone::Below if !is_folder => (row + 1, layer.parent),
+        // Below, or into, a folder: the folder's own first child.
+        DropZone::Below | DropZone::Into => (row + 1, Some(layer.id)),
+    };
+    if zone == DropZone::Into {
+        painter.rect_filled(rect, 0.0, Palette::active().gamma_multiply(0.4));
+    } else {
+        let y = if zone == DropZone::Above { rect.top() } else { rect.bottom() };
+        painter.line_segment([egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)], egui::Stroke::new(2.0, Palette::active()));
+    }
+    if !ui.input(|i| i.pointer.any_released()) {
+        return None;
+    }
+    egui::DragAndDrop::clear_payload(ui.ctx());
+    Some((dragged, index, parent))
+}
+
 /// **Animate's parenting view.**
 ///
 /// The layer column stops being a list of names and becomes a node graph: one
@@ -1272,8 +1312,22 @@ mod parenting {
         nodes.iter().find(|(_, p)| p.distance(at) <= 11.0).map(|(id, _)| *id)
     }
 
+    /// A folder's row as drawn this frame: a node let go of over one files
+    /// its layer there.
+    pub fn record_folder(ctx: &egui::Context, folder: LayerId, row: egui::Rect) {
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Vec<(LayerId, egui::Rect)>>(egui::Id::new("timeline-parent-folders")).push((folder, row));
+        });
+    }
+
+    pub fn folder_at(ctx: &egui::Context, at: egui::Pos2) -> Option<LayerId> {
+        let rows = ctx.data(|d| d.get_temp::<Vec<(LayerId, egui::Rect)>>(egui::Id::new("timeline-parent-folders")))?;
+        rows.iter().find(|(_, row)| row.contains(at)).map(|(id, _)| *id)
+    }
+
     pub fn clear_nodes(ctx: &egui::Context) {
         ctx.data_mut(|d| {
+            d.remove::<Vec<(LayerId, egui::Rect)>>(egui::Id::new("timeline-parent-folders"));
             d.insert_temp::<Vec<(LayerId, egui::Pos2)>>(
                 egui::Id::new("timeline-parent-nodes"),
                 Vec::new(),
@@ -1694,9 +1748,17 @@ pub fn timeline_panel_with_tools_slot(
             if state.parenting_view {
                 let nodes = parenting::nodes(ui.ctx());
                 if let Some((dragged, at)) = parenting::take_dropped(ui.ctx()) {
-                    let dropped_on = parenting::node_at(&nodes, at);
-                    response.set_follows = parenting::drop_decision(scene.layers(), dragged, dropped_on)
-                        .map(|parent| (dragged, parent));
+                    // **Onto a folder: into the folder**, its link left as it
+                    // is. A folder draws nothing, so following one would move
+                    // nothing; and it used to look as if the drop had failed.
+                    if let Some(folder) = parenting::folder_at(ui.ctx(), at).filter(|f| *f != dragged) {
+                        let row = scene.layer_index(folder).unwrap_or(0);
+                        response.move_layer = Some((dragged, row + 1, Some(folder)));
+                    } else {
+                        let dropped_on = parenting::node_at(&nodes, at);
+                        response.set_follows = parenting::drop_decision(scene.layers(), dragged, dropped_on)
+                            .map(|parent| (dragged, parent));
+                    }
                 }
                 let at = |id: LayerId| nodes.iter().find(|(l, _)| *l == id).map(|(_, p)| *p);
                 let painter = ui.painter_at(ui.clip_rect());
@@ -4516,7 +4578,7 @@ fn layer_row(
     // click they answer — is untouched, because parenting is a thing layers do
     // rather than a different set of layers.
     if state.depth_view {
-        depth_cell(ui, layer, name_row, &painter, state, out);
+        depth_cell(ui, scene, layer, name_row, &painter, state, out);
     } else {
         let name_rect = name_area(name_row).intersect(name_row);
         // Where the name's text starts (it is painted 2 px in from here), and
@@ -4528,8 +4590,31 @@ fn layer_row(
             // in the plain view. Its zone starts past the node's own 18 px hit
             // box, so the node keeps its drag-to-parent and the two gestures
             // never share a pixel.
-            let text_left = parenting_node(ui, scene, layer, name_row, &painter, out).min(name_rect.max.x);
-            (text_left - 2.0, text_left, "")
+            //
+            // **A folder has its triangle where the others have a node**, and
+            // what is filed in it is set in (user 2026-12-24: layers could not
+            // be put in a folder and the folder closed): it draws nothing, so
+            // it has nothing to link. One linked in an older film keeps a node.
+            let indent = folder_depth(scene, layer.id) as f32 * DISCLOSURE_WIDTH;
+            let text_left = if layer.kind == LayerKind::Folder {
+                let left = name_row.min.x + parenting::INSET - parenting::RADIUS + indent;
+                let triangle = egui::Rect::from_min_size(egui::pos2(left, name_row.center().y - 7.0), egui::vec2(DISCLOSURE_WIDTH, 14.0));
+                let id = ui.id().with(("timeline-folder-triangle", layer.id.0));
+                if disclosure_triangle(ui, &painter, triangle, id, layer.collapsed) {
+                    out.toggle_collapsed = Some(layer.id);
+                }
+                let linked = layer.follows.is_some() || scene.layers().iter().any(|l| l.follows == Some(layer.id));
+                if linked { parenting_node(ui, scene, layer, name_row, indent + DISCLOSURE_WIDTH, &painter, out) } else { triangle.right() + 2.0 }
+            } else {
+                parenting_node(ui, scene, layer, name_row, indent, &painter, out)
+            }
+            .min(name_rect.max.x);
+            let mark = match layer.kind {
+                LayerKind::Folder if layer.puppet => "P ",
+                LayerKind::Folder => "F ",
+                _ => "",
+            };
+            (text_left - 2.0, text_left, mark)
         } else {
             // Defects brief item 3c: a flat 12 px for "has any parent at all"
             // drew a folder's grandchild at the same indent as its child — one
@@ -4690,47 +4775,16 @@ fn layer_row(
     // the nearest of above/below. See `drop_zone`, the pure decision this
     // reads, and `buzz_scene::LayerStack::move_to`, which moves a folder's
     // whole contiguous block rather than just the one row.
-    if let Some(dragged) = egui::DragAndDrop::payload::<crate::rig_panel::DraggedPart>(ui.ctx())
-        && let crate::rig_panel::DraggedPart::Layer(dragged_layer_id) = *dragged
-        && dragged_layer_id != layer.id
-        && let Some(hover_pos) = ui.ctx().input(|i| i.pointer.hover_pos())
-        && name_row.contains(hover_pos)
-    {
-        let fraction = ((hover_pos.y - name_row.top()) / name_row.height()).clamp(0.0, 1.0);
-        let is_folder = layer.kind == LayerKind::Folder;
-        let row_index = scene.layer_index(layer.id).unwrap_or(0);
-        let zone = drop_zone(fraction, is_folder);
-        let (target_index, target_parent) = match zone {
-            DropZone::Above => (row_index, layer.parent),
-            DropZone::Below if !is_folder => (row_index + 1, layer.parent),
-            // Below, or into, a folder: the folder's own first child.
-            DropZone::Below | DropZone::Into => (row_index + 1, Some(layer.id)),
-        };
-        match zone {
-            DropZone::Into => {
-                painter.rect_filled(name_row, 0.0, Palette::active().gamma_multiply(0.4));
-            }
-            DropZone::Above | DropZone::Below => {
-                let line_y = if zone == DropZone::Above {
-                    name_row.top()
-                } else {
-                    name_row.bottom()
-                };
-                painter.line_segment(
-                    [
-                        egui::pos2(name_row.min.x, line_y),
-                        egui::pos2(name_row.max.x, line_y),
-                    ],
-                    egui::Stroke::new(2.0, Palette::active()),
-                );
-            }
-        }
-        if ui.input(|i| i.pointer.any_released())
-            && let Some(dropped) =
-                egui::DragAndDrop::take_payload::<crate::rig_panel::DraggedPart>(ui.ctx())
-            && let crate::rig_panel::DraggedPart::Layer(dropped_id) = *dropped
+    if let Some(drop) = layer_drop(ui, &painter, name_row, scene, layer) {
+        out.move_layer = Some(drop);
+    }
+    // The parenting view's node dragged over a folder: into it, like the name.
+    if state.parenting_view && layer.kind == LayerKind::Folder {
+        parenting::record_folder(ui.ctx(), layer.id, name_row);
+        if parenting::dragging(ui.ctx()).is_some_and(|from| from != layer.id)
+            && hover.is_some_and(|p| name_row.contains(p))
         {
-            out.move_layer = Some((dropped_id, target_index, target_parent));
+            painter.rect_filled(name_row, 0.0, Palette::active().gamma_multiply(0.4));
         }
     }
 
@@ -4949,6 +5003,7 @@ fn layer_row(
 /// front of that one, and by how much. The bar answers it by being longer.
 fn depth_cell(
     ui: &mut Ui,
+    scene: &Scene,
     layer: &buzz_scene::Layer,
     name_row: egui::Rect,
     painter: &egui::Painter,
@@ -4959,13 +5014,23 @@ fn depth_cell(
 
     // The name first, narrowed to leave room for the number and the bar.
     let name_width = (area.width() * 0.42).clamp(40.0, 110.0);
+    // A folder opens and closes here too.
+    let mut name_x = area.min.x + 4.0 + folder_depth(scene, layer.id) as f32 * DISCLOSURE_WIDTH;
+    if layer.kind == LayerKind::Folder {
+        let triangle = egui::Rect::from_min_size(egui::pos2(name_x - 2.0, area.center().y - 7.0), egui::vec2(DISCLOSURE_WIDTH, 14.0));
+        let id = ui.id().with(("timeline-folder-triangle", layer.id.0));
+        if disclosure_triangle(ui, painter, triangle, id, layer.collapsed) {
+            out.toggle_collapsed = Some(layer.id);
+        }
+        name_x += DISCLOSURE_WIDTH;
+    }
     painter
         .with_clip_rect(egui::Rect::from_min_size(
             area.min,
             egui::vec2(name_width, area.height()),
         ))
         .text(
-            egui::pos2(area.min.x + 4.0, area.center().y),
+            egui::pos2(name_x, area.center().y),
             Align2::LEFT_CENTER,
             layer.name.clone(),
             FontId::proportional(11.0),
@@ -5090,12 +5155,14 @@ fn parenting_node(
     scene: &Scene,
     layer: &buzz_scene::Layer,
     name_row: egui::Rect,
+    // How far the folders it is filed in set it in.
+    indent: f32,
     painter: &egui::Painter,
     out: &mut TimelineResponse,
 ) -> f32 {
     let ctx = ui.ctx().clone();
     let generation = parenting::generation(scene, layer.id);
-    let centre = parenting::node_centre(name_row, generation);
+    let centre = parenting::node_centre(name_row, generation) + egui::vec2(indent, 0.0);
     // Recorded before anything is drawn, so the connector pass below can find
     // both ends of a link however far apart their rows are.
     parenting::record_node(&ctx, layer.id, centre);
@@ -5201,7 +5268,7 @@ fn parenting_node(
                 "Follows {name}\nDrag onto another layer's node to re-parent \u{b7} \
                  drag into empty space to detach \u{b7} right-click to detach"
             ),
-            None => "Drag onto another layer's node to make this follow it".to_string(),
+            None => "Drag onto another layer's node to make this follow it \u{b7} onto a folder to put it inside".to_string(),
         };
         response.clone().on_hover_text(tip);
     }
@@ -6750,6 +6817,131 @@ mod tests {
         assert_eq!(drag(node(body), node(head)), Some((body, Some(head))), "up still links");
     }
 
+    /// **Layers dragged into a folder, and the folder closed over them** (user
+    /// 2026-12-24: "I am not able to put layers inside any folder by dragging,
+    /// then collapsing the folder"), in the plain view, the parenting view (by
+    /// the name and by the node) and the Layers panel. The parenting view drew
+    /// a folder with no triangle and nothing set in, and a node dropped on a
+    /// folder linked to it.
+    #[test]
+    fn layers_go_into_a_folder_by_dragging_and_the_folder_closes() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum View {
+            Plain,
+            Parenting,
+            Node,
+            LayersPanel,
+        }
+        for view in [View::Plain, View::Parenting, View::Node, View::LayersPanel] {
+            let mut scene = Scene::empty();
+            let arm = scene.add_layer("arm", LayerKind::Normal);
+            let leg = scene.add_layer("leg", LayerKind::Normal);
+            let head = scene.add_layer("head", LayerKind::Normal);
+            let folder = scene.add_layer("Raju", LayerKind::Folder);
+            scene.set_follows(arm, Some(head), 0);
+            let mut selection = crate::Selection::default();
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut st = state();
+            st.parenting_view = matches!(view, View::Parenting | View::Node);
+            let mut time = 1.0;
+            // One frame, applied as the app applies it; and where the text is.
+            let mut frame = |scene: &mut Scene, selection: &mut crate::Selection, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+                time += 0.4;
+                let input = egui::RawInput {
+                    events,
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0))),
+                    ..Default::default()
+                };
+                let mut response = TimelineResponse::default();
+                let out = ctx.run_ui(input, |ui| {
+                    if view == View::LayersPanel {
+                        crate::panels::layers_panel(ui, scene, selection, 0);
+                    } else {
+                        response = timeline_panel(ui, scene, &st);
+                    }
+                });
+                if let Some((layer, at, parent)) = response.move_layer {
+                    scene.move_layers_to(&selection.layers_dragged_with(layer), at, parent);
+                }
+                if let Some((layer, parent)) = response.set_follows {
+                    scene.set_follows(layer, parent, 0);
+                }
+                if let Some(id) = response.toggle_collapsed {
+                    scene.update_layer(id, |l| l.collapsed = !l.collapsed);
+                }
+                fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                    match shape {
+                        egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                        egui::Shape::Path(p) if p.closed && p.points.len() == 3 => out.push(("triangle".into(), egui::Rect::from_points(&p.points))),
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                        _ => {}
+                    }
+                }
+                let mut found = Vec::new();
+                out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+                found
+            };
+            let row = |texts: &[(String, egui::Rect)], name: &str| {
+                texts.iter().find(|(t, _)| t.trim_start_matches("F ") == name).map(|(_, r)| *r)
+            };
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut drag = |scene: &mut Scene, selection: &mut crate::Selection, name: &str| {
+                frame(scene, selection, vec![]);
+                let texts = frame(scene, selection, vec![]);
+                let mut from = row(&texts, name).unwrap_or_else(|| panic!("{view:?}: {name} is a row")).center();
+                if view == View::Node {
+                    let id = scene.layers().iter().find(|l| l.name == name).unwrap().id;
+                    from = parenting::nodes(&ctx).iter().find(|(l, _)| *l == id).expect("a node").1;
+                }
+                let to = row(&texts, "Raju").expect("the folder's row").center();
+                frame(scene, selection, vec![egui::Event::PointerMoved(from)]);
+                frame(scene, selection, vec![button(from, true)]);
+                for step in 1..=6 {
+                    frame(scene, selection, vec![egui::Event::PointerMoved(from + (to - from) * (step as f32 / 6.0))]);
+                }
+                frame(scene, selection, vec![button(to, false)]);
+                frame(scene, selection, vec![])
+            };
+            let parent = |scene: &Scene, id| scene.layers().get(id).unwrap().parent;
+
+            // One by itself; then two selected, dragged by either.
+            drag(&mut scene, &mut selection, "arm");
+            assert_eq!(parent(&scene, arm), Some(folder), "{view:?}: arm is in the folder");
+            assert_eq!(scene.layers().get(arm).unwrap().follows, Some(head), "{view:?}: and still follows the head");
+            selection.select_layers(&scene, &[head, leg], 0);
+            drag(&mut scene, &mut selection, "leg");
+            assert_eq!([head, leg].map(|l| parent(&scene, l)), [Some(folder); 2], "{view:?}: every selected layer");
+            let order: Vec<LayerId> = scene.layers().iter().map(|l| l.id).collect();
+            assert_eq!(order, [folder, head, leg, arm], "{view:?}: together, in their order, under the folder");
+
+            // Set in, and closed and opened by the triangle left of the name.
+            let texts = frame(&mut scene, &mut selection, vec![]);
+            let name = row(&texts, "Raju").unwrap();
+            if view != View::LayersPanel {
+                assert!(row(&texts, "leg").unwrap().left() > name.left(), "{view:?}: what is in the folder is set in");
+            }
+            let triangle = texts
+                .iter()
+                .find(|(t, r)| t == "triangle" && r.right() <= name.left() + 1.0 && name.y_range().contains(r.center().y))
+                .unwrap_or_else(|| panic!("{view:?}: the folder's triangle"))
+                .1
+                .center();
+            for closed in [true, false] {
+                frame(&mut scene, &mut selection, vec![egui::Event::PointerMoved(triangle)]);
+                frame(&mut scene, &mut selection, vec![button(triangle, true)]);
+                frame(&mut scene, &mut selection, vec![button(triangle, false)]);
+                let texts = frame(&mut scene, &mut selection, vec![]);
+                assert_eq!(scene.layers().get(folder).unwrap().collapsed, closed, "{view:?}: the triangle");
+                for name in ["arm", "leg", "head"] {
+                    assert_eq!(row(&texts, name).is_none(), closed, "{view:?}: {name} hidden with the folder closed");
+                }
+                assert!(row(&texts, "Raju").is_some());
+            }
+        }
+    }
+
     /// **Renaming a layer**: double-click its name, type, Enter. Esc leaves it.
     #[test]
     fn a_layer_is_renamed_by_double_clicking_its_name() {
@@ -7535,9 +7727,9 @@ mod tests {
 
                 let before = ui.cursor().min;
                 if depth_view {
-                    depth_cell(ui, &layer, row, &painter, &st, &mut out);
+                    depth_cell(ui, &scene, &layer, row, &painter, &st, &mut out);
                 } else {
-                    parenting_node(ui, &scene, &layer, row, &painter, &mut out);
+                    parenting_node(ui, &scene, &layer, row, 0.0, &painter, &mut out);
                 }
                 moved = ui.cursor().min - before;
             });

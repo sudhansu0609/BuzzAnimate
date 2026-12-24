@@ -6603,7 +6603,8 @@ pub fn layers_panel_filtered(
         .collect();
     let mut set_follows: Option<(LayerId, Option<LayerId>)> = None;
     let mut set_kind: Option<(LayerId, LayerKind)> = None;
-    let mut reorder_to: Option<(LayerId, usize)> = None;
+    // A layer dropped on another's row: beside it, or into a folder.
+    let mut move_to: Option<(LayerId, usize, Option<LayerId>)> = None;
     let mut place_light: Option<(buzz_scene::LightId, Option<LayerId>)> = None;
     // I2: a folder's disclosure triangle was clicked.
     let mut toggle_collapsed: Option<LayerId> = None;
@@ -6635,7 +6636,7 @@ pub fn layers_panel_filtered(
     }
 
     // The dock column already scrolls; see the note on `tool_bar`.
-    for (row_idx, id) in ids.iter().copied().enumerate() {
+    for id in ids.iter().copied() {
         // I2: a row nested inside a collapsed folder is not drawn — neither
         // its own row nor a light keyed to it — though the folder's own row
         // always is, and `row_idx` still counts every layer in the stack, so
@@ -6877,59 +6878,10 @@ pub fn layers_panel_filtered(
                             crate::timeline_panel::start_layer_rename_in(ui.ctx(), rename_key, id, &name);
                         }
 
-                        if let Some(dragged) =
-                            egui::DragAndDrop::payload::<crate::rig_panel::DraggedPart>(ui.ctx())
+                        if let Some(layer) = scene.layers().get(id)
+                            && let Some(drop) = crate::timeline_panel::layer_drop(ui, ui.painter(), response.rect, scene, layer)
                         {
-                            if let crate::rig_panel::DraggedPart::Layer(dragged_layer_id) = *dragged
-                            {
-                                if let Some(hover_pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
-                                    if response.rect.contains(hover_pos) {
-                                        let above = hover_pos.y < response.rect.center().y;
-                                        if let Some(from) = scene.layer_index(dragged_layer_id) {
-                                            let target_slot = if above {
-                                                if from < row_idx {
-                                                    row_idx.saturating_sub(1)
-                                                } else {
-                                                    row_idx
-                                                }
-                                            } else {
-                                                if from < row_idx { row_idx } else { row_idx + 1 }
-                                            };
-                                            if from != target_slot {
-                                                let line_y = if above {
-                                                    response.rect.top()
-                                                } else {
-                                                    response.rect.bottom()
-                                                };
-                                                ui.painter().line_segment(
-                                                    [
-                                                        egui::pos2(response.rect.min.x, line_y),
-                                                        egui::pos2(response.rect.max.x, line_y),
-                                                    ],
-                                                    egui::Stroke::new(2.0, Palette::active()),
-                                                );
-                                                if ui.input(|i| i.pointer.any_released()) {
-                                                    if let Some(dropped) =
-                                                        egui::DragAndDrop::take_payload::<
-                                                            crate::rig_panel::DraggedPart,
-                                                        >(
-                                                            ui.ctx()
-                                                        )
-                                                    {
-                                                        if let crate::rig_panel::DraggedPart::Layer(
-                                                        dropped_id,
-                                                    ) = *dropped
-                                                    {
-                                                        reorder_to =
-                                                            Some((dropped_id, target_slot));
-                                                    }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            move_to = Some(drop);
                         }
 
                         // **The same switches again, by name, on the right button.**
@@ -7274,9 +7226,12 @@ pub fn layers_panel_filtered(
         scene.place_light(light, above);
     }
 
-    if let Some((layer_to_move, to_idx)) = reorder_to {
-        scene.reorder_layer(layer_to_move, to_idx);
-        selection.set_active_layer(Some(layer_to_move));
+    if let Some((layer, to_idx, folder)) = move_to {
+        let ids = selection.layers_dragged_with(layer);
+        scene.move_layers_to(&ids, to_idx, folder);
+        if ids.len() == 1 {
+            selection.set_active_layer(Some(layer));
+        }
     }
 
     if let Some((layer, follows)) = set_follows {

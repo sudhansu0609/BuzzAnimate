@@ -266,7 +266,7 @@ pub fn lip_sync_dialog(
                             }
                             if ui
                                 .small_button("Save on mouth")
-                                .on_hover_text("Keep these frames on the mouth symbol, so every lip sync uses them \u{2014} Sync here and the talking commands over talk ranges (Shift+A) alike")
+                                .on_hover_text("Keep these frames for this mouth: every copy of it, in this film and others, uses them for every lip sync (a change made here is kept by itself too)")
                                 .clicked()
                             {
                                 response.visemes_save = true;

@@ -2749,6 +2749,31 @@ impl Scene {
         moved
     }
 
+    /// **[`Self::move_layer_to`] for several layers at once**: they land
+    /// together, in the order they have now. One filed under another of them
+    /// goes with it; a folder the drop is inside is left where it is.
+    pub fn move_layers_to(&mut self, ids: &[LayerId], to_index: usize, parent: Option<LayerId>) -> bool {
+        let layers = self.layers();
+        let moving: Vec<LayerId> = layers
+            .iter()
+            .map(|l| l.id)
+            .filter(|id| ids.contains(id))
+            .filter(|id| !ids.iter().any(|other| other != id && layers.is_inside(*id, *other)))
+            .filter(|id| parent.is_none_or(|p| p != *id && !layers.is_inside(p, *id)))
+            .collect();
+        let mut at = to_index;
+        let mut moved = false;
+        for id in moving {
+            if self.move_layer_to(id, at, parent) {
+                moved = true;
+                let layers = self.layers();
+                let block = layers.iter().filter(|l| l.id == id || layers.is_inside(l.id, id)).count();
+                at = self.layer_index(id).unwrap_or(at) + block;
+            }
+        }
+        moved
+    }
+
     /// Where a layer sits in paint order on the active timeline, front first.
     pub fn layer_index(&self, id: LayerId) -> Option<usize> {
         self.layers().iter().position(|l| l.id == id)
@@ -5141,6 +5166,32 @@ mod tests {
             !scene.index_entries().iter().any(|e| e.object == ghost),
             "a hidden layer's objects must not be indexed"
         );
+    }
+
+    /// Several layers moved at once land together, a folder with all it holds,
+    /// and a folder never goes into itself.
+    #[test]
+    fn several_layers_move_together_and_folders_carry_what_they_hold() {
+        let mut scene = Scene::empty();
+        let c = scene.add_layer("c", LayerKind::Normal);
+        let inner = scene.add_layer("inner", LayerKind::Folder);
+        let b = scene.add_layer("b", LayerKind::Normal);
+        let a = scene.add_layer("a", LayerKind::Normal);
+        let outer = scene.add_layer("outer", LayerKind::Folder);
+        let order = |s: &Scene| s.layers().iter().map(|l| l.id).collect::<Vec<_>>();
+        let parent = |s: &Scene, id| s.layers().get(id).unwrap().parent;
+        assert!(scene.move_layers_to(&[c], scene.layer_index(inner).unwrap() + 1, Some(inner)));
+        // Given in any order, with the layer filed in one of them named too.
+        let into = scene.layer_index(outer).unwrap() + 1;
+        assert!(scene.move_layers_to(&[c, inner, a], into, Some(outer)));
+        assert_eq!(order(&scene), [outer, a, inner, c, b]);
+        assert_eq!([a, inner, c, b].map(|l| parent(&scene, l)), [Some(outer), Some(outer), Some(inner), None]);
+        // The outer folder dropped in the inner one stays; what can go, goes.
+        let into = scene.layer_index(inner).unwrap() + 1;
+        assert!(scene.move_layers_to(&[outer, b], into, Some(inner)));
+        assert_eq!((parent(&scene, outer), parent(&scene, b)), (None, Some(inner)));
+        assert_eq!(order(&scene), [outer, a, inner, b, c]);
+        assert!(!scene.move_layers_to(&[outer], into, Some(inner)));
     }
 
     #[test]

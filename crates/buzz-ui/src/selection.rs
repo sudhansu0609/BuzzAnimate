@@ -195,6 +195,12 @@ impl Selection {
         &self.selected_layers
     }
 
+    /// The layers a drag of `layer`'s row moves: every selected one when it is
+    /// one of them, as in Animate, else itself alone.
+    pub fn layers_dragged_with(&self, layer: LayerId) -> Vec<LayerId> {
+        if self.selected_layers.contains(&layer) { self.selected_layers.clone() } else { vec![layer] }
+    }
+
     pub fn timeline(&self) -> Option<&TimelineSelection> {
         self.timeline.as_ref()
     }

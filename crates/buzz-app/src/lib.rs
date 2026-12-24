@@ -87,6 +87,7 @@ pub mod title_bar;
 pub mod tools;
 pub mod warm_open;
 pub mod ui_snapshot;
+pub mod visemes;
 pub mod voice_bridge;
 pub mod voices;
 pub mod voices_panel;

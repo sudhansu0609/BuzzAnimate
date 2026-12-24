@@ -871,6 +871,13 @@ pub struct Editor {
     /// it was last checked: see [`Editor::save_tool_settings`].
     tool_settings_saved: String,
     tool_settings_checked: Option<std::time::Instant>,
+    /// The visemes set for each mouth, kept for its copies and other films.
+    pub viseme_store: crate::visemes::VisemeStore,
+    /// An object was pressed or picked on the stage since the window last
+    /// looked ([`Self::take_stage_pick`]).
+    stage_pick: bool,
+    /// Where Free Transform was pressed on an object it already held.
+    held_press: Option<Point>,
     /// Memoised timeline waveforms, so the panel does not re-derive an envelope
     /// from raw PCM every frame. See [`Editor::waveforms`].
     waveform_cache: WaveformCache,
@@ -1319,6 +1326,13 @@ impl Editor {
             texture_turn_then: (1.0, 0.0),
             tool_settings_saved,
             tool_settings_checked: None,
+            viseme_store: if buzz_ui::workspace::is_the_application() {
+                crate::visemes::VisemeStore::open(&crate::visemes::VisemeStore::settings_path())
+            } else {
+                crate::visemes::VisemeStore::default()
+            },
+            stage_pick: false,
+            held_press: None,
             waveform_cache: WaveformCache::default(),
             master_waveform_cache: None,
             sequence_scrub: None,
@@ -2488,10 +2502,12 @@ impl Editor {
             .collect();
         let layer = if captions.is_empty() { None } else { self.draw_captions_layer(&captions).ok() };
         let mut report = crate::scene_life::LipSyncAllReport::default();
+        let visemes = &self.viseme_store;
         self.doc.edit("Lip Sync All Characters", |scene| {
             if let Some(layer) = layer {
                 scene.update_layer(layer, |l| l.name = Self::LIP_SYNC_ALL_LAYER.to_string());
             }
+            visemes.put_on_mouths(scene);
             report = crate::scene_life::lip_sync_all_except(scene, track, sound_start, lines, skip, existing, None, None, acting);
         });
         self.doc.end_gesture();
@@ -2535,7 +2551,9 @@ impl Editor {
         }
         let checkpoint = self.doc.run_checkpoint();
         let mut report = crate::scene_life::LipSyncAllReport::default();
+        let visemes = &self.viseme_store;
         self.doc.edit("Redo Lip Sync for Selection", |scene| {
+            visemes.put_on_mouths(scene);
             report = crate::scene_life::lip_sync_all_except(scene, track, sound_start, lines, skip, existing, only, range, acting);
         });
         self.doc.end_gesture();
@@ -2877,6 +2895,35 @@ impl Editor {
         workspace.set_collapsed(panel, false);
     }
 
+    /// **A tool chosen by the user**: from the toolbar, a key or the menu.
+    /// Its options come forward even when it is already in hand (user
+    /// 2026-12-24: "when I select any tool its properties shall be selected").
+    fn choose_tool(&mut self, tool: ToolId) {
+        let in_hand = self.machine.tool() == tool;
+        self.set_tool(tool);
+        self.stage_pick = false;
+        if in_hand {
+            self.show_options_of(tool);
+        }
+    }
+
+    /// Was an object pressed or picked on the stage since this was last asked?
+    pub fn take_stage_pick(&mut self) -> bool {
+        std::mem::take(&mut self.stage_pick) && !self.selection.is_empty()
+    }
+
+    /// The panel with `tool`'s settings, brought to the front.
+    /// **The Eyedropper brings up the Color panel** (user 2026-11-17):
+    /// what it picks lands in the fill (or the stroke) shown there, and
+    /// there it can be set exactly.
+    fn show_options_of(&mut self, tool: ToolId) {
+        if tool == ToolId::Eyedropper {
+            self.show_panel(buzz_ui::PanelId::Color);
+        } else {
+            self.show_tool_options();
+        }
+    }
+
     pub fn set_tool(&mut self, tool: ToolId) {
         if tool.is_ready() {
             let changed = self.machine.tool() != tool;
@@ -2893,15 +2940,9 @@ impl Editor {
             // tool is exactly the moment its settings become the thing being
             // looked at, so the panel comes forward — unrolled, and put back
             // where it lives if it was closed (user 2026-11-14: rolled up or
-            // closed, picking a tool showed nothing). The Hand only pans, so
-            // it leaves the panels alone.
-            // **The Eyedropper brings up the Color panel** (user 2026-11-17):
-            // what it picks lands in the fill (or the stroke) shown there, and
-            // there it can be set exactly.
-            if changed && tool == ToolId::Eyedropper {
-                self.show_panel(buzz_ui::PanelId::Color);
-            } else if changed && tool != ToolId::Hand {
-                self.show_tool_options();
+            // closed, picking a tool showed nothing).
+            if changed {
+                self.show_options_of(tool);
             }
             // Free Transform needs something to put handles on. Picking it up
             // with nothing selected takes the active layer's artwork, so the
@@ -3797,6 +3838,11 @@ impl Editor {
         {
             just_grabbed = true;
             self.selection.select_one(id);
+            self.stage_pick = true;
+            // The object is what is selected now, not the camera's or a
+            // light's row, whose settings would hide its properties.
+            self.camera_selected = false;
+            self.light_row_selected = false;
             // Its layer becomes the active one, exactly as a click-to-select
             // does, so the timeline lights up the row the grabbed object is on.
             if let Some((layer, _)) = self.doc.scene().find_object(id) {
@@ -3815,6 +3861,11 @@ impl Editor {
         // "nothing selected under the press" means to it.
         let on_selection =
             top.is_some_and(|id| self.selection.contains(id)) || self.on_selected_text(doc);
+        // Pressed again while selected: its properties come back too.
+        // With Free Transform a drag is a transform, whose options stay in
+        // front: there only a click counts, known at the release.
+        self.stage_pick |= on_selection && tool == ToolId::Selection;
+        self.held_press = (on_selection && tool == ToolId::FreeTransform).then_some(screen);
         let selection_box = if tool == ToolId::Selection && !on_selection {
             None
         } else {
@@ -4020,6 +4071,9 @@ impl Editor {
             gradient,
         };
         let gizmo_click = self.gizmo_click.take().filter(|(_, at)| (*at - screen).hypot() < CLICK_SLOP_PX);
+        // **Free Transform clicked on what it already holds** picks nothing
+        // new and moves nothing, but it is still that object clicked.
+        self.stage_pick |= self.held_press.take().is_some_and(|at| (at - screen).hypot() < CLICK_SLOP_PX);
         let turned = self
             .machine
             .drag_ends()
@@ -4357,6 +4411,7 @@ impl Editor {
                         // — and, with the playhead already on the current frame,
                         // its frame too. This is Animate's behaviour: click a thing
                         // on the stage and its row lights up in the timeline.
+                        self.stage_pick = true;
                         if let Some((layer, _)) = self.doc.scene().find_object(id) {
                             self.selection.set_active_layer(Some(layer));
                             // ...and not the camera's or a light's row any more.
@@ -4375,10 +4430,14 @@ impl Editor {
                 if !additive {
                     self.selection.clear();
                 }
+                self.stage_pick = !hits.is_empty();
                 self.selection.extend(hits);
             }
 
-            ToolAction::PickInRegion { region, additive } => self.pick_in_region(&region, additive),
+            ToolAction::PickInRegion { region, additive } => {
+                self.pick_in_region(&region, additive);
+                self.stage_pick = !self.selection.is_empty();
+            }
 
             ToolAction::PaintRaster { canvas, brush } => self.paint_raster(&canvas, &brush),
 
@@ -8711,7 +8770,7 @@ impl Editor {
             }
             ClearScriptOutput => self.actions.clear_output(),
 
-            SelectTool(tool) => self.set_tool(tool),
+            SelectTool(tool) => self.choose_tool(tool),
         }
     }
 
@@ -18716,12 +18775,14 @@ impl Editor {
 
     /// Move a layer — and everything filed under it — to a new row and
     /// parent folder, as the timeline's own drag does (F1). One undo step.
+    /// A layer dragged while several are selected takes them all with it.
     pub fn move_layer_to(&mut self, id: LayerId, to_index: usize, parent: Option<LayerId>) -> bool {
         let mut moved = false;
+        let ids = self.selection.layers_dragged_with(id);
         self.doc.edit("Move Layer", |scene| {
-            moved = scene.move_layer_to(id, to_index, parent);
+            moved = scene.move_layers_to(&ids, to_index, parent);
         });
-        if moved {
+        if moved && ids.len() == 1 {
             self.selection.set_active_layer(Some(id));
         }
         moved

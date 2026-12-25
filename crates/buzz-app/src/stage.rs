@@ -1202,6 +1202,7 @@ fn draw_selection_hatch(
     painter.add(egui::Shape::mesh(crate::hatch::dots_mesh(
         &dots,
         Palette::selection(),
+        painter.pixels_per_point(),
     )));
 }
 
@@ -2504,7 +2505,7 @@ mod tests {
         let drawn = editor.selected_drawn_shapes();
         let all_dots = crate::hatch::selection_dots(&drawn, editor.camera.zoom, &to_screen, clip);
         let mesh_ms = per_frame(&mut || {
-            let _ = crate::hatch::dots_mesh(&all_dots, Palette::selection());
+            let _ = crate::hatch::dots_mesh(&all_dots, Palette::selection(), 1.0);
         });
 
         // The frame as a whole, with and without the selection.

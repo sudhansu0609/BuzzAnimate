@@ -2010,6 +2010,7 @@ fn chain_to_shape(
                 taper_ends: TaperEnds::Neither,
                 viscosity: 1.0,
                 tip: TipShape::Round,
+                unit: 0.0,
             };
             // A closed chain is wrapped a little further so the outline's
             // caps land hidden under stroke that is already there, rather

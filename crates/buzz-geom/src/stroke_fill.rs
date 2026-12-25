@@ -146,22 +146,25 @@ impl FillSpine {
     /// little more with every press.
     pub fn smoother(&self, strength: f64) -> BezPath {
         let sigma = smooth_sigma(reshape_scale(self.width, &self.centre), strength);
-        let centre = gaussian_along(&self.centre, sigma);
+        let centre = crate::brush::smooth_along(&self.centre, sigma);
+        self.outline(&centre, &self.evened(&self.left, sigma), &self.evened(&self.right, sigma))
+    }
+
+    /// An edge's offsets evened out over `sigma`, at most the stroke's width,
+    /// with as much width overall as before.
+    fn evened(&self, edge: &[Vec2], sigma: f64) -> Vec<Vec2> {
         let at = crate::brush::arc_lengths(&self.centre);
-        let even = |edge: &[Vec2]| -> Vec<Vec2> {
-            let mut out = gaussian_at(edge, &at, sigma.min(self.width));
-            let (was, now): (f64, f64) = edge
-                .iter()
-                .zip(&out)
-                .fold((0.0, 0.0), |(a, b), (e, o)| (a + e.y.abs(), b + o.y.abs()));
-            if now > 1e-12 {
-                for o in &mut out {
-                    o.y *= was / now;
-                }
+        let mut out = gaussian_at(edge, &at, sigma.min(self.width));
+        let (was, now): (f64, f64) = edge
+            .iter()
+            .zip(&out)
+            .fold((0.0, 0.0), |(a, b), (e, o)| (a + e.y.abs(), b + o.y.abs()));
+        if now > 1e-12 {
+            for o in &mut out {
+                o.y *= was / now;
             }
-            out
-        };
-        self.outline(&centre, &even(&self.left), &even(&self.right))
+        }
+        out
     }
 
     /// **Straighter**, by `strength` (`0`–`1`): the middle's wobble pulled part
@@ -169,7 +172,9 @@ impl FillSpine {
     /// [`crate::BrushSpine::straightened`]. Every press goes further.
     pub fn straighter(&self, strength: f64) -> BezPath {
         let (size, pull) = straighten_step(reshape_scale(self.width, &self.centre), strength);
-        self.outline(&straighten_points(&self.centre, size, pull), &self.left, &self.right)
+        // The wobble in the edges goes with the middle's.
+        let edge = |e: &[Vec2]| self.evened(e, size * 0.6 * pull);
+        self.outline(&straighten_points(&self.centre, size, pull), &edge(&self.left), &edge(&self.right))
     }
 
     /// **Curvier**: the middle bowed `amount` further from the line between

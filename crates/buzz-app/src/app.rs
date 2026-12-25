@@ -2671,7 +2671,7 @@ impl App {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: frames_queued(),
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };
@@ -2867,6 +2867,14 @@ fn autoplay_after() -> Option<Duration> {
 }
 static AUTOPLAYED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUTOPLAY_FROM: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// How many finished frames may wait for the screen. **One**: each one waiting
+/// is a refresh between the pen and its ink (user 2026-12-25: "make sure the
+/// brush feels very, very responsive"). `BUZZ_FRAME_QUEUE` sets it for
+/// measuring.
+fn frames_queued() -> u32 {
+    std::env::var("BUZZ_FRAME_QUEUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 3)
+}
 
 /// `BUZZ_FRAME_LOG` diagnostics: wakes since the last logged frame, by source.
 static WAKE_USER_EVENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -8598,27 +8606,15 @@ impl App {
                 // **Smooth, Straighten and Curvier** with the Selection tool,
                 // as Animate has them: raised as the commands, so the buttons,
                 // Modify ▸ Shape and the keys are one thing.
-                let strength_before = self.editor.workspace.reshape_strength;
                 if matches!(tool, buzz_ui::ToolId::Selection | buzz_ui::ToolId::Subselection) {
-                    let mut strength = strength_before;
-                    let has_selection = !self.editor.selection.is_empty();
-                    let workspace = &self.editor.workspace;
-                    let ctx = ui.ctx().clone();
-                    let keys = |c: Command| -> String {
-                        workspace.shortcuts_for(c).iter().map(|s| ctx.format_shortcut(s)).collect::<Vec<_>>().join(", ")
-                    };
                     ui.add_space(6.0);
-                    if let Some(c) = panels::reshape_properties(ui, &mut strength, has_selection, &keys) {
-                        commands.push(c);
-                    }
-                    self.editor.workspace.reshape_strength = strength;
+                    self.reshape_buttons(ui, commands);
                 }
                 let modes_changed = self.editor.remember_drawing_modes();
                 if self.editor.remember_brush_tips()
                     || modes_changed
                     || self.editor.workspace.pan_speed != pan_speed_before
                     || self.editor.workspace.rig != rig_before
-                    || self.editor.workspace.reshape_strength != strength_before
                 {
                     self.editor.workspace.save();
                 }
@@ -8705,6 +8701,19 @@ impl App {
                 if self.editor.shadow_selected && self.editor.doc.scene().shadow_layer().enabled {
                     self.shadow_panel(ui);
                     return;
+                }
+
+                // **Smooth, Straighten and Curvier where a picked stroke lands
+                // you** (user 2026-12-25: "Smooth, Straighten or Curvier is
+                // not working"): picking it brings Properties forward, over
+                // the Selection tool's options that hold the same buttons.
+                let drawn = |id| {
+                    let found = self.editor.doc.scene().find_object(id);
+                    found.is_some_and(|(_, o)| matches!(o.kind, buzz_scene::ObjectKind::Shape(_)))
+                };
+                if self.editor.selection.iter().any(drawn) {
+                    self.reshape_buttons(ui, commands);
+                    ui.separator();
                 }
 
                 let editor = &mut self.editor;
@@ -14239,12 +14248,22 @@ impl App {
         let (mut step, mut moved) = (0.0, 0usize);
         let mut touch: Option<f64> = None;
         let mut started_now = false;
-        for event in &events {
+        // **With a pen, only the pen's own points**: each comes as a touch and
+        // the pointer move made from it. A move on its own in between is the
+        // mouse pointer Windows drags along behind the pen, to the whole
+        // pixel, and joining both up is a zigzag.
+        let pen = events.iter().any(|e| matches!(e, Event::Touch { .. }));
+        for (i, event) in events.iter().enumerate() {
             if let Event::Touch { force, .. } = event {
                 touch = force.map(f64::from).or(touch);
                 continue;
             }
             step += 1.0;
+            let from_pen = i > 0 && matches!(events[i - 1], Event::Touch { .. });
+            if pen && !from_pen && matches!(event, Event::PointerMoved(_)) {
+                moved += 1;
+                continue;
+            }
             let at = Some(now - span + span * (step / steps));
             match event {
                 Event::PointerButton { pos, pressed: true, .. } => {
@@ -14290,6 +14309,25 @@ impl App {
             active.dragging = self.live_stroke;
         }
         true
+    }
+
+    /// Smooth, Straighten and Curvier with their Strength, as Animate has them
+    /// under the Selection tool: raised as the commands, so the buttons,
+    /// Modify ▸ Shape and the keys are one thing.
+    fn reshape_buttons(&mut self, ui: &mut egui::Ui, commands: &mut Vec<Command>) {
+        let workspace = &mut self.editor.workspace;
+        let before = workspace.reshape_strength;
+        let mut strength = before;
+        let ctx = ui.ctx().clone();
+        let keys = |c: Command| -> String {
+            workspace.shortcuts_for(c).iter().map(|s| ctx.format_shortcut(s)).collect::<Vec<_>>().join(", ")
+        };
+        let pressed = panels::reshape_properties(ui, &mut strength, !self.editor.selection.is_empty(), &keys);
+        commands.extend(pressed);
+        if strength != before {
+            workspace.reshape_strength = strength;
+            workspace.save();
+        }
     }
 
     /// The editor, for the AI agent's executor (`crate::agent`).
@@ -31286,6 +31324,42 @@ mod idle_tests {
         }
         const MAIN: egui::PointerButton = egui::PointerButton::Primary;
 
+        /// **A pen draws by its own points alone**: the mouse pointer that
+        /// Windows drags along behind it, to the whole pixel and late, is not
+        /// joined into the line (user 2026-12-25: "the paint brush is very
+        /// jittery").
+        #[test]
+        fn the_mouse_pointer_behind_a_pen_is_not_drawn() {
+            let mut d = Drive::new(ToolId::Brush);
+            let touch = |pos, phase| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: Some(0.6),
+            };
+            let start = d.at(-100.0, 0.0);
+            d.frame(vec![touch(start, egui::TouchPhase::Start), egui::Event::PointerMoved(start), button(start, MAIN, true)]);
+            for i in 1..=40 {
+                let p = d.at(-100.0 + 5.0 * i as f32, 0.0);
+                let behind = d.at(-125.0 + 5.0 * i as f32, 14.0);
+                d.frame(vec![
+                    egui::Event::PointerMoved(behind),
+                    touch(p, egui::TouchPhase::Move),
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerMoved(behind),
+                ]);
+            }
+            let end = d.at(100.0, 0.0);
+            d.frame(vec![touch(end, egui::TouchPhase::End), button(end, MAIN, false)]);
+            let shapes = d.shapes();
+            assert_eq!(shapes.len(), 1);
+            let ink = buzz_geom::Shape::bounding_box(&shapes[0].path);
+            let size = d.app.editor.style.brush.size;
+            assert!(ink.width() > 190.0, "{ink:?}");
+            assert!(ink.height() < size * 1.2 + 1.0, "a level line, {size} wide: {ink:?}");
+        }
+
         /// Holding the Brush down shows its dot at once, and it is still
         /// there, as one dot, when it is let go a second later.
         #[test]
@@ -38613,6 +38687,54 @@ mod panel_follow_tests {
         assert!(front(&app, PanelId::ToolOptions), "nothing picked");
     }
 
+    /// **A stroke picked on the stage has Smooth, Straighten and Curvier in
+    /// the panel that comes forward**, and a symbol does not (user
+    /// 2026-12-25: "Smooth, Straighten or Curvier is not working": Properties
+    /// had come to cover them).
+    #[test]
+    fn a_picked_stroke_has_its_reshape_buttons_in_properties() {
+        let (mut app, ctx, _) = app();
+        let ws = &mut app.editor.workspace;
+        ws.group_with(PanelId::ToolOptions, PanelId::Properties);
+        app.editor.camera.viewport = buzz_geom::Size::new(800.0, 600.0);
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::Selection));
+        let layer = app.editor.doc.scene().layers().iter().next().unwrap().id;
+        let mut drawn = None;
+        app.editor.doc.edit("Draw", |s| {
+            let square = kurbo::Shape::to_path(&kurbo::Rect::new(100.0, 100.0, 300.0, 260.0), 0.1);
+            drawn = s.add_shape(layer, buzz_scene::ShapeData::filled(square, peniko::Color::WHITE));
+        });
+        buzz_app_click::click(&mut app, buzz_geom::Point::new(150.0, 140.0));
+        frame(&mut app, &ctx);
+        assert!(app.editor.selection.contains(drawn.unwrap()) && front(&app, PanelId::Properties));
+        let words = |app: &mut App| {
+            fn read(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(all) => all.iter().for_each(|s| read(s, out)),
+                    _ => {}
+                }
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                let drawn = ctx.run_ui(input.clone(), |ui| {
+                    app.build_ui(ui);
+                });
+                out.clear();
+                drawn.shapes.iter().for_each(|s| read(&s.shape, &mut out));
+            }
+            out
+        };
+        let shown = words(&mut app);
+        for button in ["Smooth", "Straighten", "Curvier"] {
+            assert!(shown.iter().any(|w| w == button), "{button} is there to press");
+        }
+    }
+
     mod buzz_app_click {
         pub fn click(app: &mut super::App, at: buzz_geom::Point) {
             let screen = app.editor.camera.doc_to_screen(at);
@@ -39765,6 +39887,75 @@ struct TraitsDialog {
 #[cfg(test)]
 mod open_probe_tests {
     use super::*;
+
+    /// What a frame costs while a stroke is being drawn over a real film
+    /// (user 2026-12-25: "the paint brush is very jittery"): the time a pen
+    /// waits for its ink, before the graphics card's own share.
+    #[test]
+    #[ignore = "measures a real document named by BUZZ_OPEN_PROBE"]
+    fn drawing_probe() {
+        let Ok(path) = std::env::var("BUZZ_OPEN_PROBE") else { return };
+        let doc = Document::open(std::path::Path::new(&path)).expect("opens");
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        app.open_document_in_new_tab(doc);
+        app.sync_opened_with_cast();
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::Brush));
+        app.editor.style.brush.size = 1.3;
+        app.editor.style.brush.smoothing = 0.6;
+        app.editor.style.brush.stabiliser = 1.0;
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1040.0))),
+                ..Default::default()
+            };
+            let t = Instant::now();
+            let _ = ctx.run_ui(input, |ui| {
+                app.build_ui(ui);
+            });
+            let ui_ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let mut vello = VelloScene::new();
+            stage::build_scene(&mut vello, &app.editor, buzz_geom::Rect::new(0.0, 0.0, 1600.0, 520.0), 1.0, &mut app.lights);
+            (ui_ms, t.elapsed().as_secs_f64() * 1e3)
+        };
+        for _ in 0..8 {
+            frame(&mut app, vec![]);
+        }
+        let middle = {
+            let vp = app.editor.camera.viewport;
+            app.stage_area_min + egui::vec2(vp.width as f32 / 2.0, vp.height as f32 / 2.0)
+        };
+        let at = |i: usize| {
+            let t = i as f32;
+            middle + egui::vec2(180.0 * (t * 0.011).cos() - 180.0, 120.0 * (t * 0.017).sin())
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let show = |what: &str, mut costs: Vec<(f64, f64)>| {
+            costs.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+            let (mid, worst) = (costs[costs.len() / 2], costs[costs.len() - 1]);
+            eprintln!("{what}: median ui {:.1} + stage {:.1} ms, worst {:.1} + {:.1} ms", mid.0, mid.1, worst.0, worst.1);
+        };
+        let still: Vec<_> = (0..20).map(|_| frame(&mut app, vec![egui::Event::PointerMoved(at(0))])).collect();
+        show("hovering", still);
+        frame(&mut app, vec![button(at(0), true)]);
+        assert!(app.live_stroke, "the stroke has begun");
+        for part in ["first second", "second", "third", "fourth"] {
+            let from = ["first second", "second", "third", "fourth"].iter().position(|p| *p == part).unwrap() * 60;
+            let costs = (from..from + 60).map(|f| frame(&mut app, (1..=4).map(|k| egui::Event::PointerMoved(at(f * 4 + k))).collect())).collect();
+            show(part, costs);
+        }
+        let end = frame(&mut app, vec![button(at(960), false)]);
+        eprintln!("letting go: ui {:.1} + stage {:.1} ms", end.0, end.1);
+        show("after", (0..10).map(|_| frame(&mut app, vec![])).collect());
+    }
 
     #[test]
     #[ignore = "measures a real document named by BUZZ_OPEN_PROBE"]

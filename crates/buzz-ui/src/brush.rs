@@ -385,6 +385,8 @@ impl BrushSettings {
             taper_ends: self.taper_ends,
             viscosity: self.viscosity.clamp(0.0, 1.0),
             tip: self.tip(),
+            // How big a pixel is where it is drawn, the tool knows.
+            unit: 0.0,
         }
     }
 
@@ -416,6 +418,7 @@ impl BrushSettings {
             smoothing: self.smoothing.clamp(0.0, 1.0),
             stabiliser: self.stabiliser.clamp(0.0, 1.0),
             finished: true,
+            unit: 0.0,
         }
     }
 

@@ -369,3 +369,69 @@ fn with_nothing_selected_it_says_how_to_select() {
         e.status
     );
 }
+
+/// **Drawn, then smoothed, the same at every zoom** (user 2026-12-25: "the
+/// paint brush is very jittery … Smooth, Straighten or Curvier is not
+/// working"): a shaky S with the user's own brush, Stabiliser full on. It is
+/// drawn smooth, and three presses of Smooth or Straighten leave it as tall
+/// as it was; zoomed in, they used to squash it to half.
+#[test]
+fn a_steadied_stroke_draws_smooth_and_keeps_its_bends_when_reshaped() {
+    use buzz_ui::{BrushKind, ToolId};
+    let path = |e: &Editor| {
+        let layer = e.doc.scene().layers().iter().next().unwrap();
+        match &layer.frames.objects_at(0).last().expect("a stroke").kind {
+            ObjectKind::Shape(s) => s.path.clone(),
+            _ => panic!("not a shape"),
+        }
+    };
+    for kind in [BrushKind::Normal, BrushKind::Fluid] {
+        for zoom in [1.0, 4.0] {
+            let draw = |command: Option<Command>| {
+                let mut e = Editor::new(buzz_doc::Document::new(buzz_scene::Scene::default()));
+                e.camera.viewport = buzz_geom::Size::new(1000.0, 700.0);
+                e.camera.set_zoom_percent(zoom * 100.0);
+                e.camera.center = Point::new(400.0, 300.0);
+                let b = &mut e.style.brush;
+                (b.kind, b.size, b.smoothing, b.stabiliser) = (kind, 4.0 / zoom, 0.6, 1.0);
+                e.set_tool(ToolId::Brush);
+                let at = |i: usize| {
+                    let t = i as f64 / 160.0;
+                    let shake = |k: f64| 1.3 * ((i as f64 * k).sin() + (i as f64 * k * 2.3).cos());
+                    Point::new((350.0 + 300.0 * t + shake(0.9)).round(), (350.0 - 70.0 * (t * 6.0).sin() + shake(1.3)).round())
+                };
+                e.pointer_down_at(at(0), Default::default(), Some(0.0), None);
+                for i in 1..=160 {
+                    e.pointer_move_at(at(i), Default::default(), Some(i as f64 / 200.0), None);
+                }
+                e.pointer_up_at(at(160), Some(0.81), None);
+                if let Some(command) = command {
+                    let id = e.doc.scene().layers().iter().next().unwrap().frames.objects_at(0).last().unwrap().id;
+                    e.selection.clear();
+                    e.selection.add(id);
+                    (0..3).for_each(|_| e.run(command));
+                }
+                kurbo::Affine::scale(zoom) * path(&e)
+            };
+            let drawn = draw(None);
+            let what = format!("{kind:?} at {zoom}");
+            // Its outline is no longer than a smooth one would be: every
+            // shake in it is length.
+            let clean: f64 = 2.0
+                * (1..=160)
+                    .map(|i| {
+                        let p = |i: i32| Point::new(300.0 * f64::from(i) / 160.0, 70.0 * (f64::from(i) / 160.0 * 6.0).sin());
+                        p(i).distance(p(i - 1))
+                    })
+                    .sum::<f64>();
+            assert!(drawn.perimeter(0.01) < clean * 1.03 + 12.0, "{what}: {:.0} against {clean:.0}", drawn.perimeter(0.01));
+            let height = drawn.bounding_box().height();
+            assert!(height > 138.0, "{what}: drawn {height:.0} tall");
+            for command in [Command::SmoothSelection, Command::StraightenSelection] {
+                let now = draw(Some(command)).bounding_box().height();
+                assert!(now > height * 0.93, "{what}, {command:?}: {now:.0} from {height:.0}");
+            }
+            assert!(draw(Some(Command::CurveSelection)).bounding_box().height() > height * 1.5, "{what}: Curvier bows it");
+        }
+    }
+}

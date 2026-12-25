@@ -1745,7 +1745,7 @@ impl ToolMachine {
                 // release, which is the wrong trade for a drawing tool.
                 ToolId::Brush => {
                     let budget = buzz_geom::BrushBudget::default();
-                    match vector_brush_shape(samples, ctx.style, &budget, false) {
+                    match vector_brush_shape(samples, ctx.style, ctx.zoom, &budget, false) {
                         Some(shape) => Preview::Artwork(vec![shape]),
                         None => Preview::Stroke {
                             path: centreline_of(samples, ctx.style.brush.conditioning()),
@@ -2005,13 +2005,13 @@ impl ToolMachine {
                 // pointer move, so what was on screen while drawing is what is
                 // committed — see `Preview::Artwork`.
                 let budget = buzz_geom::BrushBudget::default();
-                let Some(shape) = vector_brush_shape(&samples, style, &budget, true) else {
+                let Some(shape) = vector_brush_shape(&samples, style, ctx.zoom, &budget, true) else {
                     return ToolAction::None;
                 };
                 // The outlined brushes keep what they were built from, checked
                 // against the very outline committed — see `BrushSpine`.
                 let spine = style.brush.kind.is_outlined().then(|| {
-                    let profile = brush_profile_for(&samples, &style.brush);
+                    let profile = brush_profile_for(&samples, &style.brush, ctx.zoom);
                     std::sync::Arc::new(buzz_geom::BrushSpine {
                         fingerprint: buzz_geom::brush::path_fingerprint(&shape.path),
                         samples: samples.clone(),
@@ -2427,7 +2427,7 @@ fn brush_width(tool: ToolId, style: &DrawStyle) -> f64 {
 /// used to borrow the Brush's, so with a steadied brush the rub trailed behind
 /// the hand and cut its corners, and what was rubbed over stayed (2026-12-24).
 fn eraser_conditioning() -> buzz_geom::Conditioning {
-    buzz_geom::Conditioning { smoothing: 0.0, stabiliser: 0.0, finished: true }
+    buzz_geom::Conditioning { smoothing: 0.0, stabiliser: 0.0, finished: true, unit: 0.0 }
 }
 
 /// **How the Pencil cleans its samples up.** Its own smoothing, not the
@@ -2439,11 +2439,13 @@ fn pencil_conditioning(style: &DrawStyle, finished: bool) -> buzz_geom::Conditio
             smoothing: 0.0,
             stabiliser: 0.0,
             finished,
+            unit: 0.0,
         },
         _ => buzz_geom::Conditioning {
             smoothing: style.pencil_smoothing.clamp(0.0, 1.0),
             stabiliser: brush.stabiliser,
             finished,
+            unit: 0.0,
         },
     }
 }
@@ -2639,6 +2641,7 @@ fn lasso_region(samples: &[buzz_geom::StrokeSample]) -> Option<BezPath> {
 fn build_brush_path(
     samples: &[buzz_geom::StrokeSample],
     style: &DrawStyle,
+    zoom: f64,
     budget: &buzz_geom::BrushBudget,
     finished: bool,
 ) -> Option<BezPath> {
@@ -2650,7 +2653,7 @@ fn build_brush_path(
         buzz_ui::BrushKind::Fluid | buzz_ui::BrushKind::Normal => Some(
             buzz_geom::brush::fluid_outline_live(
                 samples,
-                &brush_profile_for(samples, settings),
+                &brush_profile_for(samples, settings, zoom),
                 budget,
                 finished,
             )
@@ -2710,8 +2713,11 @@ fn sample_at(point: Point, time: f64, pressure: Option<f64>) -> buzz_geom::Strok
 pub(crate) fn brush_profile_for(
     samples: &[buzz_geom::StrokeSample],
     settings: &buzz_ui::BrushSettings,
+    zoom: f64,
 ) -> buzz_geom::BrushProfile {
     let mut profile = settings.profile();
+    // The hand works in screen pixels, whatever the zoom.
+    profile.unit = if zoom.is_finite() && zoom > 0.0 { 1.0 / zoom } else { 1.0 };
     let saw_pressure = samples.iter().any(|s| s.pressure < 1.0);
     if matches!(profile.response, buzz_geom::WidthResponse::Pressure { .. }) && !saw_pressure {
         profile.response = buzz_geom::WidthResponse::Speed {
@@ -2743,10 +2749,11 @@ fn copies_texture(origin: Point, end: Point, zoom: f64) -> bool {
 fn vector_brush_shape(
     samples: &[buzz_geom::StrokeSample],
     style: &DrawStyle,
+    zoom: f64,
     budget: &buzz_geom::BrushBudget,
     finished: bool,
 ) -> Option<ShapeData> {
-    let path = build_brush_path(samples, style, budget, finished)?;
+    let path = build_brush_path(samples, style, zoom, budget, finished)?;
     if path.elements().is_empty() {
         return None;
     }

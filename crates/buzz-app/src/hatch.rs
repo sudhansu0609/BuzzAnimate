@@ -34,12 +34,16 @@ use crate::editor::DrawnShape;
 /// being thinned for the budget.
 pub const PITCH: f32 = 4.0;
 
-/// The side of one dot, in screen pixels.
-pub const DOT: f32 = 1.5;
+/// The side of one dot, in points: one crisp pixel of the screen, set exactly
+/// on a pixel (user 2026-12-25: "the dots should be much smaller").
+pub const DOT: f32 = 1.0;
 
 /// The most dots a frame's hatch will lay down. A dot is a quad (four vertices),
 /// so this is also what bounds the mesh handed to the painter.
 pub const MAX_DOTS: usize = 40_000;
+
+/// How far inside a fill's edge the dots that follow it go, at most, in pixels.
+const EDGE_INSET: f32 = 1.5;
 
 /// The narrowest a stroke's hatched band is made, in screen pixels. A hairline
 /// is one pixel wide and a one-pixel dotted line would be lost on it.
@@ -48,8 +52,7 @@ const MIN_STROKE_BAND: f32 = 3.0;
 /// The lattice spacing that keeps hatching `area` square pixels inside
 /// [`MAX_DOTS`]: the ordinary pitch, widened only as far as it has to be.
 ///
-/// `area` is the pixels the selection's shapes cover (their boxes, clipped to
-/// the view, is a fair upper bound), so a few large shapes and a great many
+/// `area` is the pixels the selection's shapes cover, so a few large shapes and a great many
 /// small ones are both held to the same total.
 pub fn pitch_for(area: f32) -> f32 {
     if !area.is_finite() || area <= 0.0 {
@@ -170,6 +173,98 @@ pub fn fill_dots(rings: &[Vec<Pos2>], nonzero: bool, clip: Rect, pitch: f32, out
     }
 }
 
+/// **Dots along a fill's outline wherever the lattice left none near it.**
+///
+/// A brush stroke is a fill two or three pixels wide, and most of it lies
+/// between the lattice's points: a selected line showed dots on a part of
+/// itself only (user 2026-12-25: "when I select lines only a portion shows
+/// dots"). Walking the outline dots it from end to end, on its middle when it
+/// is thin; a fill wide enough for the lattice gains next to nothing.
+///
+/// `from` is where this shape's own dots begin in `out`.
+fn edge_dots(rings: &[Vec<Pos2>], clip: Rect, pitch: f32, from: usize, out: &mut Vec<Pos2>) {
+    let size = ring_size(rings, clip);
+    if !(size.around > 0.0) || !(pitch > 0.0) || !pitch.is_finite() {
+        return;
+    }
+    // Half the mean width: the middle of a thin line, just inside a wide fill.
+    let inset = (size.area.abs() / size.whole).min(EDGE_INSET) * size.area.signum();
+
+    // The dots there are, by cell, so the nearest is found without a search.
+    let cell = |p: Pos2| ((p.x / pitch).floor() as i32, (p.y / pitch).floor() as i32);
+    let mut near: std::collections::HashMap<(i32, i32), Vec<Pos2>> = Default::default();
+    for p in &out[from..] {
+        near.entry(cell(*p)).or_default().push(*p);
+    }
+    let step = pitch / 4.0;
+    let reach = clip.expand(EDGE_INSET);
+    for ring in rings {
+        let n = ring.len();
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let along = b - a;
+            let length = along.length();
+            if !(length.is_finite() && length > 0.0 && a.x.is_finite() && a.y.is_finite()) {
+                continue;
+            }
+            let Some((t0, t1)) = clipped_range(a, b, reach) else { continue };
+            let inward = Vec2::new(-along.y, along.x) / length * inset;
+            let steps = ((t1 - t0) * length / step).ceil().max(1.0) as usize;
+            for k in 0..steps {
+                let p = a + along * (t0 + (t1 - t0) * k as f32 / steps as f32) + inward;
+                if !clip.contains(p) {
+                    continue;
+                }
+                let (x, y) = cell(p);
+                let taken = (-1..=1).any(|dx| {
+                    (-1..=1).any(|dy| {
+                        near.get(&(x + dx, y + dy))
+                            .is_some_and(|dots| dots.iter().any(|d| (*d - p).length_sq() < pitch * pitch))
+                    })
+                });
+                if !taken {
+                    if out.len() >= MAX_DOTS {
+                        return;
+                    }
+                    near.entry((x, y)).or_default().push(p);
+                    out.push(p);
+                }
+            }
+        }
+    }
+}
+
+/// What a flattened fill measures on screen.
+struct RingSize {
+    /// Signed: which way the outline is wound.
+    area: f32,
+    /// The length of its outline, and of the part of that in view.
+    whole: f32,
+    around: f32,
+}
+
+fn ring_size(rings: &[Vec<Pos2>], clip: Rect) -> RingSize {
+    let mut size = RingSize { area: 0.0, whole: 0.0, around: 0.0 };
+    for ring in rings {
+        let Some(&origin) = ring.first() else { continue };
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            let length = (b - a).length();
+            if !length.is_finite() {
+                continue;
+            }
+            // About the ring's own start: far from zero, `f32` loses it.
+            let (p, q) = (a - origin, b - origin);
+            size.area += (p.x * q.y - q.x * p.y) / 2.0;
+            size.whole += length;
+            if let Some((t0, t1)) = clipped_range(a, b, clip) {
+                size.around += (t1 - t0) * length;
+            }
+        }
+    }
+    size
+}
+
 /// The dots of a **stroke**: a dotted line along every centre line, as many rows
 /// of it side by side as the line is wide, within `clip`.
 ///
@@ -278,6 +373,9 @@ pub fn selection_dots(
     };
 
     let mut visible = Vec::with_capacity(shapes.len());
+    // The pixels the shapes really cover, not their boxes': fifty long lines
+    // cover next to nothing, and thinning them for their boxes left most of
+    // each one bare. The dots along the edges count as the ground they take.
     let mut area = 0.0_f32;
     for shape in shapes {
         let fill = shape.fill.as_ref().map(|(rings, nonzero)| (screen(rings), *nonzero));
@@ -305,8 +403,11 @@ pub fn selection_dots(
             continue;
         }
         let seen = bounds.intersect(clip);
-        if fill.is_some() && seen.is_positive() {
-            area += seen.width() * seen.height();
+        if let Some((rings, _)) = &fill
+            && seen.is_positive()
+        {
+            let size = ring_size(rings, clip);
+            area += size.area.abs().min(seen.width() * seen.height()) + size.around * PITCH / 2.0;
         }
         visible.push(OnScreen { fill, stroke });
     }
@@ -315,7 +416,9 @@ pub fn selection_dots(
     let mut dots = Vec::new();
     for shape in &visible {
         if let Some((rings, nonzero)) = &shape.fill {
+            let from = dots.len();
             fill_dots(rings, *nonzero, clip, pitch, &mut dots);
+            edge_dots(rings, clip, pitch, from, &mut dots);
         }
         if let Some((lines, width)) = &shape.stroke {
             stroke_dots(lines, *width, clip, pitch, &mut dots);
@@ -330,13 +433,19 @@ pub fn selection_dots(
 /// The dots as one mesh: a small square at each, in one colour.
 ///
 /// One mesh however many dots, so the painter is handed a single shape and the
-/// cost of a frame is the dots, not a shape apiece.
-pub fn dots_mesh(dots: &[Pos2], color: Color32) -> Mesh {
+/// cost of a frame is the dots, not a shape apiece. `ppp` is the screen's
+/// pixels to a point: each dot is set on whole pixels, so every one is as small
+/// and as strong as the next.
+pub fn dots_mesh(dots: &[Pos2], color: Color32, ppp: f32) -> Mesh {
+    let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let side = Vec2::splat((DOT * ppp).round().max(1.0) / ppp);
     let mut mesh = Mesh::default();
     mesh.reserve_vertices(dots.len() * 4);
     mesh.reserve_triangles(dots.len() * 2);
     for dot in dots {
-        mesh.add_colored_rect(Rect::from_center_size(*dot, Vec2::splat(DOT)), color);
+        let corner = *dot - side / 2.0;
+        let on_pixel = Pos2::new((corner.x * ppp).round() / ppp, (corner.y * ppp).round() / ppp);
+        mesh.add_colored_rect(Rect::from_min_size(on_pixel, side), color);
     }
     mesh
 }
@@ -613,8 +722,98 @@ mod tests {
 
     #[test]
     fn the_dots_make_one_mesh() {
-        let mesh = dots_mesh(&[Pos2::new(1.0, 1.0), Pos2::new(9.0, 9.0)], Color32::WHITE);
+        let mesh = dots_mesh(&[Pos2::new(1.0, 1.0), Pos2::new(9.0, 9.0)], Color32::WHITE, 1.0);
         assert_eq!(mesh.vertices.len(), 8);
         assert_eq!(mesh.indices.len(), 12);
+    }
+
+    /// A wavy brush stroke `width` across, as the outline it is filled in.
+    fn line(from: Pos2, to: Pos2, width: f32) -> (Vec<Pos2>, Vec<Pos2>) {
+        let along = (to - from).normalized();
+        let across = Vec2::new(-along.y, along.x);
+        let middle: Vec<Pos2> = (0..=100)
+            .map(|i| {
+                let t = i as f32 / 100.0;
+                from + (to - from) * t + across * (6.0 * (t * 9.0).sin())
+            })
+            .collect();
+        let mut ring: Vec<Pos2> = middle.iter().map(|p| *p + across * width / 2.0).collect();
+        ring.extend(middle.iter().rev().map(|p| *p - across * width / 2.0));
+        (ring, middle)
+    }
+
+    fn drawn(ring: &[Pos2]) -> DrawnShape {
+        let ring = ring.iter().map(|p| Point::new(p.x.into(), p.y.into())).collect();
+        DrawnShape { fill: Some((vec![ring], true)), stroke: None }
+    }
+
+    /// **A selected line is dotted from end to end**, whichever way it runs,
+    /// however thin, wound either way, and in however large a selection (user
+    /// 2026-12-25: "when I select lines only a portion shows dots").
+    #[test]
+    fn a_thin_line_is_dotted_all_along() {
+        let to_screen = |p: Point| Pos2::new(p.x as f32, p.y as f32);
+        let ways = [(300.0, 0.0), (0.0, 300.0), (200.0, 200.0), (200.0, -200.0), (290.0, 40.0), (30.0, 280.0)];
+        for width in [0.5, 1.3, 2.5, 5.0, 9.0] {
+            let mut every = Vec::new();
+            let mut middles = Vec::new();
+            for (k, (x, y)) in ways.into_iter().enumerate() {
+                for reversed in [false, true] {
+                    let from = Pos2::new(-900.3 + 280.0 * k as f32, if reversed { 300.7 } else { -400.2 });
+                    let (mut ring, middle) = line(from, from + Vec2::new(x, y), width);
+                    if reversed {
+                        ring.reverse();
+                    }
+                    every.push(drawn(&ring));
+                    middles.push(middle);
+                }
+            }
+            // All of them selected at once, and each alone.
+            let together = selection_dots(&every, 1.0, &to_screen, big());
+            for (shape, middle) in every.iter().zip(&middles) {
+                let alone = selection_dots(std::slice::from_ref(shape), 1.0, &to_screen, big());
+                for dots in [&alone, &together] {
+                    for p in middle {
+                        let gap = dots.iter().map(|d| (*d - *p).length()).fold(f32::INFINITY, f32::min);
+                        assert!(gap <= PITCH + 0.5, "{width} wide: bare for {gap:.1} px at {p:?}");
+                    }
+                }
+                for d in &alone {
+                    let off = middle.iter().map(|p| (*p - *d).length()).fold(f32::INFINITY, f32::min);
+                    assert!(off <= width / 2.0 + 2.5, "{width} wide: a dot {off:.1} px off the line");
+                }
+                // Dotted, not painted over.
+                assert!(alone.len() < 420, "{width} wide: {} dots", alone.len());
+            }
+        }
+    }
+
+    /// The dots along the edges hardly show on a wide fill, stay inside it, and
+    /// a selection of a great many long lines is not thinned for their boxes.
+    #[test]
+    fn wide_fills_keep_their_hatch_and_long_lines_their_dots() {
+        let to_screen = |p: Point| Pos2::new(p.x as f32, p.y as f32);
+        let dots = selection_dots(&[drawn(&square(10.0, 10.0, 110.0, 110.0, false))], 1.0, &to_screen, big());
+        assert!(dots.iter().all(|p| inside_square(p, 10.0, 10.0, 110.0, 110.0)));
+        assert!((600..760).contains(&dots.len()), "{} dots", dots.len());
+
+        let lines: Vec<DrawnShape> = (0..60)
+            .map(|i| drawn(&line(Pos2::new(-900.0, -900.0 + 20.0 * i as f32), Pos2::new(900.0, -600.0 + 20.0 * i as f32), 2.0).0))
+            .collect();
+        let dots = selection_dots(&lines, 1.0, &to_screen, big());
+        assert!(dots.len() > 60 * 1800 / 6 && dots.len() < MAX_DOTS, "{} dots", dots.len());
+    }
+
+    /// Every dot is one whole pixel, whatever the screen's scaling.
+    #[test]
+    fn a_dot_is_one_whole_pixel() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            let mesh = dots_mesh(&[Pos2::new(3.3, 7.8)], Color32::WHITE, ppp);
+            let b = mesh.calc_bounds();
+            for v in [b.min.x, b.min.y, b.max.x, b.max.y] {
+                assert!((v * ppp - (v * ppp).round()).abs() < 1e-3, "{v} at {ppp}");
+            }
+            assert!(b.width() * ppp > 0.9 && b.width() <= 1.35, "{} at {ppp}", b.width());
+        }
     }
 }

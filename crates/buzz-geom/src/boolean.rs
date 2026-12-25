@@ -327,7 +327,76 @@ pub(crate) fn refit_checked(
         }
     }
 
-    fitted
+    // **A needle passes both of those**: strokes merged on 2026-12-25 came
+    // back with spikes a dozen pixels long lying across the ink, thin enough
+    // to change neither its bounds nor its area. The line itself is looked at.
+    if follows(source, &fitted, accuracy * 3.0) {
+        return fitted;
+    }
+    let mut plain = BezPath::new();
+    for (points, closed) in crate::edit::flat_subpaths(source) {
+        let kept = crate::edit::douglas_peucker(&points, closed, accuracy * 0.5);
+        crate::edit::rebuild_smooth(&mut plain, &kept, closed);
+    }
+    if follows(source, &plain, accuracy * 3.0) { plain } else { source.clone() }
+}
+
+/// Whether `fitted` runs where `source` does: nowhere more than `limit` from
+/// it, and no longer than it, as a line doubling back on itself would be.
+fn follows(source: &BezPath, fitted: &BezPath, limit: f64) -> bool {
+    let fine = limit / 8.0;
+    let lines = |path: &BezPath| {
+        let mut out: Vec<(Point, Point)> = Vec::new();
+        let (mut start, mut at) = (Point::ZERO, Point::ZERO);
+        kurbo::flatten(path.iter(), fine, |el| match el {
+            kurbo::PathEl::MoveTo(p) => (start, at) = (p, p),
+            kurbo::PathEl::LineTo(p) => {
+                out.push((at, p));
+                at = p;
+            }
+            _ => {
+                out.push((at, start));
+                at = start;
+            }
+        });
+        out
+    };
+    let (was, now) = (lines(source), lines(fitted));
+    let length = |l: &[(Point, Point)]| l.iter().map(|(a, b)| a.distance(*b)).sum::<f64>();
+    let whole = length(&was);
+    if length(&now) > whole * 1.01 + limit * 4.0 {
+        return false;
+    }
+    let size = (limit * 2.0).max(whole / 4000.0);
+    let cell = |p: Point| ((p.x / size).floor() as i64, (p.y / size).floor() as i64);
+    let steps = |a: Point, b: Point| ((a.distance(b) / (size * 0.5)).ceil() as usize).clamp(1, 20_000);
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
+    for (i, (a, b)) in was.iter().enumerate() {
+        let n = steps(*a, *b);
+        for k in 0..=n {
+            let here = grid.entry(cell(a.lerp(*b, k as f64 / n as f64))).or_default();
+            if here.last() != Some(&i) {
+                here.push(i);
+            }
+        }
+    }
+    let near = |p: Point| {
+        let (x, y) = cell(p);
+        (-1..=1).any(|dx| {
+            (-1..=1).any(|dy| {
+                grid.get(&(x + dx, y + dy)).into_iter().flatten().any(|&i| {
+                    let (a, b) = was[i];
+                    let ab = b - a;
+                    let t = ((p - a).dot(ab) / ab.hypot2().max(1e-24)).clamp(0.0, 1.0);
+                    p.distance(a + ab * t) <= limit
+                })
+            })
+        })
+    };
+    now.iter().all(|(a, b)| {
+        let n = steps(*a, *b);
+        (0..=n).all(|k| near(a.lerp(*b, k as f64 / n as f64)))
+    })
 }
 
 /// Refit for boolean results: geometry must not move perceptibly.
@@ -750,6 +819,36 @@ mod tests {
         for bad in [0.0, -5.0, f64::NAN] {
             let o = BooleanOptions::for_shape_size(bad);
             assert!(o.tolerance > 0.0 && o.tolerance.is_finite());
+        }
+    }
+
+    /// **Merged brush strokes have no needles in them**: two shaky strokes
+    /// drawn across each other came back with spikes a dozen pixels long.
+    #[test]
+    fn merged_brush_strokes_have_no_spikes() {
+        for (wave, amount) in [(50.0, 1.5), (31.0, 1.0), (77.0, 0.8), (20.0, 4.0)] {
+            let shaky = |from: Point, to: Point| {
+                let samples = (0..=200)
+                    .map(|i| {
+                        let t = f64::from(i) / 200.0;
+                        let across = (to - from).turn_90() / (to - from).hypot();
+                        crate::StrokeSample::new(from.lerp(to, t) + across * (amount * (t * wave).sin()), t * 0.5)
+                    })
+                    .collect::<Vec<_>>();
+                let profile = crate::BrushProfile { width: 2.5, smoothing: 0.0, ..Default::default() };
+                crate::BrushSpine::new(samples, profile).outline()
+            };
+            let a = shaky(Point::new(0.0, 0.0), Point::new(300.0, 120.0));
+            let b = shaky(Point::new(40.0, 150.0), Point::new(260.0, -30.0));
+            let exact = boolean(&a, &b, BoolOp::Union, BooleanOptions { refit_curves: false, ..Default::default() });
+            let fitted = boolean(&a, &b, BoolOp::Union, Default::default());
+            assert!(follows(&exact, &fitted, BooleanOptions::default().tolerance * 3.0), "wave {wave}");
+            assert!(
+                fitted.elements().len() < exact.elements().len(),
+                "still curves: {} pieces from {}",
+                fitted.elements().len(),
+                exact.elements().len()
+            );
         }
     }
 }

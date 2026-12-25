@@ -26348,7 +26348,7 @@ mod tests {
             .collect();
         assert!(
             matches!(
-                crate::tools::brush_profile_for(&mouse, &style.brush).response,
+                crate::tools::brush_profile_for(&mouse, &style.brush, 1.0).response,
                 buzz_geom::WidthResponse::Speed { .. }
             ),
             "a stroke that never came in under full pressure is not a pen"
@@ -26358,7 +26358,7 @@ mod tests {
         let mut pen = mouse.clone();
         pen[10].pressure = 0.4;
         assert!(matches!(
-            crate::tools::brush_profile_for(&pen, &style.brush).response,
+            crate::tools::brush_profile_for(&pen, &style.brush, 1.0).response,
             buzz_geom::WidthResponse::Pressure { .. }
         ));
     }

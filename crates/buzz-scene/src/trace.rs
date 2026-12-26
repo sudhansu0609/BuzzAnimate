@@ -1313,6 +1313,7 @@ fn fill_with_source(shapes: &mut [&mut ShapeData], pixels: &[u8], w: usize, h: u
                 transform: place,
                 smooth: true,
                 tile: false,
+                fade: 1.0,
             }));
         }
     }

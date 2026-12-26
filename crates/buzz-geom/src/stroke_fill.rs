@@ -103,6 +103,18 @@ impl FillSpine {
         if polyline_length(&centre) < 3.0 * widest {
             return None;
         }
+        // **Straight across?** A tail or a second stroke fused to one side
+        // makes that edge longer, and from there on each point is paired with
+        // one farther along: carried by those pairs the edges fold through
+        // each other into spikes (user 2026-12-25, a windscreen). That is
+        // more than one stroke, and is left to [`crate::edit`].
+        let near = |i: usize| {
+            let reach = ((widest * 3.0 / step) as usize).max(8);
+            right[i.saturating_sub(reach)..(i + reach + 1).min(m)].iter().map(|p| (*p - left[i]).hypot()).fold(f64::MAX, f64::min)
+        };
+        if (m / 20..m - m / 20).any(|i| (left[i] - right[i]).hypot() > 1.6 * near(i) + 0.6 * width) {
+            return None;
+        }
         let frames = frames_along(&gaussian_along(&centre, width * 0.75));
         let offset = |edge: &[Point]| -> Vec<Vec2> {
             edge.iter()

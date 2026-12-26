@@ -89,7 +89,7 @@ use serde::{Deserialize, Serialize};
 
 pub use arrange::{ArrangeOptions, ArrangeReport, LayerGroup};
 pub use art::ArtPiece;
-pub use bucket::{Boundary, GapSize, colour_in_gaps, fill_region};
+pub use bucket::{Boundary, GapSize, colour_in_gaps, colour_under_lines, fill_region};
 pub use buzz_fx::{BevelKind, Blend, ColorAdjust, Filter, FilterKind, GradientMap, Quality};
 pub use buzz_light::{
     DEFAULT_GLINT, EdgeMode, Light, LightId, LightKey, LightKind, LightRig, LightTrack,
@@ -3594,7 +3594,10 @@ impl Scene {
     /// behind draws nothing, so the definitions the selection depends on — and
     /// the ones *those* depend on — are copied with it. Ids are kept as they
     /// are; `merge` reassigns them on the way in.
+    ///
+    /// The artwork is stacked as it is on the stage, whatever order `ids` come in.
     pub fn extract(&self, frame: u32, ids: &[ObjectId]) -> Scene {
+        let ids = &self.in_stacking_order(frame, ids)[..];
         let mut out = Scene::empty();
         let layer = out.add_layer("Asset", LayerKind::Normal);
 
@@ -4107,6 +4110,31 @@ impl Scene {
             self.bump();
         }
         changed
+    }
+
+    /// **`ids` as they are stacked at `frame`**, back to front: layer over
+    /// layer as they are painted, and within a layer its own order.
+    ///
+    /// For every command that takes artwork off the stage and puts it back
+    /// together (Convert to Symbol, Group, Copy). A selection comes in the
+    /// order of its ids, which is the order things were *made*: the Paint
+    /// Bucket lays a new fill under old lines, so put back in that order the
+    /// fills hid the lines (user 2026-12-26: "creating the side car to symbol
+    /// the lines vanish"). An id not at `frame` goes last, as given.
+    pub fn in_stacking_order(&self, frame: u32, ids: &[ObjectId]) -> Vec<ObjectId> {
+        let mut left: std::collections::HashSet<ObjectId> = ids.iter().copied().collect();
+        let layers = self.layers();
+        let rows: Vec<&Arc<Layer>> = if self.stage().sort_by_depth {
+            layers.depth_paint_order()
+        } else {
+            layers.paint_order().collect()
+        };
+        let mut out: Vec<ObjectId> = Vec::with_capacity(ids.len());
+        for layer in rows {
+            out.extend(layer.objects_at(frame).iter().map(|o| o.id).filter(|id| left.remove(id)));
+        }
+        out.extend(ids.iter().copied().filter(|id| left.remove(id)));
+        out
     }
 
     /// **Take an object off the keyframe that owns `frame`** — not off the earliest keyframe that

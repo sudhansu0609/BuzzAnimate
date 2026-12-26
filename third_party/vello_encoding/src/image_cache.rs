@@ -52,7 +52,22 @@ pub(crate) struct ImageCache {
     /// The images [`Self::pack_afresh`] was last asked to lay out, so a set that
     /// cannot fit is not laid out and uploaded again on every frame.
     packed_afresh: Vec<u64>,
+    /// Smaller copies made for frames whose images do not all fit, by image and
+    /// how many times smaller, with the resolve pass that last used each.
+    smaller: HashMap<(u64, u32), (ImageData, u64)>,
 }
+
+/// An image a frame wants, for [`ImageCache::times_smaller`].
+pub(crate) struct Wanted {
+    pub(crate) image: ImageData,
+    /// The most device pixels one of its texels covers anywhere in the frame.
+    pub(crate) magnified: f32,
+    /// Whether every use of it can be drawn from a smaller copy.
+    pub(crate) can_shrink: bool,
+}
+
+/// What the smaller copies may hold before those out of use are let go.
+const MAX_SMALLER_BYTES: usize = 256 * 1024 * 1024;
 
 impl Default for ImageCache {
     fn default() -> Self {
@@ -74,7 +89,81 @@ impl ImageCache {
             map: HashMap::default(),
             images: Vec::default(),
             packed_afresh: Vec::new(),
+            smaller: HashMap::default(),
         }
+    }
+
+    /// **How many times smaller each image must be for all of them to fit the
+    /// atlas together**, and whether they then do.
+    ///
+    /// An image without a slot is not drawn at all, so a shot of three
+    /// 5120x2880 pictures lost one of them: a car being drawn over vanished
+    /// under the brush (user 2026-12-25). The big image with the most texels to
+    /// a device pixel, which has the least to lose, is halved until they fit.
+    pub(crate) fn times_smaller(&self, wanted: &[Wanted]) -> (Vec<u32>, bool) {
+        let mut times = vec![1; wanted.len()];
+        let side = self.max_size as u64;
+        let area: u64 = wanted.iter().map(|w| u64::from(w.image.width) * u64::from(w.image.height)).sum();
+        let long = wanted.iter().any(|w| u64::from(w.image.width.max(w.image.height)) * 2 > side);
+        if area * 8 <= side * side && !long {
+            return (times, true);
+        }
+        loop {
+            let sizes: Vec<(u32, u32)> = wanted.iter().zip(&times).map(|(w, t)| smaller_size(&w.image, *t)).collect();
+            if self.fits_together(&sizes) {
+                return (times, true);
+            }
+            let of = |i: usize| u64::from(sizes[i].0) * u64::from(sizes[i].1);
+            let biggest = (0..sizes.len()).filter(|i| wanted[*i].can_shrink).map(of).max().unwrap_or(0);
+            // Texels to a device pixel as it now is.
+            let spare = |i: usize| 1.0 / (wanted[i].magnified.max(1e-6) * times[i] as f32);
+            let next = (0..sizes.len())
+                .filter(|i| wanted[*i].can_shrink && of(*i) > 1 && of(*i) * 4 >= biggest)
+                .max_by(|a, b| {
+                    spare(*a)
+                        .total_cmp(&spare(*b))
+                        .then(of(*a).cmp(&of(*b)))
+                        .then(wanted[*b].image.data.id().cmp(&wanted[*a].image.data.id()))
+                });
+            let Some(i) = next else {
+                return (times, false);
+            };
+            times[i] *= 2;
+        }
+    }
+
+    /// Would images of these sizes fit an atlas of their own, laid out as
+    /// [`Self::pack_afresh`] does?
+    fn fits_together(&self, sizes: &[(u32, u32)]) -> bool {
+        let mut sizes = sizes.to_vec();
+        sizes.sort_by_key(|(w, h)| std::cmp::Reverse((*h.max(w), *h, *w)));
+        let mut atlas = AtlasAllocator::new(size2(self.max_size, self.max_size));
+        sizes.iter().all(|(w, h)| atlas.allocate(size2(*w as _, *h as _)).is_some())
+    }
+
+    /// The copy of `image` that is `times` smaller, made once.
+    pub(crate) fn smaller_copy(&mut self, image: &ImageData, times: u32) -> ImageData {
+        if times <= 1 {
+            return image.clone();
+        }
+        let key = (image.data.id(), times);
+        if !self.smaller.contains_key(&key) {
+            let mut held: usize = self.smaller.values().map(|(i, _)| i.data.data().len()).sum();
+            while held > MAX_SMALLER_BYTES {
+                let oldest = self
+                    .smaller
+                    .iter()
+                    .filter(|(_, (_, used))| *used != self.generation)
+                    .min_by_key(|(_, (_, used))| *used)
+                    .map(|(k, _)| *k);
+                let Some((gone, _)) = oldest.and_then(|k| self.smaller.remove(&k)) else { break };
+                held -= gone.data.data().len();
+            }
+            self.smaller.insert(key, (shrunk(image, times), self.generation));
+        }
+        let (copy, used) = self.smaller.get_mut(&key).expect("just made");
+        *used = self.generation;
+        copy.clone()
     }
 
     pub(crate) fn begin_resolve(&mut self) {
@@ -222,16 +311,19 @@ impl ImageCache {
     /// own may fit in none of them: it was then not drawn at all, so what a
     /// frame showed depended on the frames before it (a wall missing from a
     /// shot exported after another film, 2026-12-24).
-    pub(crate) fn pack_afresh<'a>(&mut self, wanted: impl Iterator<Item = &'a ImageData>) -> bool {
+    ///
+    /// `they_fit`: [`Self::times_smaller`] found that they all will, so it is
+    /// worth doing however often others scatter the atlas in between.
+    pub(crate) fn pack_afresh<'a>(&mut self, wanted: impl Iterator<Item = &'a ImageData>, they_fit: bool) -> bool {
         let mut all: Vec<&ImageData> = wanted.filter(|image| self.can_fit_image(image)).collect();
         all.sort_by_key(|image| (std::cmp::Reverse((image.height.max(image.width), image.height, image.width)), image.data.id()));
         all.dedup_by_key(|image| image.data.id());
         let ids: Vec<u64> = all.iter().map(|image| image.data.id()).collect();
-        if ids == self.packed_afresh {
+        if ids == self.packed_afresh && !they_fit {
             return false;
         }
         self.packed_afresh = ids;
-        self.atlas = AtlasAllocator::new(self.atlas.size());
+        self.atlas = AtlasAllocator::new(if they_fit { size2(self.max_size, self.max_size) } else { self.atlas.size() });
         self.evicted_in_resolve += self.map.len();
         self.map.clear();
         self.images.clear();
@@ -275,6 +367,43 @@ impl ImageCache {
         self.map = map;
         true
     }
+}
+
+/// The size of the copy of `image` that is `times` smaller.
+fn smaller_size(image: &ImageData, times: u32) -> (u32, u32) {
+    (image.width.div_ceil(times).max(1), image.height.div_ceil(times).max(1))
+}
+
+/// Each pixel the mean of those it stands for, weighted by how solid they are.
+fn shrunk(image: &ImageData, times: u32) -> ImageData {
+    let (w, h) = smaller_size(image, times);
+    let (sw, sh, nw, nh) = (image.width as usize, image.height as usize, w as usize, h as usize);
+    let src = image.data.data();
+    let straight = matches!(image.alpha_type, peniko::ImageAlphaType::Alpha);
+    let mut out = vec![0_u8; nw * nh * 4];
+    for (y, row) in out.chunks_exact_mut(nw * 4).enumerate() {
+        let (y0, y1) = (y * sh / nh, (y + 1) * sh / nh);
+        for (x, to) in row.chunks_exact_mut(4).enumerate() {
+            let (x0, x1) = (x * sw / nw, (x + 1) * sw / nw);
+            let (mut colour, mut solid) = ([0_u64; 3], 0_u64);
+            for from in (y0..y1).flat_map(|sy| src[(sy * sw + x0) * 4..(sy * sw + x1) * 4].chunks_exact(4)) {
+                let weight = if straight { u64::from(from[3]) } else { 1 };
+                solid += u64::from(from[3]);
+                for c in 0..3 {
+                    colour[c] += u64::from(from[c]) * weight;
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u64;
+            let over = if straight { solid } else { n };
+            if over > 0 {
+                for c in 0..3 {
+                    to[c] = ((colour[c] + over / 2) / over) as u8;
+                }
+            }
+            to[3] = ((solid + n / 2) / n.max(1)) as u8;
+        }
+    }
+    ImageData { data: peniko::Blob::new(std::sync::Arc::new(out)), format: image.format, width: w, height: h, alpha_type: image.alpha_type }
 }
 
 #[cfg(test)]
@@ -453,7 +582,7 @@ mod tests {
         while cache.get_or_insert(&wall).is_none() && cache.evict_least_recent() {}
         let wanted = || small.iter().chain([&wall]);
         if cache.get_or_insert(&wall).is_none() {
-            assert!(cache.pack_afresh(wanted()));
+            assert!(cache.pack_afresh(wanted(), false));
             cache.restart_resolve_pass();
         }
         for image in wanted() {
@@ -462,7 +591,35 @@ mod tests {
         assert_eq!(cache.images.len(), 5, "and all of it is uploaded");
         cache.finish_resolve();
         // A set that was laid out once is not laid out again every frame.
-        assert!(!cache.pack_afresh(wanted()));
+        assert!(!cache.pack_afresh(wanted(), false));
+    }
+
+    #[test]
+    fn the_picture_with_the_least_to_lose_is_made_smaller() {
+        let cache = ImageCache::new_with_sizes(16, 64);
+        let want = |id, w, h, magnified, can_shrink| Wanted { image: image(id, w, h), magnified, can_shrink };
+        // Two fill the atlas; a third has nowhere to go.
+        let two = [want(1, 40, 32, 0.3, true), want(2, 40, 32, 1.0, true)];
+        assert_eq!(cache.times_smaller(&two), (vec![1, 1], true), "what fits is left alone");
+        let mut three = vec![want(1, 40, 32, 1.0, true), want(2, 40, 32, 0.3, true), want(3, 40, 32, 1.0, true)];
+        assert_eq!(cache.times_smaller(&three), (vec![1, 2, 1], true), "the one shown smallest");
+        three[1].can_shrink = false;
+        assert_eq!(cache.times_smaller(&three), (vec![2, 1, 1], true), "or the next that can be");
+        three.iter_mut().for_each(|w| w.can_shrink = false);
+        assert!(!cache.times_smaller(&three).1);
+        let crowd: Vec<_> = (0..20).map(|i| want(i, 40, 32, 0.5, true)).collect();
+        assert!(cache.times_smaller(&crowd).1, "any number of them fit in the end");
+    }
+
+    #[test]
+    fn a_smaller_copy_keeps_its_colours_and_is_made_once() {
+        let mut cache = ImageCache::new_with_sizes(16, 64);
+        // A red pixel beside a clear blue one: red, half as solid, never purple.
+        let two = ImageData { data: Blob::new(Arc::new(vec![255, 0, 0, 255, 0, 0, 255, 0])), format: ImageFormat::Rgba8, width: 2, height: 1, alpha_type: ImageAlphaType::Alpha };
+        let one = cache.smaller_copy(&two, 2);
+        assert_eq!((one.width, one.height, one.data.data()), (1, 1, &[255, 0, 0, 128][..]));
+        assert_eq!(cache.smaller_copy(&two, 2).data.id(), one.data.id());
+        assert_eq!(cache.smaller_copy(&two, 1).data.id(), two.data.id());
     }
 
     #[test]

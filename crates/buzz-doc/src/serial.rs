@@ -2973,6 +2973,7 @@ fn paint_from_dto(
                     transform: Affine::new(fill.transform),
                     smooth: fill.smooth,
                     tile: fill.tile,
+                    fade: 1.0,
                 })));
             }
             None => return Ok(Paint::Solid(Color::from_rgb8(0x80, 0x80, 0x80))),

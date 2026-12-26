@@ -2101,7 +2101,7 @@ impl<'a> SceneBuilder<'a> {
                     x_extend: extend,
                     y_extend: extend,
                     quality,
-                    alpha: 1.0,
+                    alpha: fill.fade,
                 },
             };
             // Vello samples in *pixel* space, so the unit square has to be

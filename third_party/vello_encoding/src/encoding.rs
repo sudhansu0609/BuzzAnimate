@@ -140,9 +140,11 @@ impl Encoding {
                     Patch::Image {
                         image,
                         draw_data_offset,
+                        transform,
                     } => Patch::Image {
                         image: image.clone(),
                         draw_data_offset: *draw_data_offset + offsets.draw_data,
+                        transform: transform.map(|at| at + offsets.transforms),
                     },
                 }));
             self.resources
@@ -437,6 +439,10 @@ impl Encoding {
         self.resources.patches.push(Patch::Image {
             image: brush.image.clone(),
             draw_data_offset: self.draw_data.len(),
+            // A brush transform is encoded just before its path's end tag (see
+            // `swap_last_path_tags`); without one the image shares the path's own.
+            transform: (self.path_tags.ends_with(&[PathTag::TRANSFORM, PathTag::PATH]))
+                .then(|| self.transforms.len() - 1),
         });
         self.draw_tags.push(DrawTag::IMAGE);
         self.draw_data

@@ -383,3 +383,140 @@ fn the_bucket_closes_a_gap_as_wide_as_its_setting_says() {
     assert!(paints_at(&e, layer, Point::new(400.0, 150.0)).is_empty());
 }
 
+/// **A gap that opens into another closed area closes too** (user 2026-12-25:
+/// "fill small and large gaps is not working properly"): a car's window drawn
+/// by hand with a small opening, inside the car's closed body. The window
+/// fills and the body stays empty, with Colour In and without; the body then
+/// takes its own colour up to the window.
+#[test]
+fn a_gap_inside_a_closed_drawing_holds_the_fill() {
+    for colour_in in [true, false] {
+        for gap_size in [buzz_scene::GapSize::Small, buzz_scene::GapSize::Large] {
+            let what = format!("colour in {colour_in}, {gap_size:?}");
+            let (mut e, layer) = editor();
+            e.style.bucket_colour_in = colour_in;
+            e.style.gap_size = gap_size;
+            e.style.fill_color = Color::BLACK;
+            let at = |x: f64, y: f64| Point::new(x, y);
+            draw(&mut e, ToolId::Brush, &[at(200.0, 150.0), at(600.0, 150.0), at(600.0, 450.0), at(200.0, 450.0), at(200.0, 145.0)]);
+            draw(&mut e, ToolId::Brush, &[at(480.0, 290.0), at(480.0, 230.0), at(320.0, 230.0), at(320.0, 370.0), at(480.0, 370.0), at(480.0, 296.0)]);
+            e.style.fill_color = RED;
+            click(&mut e, ToolId::PaintBucket, at(400.0, 300.0));
+            for p in [at(400.0, 300.0), at(330.0, 240.0), at(470.0, 360.0)] {
+                assert_eq!(paints_at(&e, layer, p), vec![RED], "{what}: the window at {p:?}");
+            }
+            for p in [at(490.0, 293.0), at(540.0, 300.0), at(260.0, 300.0), at(400.0, 420.0)] {
+                assert!(paints_at(&e, layer, p).is_empty(), "{what}: spilled to {p:?}");
+            }
+            e.style.fill_color = BLUE;
+            click(&mut e, ToolId::PaintBucket, at(260.0, 300.0));
+            assert_eq!(paints_at(&e, layer, at(540.0, 300.0)), vec![BLUE], "{what}: the body");
+            assert_eq!(paints_at(&e, layer, at(400.0, 300.0)), vec![RED], "{what}: the window keeps its colour");
+        }
+    }
+}
+
+// -- no spots left -------------------------------------------------------------
+
+/// The bucket as the user has it: Colour In, Don't Close Gaps.
+fn bucket(e: &mut Editor, colour: Color, at: Point) {
+    e.style.bucket_colour_in = true;
+    e.style.gap_size = buzz_scene::GapSize::None;
+    e.style.fill_color = colour;
+    click(e, ToolId::PaintBucket, at);
+}
+
+/// (user 2026-12-25: "even with don't close gaps on, I still see some spots
+/// are left") Cut off where the ink began, a fill showed paper as soon as the
+/// line beside it was straightened or nudged. It runs to the line's middle,
+/// and two of them meet there without lying over each other.
+#[test]
+fn a_fill_runs_under_its_lines_to_the_middle() {
+    let (mut e, layer) = editor();
+    let ink = Color::from_rgb8(0, 0, 0);
+    add(&mut e, layer, line(rect(100.0, 100.0, 300.0, 200.0), ink));
+    let mut middle = BezPath::new();
+    middle.move_to((200.0, 100.0));
+    middle.line_to((200.0, 200.0));
+    add(&mut e, layer, line(middle, ink));
+    bucket(&mut e, RED, Point::new(150.0, 150.0));
+    bucket(&mut e, BLUE, Point::new(250.0, 150.0));
+    // The lines are 4 wide: 198 to 202, and 98 to 102 at the edge.
+    for y in [110.3, 150.3, 190.3] {
+        assert_eq!(paints_at(&e, layer, Point::new(199.2, y)), [RED], "under the near half at {y}");
+        assert_eq!(paints_at(&e, layer, Point::new(200.8, y)), [BLUE], "under the far half at {y}");
+        assert_eq!(paints_at(&e, layer, Point::new(99.8 + 0.6, y)), [RED], "under the outline at {y}");
+        assert!(paints_at(&e, layer, Point::new(99.0, y)).is_empty(), "not to its far side at {y}");
+        assert!(paints_at(&e, layer, Point::new(97.5, y)).is_empty(), "never past it at {y}");
+    }
+}
+
+/// A speck of paper where strokes cross is no area anyone would click: the
+/// colour beside it takes it.
+#[test]
+fn a_pinhole_between_crossing_lines_is_filled() {
+    let (mut e, layer) = editor();
+    let ink = Color::from_rgb8(0, 0, 0);
+    add(&mut e, layer, line(rect(100.0, 100.0, 300.0, 200.0), ink));
+    // A second line half a unit off the first one's inner edge, for one unit.
+    let mut pocket = BezPath::new();
+    pocket.move_to((200.0, 100.0));
+    pocket.line_to((200.0, 104.5));
+    pocket.line_to((204.8, 104.5));
+    pocket.line_to((204.8, 100.0));
+    add(&mut e, layer, line(pocket, ink));
+    bucket(&mut e, RED, Point::new(150.0, 150.0));
+    let hole = Point::new(202.4, 102.25);
+    assert_eq!(paints_at(&e, layer, hole), [RED], "the pinhole");
+}
+
+/// Where a line thins away to a hair the paint stood out on its other side,
+/// in bumps along the outline.
+#[test]
+fn a_fill_never_stands_out_past_a_line_that_thins_away() {
+    let (mut e, layer) = editor();
+    let ink = Color::from_rgb8(0, 0, 0);
+    // A big ink frame, its top line 2 thick at the ends and a hair in the middle.
+    let mut frame = BezPath::new();
+    frame.move_to((0.0, 0.0));
+    frame.line_to((440.0, 0.0));
+    frame.line_to((440.0, 300.0));
+    frame.line_to((0.0, 300.0));
+    frame.close_path();
+    frame.move_to((2.0, 2.0));
+    frame.line_to((2.0, 298.0));
+    frame.line_to((438.0, 298.0));
+    frame.line_to((438.0, 2.0));
+    frame.line_to((220.0, 0.03));
+    frame.close_path();
+    add(&mut e, layer, ShapeData::filled(frame, ink));
+    bucket(&mut e, RED, Point::new(220.0, 150.0));
+    assert_eq!(paints_at(&e, layer, Point::new(220.0, 0.6)), [RED], "up to the line");
+    for x in 4..436 {
+        let out = Point::new(f64::from(x), -0.25);
+        assert!(paints_at(&e, layer, out).is_empty(), "past the line at {x}");
+    }
+}
+
+/// **The Paint Bucket pours at the press**, not when the button comes up
+/// (user 2026-12-26: "the color fill still has some delay"): the colour is
+/// there while the button is still held, the release adds nothing, wherever
+/// it is, and one Undo takes the fill back.
+#[test]
+fn the_bucket_pours_at_the_press() {
+    let (mut e, layer) = editor();
+    draw(&mut e, ToolId::Brush, &[Point::new(300.0, 200.0), Point::new(500.0, 200.0), Point::new(500.0, 400.0), Point::new(300.0, 400.0), Point::new(300.0, 200.0)]);
+    let drawn = objects(&e, layer).len();
+    e.style.fill_enabled = true;
+    e.style.fill_color = RED;
+    e.set_tool(ToolId::PaintBucket);
+    e.pointer_down_at(e.camera.doc_to_screen(Point::new(400.0, 300.0)), M, Some(1.0), None);
+    let poured = objects(&e, layer);
+    assert_eq!(poured.len(), drawn + 1, "poured while the button is down");
+    let away = e.camera.doc_to_screen(Point::new(700.0, 500.0));
+    e.pointer_move_at(away, M, Some(1.1), None);
+    e.pointer_up_at(away, Some(1.2), None);
+    assert_eq!(objects(&e, layer), poured, "the release adds nothing");
+    e.run(Command::Undo);
+    assert_eq!(objects(&e, layer).len(), drawn, "one Undo");
+}

@@ -1121,17 +1121,15 @@ pub fn simplify_samples(samples: &[StrokeSample], tolerance: f64) -> Vec<StrokeS
 /// it can see both sides, and it evens out a shaky line without changing where
 /// that line went.
 ///
-/// [`Self::stabiliser`] is what a heavy hand-rest does. The ink is dragged
-/// along **behind** the pointer instead of following it exactly, so jitter
-/// never reaches the paper at all. That lag is the whole feature — it is what
-/// makes a long confident curve possible with an unsteady hand — and it is
-/// also why it is a separate setting a user opts into rather than something
-/// smoothing does quietly.
+/// [`Self::stabiliser`] is what a heavy hand-rest does: the hand's shake never
+/// reaches the paper, and every movement bigger than a shake does. For a stroke
+/// drawn by hand ([`Self::unit`] set) see [`steady`]; for the older per-sample
+/// filter, which drags the ink along behind the pointer, [`stabilise`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Conditioning {
     /// `0.0` follows the samples exactly; `1.0` smooths hard.
     pub smoothing: f64,
-    /// `0.0` is off; higher drags the ink further behind the pointer.
+    /// `0.0` is off; higher takes out a bigger shake.
     pub stabiliser: f64,
     /// **Has the pointer lifted?** Only a finished stroke has the stretch from
     /// its stabilised ink to the pointer added — see [`stabilise`]. While the stroke
@@ -1198,9 +1196,16 @@ pub fn condition(
 }
 
 /// How far along the line, in screen pixels, Smoothing at full evens it out
-/// (one sigma), and how much further the Stabiliser at full does.
-const SMOOTH_PX: f64 = 5.0;
-const STEADY_PX: f64 = 11.0;
+/// (one sigma), and how much further the Stabiliser at full looks to tell the
+/// hand's shake from the line.
+const SMOOTH_PX: f64 = 8.0;
+const STEADY_PX: f64 = 8.0;
+/// The biggest shake, in screen pixels either way, that the Stabiliser at full
+/// takes out whole. Twice this is drawn on purpose and left alone.
+const SHAKE_PX: f64 = 1.8;
+/// How far either side of a point, in sigmas, a movement drawn on purpose keeps
+/// the Stabiliser off.
+const NEARBY: f64 = 1.5;
 /// How many sigmas either side of a point count towards it.
 const REACH: f64 = 2.5;
 /// How fast the averaging builds up behind the pen. Measured with a hand that
@@ -1229,40 +1234,96 @@ const SETTLE: f64 = 0.88;
 ///   Lifting the pen changes nothing.
 /// - Near the start less is averaged too: a stroke as short as an eyelash
 ///   keeps its shape and starts under the pen.
+/// - **The two dials do two things** (user 2026-12-25: "the stabiliser is not
+///   allowing me to draw small zig zag lines; that is smoothing's job; it shall
+///   work exactly like Animate"). Smoothing rounds the line, corners and all.
+///   The Stabiliser is Animate's, which avoids "minor fluctuations": a shake of
+///   a pixel or two is averaged away, and wherever the pen moved further than
+///   that ([`SHAKE_PX`]) the line is left as Smoothing has it.
 fn steady(samples: &[StrokeSample], how: Conditioning, budget: &BrushBudget) -> Vec<StrokeSample> {
     let unit = how.unit;
-    let most = (SMOOTH_PX * how.smoothing.clamp(0.0, 1.0) + STEADY_PX * how.stabiliser.clamp(0.0, 1.0)) * unit;
+    let (smoothing, stabiliser) = (how.smoothing.clamp(0.0, 1.0), how.stabiliser.clamp(0.0, 1.0));
+    let light = SMOOTH_PX * smoothing * unit;
+    let steadied = STEADY_PX * stabiliser.sqrt() * unit;
+    let heavy = light.hypot(steadied);
     let spacing = BrushBudget { min_spacing: budget.min_spacing.min(unit * 0.5), ..*budget };
-    if samples.len() < 2 || most < unit * 0.1 {
+    if samples.len() < 2 || heavy < unit * 0.1 {
         return decimate(samples, &spacing);
     }
     let path = Drawn::new(samples, unit * 0.5);
     if path.points.len() < 2 {
         return vec![samples[0]];
     }
-    // Held in place exactly, not to the last rounding of an average.
-    let start = samples[0].point;
-    let mut out = Vec::with_capacity((path.length / unit) as usize + 2);
-    let mut s = 0.0;
-    while s <= path.length {
+    // The path about `s`, averaged as far as `most` allows there; and the same
+    // true to the bends longer than that stretch, what the average takes off
+    // them put back (twice a Gaussian less the Gaussian of it).
+    let average = |s: f64, most: f64| -> (StrokeSample, Point) {
         let sigma = most.min(unit + s * 0.3).min(unit + (path.length - s) * SETTLE);
-        let reach = sigma * REACH;
+        if sigma < unit * 0.1 {
+            let at = path.at(s);
+            return (at, at.point);
+        }
+        let reach = sigma * REACH * std::f64::consts::SQRT_2;
         let taps = (reach / unit.min(sigma * 0.25)).ceil().max(1.0) as i32;
-        let (mut point, mut pressure, mut time, mut weight) = (Vec2::ZERO, 0.0, 0.0, 0.0);
+        let (mut point, mut bent, mut across) = (Vec2::ZERO, Vec2::ZERO, 0.0);
+        let (mut pressure, mut time, mut weight) = (0.0, 0.0, 0.0);
         for k in -taps..=taps {
             let d = reach * f64::from(k) / f64::from(taps);
             let w = (-(d * d) / (2.0 * sigma * sigma)).exp();
             let at = path.at(s + d);
+            let bends = 2.0 * w - w.sqrt() * std::f64::consts::FRAC_1_SQRT_2;
             point += at.point.to_vec2() * w;
+            bent += at.point.to_vec2() * bends;
+            across += bends;
             pressure += at.pressure * w;
             time += at.time * w;
             weight += w;
         }
-        let point = if s == 0.0 { start } else { (point / weight).to_point() };
-        out.push(StrokeSample { point, pressure: pressure / weight, time: time / weight });
+        let even = StrokeSample { point: (point / weight).to_point(), pressure: pressure / weight, time: time / weight };
+        (even, (bent / across).to_point())
+    };
+    let mut out = Vec::with_capacity((path.length / unit) as usize + 2);
+    let step = 1.5 * unit;
+    let mut s = 0.0;
+    while s <= path.length {
+        out.push(average(s, light).0);
         // A scribble without end gets coarser rather than slower.
-        s += unit * if out.len() < budget.max_samples { 1.5 } else { 12.0 };
+        s += if out.len() < budget.max_samples { step } else { step * 8.0 };
     }
+    if stabiliser > 0.0 {
+        // As Smoothing alone has it, then steadied over longer and longer
+        // stretches wherever that moves it by no more than a shake: the sides
+        // of a zig-zag come out clean and its corners stay.
+        let plain: Vec<Point> = out.iter().map(|o| o.point).collect();
+        let about = |i: usize, by: usize| i.saturating_sub(by)..(i + by + 1).min(plain.len());
+        for (part, much) in [(0.25, 0.4), (0.5, 0.5), (1.0, 1.0)] {
+            let shake = SHAKE_PX * much * stabiliser.sqrt() * unit;
+            let sigma = light.hypot(steadied * part);
+            let mut s = 0.0;
+            let mut steadier = Vec::with_capacity(plain.len());
+            for i in 0..plain.len() {
+                steadier.push(average(s, sigma));
+                s += if i + 1 < budget.max_samples { step } else { step * 8.0 };
+            }
+            let moved: Vec<f64> = steadier.iter().zip(&plain).map(|((even, _), p)| (even.point - *p).hypot()).collect();
+            let near = (NEARBY * sigma / step).ceil() as usize;
+            let shaky: Vec<f64> = (0..plain.len())
+                .map(|i| {
+                    let most = moved[about(i, near)].iter().copied().fold(0.0, f64::max);
+                    let t = ((most - shake) / shake).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                })
+                .collect();
+            for (i, (even, bent)) in steadier.into_iter().enumerate() {
+                // Eased in and out along the line, so it never steps.
+                let nearby = &shaky[about(i, near / 2)];
+                let much = nearby.iter().sum::<f64>() / nearby.len() as f64;
+                out[i] = StrokeSample { point: out[i].point.lerp(bent, much), ..even };
+            }
+        }
+    }
+    // Held in place exactly, not to the last rounding of an average.
+    out[0].point = samples[0].point;
     // Where the pointer is, exactly.
     let end = path.at(path.length);
     if out.len() > 1 && out.last().is_some_and(|last| (last.point - end.point).hypot() < unit * 0.5) {
@@ -2741,7 +2802,7 @@ mod tests {
             // The brush's own tip: its point, and the few samples the
             // smoothing has not seen the far side of yet.
             let how = profile.conditioning();
-            let settling = REACH * (SMOOTH_PX * how.smoothing + STEADY_PX * how.stabiliser) * profile.unit;
+            let settling = (REACH + NEARBY * 1.5) * (SMOOTH_PX * how.smoothing + STEADY_PX * how.stabiliser.sqrt()) * profile.unit;
             let tip = profile.taper_length() + profile.width * 2.0 + 25.0 + profile.unit * 4.0 + settling;
             let whole = fluid_outline(&samples, &profile, &budget).path;
             for drawn in [60, 120, 200, 320, 400] {
@@ -2877,6 +2938,10 @@ mod tests {
                 let how = |stabiliser: f64| Conditioning { smoothing: 0.6, stabiliser, finished: true, unit: scale };
                 let (off, turn) = unsteadiness(&condition(&samples, how(1.0), &budget), scale);
                 assert!(off < 2.5 && turn < 0.06, "steadied, {scale} to the pixel, every {every}: {off:.2} off, turns {turn:.3}");
+                // The Stabiliser needs no help from Smoothing to do it.
+                let alone = Conditioning { smoothing: 0.12, ..how(1.0) };
+                let (off, turn) = unsteadiness(&condition(&samples, alone, &budget), scale);
+                assert!(off < 2.5 && turn < 0.2, "stabiliser alone, {scale} to the pixel, every {every}: {off:.2} off, turns {turn:.3}");
                 // Smoothing alone still takes the pixel steps out.
                 let (_, turn) = unsteadiness(&condition(&samples, how(0.0), &budget), scale);
                 assert!(turn < 0.35, "smoothed, {scale} to the pixel, every {every}: turns {turn:.3}");
@@ -2891,6 +2956,46 @@ mod tests {
         };
         for (a, b) in on_screen(1.0).iter().zip(&on_screen(0.1)) {
             assert!((*a - *b).hypot() < 0.02, "{a:?} against {b:?}");
+        }
+    }
+
+    /// How tall the zig-zag of `ink` still is, away from its ends.
+    fn zigzag_left(ink: &[StrokeSample], scale: f64) -> f64 {
+        let y = ink.iter().filter(|s| (20.0..100.0).contains(&(s.point.x / scale))).map(|s| s.point.y / scale);
+        let (low, high) = y.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), y| (a.min(y), b.max(y)));
+        high - low
+    }
+
+    /// **The Stabiliser lets a small zig-zag through; Smoothing is what rounds
+    /// it** (user 2026-12-25: "the stabiliser is not allowing me to draw small
+    /// zig zag lines, that is smoothing's job").
+    #[test]
+    fn a_small_zigzag_survives_the_stabiliser_and_is_rounded_by_smoothing() {
+        let budget = BrushBudget::default();
+        for scale in [0.1, 1.0, 5.0] {
+            for every in [1.0, 2.0] {
+                for (tall, across) in [(8.0, 8.0), (12.0, 10.0), (20.0, 12.0)] {
+                    // `tall` pixels from peak to peak, `across` from one to the next.
+                    let samples: Vec<StrokeSample> = (0..=(120.0 / every) as usize)
+                        .map(|i| {
+                            let x = i as f64 * every;
+                            let up = 1.0 - ((x / across) % 2.0 - 1.0).abs();
+                            StrokeSample::new(Point::new(x * scale, up * tall * scale), x * 0.01)
+                        })
+                        .collect();
+                    let left = |smoothing: f64, stabiliser: f64| {
+                        zigzag_left(&condition(&samples, Conditioning { smoothing, stabiliser, finished: true, unit: scale }, &budget), scale)
+                    };
+                    let what = format!("{tall} by {across}, {scale} to the pixel, every {every}");
+                    let plain = left(0.12, 0.0);
+                    for (stabiliser, least) in [(0.27, 0.9), (0.6, 0.8), (1.0, 0.8)] {
+                        let steadied = left(0.12, stabiliser);
+                        assert!(steadied > plain * least, "{what}, stabiliser {stabiliser}: {steadied:.1} of {plain:.1}");
+                    }
+                    assert!(plain > tall * 0.7, "{what}, hardly smoothed: {plain:.1}");
+                    assert!(left(1.0, 0.0) < tall * 0.55, "{what}, smoothed: {:.1}", left(1.0, 0.0));
+                }
+            }
         }
     }
 

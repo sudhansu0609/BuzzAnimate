@@ -6024,7 +6024,22 @@ impl DrawCtx<'_> {
 /// `channel · multiply + add`, per channel, as Animate's colour effects do.
 /// Cached by picture and effect (bounded), so a dimmed tree is recoloured
 /// once, not every frame.
+///
+/// **Alpha is not part of the copy**: it is asked of the renderer
+/// ([`buzz_scene::ImageFill::fade`]), so a picture that is only faded is the
+/// same picture. As a copy, a faded 5120x2880 car took a second place that size
+/// beside the original and the background, and only two fit (user 2026-12-25:
+/// "drawing over an image with its alpha low, the image vanishes").
 fn recoloured_image(fill: &buzz_scene::ImageFill, effect: &buzz_scene::ColorTransform) -> buzz_scene::ImageFill {
+    let mut effect = *effect;
+    let mut faded = fill.clone();
+    if effect.add[3] == 0.0 && (0.0..=1.0).contains(&effect.multiply[3]) {
+        faded.fade *= effect.multiply[3];
+        effect.multiply[3] = 1.0;
+        if effect.is_identity() {
+            return faded;
+        }
+    }
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
     type Key = (u64, [u32; 8]);
@@ -6063,9 +6078,8 @@ fn recoloured_image(fill: &buzz_scene::ImageFill, effect: &buzz_scene::ColorTran
         }
         made
     });
-    let mut out = fill.clone();
-    out.asset = recoloured;
-    out
+    faded.asset = recoloured;
+    faded
 }
 
 /// **The light on a whole figure**, rather than on each shape it is drawn from.
@@ -13133,6 +13147,66 @@ mod symbol_scene {
     /// A cut-out picture stands on its own feet and throws its own shape: a
     /// picture of a post, with nothing round it, threw the shadow of its frame
     /// from the bottom of its frame (2026-12-24).
+    /// **No picture of a frame is left out for want of room** (user 2026-12-25:
+    /// "drawing over an image with its alpha low, the image vanishes"). Three
+    /// 5120x2880 pictures, of which the graphics card holds two at a time, and
+    /// the last of them again, faded: all four are on the frame, drawn over and
+    /// over as they are under the brush.
+    #[test]
+    fn big_pictures_and_a_faded_one_are_all_drawn_every_frame() {
+        let Some(mut gpu) = GpuHarness::new() else {
+            return;
+        };
+        let camera = Camera::new(Point::new(128.0, 128.0), 1.0, Size::new(256.0, 256.0));
+        let mut scene = Scene::default();
+        let colours = [[200u8, 40, 40, 255], [40, 200, 40, 255], [40, 40, 200, 255]];
+        let pictures: Vec<_> = colours
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Arc::new(buzz_scene::ImageAsset::from_pixels(buzz_scene::ImageId(5 + i as u64), "big", 5120, 2880, Arc::new(c.repeat(5120 * 2880)))))
+            .collect();
+        for i in 0..4 {
+            let layer = scene.add_layer("Picture", buzz_scene::LayerKind::Normal);
+            let frame = Rect::new(0.0, 64.0 * i as f64, 256.0, 64.0 * (i + 1) as f64);
+            let mut shape = ShapeData::filled(frame.to_path(1e-9), Color::WHITE);
+            shape.fill.as_mut().unwrap().paint = buzz_scene::Paint::Image(Box::new(buzz_scene::ImageFill::new(Arc::clone(&pictures[i.min(2)]), frame)));
+            scene.add_object_at(layer, 0, Object::shape(ObjectId(900 + i as u64), shape)).expect("placed");
+            if i == 3 {
+                scene.update_layer(layer, |l| l.alpha = 0.5);
+            }
+        }
+        let mut cache = DrawCache::new();
+        let options = FrameOptions { layer_alpha: true, ..FrameOptions::default() };
+        for pass in 0..4 {
+            let mut vs = crate::vello::Scene::new();
+            let mut builder = SceneBuilder::new(&mut vs, &camera);
+            cache.begin();
+            draw_frame_within(&mut builder, &scene, 0, Affine::IDENTITY, &options, &mut cache);
+            cache.end();
+            let mut held: Vec<u64> = vs
+                .encoding()
+                .resources
+                .patches
+                .iter()
+                .filter_map(|p| match p {
+                    vello_encoding::Patch::Image { image, .. } => Some(image.data.id()),
+                    _ => None,
+                })
+                .collect();
+            held.sort_unstable();
+            held.dedup();
+            assert_eq!(held.len(), 3, "a faded picture is the same picture, not another one");
+            let px = gpu.render_rgba(&vs, 256, 256);
+            let at = |y: usize| &px[(y * 256 + 128) * 4..][..4];
+            for i in 0..3 {
+                let (seen, meant) = (at(32 + 64 * i), colours[i]);
+                assert!((0..3).all(|c| seen[c].abs_diff(meant[c]) < 4), "pass {pass}, picture {i}: {seen:?}, not {meant:?}");
+            }
+            let (solid, faded) = (at(160)[2], at(224)[2]);
+            assert!((60..solid - 40).contains(&faded), "pass {pass}: faded to {faded} from {solid}");
+        }
+    }
+
     #[test]
     fn a_cut_out_picture_throws_the_shape_of_what_is_in_it() {
         let Some(mut gpu) = GpuHarness::new() else {

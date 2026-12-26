@@ -1248,6 +1248,7 @@ fn fp_of_scene(scene: &vello::Scene) -> u64 {
             Patch::Image {
                 draw_data_offset,
                 image,
+                ..
             } => {
                 h.word(3);
                 h.word(*draw_data_offset as u64);

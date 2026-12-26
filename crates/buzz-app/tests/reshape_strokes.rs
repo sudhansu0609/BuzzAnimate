@@ -435,3 +435,44 @@ fn a_steadied_stroke_draws_smooth_and_keeps_its_bends_when_reshaped() {
         }
     }
 }
+
+/// **Straighten on lines run together** (user 2026-12-25: "see what happened
+/// when I clicked Straighten", a car's windscreen in torn black spikes): a
+/// frame drawn round in one go, its end running past its start, and a line
+/// across it, all one merged shape. Pressed again and again it stays lines:
+/// the same ink, the frame's middle never filled in, as if it were a box.
+#[test]
+fn straighten_keeps_lines_run_together_as_lines() {
+    let stroke = |corners: &[(f64, f64)]| {
+        let mut samples = Vec::new();
+        for pair in corners.windows(2) {
+            let (a, b) = (Point::from(pair[0]), Point::from(pair[1]));
+            for i in 0..=100 {
+                let p = a.lerp(b, f64::from(i) / 100.0);
+                let k = samples.len() as f64;
+                samples.push(StrokeSample { point: Point::new(p.x + (k / 9.0).sin(), p.y + (k / 7.0).cos()), pressure: 1.0, time: k * 0.005 });
+            }
+        }
+        BrushSpine::new(samples, BrushProfile { width: 3.0, ..Default::default() }).outline()
+    };
+    let ink = buzz_geom::union_all(
+        &[stroke(&[(100.0, 100.0), (420.0, 104.0), (424.0, 300.0), (98.0, 296.0), (101.0, 92.0)]), stroke(&[(90.0, 200.0), (430.0, 204.0)])],
+        buzz_geom::BooleanOptions::default(),
+    );
+    let mut e = Editor::default();
+    let layer = e.doc.scene().layers().iter().next().expect("a layer").id;
+    let mut id = ObjectId(0);
+    e.doc.edit("Brush", |scene| id = scene.add_shape(layer, ShapeData::filled(ink.clone(), INK)).expect("lines"));
+    e.selection.select_one(id);
+    for press in 1..=4 {
+        e.run(Command::StraightenSelection);
+        let (_, object) = e.doc.scene().find_object(id).expect("the lines");
+        let ObjectKind::Shape(shape) = &object.kind else { panic!("still a shape") };
+        let now = shape.path.area().abs() / ink.area().abs();
+        assert!((0.93..1.07).contains(&now), "press {press}: {now:.2} of the ink");
+        for p in [Point::new(260.0, 150.0), Point::new(260.0, 250.0)] {
+            assert_eq!(shape.path.winding(p), 0, "press {press}: filled in at {p:?}");
+        }
+        assert!(shape.path != ink, "press {press} changed nothing");
+    }
+}

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::{DrawTag, Encoding, PathTag, StreamOffsets, Style, Transform};
 
 use crate::glyph_cache::GlyphCache;
-use crate::image_cache::{ImageCache, Images};
+use crate::image_cache::{ImageCache, Images, Wanted};
 use crate::ramp_cache::{RampCache, Ramps};
 
 /// Layout of a packed encoding.
@@ -196,7 +196,8 @@ impl Resolver {
             return (layout, Ramps::default(), self.image_cache.images());
         }
         let patch_sizes = self.resolve_patches(encoding);
-        self.resolve_pending_images();
+        let they_fit = self.fit_pending_images();
+        self.resolve_pending_images(they_fit);
         self.image_cache.finish_resolve();
         let data = packed;
         data.clear();
@@ -303,15 +304,19 @@ impl Resolver {
                                 &encoding.draw_data[pos..*draw_data_offset],
                             ));
                         }
-                        if let Some((x, y)) = self.pending_images[*index].xy {
+                        let pending = &self.pending_images[*index];
+                        if let Some((x, y)) = pending.xy {
                             let xy = (x << 16) | y;
                             data.extend_from_slice(bytemuck::bytes_of(&xy));
-                            pos = *draw_data_offset + 1;
+                            // Its size too: a smaller copy may stand in for it.
+                            let size = (pending.image.width << 16) | (pending.image.height & 0xFFFF);
+                            data.extend_from_slice(bytemuck::bytes_of(&size));
+                            pos = *draw_data_offset + 2;
                         } else {
                             // If we get here, we failed to allocate a slot for this image in the atlas.
                             // In this case, let's zero out the dimensions so we don't attempt to render
-                            // anything.
-                            // TODO: a better strategy: texture array? downsample large images?
+                            // anything. Only for one that cannot be drawn smaller, see
+                            // `fit_pending_images`.
                             data.extend_from_slice(&[0_u8; 8]);
                             pos = *draw_data_offset + 2;
                         }
@@ -374,6 +379,16 @@ impl Resolver {
             }
             if pos < stream.len() {
                 data.extend_from_slice(bytemuck::cast_slice(&stream[pos..]));
+            }
+            // A smaller copy is drawn as large as the image it stands for.
+            for pending in &self.pending_images {
+                if let (Some(at), Some([x, y])) = (pending.transform, pending.grown) {
+                    let from = layout.transform_base as usize * size_of::<u32>() + at * size_of::<Transform>();
+                    let bytes = &mut data[from..from + size_of::<Transform>()];
+                    let placed: Transform = bytemuck::pod_read_unaligned(bytes);
+                    let grown = placed * Transform { matrix: [x, 0.0, 0.0, y], translation: [0.0; 2] };
+                    bytes.copy_from_slice(bytemuck::bytes_of(&grown));
+                }
             }
         }
         // Style stream
@@ -491,11 +506,18 @@ impl Resolver {
                 Patch::Image {
                     draw_data_offset,
                     image,
+                    transform,
                 } => {
                     let index = self.pending_images.len();
                     self.pending_images.push(PendingImage {
                         image: image.clone(),
                         xy: None,
+                        transform: transform.map(|at| at + sizes.transforms),
+                        magnified: transform.and_then(|at| encoding.transforms.get(at)).map_or(1.0, |t| {
+                            let [a, b, c, d] = t.matrix;
+                            a.hypot(b).max(c.hypot(d))
+                        }),
+                        grown: None,
                     });
                     self.patches.push(ResolvedPatch::Image {
                         index,
@@ -507,7 +529,38 @@ impl Resolver {
         sizes
     }
 
-    fn resolve_pending_images(&mut self) {
+    /// **Swap in smaller copies when a frame's images do not fit the atlas
+    /// together**, answering whether they now do. One without a slot would not
+    /// be drawn at all. See [`ImageCache::times_smaller`].
+    fn fit_pending_images(&mut self) -> bool {
+        let mut at = std::collections::HashMap::new();
+        let mut wanted: Vec<Wanted> = Vec::new();
+        for pending in &self.pending_images {
+            let i = *at.entry(pending.image.data.id()).or_insert(wanted.len());
+            if i == wanted.len() {
+                wanted.push(Wanted { image: pending.image.clone(), magnified: 0.0, can_shrink: true });
+            }
+            wanted[i].magnified = wanted[i].magnified.max(pending.magnified);
+            wanted[i].can_shrink &= pending.transform.is_some();
+        }
+        let (times, they_fit) = self.image_cache.times_smaller(&wanted);
+        if times.iter().any(|t| *t > 1) {
+            for pending in &mut self.pending_images {
+                let i = at[&pending.image.data.id()];
+                if times[i] > 1 {
+                    let copy = self.image_cache.smaller_copy(&pending.image, times[i]);
+                    pending.grown = Some([
+                        pending.image.width as f32 / copy.width as f32,
+                        pending.image.height as f32 / copy.height as f32,
+                    ]);
+                    pending.image = copy;
+                }
+            }
+        }
+        they_fit
+    }
+
+    fn resolve_pending_images(&mut self, they_fit: bool) {
         'outer: loop {
             self.image_cache.restart_resolve_pass();
             // Loop over the images, attempting to allocate them all into the atlas.
@@ -535,7 +588,7 @@ impl Resolver {
                         // the others go stale.
                         continue;
                     } else if self.image_cache.can_fit_image(&pending_image.image)
-                        && self.image_cache.pack_afresh(self.pending_images.iter().map(|p| &p.image))
+                        && self.image_cache.pack_afresh(self.pending_images.iter().map(|p| &p.image), they_fit)
                     {
                         // Nothing left to free, yet what this frame wants may still fit
                         // when it is laid out together.
@@ -579,6 +632,9 @@ pub enum Patch {
         draw_data_offset: usize,
         /// Underlying image data.
         image: ImageData,
+        /// Index in the transform stream of the transform that places the image,
+        /// when it has one to itself.
+        transform: Option<usize>,
     },
 }
 
@@ -587,6 +643,13 @@ pub enum Patch {
 struct PendingImage {
     image: ImageData,
     xy: Option<(u32, u32)>,
+    /// Where its own transform ends up in the packed stream, if it has one.
+    transform: Option<usize>,
+    /// Device pixels to one of its texels.
+    magnified: f32,
+    /// How many times wider and taller than `image`, a smaller copy, the
+    /// original was.
+    grown: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -715,5 +778,47 @@ mod tests {
         // Still resident and clean: nothing to upload, and the atlas the
         // renderer kept is still the right one.
         assert!(images.images.is_empty());
+    }
+
+    /// Three pictures that only fit two at a time: all are drawn, the smaller
+    /// copy as large as the picture it stands for, and nothing is uploaded again
+    /// on the next frame.
+    #[test]
+    fn every_image_of_a_frame_gets_a_slot() {
+        let picture = |n: u8| ImageData {
+            data: Blob::new(Arc::new(vec![n; 5120 * 2880 * 4])),
+            format: ImageFormat::Rgba8,
+            width: 5120,
+            height: 2880,
+            alpha_type: ImageAlphaType::Alpha,
+        };
+        let pictures: Vec<_> = (0..3).map(picture).collect();
+        let mut enc = Encoding::new();
+        for (i, image) in pictures.iter().enumerate() {
+            let own = Transform { matrix: [0.3 + 0.1 * i as f32, 0.0, 0.0, 0.3], translation: [7.0, 9.0] };
+            enc.encode_transform(Transform::IDENTITY);
+            enc.encode_fill_style(Fill::NonZero);
+            enc.encode_shape(&peniko::kurbo::Rect::new(0.0, 0.0, 8.0, 8.0), true);
+            assert!(enc.encode_transform(own));
+            enc.swap_last_path_tags();
+            enc.encode_image(&ImageBrush::new(image.clone()), 1.0);
+        }
+        // As a stamp is drawn into a frame, after other artwork.
+        let mut frame = Encoding::new();
+        frame.encode_transform(Transform { matrix: [2.0, 0.0, 0.0, 2.0], translation: [1.0, 1.0] });
+        frame.append(&solid_encoding(), &None);
+        frame.append(&enc, &None);
+        let mut resolver = Resolver::new();
+        let mut packed = Vec::new();
+        for pass in 0..3 {
+            let (layout, _, images) = resolver.resolve(&frame, &mut packed);
+            assert_eq!(images.images.len(), if pass == 0 { 3 } else { 0 }, "uploaded once");
+            assert_eq!(images.images.iter().filter(|(i, ..)| i.width == 5120).count(), if pass == 0 { 2 } else { 0 });
+            let base = layout.transform_base as usize * 4;
+            let at = |i: usize| -> Transform { bytemuck::pod_read_unaligned(&packed[base + i * 24..base + (i + 1) * 24]) };
+            let widths: Vec<f32> = (0..frame.transforms.len()).map(|i| at(i).matrix[0]).collect();
+            assert_eq!(widths, [2.0, 1.0, 0.6, 1.0, 0.4, 1.0, 0.5], "the one shown smallest is halved and drawn twice as large");
+        }
+        assert!(resolver.pending_images.iter().all(|p| p.xy.is_some()));
     }
 }

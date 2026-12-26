@@ -336,6 +336,9 @@ pub struct ImageFill {
     /// What a seamless texture (paper, checker, a procedural tile) wants; off for
     /// an ordinary imported photo, which fills its shape once.
     pub tile: bool,
+    /// How solid it is drawn, on top of its own pixels. The renderer's, for an
+    /// alpha effect over the artwork: always 1 in a document, and not saved.
+    pub fade: f32,
 }
 
 impl ImageFill {
@@ -350,6 +353,7 @@ impl ImageFill {
                 ),
             smooth: true,
             tile: false,
+            fade: 1.0,
         }
     }
 
@@ -362,6 +366,7 @@ impl ImageFill {
             transform: Affine::scale(cell),
             smooth: true,
             tile: true,
+            fade: 1.0,
         }
     }
 
@@ -482,6 +487,7 @@ impl ImageFill {
             transform: t * self.transform,
             smooth: self.smooth,
             tile: self.tile,
+            fade: self.fade,
         }
     }
 

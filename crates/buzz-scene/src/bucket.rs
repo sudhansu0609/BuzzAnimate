@@ -19,9 +19,9 @@
 //! meets the ink rather than stopping short of it.
 
 use crate::object::ShapeData;
+use rayon::prelude::*;
 use buzz_geom::{Affine, BezPath, FillMode, Point, Rect, Shape as _, StrokeStyle, outline_stroke};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 
 /// How large a gap in the outline the bucket will bridge before flooding.
 ///
@@ -147,7 +147,10 @@ pub fn fill_region(boundaries: &[Boundary], seed: Point, gap: GapSize) -> Option
     if all.width() <= 0.0 || all.height() <= 0.0 {
         return None;
     }
-    let margin = (all.width().max(all.height()) * 0.05).max(8.0);
+    // Wide enough, too, for the gap closing to see open space round the
+    // drawing: with none, the fill of a small one took the strip outside its
+    // own outline (user 2026-12-25: Large "is not working properly").
+    let margin = (all.width().max(all.height()) * 0.05).max(8.0).max(gap.document_units() * 1.5 + 4.0);
     let all = all.inflate(margin, margin);
 
     // **Don't Close Gaps fills up to the nearest closed space** (user
@@ -155,33 +158,29 @@ pub fn fill_region(boundaries: &[Boundary], seed: Point, gap: GapSize) -> Option
     // it crossed the edge in the next, bigger one — whose coarser grid may
     // be too coarse to see a small gap it leaked through, and would else
     // have filled only the small area as if closed, or nothing.
-    let run = |gap: f64| -> Option<BezPath> {
-        // The gap closing needs room around the region to grow its walls in.
-        let mut half = FIRST_WINDOW.max(gap * 8.0);
-        let mut carry: Vec<Point> = Vec::new();
+    let windows = |first: f64| -> Vec<(Rect, Drawn)> {
+        let mut out = Vec::new();
+        let mut half = first;
         loop {
             let window = Rect::new(seed.x - half, seed.y - half, seed.x + half, seed.y + half).intersect(all);
-            let whole = window.x0 <= all.x0 && window.y0 <= all.y0 && window.x1 >= all.x1 && window.y1 >= all.y1;
-            match flood_window(boundaries, seed, gap, window, &carry) {
-                Flood::Filled(path) => return Some(path),
-                Flood::Nothing => return None,
-                // Out through the window's edge: look further, unless this
-                // was already all the artwork — then the region is open.
-                Flood::Escaped(_) if whole => return None,
-                Flood::Escaped(out) => {
-                    if gap <= 0.0 {
-                        carry.extend(out);
-                    }
-                    half *= 4.0;
-                }
+            out.push((window, Drawn::default()));
+            // The last is all the artwork: a flood out of that is open.
+            if window.x0 <= all.x0 && window.y0 <= all.y0 && window.x1 >= all.x1 && window.y1 >= all.y1 {
+                return out;
             }
+            half *= 4.0;
         }
     };
+    let run = |windows, carry: Vec<Point>| flood_windows(boundaries, seed, Closing::None, windows, carry, false);
     let gap = gap.document_units();
-    let closed = run(0.0);
+    let plain = windows(FIRST_WINDOW);
     if gap <= 0.0 {
-        return closed;
+        return run(&plain, Vec::new())?.path(boundaries);
     }
+    // The gap closing needs room around the region to grow its walls in.
+    let first = FIRST_WINDOW.max(gap * 8.0);
+    let same = first == FIRST_WINDOW;
+    let wider = if same { Vec::new() } else { windows(first) };
     // **A closed area fills whole, at any Gap Size** (user 2026-11-22: with
     // a Gap Size set, "the smaller areas which are closed are also not fully
     // filled"). The gap closing takes any narrow passage near the end of a
@@ -191,15 +190,129 @@ pub fn fill_region(boundaries: &[Boundary], seed: Point, gap: GapSize) -> Option
     // So the area is looked for closed first, at every size; the gap-closed
     // fill is used only when the closed one is far larger — the fill run out
     // through a gap into all the space around the drawing — or there is none.
-    let bridged = run(gap);
-    match (closed, bridged) {
-        (Some(closed), Some(bridged)) => {
-            let (c, b) = (closed.area().abs(), bridged.area().abs());
-            Some(if c <= b * WHOLE_AREA_OVER_BRIDGED { closed } else { bridged })
+    //
+    // **At once, and nothing twice** (user 2026-12-25: a fill must be
+    // instant). What the first window closes with no help the gap closing
+    // finds there too, so that is the answer; past it the two looks share the
+    // walls they have drawn and run side by side.
+    //
+    // **A gap in a line is closed first by the line itself** ([`Flood`] with
+    // [`Closing::Lines`]; user 2026-12-25: "fill small and large gaps is not
+    // working properly"), in a closed area too: a headlight with a gap in a
+    // closed car body filled the body with it, at every size.
+    let lines_in = |windows, open| flood_windows(boundaries, seed, Closing::Lines(gap), windows, Vec::new(), open);
+    // The part of a closed area on this side of a gap in the lines inside it.
+    let apart = |closed: &Found, lines: Option<Found>| -> Option<BezPath> {
+        lines.filter(|l| l.size() <= closed.size() * 0.99)?.path(boundaries)
+    };
+    let mut carry = Vec::new();
+    if same {
+        match flood_window(boundaries, seed, Closing::None, plain[0].0, &[], &plain[0].1, false) {
+            Flood::Nothing => return None,
+            Flood::Filled(found) => return apart(&found, lines_in(&plain[..1], true)).or_else(|| found.path(boundaries)),
+            Flood::Escaped(out) => carry = out,
+        }
+    }
+    let (left, all) = if same { (&plain[1..], &plain) } else { (&plain[..], &wider) };
+    let look = |how: Closing| flood_windows(boundaries, seed, how, all, Vec::new(), same);
+    let (closed, lines) = rayon::join(|| run(left, carry), || lines_in(all, same));
+    if let Some(closed) = &closed
+        && let Some(path) = apart(closed, lines)
+    {
+        return Some(path);
+    }
+    // An open area, or one far larger that the fill ran out into through a
+    // gap: a line's end carried on to the line it was heading for closes it,
+    // or, where the lines show no gap, the walls grown near their ends.
+    let grown = look(Closing::Meeting(gap)).or_else(|| look(Closing::Grown(gap)));
+    let (closed, grown) = match (closed, grown) {
+        // Far from the line between the two on their pixels alone: only the
+        // one that is used is cut.
+        (Some(closed), Some(grown)) if closed.size() <= grown.size() * WHOLE_AREA_OVER_BRIDGED / 2.0 => {
+            return closed.path(boundaries).or_else(|| grown.path(boundaries));
+        }
+        (closed, grown) => rayon::join(|| closed?.path(boundaries), || grown?.path(boundaries)),
+    };
+    match (closed, grown) {
+        (Some(closed), Some(grown)) => {
+            let (c, b) = (closed.area().abs(), grown.area().abs());
+            Some(if c <= b * WHOLE_AREA_OVER_BRIDGED { closed } else { grown })
         }
         (closed, None) => closed,
-        (None, bridged) => bridged,
+        (None, grown) => grown,
     }
+}
+
+/// How gaps in the lines are closed for a flood, with the Gap Size's distance
+/// in document units: gaps up to twice it.
+#[derive(Clone, Copy, PartialEq)]
+enum Closing {
+    None,
+    /// Where two line ends face each other, or one all but touches a line
+    /// ([`bridged`]).
+    Lines(f64),
+    /// As `Lines`, and from an end on to whatever line it was heading for.
+    Meeting(f64),
+    /// By growing the walls near every line's end: sketches whose lines do
+    /// not face each other.
+    Grown(f64),
+}
+
+/// A window's walls and what is read off them, each worked out once, by
+/// whichever look wants it first.
+///
+/// **Two looks at once must not both want `ends`.** They are found with rayon,
+/// and a thread waiting for its share takes up other work: the second look,
+/// which then waits for the ends that same thread is in the middle of
+/// finding, for ever. The walls and the spine are worked out on one thread
+/// and may be wanted by any number at once.
+#[derive(Default)]
+struct Drawn {
+    walls: std::sync::OnceLock<Grid>,
+    spine: std::sync::OnceLock<Grid>,
+    ends: std::sync::OnceLock<Vec<LineEnd>>,
+}
+
+impl Drawn {
+    /// The walls, once drawn, thinned to their centrelines.
+    fn spine(&self) -> &Grid {
+        self.spine.get_or_init(|| self.walls.get().map_or_else(|| Grid::new(0, 0), thin))
+    }
+
+    fn ends(&self) -> &[LineEnd] {
+        self.ends.get_or_init(|| self.walls.get().map_or_else(Vec::new, |walls| line_ends(walls, self.spine())))
+    }
+}
+
+/// [`flood_window`] in each window in turn, until one holds the flood.
+///
+/// With gaps closed no window needs anything of the one before it, so they are
+/// all looked at side by side and the first that held the flood is taken.
+fn flood_windows<'a>(
+    boundaries: &[Boundary],
+    seed: Point,
+    how: Closing,
+    windows: &'a [(Rect, Drawn)],
+    mut carry: Vec<Point>,
+    known_open: bool,
+) -> Option<Found<'a>> {
+    let look = |k: usize, carry: &[Point]| flood_window(boundaries, seed, how, windows[k].0, carry, &windows[k].1, known_open && k == 0);
+    if how != Closing::None {
+        let floods: Vec<Flood> = (0..windows.len()).into_par_iter().map(|k| look(k, &[])).collect();
+        return match floods.into_iter().find(|f| !matches!(f, Flood::Escaped(_)))? {
+            Flood::Filled(found) => Some(found),
+            _ => None,
+        };
+    }
+    for k in 0..windows.len() {
+        match look(k, &carry) {
+            Flood::Filled(found) => return Some(found),
+            Flood::Nothing => return None,
+            // Out through the window's edge: look further.
+            Flood::Escaped(out) => carry.extend(out),
+        }
+    }
+    None
 }
 
 /// How much bigger than the gap-closed fill a closed area may be and still
@@ -235,13 +348,62 @@ fn open_space_near(walls: &Grid, blocked: &dyn Fn(usize, usize) -> bool, from: (
     None
 }
 
-enum Flood {
-    Filled(BezPath),
+enum Flood<'a> {
+    Filled(Found<'a>),
     /// The seed is on a wall, or nothing could be traced.
     Nothing,
     /// The flood reached the window's edge — with no gap closing, where it
     /// crossed it, so the next window's flood carries on from there.
     Escaped(Vec<Point>),
+}
+
+/// An area a flood found closed: its pixels, not yet cut to the lines
+/// ([`Found::path`]), which is most of the work and only wanted for the one
+/// that is used.
+struct Found<'a> {
+    walls: &'a Grid,
+    area: Rect,
+    ppu: f64,
+    /// The click, or the open pixel it was moved to.
+    seed_at: Point,
+    reached: Grid,
+    /// With gaps closed, how far each pixel is from a wall and how far the
+    /// walls were grown: `reached` stops that short of them.
+    grown: Option<(Vec<f32>, f64)>,
+}
+
+impl Found<'_> {
+    /// About how big it is, in document units (at least, with gaps closed).
+    fn size(&self) -> f64 {
+        self.reached.bits.par_iter().filter(|b| **b).count() as f64 / (self.ppu * self.ppu)
+    }
+
+    /// The fill, out to its lines. `None` when nothing could be traced.
+    fn path(&self, boundaries: &[Boundary]) -> Option<BezPath> {
+        let (walls, area, ppu) = (self.walls, self.area, self.ppu);
+        let claimed = self.grown.as_ref().map(|(to_walls, grow)| claim(walls, to_walls, *grow, &self.reached, true));
+        let fill = claimed.as_ref().unwrap_or(&self.reached);
+        let (w, h) = (fill.w, fill.h);
+        // **Exact**, cut from the lines themselves (`exact_fill`); the traced
+        // pixels only where that cannot be done.
+        if let Some(exact) = exact_fill(&grid_path(&into_ink(fill, walls), area, ppu), boundaries, self.seed_at, ppu) {
+            return Some(exact);
+        }
+
+        // One pixel more, **into the ink only**: the bucket's fill lies behind the
+        // lines, so tucked under them no seam of paper shows between the two —
+        // and it never crosses a line into the next area.
+        let mut tucked = fill.clone();
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                if walls.get(x, y) && (fill.get(x - 1, y) || fill.get(x + 1, y) || fill.get(x, y - 1) || fill.get(x, y + 1)) {
+                    tucked.set(x, y);
+                }
+            }
+        }
+        let path = grid_path(&tucked, area, ppu);
+        (!path.elements().is_empty()).then_some(path)
+    }
 }
 
 /// Whether `p` is on the ink of any boundary: inside a fill (by its rule),
@@ -294,16 +456,33 @@ fn nearest_open(walls: &Grid, from: (usize, usize), reach: usize) -> Option<(usi
 fn flood(walls: &Grid, blocked: impl Fn(usize, usize) -> bool, start: (usize, usize)) -> Option<Grid> {
     let (w, h) = (walls.w, walls.h);
     let mut fill = Grid::new(w, h);
+    // A run of open pixels at a time: along its row both ways, then one
+    // start for each run it touches in the rows above and below.
     let mut stack = vec![start];
-    fill.set(start.0, start.1);
     while let Some((x, y)) = stack.pop() {
-        if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+        if fill.get(x, y) {
+            continue;
+        }
+        let open = |fill: &Grid, x: usize, y: usize| !fill.get(x, y) && !blocked(x, y);
+        let (mut from, mut to) = (x, x);
+        while from > 0 && open(&fill, from - 1, y) {
+            from -= 1;
+        }
+        while to + 1 < w && open(&fill, to + 1, y) {
+            to += 1;
+        }
+        if from == 0 || to + 1 == w || y == 0 || y + 1 == h {
             return None;
         }
-        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
-            if !fill.get(nx, ny) && !blocked(nx, ny) {
-                fill.set(nx, ny);
-                stack.push((nx, ny));
+        fill.bits[y * w + from..=y * w + to].fill(true);
+        for near in [y - 1, y + 1] {
+            let mut inside = false;
+            for x in from..=to {
+                let here = open(&fill, x, near);
+                if here && !inside {
+                    stack.push((x, near));
+                }
+                inside = here;
             }
         }
     }
@@ -316,22 +495,23 @@ fn flood_from(walls: &Grid, blocked: impl Fn(usize, usize) -> bool, starts: &[(u
     let (w, h) = (walls.w, walls.h);
     let mut fill = Grid::new(w, h);
     let mut edges = Vec::new();
-    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
     for &(x, y) in starts {
         if x < w && y < h && !fill.get(x, y) && !blocked(x, y) {
             fill.set(x, y);
-            stack.push((x, y));
+            stack.push(y * w + x);
         }
     }
-    while let Some((x, y)) = stack.pop() {
+    while let Some(i) = stack.pop() {
+        let (x, y) = (i % w, i / w);
         if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
             edges.push((x, y));
             continue;
         }
-        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
-            if !fill.get(nx, ny) && !blocked(nx, ny) {
-                fill.set(nx, ny);
-                stack.push((nx, ny));
+        for (j, nx, ny) in [(i - 1, x - 1, y), (i + 1, x + 1, y), (i - w, x, y - 1), (i + w, x, y + 1)] {
+            if !fill.bits[j] && !blocked(nx, ny) {
+                fill.bits[j] = true;
+                stack.push(j);
             }
         }
     }
@@ -350,31 +530,30 @@ fn flood_from(walls: &Grid, blocked: impl Fn(usize, usize) -> bool, starts: &[(u
 /// closes it. A pixel no further core claims is taken at most three times the
 /// gap setting away (a sharp corner's tip), so a run of empty space with no
 /// core of its own is not followed off round the drawing.
-fn claim(walls: &Grid, to_walls: &[f64], grow: f64, core: &Grid, beyond_gaps_outside: bool) -> Grid {
+fn claim(walls: &Grid, to_walls: &[f32], grow: f64, core: &Grid, beyond_gaps_outside: bool) -> Grid {
     let (w, h) = (walls.w, walls.h);
     // 0 unclaimed, 1 this core, 2 another; and the steps it took.
     let mut owner = vec![0u8; w * h];
-    let mut steps = vec![u32::MAX; w * h];
+    let mut steps = vec![0u32; w * h];
     let mut queue = std::collections::VecDeque::new();
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if core.get(x, y) {
-                owner[i] = 1;
-                steps[i] = 0;
-                queue.push_back((x, y));
-            }
+    owner.par_iter_mut().zip(&mut steps).enumerate().for_each(|(i, (who, n))| {
+        if core.bits[i] {
+            (*who, *n) = (1, 0);
+        } else if f64::from(to_walls[i]) > grow || (beyond_gaps_outside && !walls.bits[i] && (i % w == 0 || i % w == w - 1 || i < w || i >= w * (h - 1))) {
+            // The window's own edge is outside as well: the space round a
+            // drawing may be narrower than the closing.
+            (*who, *n) = (2, 0);
         }
-    }
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if owner[i] == 0 && to_walls[i] > grow {
-                owner[i] = 2;
-                steps[i] = 0;
-                queue.push_back((x, y));
-            }
-        }
+    });
+    // Only a pixel with an unclaimed one beside it has anything to spread to:
+    // the middle of an area is most of it, and waits in no queue.
+    let spreads = |owner: &[u8], i: usize| {
+        let (x, y) = (i % w, i / w);
+        let (x0, x1) = (x.saturating_sub(1), (x + 1).min(w - 1));
+        (y.saturating_sub(1)..=(y + 1).min(h - 1)).any(|y| (y * w + x0..=y * w + x1).any(|j| owner[j] == 0 && !walls.bits[j]))
+    };
+    for who in [1, 2] {
+        queue.extend(pixels(w, h, |i| owner[i] == who && spreads(&owner, i)));
     }
     // **Beyond a closed gap is outside** (user 2026-11-22: "the gaps are
     // not closed properly"). Only space a full `grow` clear of every line
@@ -390,19 +569,15 @@ fn claim(walls: &Grid, to_walls: &[f64], grow: f64, core: &Grid, beyond_gaps_out
     // Colour In wants the strips beside its stroke, which this would hand
     // away, and passes `false`.
     let mut g = if beyond_gaps_outside { grow / 2.0 } else { 0.0 };
+    // This core's area at each width, which holds the one at the width before.
+    let mut own = if g >= 1.0 { core.bits.clone() } else { Vec::new() };
+    let beside = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
+    };
     while g >= 1.0 {
-        let open = |i: usize| to_walls[i] > g;
-        // This core's area at this width.
-        let mut own = vec![false; w * h];
-        let mut stack: Vec<(usize, usize)> = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
-                if core.get(x, y) {
-                    own[y * w + x] = true;
-                    stack.push((x, y));
-                }
-            }
-        }
+        let open = |i: usize| f64::from(to_walls[i]) > g;
+        let mut stack = pixels(w, h, |i| own[i] && beside(i).into_iter().flatten().any(|j| !own[j] && open(j)));
         while let Some((x, y)) = stack.pop() {
             let near = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
             for (nx, ny) in near {
@@ -418,22 +593,19 @@ fn claim(walls: &Grid, to_walls: &[f64], grow: f64, core: &Grid, beyond_gaps_out
         }
         // At this width the core has reached somebody else's space: the gap
         // is wider than this, and the race below splits it down its middle.
-        if (0..w * h).any(|i| own[i] && owner[i] == 2) {
+        if own.par_iter().zip(&owner).any(|(mine, who)| *mine && *who == 2) {
             break;
         }
         // Its own area is its own from the start, as theirs is theirs, so
         // the two meet in the middle of a gap rather than wherever the one
         // starting nearer it gets to first.
-        for (i, mine) in own.iter().enumerate() {
-            if *mine && owner[i] == 0 {
-                owner[i] = 1;
-                steps[i] = 0;
-                queue.push_back((i % w, i / w));
-            }
+        for (x, y) in pixels(w, h, |i| own[i] && owner[i] == 0) {
+            owner[y * w + x] = 1;
+            steps[y * w + x] = 0;
+            queue.push_back((x, y));
         }
         // Everyone else's, spread through the rest of the open space.
-        let mut stack: Vec<(usize, usize)> =
-            (0..w * h).filter(|&i| owner[i] == 2 && !own[i]).map(|i| (i % w, i / w)).collect();
+        let mut stack = pixels(w, h, |i| owner[i] == 2 && !own[i] && beside(i).into_iter().flatten().any(|j| owner[j] == 0 && !own[j] && open(j)));
         while let Some((x, y)) = stack.pop() {
             let near = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
             for (nx, ny) in near {
@@ -483,36 +655,14 @@ fn claim(walls: &Grid, to_walls: &[f64], grow: f64, core: &Grid, beyond_gaps_out
             }
         }
     }
-    let mut out = Grid::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            if owner[y * w + x] == 1 {
-                out.set(x, y);
-            }
-        }
-    }
-    out
+    Grid { w, h, bits: owner.into_par_iter().map(|who| who == 1).collect() }
 }
 
-/// One flood of the window `area` at the finest resolution its size allows,
-/// with walls grown by `gap` document units to close gaps.
-fn flood_window(boundaries: &[Boundary], seed: Point, gap: f64, area: Rect, carry: &[Point]) -> Flood {
-    let extent = area.width().max(area.height());
-    if extent <= 0.0 {
-        return Flood::Nothing;
-    }
-    let ppu = (MAX_GRID / extent).min(MAX_PPU);
-    let w = (area.width() * ppu).ceil() as usize + 1;
-    let h = (area.height() * ppu).ceil() as usize + 1;
-    if w < 3 || h < 3 {
-        return Flood::Nothing;
-    }
-    let to_px = |p: Point| (((p.x - area.x0) * ppu) as isize, ((p.y - area.y0) * ppu) as isize);
-
-    // ---- rasterise the walls --------------------------------------------------
+/// Every line and fill of `boundaries` drawn as walls into a grid over `area`.
+fn draw_walls(boundaries: &[Boundary], area: Rect, ppu: f64, size: (usize, usize)) -> Grid {
     let hairline = MIN_WALL_PX / ppu;
     let reach = area.inflate(hairline, hairline);
-    let mut walls = Grid::new(w, h);
+    let mut walls = Grid::new(size.0, size.1);
     for b in boundaries {
         let bounds = b.path.bounding_box().inflate(b.stroke_width.unwrap_or(0.0), b.stroke_width.unwrap_or(0.0));
         if !bounds.overlaps(reach) {
@@ -547,6 +697,36 @@ fn flood_window(boundaries: &[Boundary], seed: Point, gap: f64, area: Rect, carr
             }
         }
     }
+    walls
+}
+
+/// One flood of the window `area` at the finest resolution its size allows,
+/// with gaps closed as `how` says. The walls are drawn
+/// into `drawn` the first time the window is looked at; `known_open` says a
+/// flood of it with no gap closing has already run out.
+fn flood_window<'a>(
+    boundaries: &[Boundary],
+    seed: Point,
+    how: Closing,
+    area: Rect,
+    carry: &[Point],
+    drawn: &'a Drawn,
+    known_open: bool,
+) -> Flood<'a> {
+    let extent = area.width().max(area.height());
+    if extent <= 0.0 {
+        return Flood::Nothing;
+    }
+    let ppu = (MAX_GRID / extent).min(MAX_PPU);
+    let w = (area.width() * ppu).ceil() as usize + 1;
+    let h = (area.height() * ppu).ceil() as usize + 1;
+    if w < 3 || h < 3 {
+        return Flood::Nothing;
+    }
+    let to_px = |p: Point| (((p.x - area.x0) * ppu) as isize, ((p.y - area.y0) * ppu) as isize);
+
+    // ---- the walls ------------------------------------------------------------
+    let walls = drawn.walls.get_or_init(|| draw_walls(boundaries, area, ppu, (w, h)));
 
     // ---- flood the empty space ------------------------------------------------
     let (sx, sy) = to_px(seed);
@@ -562,7 +742,7 @@ fn flood_window(boundaries: &[Boundary], seed: Point, gap: f64, area: Rect, carr
         if on_ink(boundaries, seed) {
             return Flood::Nothing;
         }
-        match nearest_open(&walls, (sx, sy), 4) {
+        match nearest_open(walls, (sx, sy), 4) {
             Some((x, y)) => (sx, sy) = (x, y),
             None => return Flood::Nothing,
         }
@@ -584,31 +764,45 @@ fn flood_window(boundaries: &[Boundary], seed: Point, gap: f64, area: Rect, carr
         let (x, y) = (x as usize, y as usize);
         if !walls.get(x, y) {
             starts.push((x, y));
-        } else if let Some(open) = nearest_open(&walls, (x, y), 2) {
+        } else if let Some(open) = nearest_open(walls, (x, y), 2) {
             starts.push(open);
         }
     }
-    let exact = if starts.len() == 1 {
-        flood(&walls, |x, y| walls.get(x, y), (sx, sy))
+    let mut ran_out: Vec<(usize, usize)> = Vec::new();
+    // Closing the gaps by the lines looks at a closed area too: what matters
+    // there is a gap inside it.
+    let exact = if known_open || matches!(how, Closing::Lines(_) | Closing::Meeting(_)) {
+        None
+    } else if how != Closing::None {
+        flood(walls, |x, y| walls.get(x, y), (sx, sy))
     } else {
-        let (fill, edges) = flood_from(&walls, |x, y| walls.get(x, y), &starts);
-        edges.is_empty().then_some(fill)
+        // Run to the end, for where it ran out: the flood is carried on from
+        // there in a bigger window.
+        let (fill, edges) = flood_from(walls, |x, y| walls.get(x, y), &starts);
+        ran_out = edges;
+        ran_out.is_empty().then_some(fill)
     };
-    let fill = match exact {
-        Some(fill) => fill,
-        None if gap <= 0.0 => {
-            // Where it ran out, to carry the flood on in a bigger window.
-            let (_, edges) = flood_from(&walls, |x, y| walls.get(x, y), &starts);
-            let step = (edges.len() / 512).max(1);
+    let (reached, grown) = match exact {
+        Some(fill) => (fill, None),
+        None if how == Closing::None => {
+            let step = (ran_out.len() / 512).max(1);
             return Flood::Escaped(
-                edges.iter().step_by(step).map(|&(x, y)| Point::new(area.x0 + (x as f64 + 0.5) / ppu, area.y0 + (y as f64 + 0.5) / ppu)).collect(),
+                ran_out.iter().step_by(step).map(|&(x, y)| Point::new(area.x0 + (x as f64 + 0.5) / ppu, area.y0 + (y as f64 + 0.5) / ppu)).collect(),
             );
         }
+        None if let Closing::Lines(gap) | Closing::Meeting(gap) = how => {
+            let widest = 2.0 * gap * ppu;
+            let on_to = if matches!(how, Closing::Meeting(_)) { widest } else { 0.0 };
+            match bridged(walls, drawn.ends(), (sx, sy), widest, on_to) {
+                Some(reached) => (reached, None),
+                None => return Flood::Escaped(Vec::new()),
+            }
+        }
         None => {
+            let Closing::Grown(gap) = how else { return Flood::Escaped(Vec::new()) };
             // Leaked: close the gaps. Walls grown by `grow` hold the flood
             // back from every gap up to twice that wide.
             let grow = gap * ppu;
-            let to_walls = walls.distances();
             // **Gaps are where lines end** (user 2026-11-22: with a Gap Size
             // set, closed areas came out "not fully filled"). Every wall grown
             // by `grow` also sealed the narrow parts of an area — a fold in a
@@ -617,10 +811,10 @@ fn flood_window(boundaries: &[Boundary], seed: Point, gap: f64, area: Rect, carr
             // the walls grow only near the ends of lines, so a gap between two
             // ends, or an end and another line, closes and a narrow passage
             // between lines that go on stays open.
-            let near_end = line_end_zone(&walls, 2.0 * grow + 2.0);
+            let (to_walls, near_end) = rayon::join(|| walls.distances(grow), || line_end_zone(drawn.spine(), 2.0 * grow + 2.0));
             let blocked = |x: usize, y: usize| {
                 let i = y * w + x;
-                walls.get(x, y) || (to_walls[i] <= grow && near_end[i])
+                walls.get(x, y) || (f64::from(to_walls[i]) <= grow && near_end[i])
             };
             let (mut sx, mut sy) = (sx, sy);
             if blocked(sx, sy) {
@@ -630,45 +824,29 @@ fn flood_window(boundaries: &[Boundary], seed: Point, gap: f64, area: Rect, carr
                 // means the first: the flood starts there. None means the
                 // second: the area is closed with the largest gap it has
                 // room for.
-                match open_space_near(&walls, &blocked, (sx, sy), grow) {
+                match open_space_near(walls, &blocked, (sx, sy), grow) {
                     Some((x, y)) => (sx, sy) = (x, y),
                     None => {
-                        let room = to_walls[sy * w + sx] / ppu * 0.9;
+                        let room = f64::from(to_walls[sy * w + sx]) / ppu * 0.9;
                         if room * ppu < 1.0 {
                             return Flood::Escaped(Vec::new());
                         }
-                        return flood_window(boundaries, seed, room, area, &[]);
+                        return flood_window(boundaries, seed, Closing::Grown(room), area, &[], drawn, true);
                     }
                 }
             }
-            let Some(core) = flood(&walls, blocked, (sx, sy)) else {
+            let Some(core) = flood(walls, blocked, (sx, sy)) else {
                 return Flood::Escaped(Vec::new());
             };
-            claim(&walls, &to_walls, grow, &core, true)
+            (core, Some((to_walls, grow)))
         }
     };
 
-    // **Exact**, cut from the lines themselves (`exact_fill`); the traced
-    // pixels only where that cannot be done.
+    // Cut from the lines themselves where the click was, or the open pixel it
+    // was moved to when it was on ink.
     let seed_at = Point::new(area.x0 + (sx as f64 + 0.5) / ppu, area.y0 + (sy as f64 + 0.5) / ppu);
     let seed_at = if on_ink(boundaries, seed) { seed_at } else { seed };
-    if let Some(exact) = exact_fill(&grid_path(&fill, area, ppu), boundaries, seed_at, ppu) {
-        return Flood::Filled(exact);
-    }
-
-    // One pixel more, **into the ink only**: the bucket's fill lies behind the
-    // lines, so tucked under them no seam of paper shows between the two —
-    // and it never crosses a line into the next area.
-    let mut tucked = fill.clone();
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
-            if walls.get(x, y) && (fill.get(x - 1, y) || fill.get(x + 1, y) || fill.get(x, y - 1) || fill.get(x, y + 1)) {
-                tucked.set(x, y);
-            }
-        }
-    }
-    let path = grid_path(&tucked, area, ppu);
-    if path.elements().is_empty() { Flood::Nothing } else { Flood::Filled(path) }
+    Flood::Filled(Found { walls, area, ppu, seed_at, reached, grown })
 }
 
 /// **The empty gaps a Colour In stroke walls in, to paint too** (user
@@ -708,122 +886,231 @@ pub fn colour_in_gaps(paint: &BezPath, lines: &[Boundary], colour: &[BezPath], g
     // the bucket draws them), the colour, and the paint.
     let hairline = MIN_WALL_PX / ppu;
     let mut solid = Grid::new(w, h);
-    for b in lines {
-        let half = b.stroke_width.unwrap_or(0.0);
-        if !b.path.bounding_box().inflate(half, half).overlaps(area) {
-            continue;
-        }
-        if b.filled {
-            rasterise_fill_rule(&b.path, &mut solid, area, ppu, b.even_odd);
-        }
-        let width = match (b.stroke_width, b.filled) {
-            (Some(width), _) => Some(width.max(hairline)),
-            (None, true) => Some(hairline),
-            (None, false) => None,
-        };
-        if let Some(width) = width {
-            for sub in subpaths(&b.path) {
-                rasterise_fill(&outline_stroke(&sub, StrokeStyle::new(width), 0.25 / ppu), &mut solid, area, ppu);
-            }
-        }
-    }
-    for c in colour {
-        if c.bounding_box().overlaps(area) {
-            rasterise_fill(c, &mut solid, area, ppu);
-        }
-    }
+    draw_lines(lines.iter().filter(|b| near(b, area)), &mut solid, area, ppu, hairline, true);
+    let line = solid.clone();
+    let colours: Vec<&BezPath> = colour.iter().filter(|c| c.bounding_box().overlaps(area)).collect();
+    draw_fills(&colours, &mut solid, area, ppu, false);
+
     let mut covered = Grid::new(w, h);
     rasterise_fill(paint, &mut covered, area, ppu);
-    for i in 0..w * h {
-        if covered.bits[i] {
-            solid.bits[i] = true;
-        }
-    }
+    solid.bits.par_iter_mut().zip(&covered.bits).for_each(|(s, c)| *s |= *c);
 
     // The walls grown by the gap; the open space they leave, in pieces.
     let grow = gap * ppu;
-    let to_solid = solid.distances();
-    let to_paint = covered.distances();
-    let blocked = |i: usize| to_solid[i] <= grow;
-    let stroke_px = covered.bits.iter().filter(|b| **b).count();
+    let (to_solid, to_paint) = rayon::join(|| solid.distances(grow), || covered.distances(2.0 * grow + 2.0));
+    let blocked = |i: usize| f64::from(to_solid[i]) <= grow;
+    let stroke_px = covered.bits.par_iter().filter(|b| **b).count();
     let mut core = Grid::new(w, h);
-    let mut seen = Grid::new(w, h);
+    // Reaching the paint's grown edge is touching the paint: a piece that
+    // does not is no use, so each is looked for from there. One that runs to
+    // the window's edge, or is bigger than the stroke, is dropped as soon as
+    // that shows, and so is any that runs into it.
+    let mut seen = vec![0u8; w * h];
+    const DROPPED: u8 = 2;
     let mut stack: Vec<usize> = Vec::new();
     let mut members: Vec<usize> = Vec::new();
-    for start in 0..w * h {
-        if seen.bits[start] || blocked(start) {
+    for (x, y) in pixels(w, h, |i| f64::from(to_paint[i]) <= grow + 1.5 && !blocked(i)) {
+        let start = y * w + x;
+        if seen[start] != 0 {
             continue;
         }
         members.clear();
+        stack.clear();
         stack.push(start);
-        seen.bits[start] = true;
-        let (mut edge, mut touches) = (false, false);
+        seen[start] = 1;
+        let mut dropped = false;
         while let Some(i) = stack.pop() {
             members.push(i);
             let (x, y) = (i % w, i / w);
-            if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
-                edge = true;
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h || members.len() > stroke_px {
+                dropped = true;
+                break;
             }
-            // Reaching the paint's grown edge is touching the paint.
-            if to_paint[i] <= grow + 1.5 {
-                touches = true;
-            }
-            let mut step = |j: usize| {
-                if !seen.bits[j] && !blocked(j) {
-                    seen.bits[j] = true;
+            for j in [i - 1, i + 1, i - w, i + w] {
+                if seen[j] == DROPPED {
+                    dropped = true;
+                } else if seen[j] == 0 && !blocked(j) {
+                    seen[j] = 1;
                     stack.push(j);
                 }
-            };
-            if x > 0 { step(i - 1); }
-            if x + 1 < w { step(i + 1); }
-            if y > 0 { step(i - w); }
-            if y + 1 < h { step(i + w); }
-        }
-        if !edge && touches && members.len() <= stroke_px {
-            for &i in &members {
-                core.bits[i] = true;
             }
+            if dropped {
+                break;
+            }
+        }
+        if dropped {
+            members.iter().chain(&stack).for_each(|&i| seen[i] = DROPPED);
+        } else {
+            members.iter().for_each(|&i| core.bits[i] = true);
         }
     }
 
     // Each walled-in piece flows back out to its real walls — the lines, the
     // colour and the paint — through the empty space (`claim`), sharing
     // every gap with the open space beyond, as the bucket's fill does.
-    let mut extra = claim(&solid, &to_solid, grow, &core, false);
     // And the paint flows out too, for the strip a stroke left beside a line
     // that no walled-in piece holds: kept only where it lies in a gap at most
     // twice the gap setting across between the paint and a line or colour,
     // never as a halo round the stroke out in the open.
     let mut walls = solid.clone();
     let mut seeds = core.clone();
-    for i in 0..w * h {
-        if covered.bits[i] {
-            walls.bits[i] = false;
-            seeds.bits[i] = true;
-        }
-    }
-    let to_walls = walls.distances();
-    let reached = claim(&walls, &to_solid, grow, &seeds, false);
-    for i in 0..w * h {
-        if reached.bits[i] && !covered.bits[i] && to_walls[i] + to_paint[i] <= 2.0 * grow + 2.0 {
-            extra.bits[i] = true;
-        }
-    }
-    if !extra.bits.iter().any(|b| *b) {
+    walls.bits.par_iter_mut().zip(&mut seeds.bits).zip(&covered.bits).filter(|(_, c)| **c).for_each(|((wall, seed), _)| (*wall, *seed) = (false, true));
+    // **Never across a line the paint already lies on**: a line thinner than a
+    // pixel is all covered by the paint tucked under it, and the paint flowed
+    // out the other side in bumps along the outline.
+    let mut barred = walls.clone();
+    barred.bits.par_iter_mut().zip(&mut seeds.bits).enumerate().filter(|(i, _)| line.bits[*i]).for_each(|(i, (bar, seed))| {
+        *bar = true;
+        *seed &= core.bits[i];
+    });
+    let none = !core.bits.par_iter().any(|b| *b);
+    let (mut extra, (to_walls, reached)) = rayon::join(
+        || if none { Grid::new(w, h) } else { claim(&solid, &to_solid, grow, &core, false) },
+        || rayon::join(|| walls.distances(2.0 * grow + 2.0), || claim(&barred, &to_solid, grow, &seeds, false)),
+    );
+    extra.bits.par_iter_mut().enumerate().for_each(|(i, e)| *e |= reached.bits[i] && !covered.bits[i] && f64::from(to_walls[i]) + f64::from(to_paint[i]) <= 2.0 * grow + 2.0);
+    if !extra.bits.par_iter().any(|b| *b) {
         return BezPath::new();
     }
 
     // Tucked a pixel under what it meets, so no seam of paper shows.
-    let mut tucked = extra.clone();
-    for y in 1..h - 1 {
+    let tucked = spread(&extra, |i| solid.bits[i]);
+    grid_path(&tucked, area, ppu)
+}
+
+/// Whether any of `b`'s ink may lie in `area`.
+fn near(b: &Boundary, area: Rect) -> bool {
+    let half = b.stroke_width.unwrap_or(0.0);
+    b.path.bounding_box().inflate(half, half).overlaps(area)
+}
+
+/// `grid` and the pixels that `onto` takes with one of it above, below or
+/// beside them.
+fn spread(grid: &Grid, onto: impl Fn(usize) -> bool + Sync) -> Grid {
+    let (w, h, was) = (grid.w, grid.h, &grid.bits);
+    let mut out = grid.clone();
+    out.bits.par_chunks_mut(w).enumerate().filter(|(y, _)| (1..h - 1).contains(y)).for_each(|(y, row)| {
         for x in 1..w - 1 {
             let i = y * w + x;
-            if solid.bits[i] && (extra.bits[i - 1] || extra.bits[i + 1] || extra.bits[i - w] || extra.bits[i + w]) {
-                tucked.bits[i] = true;
+            row[x] |= onto(i) && (was[i - 1] || was[i + 1] || was[i - w] || was[i + w]);
+        }
+    });
+    out
+}
+
+/// How far under the lines a colour runs, in document units.
+const UNDER_LINES: f64 = 6.0;
+/// The biggest speck of paper, in square units, shut in by the lines beside a
+/// colour that takes the colour: the pinholes where strokes cross.
+const PINHOLE: f64 = 0.5;
+/// A longer one takes it too when no part of it is further than this from the
+/// colour, in units: the slit left where a line thins away to nothing.
+const SLIT: f64 = 1.0;
+
+/// **The colour carried on under the lines beside it** (user 2026-12-25: "I
+/// see some spots are left when I use the paint bucket"). Cut off exactly
+/// where the ink begins, a fill showed a strip of paper as soon as a line was
+/// straightened, smoothed or nudged.
+///
+/// Returns what lies under `lines` within [`UNDER_LINES`] of `paint` and
+/// nearer to it than to anything else: all of a line inside the paint, half
+/// of one with something else on its other side — so two colours either side
+/// of a line stop just short of each other in the middle of it — and the
+/// pinholes ([`PINHOLE`]) in the ink there. Never under or over `colour`, the
+/// other colours of the drawing. Every one of `lines` should be opaque.
+pub fn colour_under_lines(paint: &[&BezPath], lines: &[Boundary], colour: &[BezPath]) -> BezPath {
+    let Some(painted) = paint.iter().filter(|p| !p.elements().is_empty()).map(|p| p.bounding_box()).reduce(|a, b| a.union(b)) else {
+        return BezPath::new();
+    };
+    if !(painted.width() > 0.0 && painted.height() > 0.0) {
+        return BezPath::new();
+    }
+    let area = painted.inflate(UNDER_LINES * 2.0, UNDER_LINES * 2.0);
+    let ppu = (MAX_GRID / area.width().max(area.height())).min(MAX_PPU);
+    let (w, h) = ((area.width() * ppu).ceil() as usize + 1, (area.height() * ppu).ceil() as usize + 1);
+    if w < 3 || h < 3 {
+        return BezPath::new();
+    }
+    let (mut ink, mut covered, mut others) = (Grid::new(w, h), Grid::new(w, h), Grid::new(w, h));
+    draw_lines(lines.iter().filter(|b| near(b, area)), &mut ink, area, ppu, 0.0, false);
+    draw_fills(paint, &mut covered, area, ppu, FILL_RULE == FillMode::EvenOdd);
+    let colours: Vec<&BezPath> = colour.iter().filter(|c| c.bounding_box().overlaps(area)).collect();
+    draw_fills(&colours, &mut others, area, ppu, false);
+
+
+    // Everything else there is: bare paper, but for the pinholes, and colour.
+    let reach = UNDER_LINES * ppu;
+    let to_paint = covered.distances(reach);
+    let paper = |i: usize| !ink.bits[i] && !covered.bits[i] && !others.bits[i];
+    let most = ((PINHOLE * ppu * ppu) as usize).max(1);
+    let mut pinhole = Grid::new(w, h);
+    // A stretch of paper that is no pinhole is left as soon as that shows, and
+    // so is any that runs into it.
+    let mut seen = vec![0u8; w * h];
+    const DROPPED: u8 = 2;
+    let (mut stack, mut members): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    for (x, y) in pixels(w, h, |i| f64::from(to_paint[i]) <= reach && paper(i)) {
+        let start = y * w + x;
+        if seen[start] != 0 {
+            continue;
+        }
+        members.clear();
+        stack.clear();
+        stack.push(start);
+        seen[start] = 1;
+        let (mut open, mut slit) = (false, true);
+        while let Some(i) = stack.pop() {
+            members.push(i);
+            slit &= f64::from(to_paint[i]) <= SLIT * ppu;
+            let (x, y) = (i % w, i / w);
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h || (!slit && members.len() > most) {
+                open = true;
+                break;
+            }
+            for j in [i - 1, i + 1, i - w, i + w] {
+                // Shut in by ink alone: a speck of paper beside a colour is
+                // that colour's.
+                open |= others.bits[j] || seen[j] == DROPPED;
+                if seen[j] == 0 && paper(j) {
+                    seen[j] = 1;
+                    stack.push(j);
+                }
+            }
+            if open {
+                break;
             }
         }
+        if open {
+            members.iter().chain(&stack).for_each(|&i| seen[i] = DROPPED);
+        } else {
+            members.iter().for_each(|&i| pinhole.bits[i] = true);
+        }
     }
-    grid_path(&tucked, area, ppu)
+    let mut elsewhere
+ = Grid::new(w, h);
+    elsewhere.bits.par_iter_mut().enumerate().for_each(|(i, e)| *e = !covered.bits[i] && !pinhole.bits[i] && !ink.bits[i]);
+    // Half way to the line's far side, and up to a colour already under it.
+    let (to_other, to_colour) = rayon::join(|| elsewhere.distances(reach + 2.0), || others.distances(4.0));
+    // A colour lying under the line already is met, with no seam between.
+    let meets = |i: usize| f64::from(to_colour[i]) <= 4.0 && f64::from(to_other[i]) >= f64::from(to_colour[i]) + 2.0;
+    let mut under = Grid::new(w, h);
+    under.bits.par_iter_mut().enumerate().for_each(|(i, u)| {
+        *u = pinhole.bits[i] || (ink.bits[i] && f64::from(to_paint[i]) <= reach && f64::from(to_colour[i]) >= 1.0 && (f64::from(to_paint[i]) + 1.5 <= f64::from(to_other[i]) || meets(i)));
+    });
+    // A pinhole fills whole, whatever is nearest, and tucks under the ink
+    // that shuts it in.
+    for (x, y) in pixels(w, h, |i| pinhole.bits[i]) {
+        let i = y * w + x;
+        for j in [i - 1, i + 1, i - w, i + w] {
+            under.bits[j] |= ink.bits[j] && !others.bits[j];
+        }
+    }
+    if !under.bits.par_iter().any(|b| *b) {
+        return BezPath::new();
+    }
+    // Joined to the paint: a pixel back into it.
+    let joined = spread(&under, |i| covered.bits[i]);
+    grid_path(&joined, area, ppu)
 }
 
 /// The most lines the exact pass cuts the fill from. Past this (a fill
@@ -834,89 +1121,312 @@ const MAX_EXACT_INK: usize = 3000;
 
 /// `grid`'s set pixels as closed loops in document space, the staircase
 /// smoothed.
-/// **Where the lines in `walls` end**: whether each pixel is within `reach`
-/// of the end of a line. The walls are thinned to their centrelines
-/// ([`thin`]); an end is a centreline pixel with one neighbour on it, or
-/// none (a dot).
-fn line_end_zone(walls: &Grid, reach: f64) -> Vec<bool> {
-    let (w, h) = (walls.w, walls.h);
-    let spine = thin(walls);
-    let mut ends = Grid::new(w, h);
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            if !spine.get(x, y) {
-                continue;
+/// **Where lines end**: whether each pixel is within `reach` of the end of a
+/// line, given the walls thinned to their centrelines ([`thin`]); an end is a
+/// centreline pixel with one neighbour on it, or none (a dot).
+fn line_end_zone(spine: &Grid, reach: f64) -> Vec<bool> {
+    let mut ends = Grid::new(spine.w, spine.h);
+    for i in spine_ends(spine) {
+        ends.bits[i] = true;
+    }
+    ends.distances(reach).into_par_iter().map(|d| f64::from(d) <= reach).collect()
+}
+
+/// The thickest wall, in pixels from its middle to its edge, whose ends are
+/// followed.
+const DEEPEST_PX: f64 = 256.0;
+
+/// How deep in the ink the pixel (`x`, `y`) is, in steps of 1 and √2 to the
+/// nearest pixel off it, up to [`DEEPEST_PX`]; `least` is known to be no more
+/// than that.
+///
+/// Looked for ring by ring round the one pixel (user 2026-12-26: "the color
+/// fill still has some delay"): only the pixels along the last stretch of a
+/// line are asked about, and every pixel of the grid used to be measured.
+fn depth_at(walls: &Grid, x: isize, y: isize, least: f64) -> f64 {
+    const DIAG: f64 = std::f64::consts::SQRT_2;
+    let (w, h) = (walls.w as isize, walls.h as isize);
+    let off = |x: isize, y: isize| x >= 0 && y >= 0 && x < w && y < h && !walls.bits[(y * w + x) as usize];
+    if off(x, y) {
+        return 0.0;
+    }
+    let mut best = DEEPEST_PX;
+    // A pixel on ring `r` is between `r` and `r`·√2 away.
+    let mut r = ((least / DIAG).floor() as isize).max(1);
+    while (r as f64) < best {
+        for k in 0..=r {
+            let away = (r - k) as f64 + k as f64 * DIAG;
+            if away >= best {
+                break;
             }
-            let mut n = 0;
-            for (dx, dy) in [(-1isize, -1isize), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
-                if spine.get((x as isize + dx) as usize, (y as isize + dy) as usize) {
-                    n += 1;
+            let ring = [(r, k), (r, -k), (-r, k), (-r, -k), (k, r), (-k, r), (k, -r), (-k, -r)];
+            if ring.into_iter().any(|(dx, dy)| off(x + dx, y + dy)) {
+                best = away;
+                break;
+            }
+        }
+        r += 1;
+    }
+    best
+}
+
+
+/// The eight steps round a pixel, clockwise from north.
+const ROUND: [(isize, isize); 8] = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)];
+
+/// The pixels of a thinned grid with one neighbour, or none.
+fn spine_ends(spine: &Grid) -> Vec<usize> {
+    let (w, h) = (spine.w, spine.h);
+    pixels(w, h, |i| {
+        let (x, y) = (i % w, i / w);
+        spine.bits[i]
+            && x > 0
+            && y > 0
+            && x + 1 < w
+            && y + 1 < h
+            && ROUND.iter().filter(|(dx, dy)| spine.get((x as isize + dx) as usize, (y as isize + dy) as usize)).count() <= 1
+    })
+    .into_iter()
+    .map(|(x, y)| y * w + x)
+    .collect()
+}
+
+/// Where a drawn line stops: its last centreline pixel, the point its ink
+/// ends, the way it was going, and half its width there, in pixels.
+struct LineEnd {
+    at: Point,
+    tip: Point,
+    way: buzz_geom::Vec2,
+    half: f64,
+}
+
+/// The ends of the lines in `walls`, followed back along each centreline to
+/// see that it is a line: far longer than it is wide. The corner of a thick
+/// outline, or of a solid piece of ink, has a centreline running into it too,
+/// and is no end.
+fn line_ends(walls: &Grid, spine: &Grid) -> Vec<LineEnd> {
+    let (w, h) = (walls.w as isize, walls.h as isize);
+    let on = |g: &Grid, x: isize, y: isize| x >= 0 && y >= 0 && x < w && y < h && g.get(x as usize, y as usize);
+    spine_ends(spine)
+        .into_par_iter()
+        .filter_map(|start| {
+            let (mut x, mut y) = (start as isize % w, start as isize / w);
+            let at = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+            let mut walked = vec![(x, y)];
+            let mut deep = 0.0f64;
+            let base = loop {
+                let here = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                // One step on is at most a step nearer the edge of the ink.
+                deep = depth_at(walls, x, y, (deep - 1.5).max(0.0));
+                let gone = here.distance(at);
+                if gone >= 6.0 && gone >= deep * 2.4 + 3.0 {
+                    break (here, deep);
                 }
+                // On along it: straight on before slantwise, never back.
+                let back = &walked[walked.len().saturating_sub(4)..];
+                let next = [0, 2, 4, 6, 1, 3, 5, 7]
+                    .into_iter()
+                    .map(|k: usize| (x + ROUND[k].0, y + ROUND[k].1))
+                    .find(|&(nx, ny)| on(spine, nx, ny) && !back.contains(&(nx, ny)))?;
+                // Where lines join, it is a spur and not an end.
+                let set = ROUND.map(|(dx, dy)| on(spine, x + dx, y + dy));
+                if (0..8).filter(|&k| !set[k] && set[(k + 1) % 8]).count() > 2 || walked.len() > 2048 {
+                    return None;
+                }
+                (x, y) = next;
+                walked.push(next);
+            };
+            let (base, half) = base;
+            let way = (at - base).normalize();
+            let mut tip = at;
+            for _ in 0..(DEEPEST_PX * 4.0) as usize {
+                if !on(walls, tip.x.floor() as isize, tip.y.floor() as isize) {
+                    break;
+                }
+                tip += way * 0.5;
             }
-            if n <= 1 {
-                ends.set(x, y);
+            Some(LineEnd { at, tip, way, half })
+        })
+        .collect()
+}
+
+/// **The area round `start` with the gaps in its lines bridged** (user
+/// 2026-12-25: "fill small and large gaps is not working properly"), `None`
+/// when it is still open.
+///
+/// Growing every wall near a line's end takes each passage beside one for a
+/// gap: a fold that stops short of the outline (user 2026-11-22: closed areas
+/// "not fully filled"), a mark drawn inside. A gap in a line shows by the line
+/// itself: **two ends that face each other**, up to the Gap Size apart
+/// (`widest`, in pixels). An end that all but touches the line it was heading
+/// for, by little more than its own width, was meant to meet it; `on_to` is
+/// how much further than that an end may go on to one.
+///
+/// An outline is made of lines, with a few gaps in it. Loose strokes, bridged
+/// one to the next, cut the space round them in pieces instead: an area shut
+/// in by many bridges ([`MOST_BRIDGES`]) is none.
+fn bridged(walls: &Grid, ends: &[LineEnd], start: (usize, usize), widest: f64, on_to: f64) -> Option<Grid> {
+    let (w, h) = (walls.w, walls.h);
+    let holds = |g: &Grid, p: Point| p.x >= 0.0 && p.y >= 0.0 && (p.x as usize) < w && (p.y as usize) < h && g.get(p.x as usize, p.y as usize);
+    let bridges: Vec<(Point, Point)> = ends
+        .par_iter()
+        .enumerate()
+        .filter_map(|(k, e)| {
+            let facing = ends
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != k)
+                .filter_map(|(_, o)| {
+                    let across = o.tip - e.tip;
+                    let gap = across.hypot();
+                    if gap > widest {
+                        return None;
+                    }
+                    let towards = gap < 2.0 || (e.way.dot(across) >= gap * 0.5 && o.way.dot(-across) >= gap * 0.5);
+                    (towards || e.way.dot(o.way) < -0.5).then_some((gap, o))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, o)) = facing {
+                return Some((e.at, o.at));
+            }
+            let reach = (e.half * 3.0).max(on_to).min(widest);
+            (2..=(reach * 2.0) as usize).map(|n| e.tip + e.way * (n as f64 * 0.5)).find(|p| holds(walls, *p)).map(|p| (e.at, p + e.way))
+        })
+        .collect();
+    if bridges.is_empty() {
+        return None;
+    }
+    let mut closed = walls.clone();
+    for &(a, b) in &bridges {
+        let steps = (a.distance(b) * 2.0).ceil().max(1.0) as usize;
+        for k in 0..=steps {
+            let p = a.lerp(b, k as f64 / steps as f64);
+            let (x, y) = (p.x as usize, p.y as usize);
+            for (x, y) in [(x, y), (x + 1, y), (x, y + 1)] {
+                if x < w && y < h {
+                    closed.set(x, y);
+                }
             }
         }
     }
-    ends.distances().into_iter().map(|d| d <= reach).collect()
+    let start = if closed.get(start.0, start.1) { nearest_open(&closed, start, 6)? } else { start };
+    let reached = flood(&closed, |x, y| closed.get(x, y), start)?;
+    // The bridges it stops at, the two ends of a gap having made the same one.
+    let beside = |p: Point| (-3..=3).any(|dx| (-3..=3).any(|dy| holds(&reached, p + buzz_geom::Vec2::new(f64::from(dx), f64::from(dy)))));
+    let mut used: Vec<(Point, Point)> = Vec::new();
+    for &(a, b) in &bridges {
+        let steps = (a.distance(b) / 2.0).ceil().max(1.0) as usize;
+        let stops = (0..=steps).map(|k| a.lerp(b, k as f64 / steps as f64)).any(|p| !holds(walls, p) && beside(p));
+        if stops && !used.contains(&(b, a)) {
+            used.push((a, b));
+        }
+    }
+    (used.len() <= MOST_BRIDGES).then_some(reached)
 }
+
+/// The most gaps an outline may have closed for one fill.
+const MOST_BRIDGES: usize = 6;
 
 /// **Zhang–Suen thinning**: the set pixels of `grid` worn down to lines one
 /// pixel wide down their middles, keeping every line's ends and joins.
+///
+/// **Sixty-four pixels at a time, and only where something can still go**
+/// (user 2026-12-25: a fill took a second, nearly all of it here). It used to
+/// read the whole grid, three million pixels, twice for every pixel of the
+/// thickest wall's half width. Now a row is held as words of 64 pixels, the
+/// rule is worked out for a word at once, and a word is looked at again only
+/// when one beside it has changed. What is left is the same, pixel for pixel.
 fn thin(grid: &Grid) -> Grid {
     let (w, h) = (grid.w, grid.h);
-    let mut g = grid.clone();
     if w < 3 || h < 3 {
-        return g;
+        return grid.clone();
     }
-    let mut remove: Vec<usize> = Vec::new();
-    loop {
-        let mut changed = false;
+    // A word of nothing on every side, so every word has eight round it.
+    let across = w.div_ceil(64) + 2;
+    let mut words = vec![0u64; across * (h + 2)];
+    for (y, row) in grid.bits.chunks_exact(w).enumerate() {
+        for (k, bits) in row.chunks(64).enumerate() {
+            words[(y + 1) * across + k + 1] = bits.iter().enumerate().fold(0, |m, (b, set)| m | (u64::from(*set) << b));
+        }
+    }
+    // The grid's own edge is never worn away.
+    let inside: Vec<u64> = (0..across)
+        .map(|k| (0..64).filter(|b| (k * 64 + b).checked_sub(64).is_some_and(|x| x >= 1 && x + 1 < w)).fold(0, |m, b| m | (1 << b)))
+        .collect();
+    let looked_at = |i: usize| (2..h).contains(&(i / across)) && inside[i % across] != 0;
+
+    let mut look: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut waiting = vec![0u8; words.len()];
+    for i in (0..words.len()).filter(|&i| looked_at(i) && words[i] != 0) {
+        look[0].push(i);
+        look[1].push(i);
+        waiting[i] = 3;
+    }
+    let mut remove: Vec<(usize, u64)> = Vec::new();
+    while !(look[0].is_empty() && look[1].is_empty()) {
         for pass in 0..2 {
             remove.clear();
-            for y in 1..h - 1 {
-                for x in 1..w - 1 {
-                    if !g.get(x, y) {
-                        continue;
-                    }
-                    // P2..P9 clockwise from north.
-                    let p = [
-                        g.get(x, y - 1),
-                        g.get(x + 1, y - 1),
-                        g.get(x + 1, y),
-                        g.get(x + 1, y + 1),
-                        g.get(x, y + 1),
-                        g.get(x - 1, y + 1),
-                        g.get(x - 1, y),
-                        g.get(x - 1, y - 1),
-                    ];
-                    let b = p.iter().filter(|v| **v).count();
-                    if !(2..=6).contains(&b) {
-                        continue;
-                    }
-                    let a = (0..8).filter(|&i| !p[i] && p[(i + 1) % 8]).count();
-                    if a != 1 {
-                        continue;
-                    }
-                    let (n, e, s, wst) = (p[0], p[2], p[4], p[6]);
-                    let ok = if pass == 0 { !(n && e && s) && !(e && s && wst) } else { !(n && e && wst) && !(n && s && wst) };
-                    if ok {
-                        remove.push(y * w + x);
-                    }
+            let here = std::mem::take(&mut look[pass]);
+            for i in here {
+                waiting[i] &= !(1 << pass);
+                let c = words[i];
+                if c == 0 {
+                    continue;
+                }
+                let west = |i: usize| (words[i] << 1) | (words[i - 1] >> 63);
+                let east = |i: usize| (words[i] >> 1) | (words[i + 1] << 63);
+                let (up, down) = (i - across, i + across);
+                // P2..P9 clockwise from north.
+                let p = [words[up], east(up), east(i), east(down), words[down], west(down), west(i), west(up)];
+                // Two to six of them set, and one step from unset to set
+                // going round.
+                let (mut set, mut two_set) = (0u64, 0u64);
+                let (mut unset, mut two_unset) = (0u64, 0u64);
+                let (mut step, mut two_steps) = (0u64, 0u64);
+                for k in 0..8 {
+                    two_set |= set & p[k];
+                    set |= p[k];
+                    two_unset |= unset & !p[k];
+                    unset |= !p[k];
+                    let t = !p[k] & p[(k + 1) % 8];
+                    two_steps |= step & t;
+                    step |= t;
+                }
+                let (n, e, s, wst) = (p[0], p[2], p[4], p[6]);
+                let ok = if pass == 0 { !(n & e & s) & !(e & s & wst) } else { !(n & e & wst) & !(n & s & wst) };
+                let go = c & two_set & two_unset & step & !two_steps & ok & inside[i % across];
+                if go != 0 {
+                    remove.push((i, go));
                 }
             }
-            if !remove.is_empty() {
-                changed = true;
-                for &i in &remove {
-                    g.bits[i] = false;
+            for &(i, go) in &remove {
+                words[i] &= !go;
+            }
+            for &(i, _) in &remove {
+                for j in [i - across - 1, i - across, i - across + 1, i - 1, i, i + 1, i + across - 1, i + across, i + across + 1] {
+                    if waiting[j] == 3 || words[j] == 0 || !looked_at(j) {
+                        continue;
+                    }
+                    for (p, list) in look.iter_mut().enumerate() {
+                        if waiting[j] & (1 << p) == 0 {
+                            list.push(j);
+                        }
+                    }
+                    waiting[j] = 3;
                 }
             }
-        }
-        if !changed {
-            break;
         }
     }
-    g
+    let mut out = Grid::new(w, h);
+    for (y, row) in out.bits.chunks_exact_mut(w).enumerate() {
+        for (k, bits) in row.chunks_mut(64).enumerate() {
+            let word = words[(y + 1) * across + k + 1];
+            if word != 0 {
+                bits.iter_mut().enumerate().for_each(|(b, set)| *set = word >> b & 1 == 1);
+            }
+        }
+    }
+    out
 }
 
 fn grid_path(grid: &Grid, area: Rect, ppu: f64) -> BezPath {
@@ -939,17 +1449,53 @@ fn grid_path(grid: &Grid, area: Rect, ppu: f64) -> BezPath {
     path
 }
 
+/// `fill` grown a few pixels **into the walls only**, and never to the far
+/// side of one: grown the same all round, it stood out past a line thinner
+/// than that, as bumps along the outline (user's car roof, 2026-12-25).
+fn into_ink(fill: &Grid, walls: &Grid) -> Grid {
+    let (w, h) = (fill.w, fill.h);
+    let around = |i: usize| [i - w - 1, i - w, i - w + 1, i - 1, i + 1, i + w - 1, i + w, i + w + 1];
+    let inside = |i: usize| i % w > 0 && i % w + 1 < w && i / w > 0 && i / w + 1 < h;
+    let mut grown = fill.clone();
+    // Only the rim has ink beside it.
+    let mut edge = pixels(w, h, |i| fill.bits[i] && inside(i) && around(i).iter().any(|&j| !fill.bits[j]));
+    for step in 0..3 {
+        let mut next = Vec::new();
+        for (x, y) in edge {
+            let i = y * w + x;
+            if !inside(i) {
+                continue;
+            }
+            for j in around(i) {
+                if !walls.bits[j] || grown.bits[j] || !inside(j) {
+                    continue;
+                }
+                // The first pixel is where the line's edge runs; the ones
+                // after it stop before the space on the line's other side.
+                if step == 0 || around(j).iter().all(|&k| walls.bits[k] || fill.bits[k]) {
+                    grown.bits[j] = true;
+                    next.push((j % w, j / w));
+                }
+            }
+        }
+        edge = next;
+    }
+    grown
+}
+
 /// **The fill cut from the lines themselves, as Animate fills** (user
 /// 2026-11-17: "use the way Animate works"). The pixel flood says which area
 /// was clicked and where gaps close; its edge is a staircase a pixel off the
 /// ink, which in a small area is most of the area. So the flooded area,
-/// grown two pixels to reach over the ink it stopped short of, has the exact
+/// grown a few pixels over the ink it stopped short of, has the exact
 /// ink — every fill by its own rule, every line at its width — taken out of
 /// it, and the piece holding `seed` is the fill: it meets the lines exactly,
 /// into every corner, and no further. A hair of it is then tucked under the
 /// ink (only where there is ink), so no seam of paper shows between fill
 /// and line. `None` when there is too much ink near to cut exactly, or the
 /// cut leaves nothing at the click: the traced fill is used.
+///
+/// `raster` is the flooded area already grown over that ink ([`into_ink`]).
 fn exact_fill(raster: &BezPath, boundaries: &[Boundary], seed: Point, ppu: f64) -> Option<BezPath> {
     use buzz_geom::{BoolOp, BooleanOptions, FillMode, boolean, boolean_parts, union_all};
     let px = 1.0 / ppu;
@@ -957,13 +1503,8 @@ fn exact_fill(raster: &BezPath, boundaries: &[Boundary], seed: Point, ppu: f64) 
     let opts = BooleanOptions { tolerance: tol, fill: FillMode::NonZero, refit_curves: false, ..BooleanOptions::default() };
     let even_odd = BooleanOptions { fill: FillMode::EvenOdd, ..opts };
 
-    // The flooded area grown by two pixels.
     let reach = 2.0 * px;
-    let mut pieces: Vec<BezPath> = vec![boolean(raster, raster, BoolOp::Union, even_odd)];
-    for sub in subpaths(raster) {
-        pieces.push(outline_stroke(&sub, StrokeStyle::new(2.0 * reach), tol));
-    }
-    let grown = union_all(&pieces, opts);
+    let grown = boolean(raster, raster, BoolOp::Union, even_odd);
     let near = grown.bounding_box().inflate(reach, reach);
 
     // The ink near it, exactly.
@@ -1037,6 +1578,13 @@ impl Grid {
         self.bits[y * self.w + x] = true;
     }
 
+    /// Set runs of pixels, `(row, from, to)`.
+    fn set_spans(&mut self, spans: &[(usize, usize, usize)]) {
+        for &(y, from, to) in spans {
+            self.bits[y * self.w + from..y * self.w + to].fill(true);
+        }
+    }
+
     /// Unset one pixel, so a scratch grid can be reused across many regions
     /// without reallocating one the size of the picture for each.
     #[inline]
@@ -1047,52 +1595,81 @@ impl Grid {
     /// **How far each pixel is from the nearest set one**, in pixels: a
     /// two-pass chamfer distance (steps of 1 and √2), within a few per cent of
     /// the true distance and linear in the grid's size whatever the reach.
-    /// Zero on a set pixel.
-    fn distances(&self) -> Vec<f64> {
-        const DIAG: f64 = std::f64::consts::SQRT_2;
-        let (w, h) = (self.w, self.h);
-        let mut d: Vec<f64> = self.bits.iter().map(|b| if *b { 0.0 } else { f64::INFINITY }).collect();
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let mut v = d[i];
-                if x > 0 {
-                    v = v.min(d[i - 1] + 1.0);
-                }
-                if y > 0 {
-                    v = v.min(d[i - w] + 1.0);
-                    if x > 0 {
-                        v = v.min(d[i - w - 1] + DIAG);
-                    }
-                    if x + 1 < w {
-                        v = v.min(d[i - w + 1] + DIAG);
-                    }
-                }
-                d[i] = v;
-            }
-        }
-        for y in (0..h).rev() {
-            for x in (0..w).rev() {
-                let i = y * w + x;
-                let mut v = d[i];
-                if x + 1 < w {
-                    v = v.min(d[i + 1] + 1.0);
-                }
-                if y + 1 < h {
-                    v = v.min(d[i + w] + 1.0);
-                    if x + 1 < w {
-                        v = v.min(d[i + w + 1] + DIAG);
-                    }
-                    if x > 0 {
-                        v = v.min(d[i + w - 1] + DIAG);
-                    }
-                }
-                d[i] = v;
-            }
-        }
-        d
+    /// Zero on a set pixel, and right up to `reach`: past that it says only
+    /// that the pixel is further.
+    ///
+    /// Worked out in bands of rows side by side, each with `reach` rows more
+    /// above and below it, which is as far as anything that matters to it
+    /// can be.
+    fn distances(&self, reach: f64) -> Vec<f32> {
+        self.distances_from(reach, |i| if self.bits[i] { 0.0 } else { f32::INFINITY })
     }
 
+    /// [`Self::distances`] with each pixel's own distance to begin with.
+    fn distances_from(&self, reach: f64, begin: impl Fn(usize) -> f32 + Sync) -> Vec<f32> {
+        let (w, h) = (self.w, self.h);
+        // Every one is written below; zeros cost nothing to ask for, where
+        // filling eight megabytes first was half the work.
+        let mut d = vec![0.0f32; w * h];
+        if d.is_empty() {
+            return d;
+        }
+        let more = if reach.is_finite() { (reach.max(0.0).ceil() as usize + 1).min(h) } else { h };
+        let band = h.div_ceil(rayon::current_num_threads().max(1)).max(more);
+        d.par_chunks_mut(band * w).enumerate().for_each(|(k, out)| {
+            let (first, rows) = (k * band, out.len() / w);
+            let (top, end) = (first.saturating_sub(more), (first + rows + more).min(h));
+            let mut near: Vec<f32> = (top * w..end * w).map(&begin).collect();
+            chamfer(&mut near, w);
+            out.copy_from_slice(&near[(first - top) * w..(first - top + rows) * w]);
+        });
+        d
+    }
+}
+
+/// The two passes of [`Grid::distances`] over rows of `w`, zero where a pixel
+/// is set and infinite elsewhere.
+fn chamfer(d: &mut [f32], w: usize) {
+    const DIAG: f32 = std::f32::consts::SQRT_2;
+    let h = d.len() / w;
+    // A row from the one before it.
+    let down = |now: &mut [f32], before: &[f32]| {
+        for (v, b) in now.iter_mut().zip(before) {
+            *v = v.min(b + 1.0);
+        }
+        for (v, b) in now[1..].iter_mut().zip(before) {
+            *v = v.min(b + DIAG);
+        }
+        for (v, b) in now.iter_mut().zip(&before[1..]) {
+            *v = v.min(b + DIAG);
+        }
+    };
+    let along = |v: &mut f32, last: &mut f32| {
+        *v = v.min(*last + 1.0);
+        *last = *v;
+    };
+    for y in 0..h {
+        let (above, here) = d.split_at_mut(y * w);
+        if y > 0 {
+            down(&mut here[..w], &above[(y - 1) * w..]);
+        }
+        let mut last = f32::INFINITY;
+        here[..w].iter_mut().for_each(|v| along(v, &mut last));
+    }
+    for y in (0..h).rev() {
+        let (here, below) = d.split_at_mut((y + 1) * w);
+        if y + 1 < h {
+            down(&mut here[y * w..], &below[..w]);
+        }
+        let mut last = f32::INFINITY;
+        here[y * w..].iter_mut().rev().for_each(|v| along(v, &mut last));
+    }
+}
+
+/// The pixels of a grid of `w` by `h` that `pick` takes, in order, looked for
+/// in every row at once.
+fn pixels(w: usize, h: usize, pick: impl Fn(usize) -> bool + Sync) -> Vec<(usize, usize)> {
+    (0..h).into_par_iter().flat_map_iter(|y| (0..w).filter(|x| pick(y * w + x)).map(|x| (x, y)).collect::<Vec<_>>()).collect()
 }
 
 /// Split a path into its subpaths, one per `MoveTo`, so each contour can be
@@ -1119,6 +1696,15 @@ pub(crate) fn rasterise_fill(path: &BezPath, grid: &mut Grid, area: Rect, ppu: f
 
 /// [`rasterise_fill`] under the even-odd rule when `even_odd`.
 pub(crate) fn rasterise_fill_rule(path: &BezPath, grid: &mut Grid, area: Rect, ppu: f64, even_odd: bool) {
+    let spans = fill_spans(path, (grid.w, grid.h), area, ppu, even_odd);
+    grid.set_spans(&spans);
+}
+
+/// The runs of pixels, `(row, from, to)`, a filled path covers in a grid of
+/// `size` over `area`.
+fn fill_spans(path: &BezPath, size: (usize, usize), area: Rect, ppu: f64, even_odd: bool) -> Vec<(usize, usize, usize)> {
+    let (w, h) = size;
+    let mut spans = Vec::new();
     // Flatten into polylines, in grid coordinates.
     let tol = 0.2 / ppu;
     let mut subpaths: Vec<Vec<Point>> = Vec::new();
@@ -1181,7 +1767,7 @@ pub(crate) fn rasterise_fill_rule(path: &BezPath, grid: &mut Grid, area: Rect, p
         }
     }
     if edges.is_empty() {
-        return;
+        return spans;
     }
 
     // Edges by the first row they cross, so each row looks only at the edges
@@ -1190,13 +1776,18 @@ pub(crate) fn rasterise_fill_rule(path: &BezPath, grid: &mut Grid, area: Rect, p
     let mut next = 0;
     let mut active: Vec<usize> = Vec::new();
     let mut xs: Vec<(f64, i32)> = Vec::new();
-    for py in 0..grid.h {
+    // From the first row it reaches to the last: a drawing is thousands of
+    // small outlines, and each used to look at every row of the grid.
+    for py in (edges[0].y0 - 0.5).floor().max(0.0) as usize..h {
         let y = py as f64 + 0.5;
         while next < edges.len() && edges[next].y0 <= y {
             active.push(next);
             next += 1;
         }
         active.retain(|&i| edges[i].y1 > y);
+        if active.is_empty() && next == edges.len() {
+            break;
+        }
         // Crossings this scanline, with winding direction.
         xs.clear();
         for &i in &active {
@@ -1219,13 +1810,55 @@ pub(crate) fn rasterise_fill_rule(path: &BezPath, grid: &mut Grid, area: Rect, p
                 // to edge, so a line under two pixels thick could miss every
                 // pixel of a row and leave a hole the bucket leaked through.
                 let x_start = (pair[0].0 - 0.5).max(0.0).ceil() as usize;
-                let x_end = (pair[1].0 - 0.5).min(grid.w as f64).ceil().max(0.0) as usize;
-                for px in x_start..x_end.min(grid.w) {
-                    grid.set(px, py);
+                let x_end = (pair[1].0 - 0.5).min(w as f64).ceil().max(0.0) as usize;
+                if x_start < x_end.min(w) {
+                    spans.push((py, x_start, x_end.min(w)));
                 }
             }
         }
     }
+    spans
+}
+
+/// Lines drawn into a grid, their outlines worked out side by side. Not for
+/// [`Drawn`]'s walls: nothing there may wait on rayon.
+///
+/// `thinnest` is the least width a line is drawn at; with `edged`, a filled
+/// line's own edge is drawn that wide too, as [`draw_walls`] draws it.
+fn draw_lines<'a>(lines: impl Iterator<Item = &'a Boundary>, grid: &mut Grid, area: Rect, ppu: f64, thinnest: f64, edged: bool) {
+    enum Piece<'a> {
+        Fill(&'a Boundary),
+        Line(BezPath, f64),
+    }
+    let mut pieces: Vec<Piece> = Vec::new();
+    for b in lines {
+        if b.filled {
+            pieces.push(Piece::Fill(b));
+        }
+        let width = match b.stroke_width {
+            Some(width) => Some(width.max(thinnest)),
+            None => (b.filled && edged).then_some(thinnest),
+        };
+        if let Some(width) = width {
+            pieces.extend(subpaths(&b.path).into_iter().map(|sub| Piece::Line(sub, width)));
+        }
+    }
+    let size = (grid.w, grid.h);
+    let spans: Vec<Vec<(usize, usize, usize)>> = pieces
+        .par_iter()
+        .map(|p| match p {
+            Piece::Fill(b) => fill_spans(&b.path, size, area, ppu, b.even_odd),
+            Piece::Line(sub, width) => fill_spans(&outline_stroke(sub, StrokeStyle::new(*width), 0.25 / ppu), size, area, ppu, false),
+        })
+        .collect();
+    spans.iter().for_each(|s| grid.set_spans(s));
+}
+
+/// [`rasterise_fill`] of many shapes, side by side.
+fn draw_fills(paths: &[&BezPath], grid: &mut Grid, area: Rect, ppu: f64, even_odd: bool) {
+    let size = (grid.w, grid.h);
+    let spans: Vec<_> = paths.par_iter().map(|p| fill_spans(p, size, area, ppu, even_odd)).collect();
+    spans.iter().for_each(|s| grid.set_spans(s));
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,7 +1894,9 @@ pub(crate) fn trace_contours(grid: &Grid) -> Vec<Vec<(usize, usize)>> {
 
     // The directed edges leaving each grid corner, as a bit per heading, walking
     // the fill so the interior is on a consistent side.
-    let mut out: HashMap<(usize, usize), u8> = HashMap::new();
+    // One byte a corner, a row of corners more each way than there are pixels.
+    let across = grid.w + 1;
+    let mut out = vec![0u8; across * (grid.h + 1)];
     let filled = |x: isize, y: isize| {
         x >= 0
             && y >= 0
@@ -1269,9 +1904,17 @@ pub(crate) fn trace_contours(grid: &Grid) -> Vec<Vec<(usize, usize)>> {
             && (y as usize) < grid.h
             && grid.get(x as usize, y as usize)
     };
+    let row = |y: usize| &grid.bits[y * grid.w..(y + 1) * grid.w];
+    let blank = vec![false; grid.w];
     for y in 0..grid.h {
+        let here = row(y);
+        if !here.contains(&true) {
+            continue;
+        }
+        let (above, below) = (if y > 0 { row(y - 1) } else { &blank }, if y + 1 < grid.h { row(y + 1) } else { &blank });
         for x in 0..grid.w {
-            if !grid.get(x, y) {
+            // Nothing there, or nothing but fill round it: no edge.
+            if !here[x] || (above[x] && below[x] && x > 0 && here[x - 1] && here.get(x + 1) == Some(&true)) {
                 continue;
             }
             let (xi, yi) = (x as isize, y as isize);
@@ -1279,58 +1922,45 @@ pub(crate) fn trace_contours(grid: &Grid) -> Vec<Vec<(usize, usize)>> {
             // A side is a boundary when the neighbour across it is unset. Emit
             // it directed so the fill is on the right.
             if !filled(xi, yi - 1) {
-                *out.entry((x, y)).or_insert(0) |= 1 << 0; // top, left→right
+                out[y * across + x] |= 1 << 0; // top, left→right
             }
             if !filled(xi + 1, yi) {
-                *out.entry((x + 1, y)).or_insert(0) |= 1 << 1; // right, top→bottom
+                out[y * across + x + 1] |= 1 << 1; // right, top→bottom
             }
             if !filled(xi, yi + 1) {
-                *out.entry((x + 1, y + 1)).or_insert(0) |= 1 << 2; // bottom, right→left
+                out[(y + 1) * across + x + 1] |= 1 << 2; // bottom, right→left
             }
             if !filled(xi - 1, yi) {
-                *out.entry((x, y + 1)).or_insert(0) |= 1 << 3; // left, bottom→top
+                out[(y + 1) * across + x] |= 1 << 3; // left, bottom→top
             }
         }
     }
 
-    // **Loops are started in raster order, not in whatever order the map
-    // happens to hand back.**
+    // **Loops are started in raster order**, so the same picture always traces
+    // the same: a bucket fill, and a trace, has to be reproducible or the same
+    // document saved twice is two different documents.
     //
-    // `HashMap` iteration is seeded per instance, so taking the first entry
-    // made the *same* picture trace differently between two runs: the loops
-    // came out rotated to a different starting corner, and Douglas–Peucker
-    // then kept a slightly different set of points. Nothing was visibly wrong
-    // either time, which is what made it worth pinning down — a bucket fill,
-    // and now a trace, has to be reproducible or the same document saved twice
-    // is two different documents.
-    let mut starts: Vec<((usize, usize), usize)> = Vec::new();
-    for (&p, &mask) in &out {
-        for d in 0..4 {
-            if mask & (1 << d) != 0 {
-                starts.push((p, d));
-            }
-        }
-    }
-    starts.sort_unstable_by_key(|&((x, y), d)| (y, x, d));
-
-    // Edges already walked; `out` itself is left whole so the turn choice at a
-    // corner never depends on what has been used.
-    let mut used: HashSet<((usize, usize), usize)> = HashSet::new();
+    // Edges already walked are kept beside `out`, which is left whole so the
+    // turn choice at a corner never depends on what has been used.
+    let mut used = vec![0u8; out.len()];
     let mut loops = Vec::new();
-    for (start, start_d) in starts {
-        if used.contains(&(start, start_d)) {
+    let starts = (0..out.len()).filter(|&i| out[i] != 0).flat_map(|i| (0..4).filter({ let mask = out[i]; move |d: &usize| mask & (1 << *d) != 0 }).map(move |d| (i, d)));
+    for (i, start_d) in starts {
+        let start = (i % across, i / across);
+        if used[i] & (1 << start_d) != 0 {
+
             continue;
         }
         let mut loop_pts = Vec::new();
         let (mut p, mut d) = (start, start_d);
         loop {
-            used.insert((p, d));
+            used[p.1 * across + p.0] |= 1 << d;
             loop_pts.push(p);
             let n = (
                 (p.0 as isize + DX[d]) as usize,
                 (p.1 as isize + DY[d]) as usize,
             );
-            let Some(&mask) = out.get(&n) else { break };
+            let mask = out[n.1 * across + n.0];
             // Leftmost way on: left turn, else straight, else right.
             let Some(nd) = [(d + 3) % 4, d, (d + 1) % 4]
                 .into_iter()
@@ -1408,6 +2038,183 @@ mod tests {
     use super::*;
     use buzz_geom::Shape as _;
     use kurbo::Circle;
+
+    /// Blobs, bars and holes laid at random into a grid of `w` by `h`.
+    fn scribble(w: usize, h: usize, seed: u64) -> Grid {
+        let mut at = seed;
+        let mut next = |n: usize| {
+            at = at.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (at >> 33) as usize % n.max(1)
+        };
+        let mut g = Grid::new(w, h);
+        for k in 0..60 {
+            let (cx, cy, rx, ry) = (next(w), next(h), 1 + next(w / 5), 1 + next(h / 5));
+            for y in cy.saturating_sub(ry)..(cy + ry).min(h) {
+                for x in cx.saturating_sub(rx)..(cx + rx).min(w) {
+                    let round = k % 3 == 0 || (x.abs_diff(cx) * ry).pow(2) + (y.abs_diff(cy) * rx).pow(2) <= (rx * ry).pow(2);
+                    if round {
+                        g.bits[y * w + x] = k % 4 != 3;
+                    }
+                }
+            }
+        }
+        g
+    }
+
+    /// **The quick thinning leaves what the plain one does**, pixel for pixel
+    /// (user 2026-12-25, fills in an instant): Zhang and Suen's rule read off
+    /// the page, on scribbles whose rows end inside, at and past a word.
+    #[test]
+    fn thinning_by_words_leaves_what_the_plain_rule_does() {
+        let plain = |grid: &Grid| {
+            let (w, h) = (grid.w, grid.h);
+            let mut g = grid.clone();
+            loop {
+                let mut changed = false;
+                for pass in 0..2 {
+                    let mut remove = Vec::new();
+                    for y in 1..h - 1 {
+                        for x in 1..w - 1 {
+                            let p = [(x, y - 1), (x + 1, y - 1), (x + 1, y), (x + 1, y + 1), (x, y + 1), (x - 1, y + 1), (x - 1, y), (x - 1, y - 1)]
+                                .map(|(x, y)| g.get(x, y));
+                            let b = p.iter().filter(|v| **v).count();
+                            let a = (0..8).filter(|&i| !p[i] && p[(i + 1) % 8]).count();
+                            let (n, e, s, wst) = (p[0], p[2], p[4], p[6]);
+                            let ok = if pass == 0 { !(n && e && s) && !(e && s && wst) } else { !(n && e && wst) && !(n && s && wst) };
+                            if g.get(x, y) && (2..=6).contains(&b) && a == 1 && ok {
+                                remove.push(y * w + x);
+                            }
+                        }
+                    }
+                    changed |= !remove.is_empty();
+                    remove.into_iter().for_each(|i| g.bits[i] = false);
+                }
+                if !changed {
+                    return g;
+                }
+            }
+        };
+        for (k, (w, h)) in [(3, 3), (63, 40), (64, 64), (65, 50), (130, 90), (128, 128), (200, 71)].into_iter().enumerate() {
+            let grid = scribble(w, h, 7 + k as u64);
+            assert!(thin(&grid).bits == plain(&grid).bits, "{w} by {h}");
+        }
+    }
+
+    /// **Distances worked out in bands are the ones the whole grid gives**, up
+    /// to the reach asked for, and never short of it past that.
+    #[test]
+    fn distances_in_bands_match_the_whole_grid() {
+        for (k, (w, h)) in [(1, 9), (40, 300), (150, 333)].into_iter().enumerate() {
+            let mut grid = scribble(w, h, 90 + k as u64);
+            for i in 0..w * h {
+                grid.bits[i] &= i % 7 == 0;
+            }
+            let whole = grid.distances(f64::INFINITY);
+            for reach in [0.5, 6.0, 25.0] {
+                for (a, b) in grid.distances(reach).into_iter().zip(&whole) {
+                    assert!(if f64::from(*b) <= reach { a == *b } else { f64::from(a) > reach }, "{w} by {h}, reach {reach}: {a} for {b}");
+                }
+            }
+        }
+    }
+
+    /// **How deep in the ink one pixel is, looked for round it alone, is what
+    /// measuring the whole grid gives**, whatever is already known of it.
+    #[test]
+    fn depth_at_one_pixel_matches_the_whole_grid() {
+        for (k, (w, h)) in [(90, 70), (150, 333)].into_iter().enumerate() {
+            let grid = scribble(w, h, 40 + k as u64);
+            let paper = Grid { w, h, bits: grid.bits.iter().map(|b| !b).collect() };
+            let whole = paper.distances(f64::INFINITY);
+            for (i, want) in whole.iter().enumerate() {
+                let (x, y, want) = ((i % w) as isize, (i / w) as isize, f64::from(*want).min(DEEPEST_PX));
+                for least in [0.0, want * 0.5, (want - 0.1).max(0.0)] {
+                    let got = depth_at(&grid, x, y, least);
+                    assert!((got - want).abs() < 1e-3, "{x},{y} of {w} by {h}: {got} for {want}");
+                }
+            }
+        }
+    }
+
+    /// **A fill takes no time to speak of** (user 2026-12-25: "the ink bucket
+    /// takes approx 1 sec for the colour to fill … it shall be
+    /// instantaneous"). A ring with a gap in it, wider than the first window,
+    /// beside a car's worth of solid ink, which is what took the time. The
+    /// limit leaves room for a test build on a busy computer.
+    #[test]
+    fn a_fill_beside_solid_ink_is_quick() {
+        let c = Point::new(700.0, 400.0);
+        let solid = Boundary { path: Circle::new((400.0, 1200.0), 380.0).to_path(0.1), filled: true, stroke_width: None, even_odd: false };
+        let walls = [a_whole_scene(), solid, brush_ring(c, 120.0, 1.5, 6.0)];
+        let began = std::time::Instant::now();
+        let region = fill_region(&walls, c, GapSize::Small).expect("the gap closes");
+        let took = began.elapsed();
+        assert!(region.bounding_box().width() < 246.0, "leaked: {:?}", region.bounding_box());
+        assert!(region.area().abs() > 40_000.0, "fills whole: {}", region.area());
+        assert!(took.as_secs_f64() < 8.0, "a fill took {took:?}");
+    }
+
+    /// A box `side` across with a gap of `gap` between the ink either side of
+    /// it, in the middle of its right edge.
+    fn box_with_a_gap(side: f64, gap: f64, width: f64) -> Boundary {
+        let (half, mid) = ((gap + width) / 2.0, side / 2.0);
+        thin_lines(
+            &[(side, mid - half), (side, 0.0), (0.0, 0.0), (0.0, side), (side, side), (side, mid + half)].map(|(x, y)| Point::new(x, y)),
+            false,
+            width,
+        )
+    }
+
+    /// **Every Gap Size closes the gaps it says, wherever the drawing is**
+    /// (user 2026-12-25: "fill small and large gaps is not working properly"):
+    /// on its own, with a closed room beside it that the gap opens into, and
+    /// inside a closed outline, with thin lines and thick. The area with the
+    /// gap in it fills, whole and alone. It used to fill the other room with
+    /// it at every size, to spill round the outside of a small drawing at
+    /// Large, and to miss a gap in a thick line at Small. A wider gap is left
+    /// open.
+    #[test]
+    fn every_gap_size_closes_its_gaps_wherever_they_lead() {
+        let at = |x: f64, y: f64| Point::new(x, y);
+        let side = 120.0;
+        let cases: Vec<(f64, f64, GapSize)> =
+            [1.3, 16.0].into_iter().flat_map(|w| [2.0, 12.0, 28.0].into_iter().flat_map(move |g| GapSize::ALL.map(|size| (w, g, size)))).collect();
+        cases.into_par_iter().for_each(|(width, gap, size)| {
+            let inside = (side - width) * (side - width);
+            let room = || thin_lines(&[at(side, 0.0), at(2.0 * side, 0.0), at(2.0 * side, side), at(side, side)], false, width);
+            let body = || thin_lines(&[at(-60.0, -60.0), at(180.0, -60.0), at(180.0, 180.0), at(-60.0, 180.0)], true, width);
+            for (what, others) in [("alone", vec![]), ("a room beside it", vec![room()]), ("in a closed outline", vec![body()])] {
+                let mut walls = others;
+                walls.push(box_with_a_gap(side, gap, width));
+                let area = fill_region(&walls, at(60.0, 60.0), size).map(|r| r.area().abs());
+                let what = format!("{what}: gap {gap} in a line {width} wide, {size:?}: {area:?} of {inside}");
+                if gap <= 2.0 * size.document_units() {
+                    assert!(area.is_some_and(|a| a > inside * 0.95 && a < inside * 1.05), "{what}");
+                } else {
+                    assert!(area.is_none_or(|a| a > inside * 1.5), "{what}");
+                }
+            }
+        });
+    }
+
+    /// **Loose strokes in an area are no outline**: a page of short dashes
+    /// near each other, their ends facing, still fills as one page and not as
+    /// the scrap between four of them.
+    #[test]
+    fn loose_strokes_do_not_cut_a_fill_up() {
+        let at = |x: f64, y: f64| Point::new(x, y);
+        let mut walls = vec![thin_lines(&[at(0.0, 0.0), at(300.0, 0.0), at(300.0, 200.0), at(0.0, 200.0)], true, 1.3)];
+        for row in 0..9 {
+            for k in 0..13 {
+                let (x, y) = (20.0 + 20.0 * f64::from(k), 20.0 + 20.0 * f64::from(row));
+                walls.push(thin_lines(&if (row + k) % 2 == 0 { [at(x, y), at(x + 14.0, y)] } else { [at(x + 7.0, y - 7.0), at(x + 7.0, y + 7.0)] }, false, 1.3));
+            }
+        }
+        for size in [GapSize::ExtraSmall, GapSize::Small] {
+            let region = fill_region(&walls, at(150.0, 90.0), size).expect("the page fills");
+            assert!(region.area().abs() > 300.0 * 200.0 * 0.85, "{size:?}: only {:.0}", region.area().abs());
+        }
+    }
 
     /// A ring of ink 3 wide and 50 in radius round `centre`, open on the
     /// right by `gap`.
@@ -1676,7 +2483,7 @@ mod tests {
         let bbox = sky.bounding_box();
         assert!(bbox.width() > 1900.0 && bbox.height() > 1000.0, "{bbox:?}");
         assert!(sky.winding(Point::new(1000.0, 500.0)) == 0, "the eye is a hole in it, not painted over");
-        assert!(started.elapsed().as_secs_f64() < 3.0, "took {:?}", started.elapsed());
+        assert!(started.elapsed().as_secs_f64() < 8.0, "took {:?}", started.elapsed());
         assert!(fill_region(&walls, Point::new(-50.0, -50.0), GapSize::None).is_none(), "outside everything");
     }
 

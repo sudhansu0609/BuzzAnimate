@@ -411,23 +411,17 @@ pub fn smoother(path: &BezPath, strength: f64) -> BezPath {
     let mut out = BezPath::new();
     let subs = flat_subpaths(path);
     let width = shape_width(path, &subs);
+    // **Strokes drawn over each other are one thin shape** with many tips.
+    // Its sides are lines, smoothed as lines are: averaged as an outline it
+    // had to be held to a quarter of its width, which on a thin brush was
+    // nothing at all.
+    if let Some(lines) = lines_reshaped(&subs, width, |side, scale| {
+        crate::brush::smooth_along(side, crate::brush::smooth_sigma(scale, strength))
+    }) {
+        return lines;
+    }
     for (points, closed) in subs {
         let length = run_length(&points, closed);
-        // **Strokes drawn over each other are one thin shape** with many
-        // tips. Its sides are lines, smoothed as lines are: averaged as an
-        // outline it had to be held to a quarter of its width, which on a
-        // thin brush was nothing at all.
-        if closed && width < length / 30.0 {
-            let scale = width.max(length / 160.0).clamp(1e-3, 60.0);
-            if let Some(sides) = sides_reshaped(&points, width, |side| {
-                let sigma = crate::brush::smooth_sigma(scale.min(run_length(side, false) / 12.0), strength);
-                crate::brush::smooth_along(side, sigma)
-            }) {
-                let kept = douglas_peucker(&sides, true, (width * 0.01).max(length / 20_000.0));
-                rebuild_smooth(&mut out, &kept, true);
-                continue;
-            }
-        }
         let sigma = if closed {
             // No more than a quarter of the shape's width, or a thin part
             // of it — the rim round a hole — is averaged away to nothing.
@@ -465,19 +459,14 @@ pub fn straighter(path: &BezPath, strength: f64) -> BezPath {
     let mut out = BezPath::new();
     let subs = flat_subpaths(path);
     let width = shape_width(path, &subs);
+    if let Some(lines) = lines_reshaped(&subs, width, |side, scale| {
+        let (size, pull) = crate::brush::straighten_step(scale, strength);
+        crate::brush::straighten_points(side, size, pull)
+    }) {
+        return lines;
+    }
     for (points, closed) in subs {
         let length = run_length(&points, closed);
-        if closed && width < length / 30.0 {
-            let scale = width.max(length / 160.0).clamp(1e-3, 60.0);
-            if let Some(sides) = sides_reshaped(&points, width, |side| {
-                let (size, pull) = crate::brush::straighten_step(scale.min(run_length(side, false) / 12.0), strength);
-                crate::brush::straighten_points(side, size, pull)
-            }) {
-                let kept = douglas_peucker(&sides, true, (width * 0.01).max(length / 20_000.0));
-                rebuild_smooth(&mut out, &kept, true);
-                continue;
-            }
-        }
         let even = resample_run(&points, closed, (length / 400.0).max(1e-3));
         if even.len() < 4 {
             push_run(&mut out, &points, closed);
@@ -508,97 +497,246 @@ pub fn straighter(path: &BezPath, strength: f64) -> BezPath {
     out
 }
 
-/// **A thin outline's sides, each reshaped as a line of its own**, its tips
-/// and the crotches where strokes meet left where they are. `None` for an
-/// outline with fewer than two of those, which has no sides to tell apart.
-fn sides_reshaped(ring: &[Point], width: f64, reshape: impl Fn(&[Point]) -> Vec<Point>) -> Option<Vec<Point>> {
-    let length = run_length(ring, true);
-    let step = (width / 6.0).max(length / 6000.0).max(1e-4);
-    let even = resample_run(ring, true, step);
-    let n = even.len();
-    if n < 16 {
+/// **Whether `path`, filled, is ink lines** — brush strokes, on their own or
+/// run together — and not an area of colour: thin for how long it is.
+pub fn is_ink_lines(path: &BezPath) -> bool {
+    thin_lines(&flat_subpaths(path)).is_some_and(|(width, longest)| width < longest / 30.0 && path.area().abs() > 0.0)
+}
+
+/// The width and the longest outline of `subs`, if every one of them is
+/// closed.
+fn thin_lines(subs: &[(Vec<Point>, bool)]) -> Option<(f64, f64)> {
+    let longest = subs.iter().map(|(points, _)| run_length(points, true)).fold(0.0, f64::max);
+    let perimeter: f64 = subs.iter().map(|(points, _)| run_length(points, true)).sum();
+    let area: f64 = subs.iter().map(|(points, _)| ring_area(points)).sum();
+    (perimeter > 0.0 && subs.iter().all(|(_, closed)| *closed)).then(|| (2.0 * area.abs() / perimeter, longest))
+}
+
+fn ring_area(ring: &[Point]) -> f64 {
+    let n = ring.len();
+    0.5 * (0..n).map(|i| ring[i].to_vec2().cross(ring[(i + 1) % n].to_vec2())).sum::<f64>()
+}
+
+/// **Ink lines, each side of them reshaped as a line of its own**, their tips
+/// and the crotches where strokes meet left where they are. `reshape` is
+/// given a side and how big a bump on it is wobble. `None` for a shape that
+/// is not lines, or has no sides to tell apart.
+///
+/// **All the outlines together.** Lines that close round an area have an
+/// outer edge and an inner one that are outlines of their own; reshaped one
+/// outline at a time, the edges of one line went their own ways and it
+/// swelled and pinched (user 2026-12-25, a windscreen).
+fn lines_reshaped(subs: &[(Vec<Point>, bool)], width: f64, reshape: impl Fn(&[Point], f64) -> Vec<Point>) -> Option<BezPath> {
+    let (_, longest) = thin_lines(subs)?;
+    if !(width > 0.0) || width >= longest / 30.0 {
         return None;
     }
-    // How far the outline turns over a stroke's width, on a calmed copy: a
-    // trembling side turns this way and that and comes out near nothing.
-    let calm = crate::brush::gaussian_ring(&even, width * 0.35);
-    let reach = ((width * 0.9 / step).round() as usize).clamp(2, n / 8);
-    let turn: Vec<f64> = (0..n)
-        .map(|i| {
-            let (a, b) = (calm[i] - calm[(i + n - reach) % n], calm[(i + reach) % n] - calm[i]);
-            a.cross(b).atan2(a.dot(b)).abs()
-        })
-        .collect();
-    let corners: Vec<usize> = (0..n)
-        .filter(|&i| {
-            turn[i] > 0.75
-                && (1..=reach).all(|k| turn[i] > turn[(i + n - k) % n] && turn[i] >= turn[(i + k) % n])
-        })
-        .collect();
-    if corners.len() < 2 {
-        return None;
+    let step = (width / 6.0).max(longest / 6000.0).max(1e-4);
+    // Every outline's points one after another, and where each starts.
+    let mut rings: Vec<Ring> = Vec::new();
+    let mut even: Vec<Point> = Vec::new();
+    for (points, _) in subs {
+        let ring = resample_run(points, true, step.min(run_length(points, true) / 8.0).max(1e-6));
+        rings.push(Ring { first: even.len(), count: ring.len() });
+        even.extend(ring);
     }
-    // Where each side would go by itself.
-    let mut moved = vec![Vec2::ZERO; n];
-    for (k, &from) in corners.iter().enumerate() {
-        let to = corners[(k + 1) % corners.len()];
-        let count = (to + n - from) % n;
-        if count < 6 {
+    let mut calm: Vec<Point> = Vec::with_capacity(even.len());
+    let mut moved = vec![Vec2::ZERO; even.len()];
+    let mut ends = 0;
+    for ring in &rings {
+        let (n, own) = (ring.count, &even[ring.first..ring.first + ring.count]);
+        // How far the outline turns over a stroke's width, on a calmed copy:
+        // a trembling side turns this way and that and comes out near
+        // nothing.
+        let quiet = crate::brush::gaussian_ring(own, width * 0.35);
+        if n < 16 {
+            calm.extend(quiet);
             continue;
         }
-        let side: Vec<Point> = (0..=count).map(|j| even[(from + j) % n]).collect();
-        for (j, (new, old)) in reshape(&side).iter().zip(&side).enumerate().skip(1).take(count - 1) {
-            // Sideways only: ink sliding along its own edge folds it over.
-            let i = (from + j) % n;
-            let way = (calm[(i + 1) % n] - calm[(i + n - 1) % n]).normalize();
-            let go = *new - *old;
-            moved[i] = if way.is_finite() { go - way * go.dot(way) } else { go };
+        let reach = ((width * 0.9 / step).round() as usize).clamp(2, n / 8);
+        let turn: Vec<f64> = (0..n)
+            .map(|i| {
+                let (a, b) = (quiet[i] - quiet[(i + n - reach) % n], quiet[(i + reach) % n] - quiet[i]);
+                a.cross(b).atan2(a.dot(b)).abs()
+            })
+            .collect();
+        let mut corners: Vec<usize> = (0..n)
+            .filter(|&i| turn[i] > 0.75 && (1..=reach).all(|k| turn[i] > turn[(i + n - k) % n] && turn[i] >= turn[(i + k) % n]))
+            .collect();
+        ends += corners.len();
+        if corners.is_empty() {
+            // All one side, walked from its farthest point round to it again.
+            let middle = own.iter().fold(Vec2::ZERO, |sum, p| sum + p.to_vec2()) / n as f64;
+            corners.extend((0..n).max_by(|&a, &b| (own[a].to_vec2() - middle).hypot2().total_cmp(&(own[b].to_vec2() - middle).hypot2())));
         }
+        // Where each side would go by itself.
+        for (k, &from) in corners.iter().enumerate() {
+            let to = corners[(k + 1) % corners.len()];
+            let count = if corners.len() == 1 { n } else { (to + n - from) % n };
+            if count < 6 {
+                continue;
+            }
+            let side: Vec<Point> = (0..=count).map(|j| own[(from + j) % n]).collect();
+            let length = run_length(&side, false);
+            let bump = width.max(length / 80.0).clamp(1e-3, 60.0).min(length / 12.0);
+            for (j, (new, old)) in reshape(&side, bump).iter().zip(&side).enumerate().skip(1).take(count - 1) {
+                // Sideways only: ink sliding along its own edge folds it over.
+                let i = (from + j) % n;
+                let way = (quiet[(i + 1) % n] - quiet[(i + n - 1) % n]).normalize();
+                let go = *new - *old;
+                moved[ring.first + i] = if way.is_finite() { go - way * go.dot(way) } else { go };
+            }
+        }
+        calm.extend(quiet);
+    }
+    if ends < 2 {
+        return None;
     }
     // **The two edges of a stroke go together**, each by the middle of the
     // two moves, so the ink keeps its weight.
-    let across = facing(&calm, width * 3.5, ((width * 1.5 / step) as usize).max(2));
-    let together: Vec<Vec2> = (0..n)
-        .map(|i| across[i].map_or(moved[i], |j| (moved[i] + moved[j]) * 0.5))
-        .collect();
-    // Evened along the edge: which point faces which changes in steps.
-    let span = ((width / step).round() as usize).clamp(1, n / 8);
-    let fade: Vec<f64> = (0..=span).map(|k| 1.0 - k as f64 / (span + 1) as f64).collect();
-    Some(
-        (0..n)
+    let apart = ((width * 1.5 / step) as usize).max(2);
+    let across = facing(&rings, &calm, width * 3.5, apart, true);
+    let mut together: Vec<Vec2> = (0..even.len()).map(|i| across[i].map_or(moved[i], |j| (moved[i] + moved[j]) * 0.5)).collect();
+    // **Two lines side by side never meet**: where they would close more than
+    // half of the paper between them, both go only as far as that.
+    let farthest = together.iter().map(|m| m.hypot()).fold(0.0, f64::max);
+    let beside = facing(&rings, &calm, (2.0 * farthest + width).min(width * 10.0), apart, false);
+    let mut share = vec![1.0f64; even.len()];
+    for (i, j) in beside.iter().enumerate().filter_map(|(i, j)| j.map(|j| (i, j))) {
+        let gap = calm[j] - calm[i];
+        let closing = (together[i] - together[j]).dot(gap) / gap.hypot().max(1e-9);
+        if closing > 0.5 * gap.hypot() {
+            let most = 0.5 * gap.hypot() / closing;
+            for k in [Some(i), Some(j), across[i], across[j]].into_iter().flatten() {
+                share[k] = share[k].min(most);
+            }
+        }
+    }
+    if share.iter().any(|s| *s < 1.0) {
+        for ring in &rings {
+            let n = ring.count;
+            let near = ((width * 2.0 / step) as usize).min(n / 2);
+            let own = share[ring.first..ring.first + n].to_vec();
+            for i in (0..n).filter(|i| own[*i] < 1.0) {
+                for k in 0..=2 * near {
+                    let at = &mut share[ring.first + (i + n + k - near) % n];
+                    *at = at.min(own[i]);
+                }
+            }
+        }
+        for (m, s) in together.iter_mut().zip(&share) {
+            *m *= *s;
+        }
+    }
+    let mut out = BezPath::new();
+    for ring in &rings {
+        // Evened along the edge: which point faces which changes in steps.
+        let n = ring.count;
+        let span = ((width / step).round() as usize).clamp(1, (n / 8).max(1));
+        let fade: Vec<f64> = (0..=span).map(|k| 1.0 - k as f64 / (span + 1) as f64).collect();
+        let at = |i: usize| together[ring.first + i % n];
+        let points: Vec<Point> = (0..n)
             .map(|i| {
-                let (mut sum, mut weight) = (together[i], 1.0);
+                let (mut sum, mut weight) = (at(i), 1.0);
                 for (k, w) in fade.iter().enumerate().skip(1) {
-                    sum += (together[(i + k) % n] + together[(i + n - k) % n]) * *w;
+                    sum += (at(i + k) + at(i + n * (1 + k / n) - k)) * *w;
                     weight += 2.0 * w;
                 }
-                even[i] + sum / weight
+                even[ring.first + i] + sum / weight
             })
-            .collect(),
-    )
+            .collect();
+        let kept = douglas_peucker(&points, true, (width * 0.01).max(longest / 20_000.0));
+        rebuild_smooth(&mut out, &kept, true);
+    }
+    Some(out)
 }
 
-/// For each point of a ring, the nearest one on the other edge of the stroke
-/// it outlines: within `reach`, running the other way, and more than `apart`
-/// points off along the ring.
-fn facing(ring: &[Point], reach: f64, apart: usize) -> Vec<Option<usize>> {
-    let n = ring.len();
+/// One outline's share of a list of points.
+struct Ring {
+    first: usize,
+    count: usize,
+}
+
+/// For each point of the outlines, the nearest one on the other edge of the
+/// stroke they outline: within `reach`, across the ink — or, without
+/// `through_ink`, the nearest edge across the paper beside it — running the
+/// other way, and more than `apart` points off along the outline if it is the
+/// same one.
+fn facing(rings: &[Ring], points: &[Point], reach: f64, apart: usize, through_ink: bool) -> Vec<Option<usize>> {
+    let mut own = vec![0usize; points.len()];
+    let mut way = vec![Vec2::ZERO; points.len()];
+    // Towards the ink, from each point: left or right of the way it runs.
+    let mut inward = vec![1.0; points.len()];
+    let boxes: Vec<kurbo::Rect> = rings
+        .iter()
+        .map(|r| points[r.first..r.first + r.count].iter().fold(kurbo::Rect::from_points(points[r.first], points[r.first]), |b, p| b.union_pt(*p)))
+        .collect();
+    let aside_by = reach.min(apart as f64 * points[rings[0].first].distance(points[rings[0].first + 1])) * 0.15;
+    // How many times the outlines go round a point.
+    let ink = |p: Point| -> i32 {
+        let round = |(ring, bounds): (&Ring, &kurbo::Rect)| {
+            if !bounds.contains(p) {
+                return 0;
+            }
+            let own = &points[ring.first..ring.first + ring.count];
+            let mut turns = 0;
+            let mut a = own[own.len() - 1];
+            for &b in own {
+                if (a.y > p.y) != (b.y > p.y) && a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) > p.x {
+                    turns += if b.y > a.y { 1 } else { -1 };
+                }
+                a = b;
+            }
+            turns
+        };
+        rings.iter().zip(&boxes).map(round).sum()
+    };
+    for (r, ring) in rings.iter().enumerate() {
+        let n = ring.count;
+        let at = |i: usize| points[ring.first + i % n];
+        for i in 0..n {
+            own[ring.first + i] = r;
+            let along = at(i + 1) - at(i + n - 1);
+            way[ring.first + i] = if along.hypot() > 1e-12 { along.normalize() } else { Vec2::ZERO };
+        }
+        let mut left: i32 = 0;
+        for k in 0..9 {
+            if left.abs() > 1 {
+                break;
+            }
+            let i = k * n / 9;
+            let aside = way[ring.first + i].turn_90() * aside_by;
+            let (a, b) = (ink(at(i) + aside), ink(at(i) - aside));
+            left += match (a != 0, b != 0) {
+                (true, false) => 1,
+                (false, true) => -1,
+                (true, true) => (a.rem_euclid(2) - b.rem_euclid(2)).signum(),
+                _ => 0,
+            };
+        }
+        if left < 0 {
+            inward[ring.first..ring.first + n].fill(-1.0);
+        }
+    }
     let cell = |p: Point| ((p.x / reach).floor() as i64, (p.y / reach).floor() as i64);
     let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
-    for (i, p) in ring.iter().enumerate() {
+    for (i, p) in points.iter().enumerate() {
         grid.entry(cell(*p)).or_default().push(i);
     }
-    let along = |i: usize| ring[(i + 1) % n] - ring[(i + n - 1) % n];
-    (0..n)
+    (0..points.len())
         .map(|i| {
-            let (x, y) = cell(ring[i]);
-            let way = along(i);
+            let (x, y) = cell(points[i]);
+            let into = way[i].turn_90() * if through_ink { inward[i] } else { -inward[i] };
             let mut best = (reach, None);
             for key in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy))) {
                 for &j in grid.get(&key).into_iter().flatten() {
                     let off = i.abs_diff(j);
-                    let far = (ring[j] - ring[i]).hypot();
-                    if off.min(n - off) > apart && far < best.0 && way.dot(along(j)) < -0.7 * way.hypot() * along(j).hypot() {
+                    if own[i] == own[j] && off.min(rings[own[i]].count - off) <= apart {
+                        continue;
+                    }
+                    let to = points[j] - points[i];
+                    let far = to.hypot();
+                    if far < best.0 && way[i].dot(way[j]) * inward[i] * inward[j] < -0.7 && to.dot(into) >= 0.5 * far {
                         best = (far, Some(j));
                     }
                 }
@@ -2126,5 +2264,67 @@ mod winding_tests {
                 assert!((was - is).abs() < 3.0, "{what} keeps the tips: {a:?} and {b:?}");
             }
         }
+    }
+
+    /// A shaky hand-drawn line through `corners`, `width` wide.
+    fn shaky_ink(corners: &[(f64, f64)], width: f64) -> BezPath {
+        let mut samples = Vec::new();
+        let mut far = 0.0;
+        for pair in corners.windows(2) {
+            let (a, b) = (Point::from(pair[0]), Point::from(pair[1]));
+            let steps = (a.distance(b) / 2.0).ceil() as usize;
+            let aside = (b - a).normalize().turn_90();
+            for i in 0..=steps {
+                let p = a.lerp(b, i as f64 / steps as f64);
+                let shake = 0.8 * (far / 17.0_f64).sin() + 0.5 * (far / 7.0_f64).cos();
+                samples.push(crate::StrokeSample::new(p + aside * shake, far * 0.002));
+                far += a.distance(b) / steps as f64;
+            }
+        }
+        crate::BrushSpine::new(samples, crate::BrushProfile { width, ..Default::default() }).outline()
+    }
+
+    /// How much of `a` or `b` lies farther than `reach` from the other.
+    fn farthest_from(now: &BezPath, was: &BezPath) -> f64 {
+        let was: Vec<Point> = flat_subpaths(was).into_iter().flat_map(|(p, c)| resample_run(&p, c, 0.5)).collect();
+        flat_subpaths(now)
+            .into_iter()
+            .flat_map(|(p, c)| resample_run(&p, c, 0.5))
+            .map(|p| was.iter().map(|q| p.distance(*q)).fold(f64::MAX, f64::min))
+            .fold(0.0, f64::max)
+    }
+
+    /// **Lines run together keep their ink when straightened or smoothed**
+    /// (user 2026-12-25: Straighten on a car's windscreen left torn black
+    /// spikes). A closed frame drawn in one go whose end runs past its start,
+    /// a frame with another line from side to side, and a long line with a
+    /// tail near one end: press after press there is as much ink as before,
+    /// and none of it anywhere near no line.
+    #[test]
+    fn lines_run_together_keep_their_ink() {
+        let join = |a: &BezPath, b: &BezPath| crate::boolean(a, b, crate::BoolOp::Union, BooleanOptions::default());
+        let frame = shaky_ink(&[(0.0, 0.0), (320.0, 6.0), (380.0, 140.0), (-50.0, 136.0), (1.0, -8.0)], 2.2);
+        let crossed = join(&frame, &shaky_ink(&[(-30.0, 70.0), (356.0, 74.0)], 2.2));
+        let long = shaky_ink(&[(60.0, 0.0), (0.0, 130.0), (390.0, 134.0), (330.0, 10.0)], 2.2);
+        let tail = join(&long, &shaky_ink(&[(389.0, 132.0), (366.0, 139.0)], 2.2));
+        for (name, drawn) in [("frame", frame), ("crossed", crossed), ("tail", tail)] {
+            assert!(is_ink_lines(&drawn), "{name}");
+            for straight in [true, false] {
+                let mut now = drawn.clone();
+                for press in 1..=5 {
+                    now = match (straight, crate::FillSpine::from_outline(&now)) {
+                        (true, Some(f)) => f.straighter(0.5),
+                        (true, None) => straighter(&now, 0.5),
+                        (false, Some(f)) => f.smoother(0.5),
+                        (false, None) => smoother(&now, 0.5),
+                    };
+                    let (ink, far) = (now.area().abs() / drawn.area().abs(), farthest_from(&now, &drawn));
+                    assert!((if straight { 0.93 } else { 0.8 }..1.07).contains(&ink), "{name} straight {straight} press {press}: {ink:.2} of the ink");
+                    assert!(far < if straight { 5.0 } else { 8.0 + 4.0 * f64::from(press) }, "{name} straight {straight} press {press}: ink {far:.1} from any line");
+                }
+                assert!(now != drawn, "{name} straight {straight}");
+            }
+        }
+        assert!(!is_ink_lines(&kurbo::Circle::new((0.0, 0.0), 50.0).to_path(0.1)));
     }
 }

@@ -859,6 +859,7 @@ impl DrawStyle {
                     ),
                 smooth: true,
                 tile: true,
+                fade: 1.0,
             })));
         }
         if self.fill_kind == FillKind::Texture {

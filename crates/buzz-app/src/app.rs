@@ -4074,6 +4074,8 @@ fn hide_system_cursor(hidden: &mut bool, hide: bool) {
 
 /// The tools whose stroke or shape begins under the press itself. The arrows
 /// keep egui's click-or-drag: a press on an object is often only a click.
+/// The Paint Bucket pours there too: waiting for the button to come up made
+/// every fill late by as long as it was held (user 2026-12-26).
 fn draws_from_the_press(tool: ToolId) -> bool {
     matches!(
         tool,
@@ -4087,6 +4089,7 @@ fn draws_from_the_press(tool: ToolId) -> bool {
             | ToolId::Rectangle
             | ToolId::Oval
             | ToolId::PolyStar
+            | ToolId::PaintBucket
     )
 }
 
@@ -37600,6 +37603,62 @@ mod tool_follow_tests {
         frame(&mut app, vec![press(off, false)]);
         assert!(app.dropper_pick.is_none(), "a click elsewhere puts it away");
         assert!(buzz_ui::screen_color::take(swatch).is_none(), "and picks nothing");
+    }
+
+    /// **The Paint Bucket's colour is there in the frame of the press** (user
+    /// 2026-12-26: "the color fill still has some delay"), through the window's
+    /// own events: it used to wait for the button to come up. The release adds
+    /// nothing.
+    #[test]
+    fn the_paint_bucket_pours_in_the_frame_of_the_press() {
+        let mut app = App::new(GpuPreference::Automatic);
+        app.recovery.found.clear();
+        app.splash.dismiss();
+        app.editor.run(Command::SelectTool(buzz_ui::ToolId::PaintBucket));
+        app.editor.style.fill_enabled = true;
+        let ctx = egui::Context::default();
+        buzz_ui::theme::apply(&ctx);
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut area = egui::Rect::NOTHING;
+            let _ = ctx.run_ui(input, |ui| area = app.build_ui(ui));
+            area
+        };
+        let area = frame(&mut app, vec![]);
+        let at = area.center();
+        let under = app.editor.screen_to_edit(buzz_geom::Point::new((at.x - area.min.x) as f64, (at.y - area.min.y) as f64));
+        let mut outline = buzz_scene::ShapeData::filled(
+            buzz_geom::Shape::to_path(&buzz_geom::Rect::from_center_size(under, (120.0, 120.0)), 0.1),
+            peniko::Color::BLACK,
+        );
+        outline.fill = None;
+        outline.stroke = Some(buzz_scene::StrokeSpec {
+            paint: buzz_scene::Paint::Solid(peniko::Color::BLACK),
+            width: 3.0,
+            hairline: false,
+            swatch: None,
+            dash: Default::default(),
+            ends: Default::default(),
+        });
+        app.editor.apply(ToolAction::AddShape { shape: outline, label: "Draw" });
+        let drawn = app.editor.scene().shape_count();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![press(true)]);
+        assert_eq!(app.editor.scene().shape_count(), drawn + 1, "poured at the press");
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![press(false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.editor.scene().shape_count(), drawn + 1, "and once");
     }
 
     /// **A swatch's Pick is the eyedropper on the stage** (user 2026-11-17:

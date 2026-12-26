@@ -3727,6 +3727,17 @@ impl Editor {
             return;
         }
 
+        // **The Paint Bucket pours at the press** (user 2026-12-26: "the
+        // color fill still has some delay"). It waited for the release, so
+        // every fill came later by as long as the button was held. A drag
+        // means nothing to it, and the release that follows finds no gesture.
+        if self.machine.tool() == ToolId::PaintBucket {
+            self.apply(ToolAction::BucketFill { point: doc });
+            self.doc.end_gesture();
+            self.prune_anchor_selection();
+            return;
+        }
+
         // **Click any object and drag it, without selecting it first.**
         //
         // The Selection tool used to need two gestures to move something: a
@@ -11788,7 +11799,7 @@ impl Editor {
         // part keeps the shape data it was drawn with rather than only its
         // outline.
         let mut parts: Vec<(buzz_geom::Affine, ShapeData)> = Vec::new();
-        for id in self.selection.iter() {
+        for id in self.selected_as_stacked() {
             let Some((_, object)) = self.doc.scene().find_object_at(self.current_frame, id) else {
                 continue;
             };
@@ -11819,6 +11830,13 @@ impl Editor {
         });
     }
 
+    /// The selected objects **as they are stacked** on the frame being looked
+    /// at, back to front ([`buzz_scene::Scene::in_stacking_order`]). The
+    /// selection itself keeps them by id, the order they were made in.
+    fn selected_as_stacked(&self) -> Vec<ObjectId> {
+        self.doc.scene().in_stacking_order(self.current_frame, &self.selection.ids())
+    }
+
     /// Animate's F8: replace the selection with an instance of a new symbol.
     ///
     /// The artwork moves *into* the symbol rather than being copied, which is
@@ -11838,7 +11856,7 @@ impl Editor {
         let Some(target_layer) = self.active_layer() else {
             return;
         };
-        let ids: Vec<ObjectId> = self.selection.iter().collect();
+        let ids = self.selected_as_stacked();
         let frame = self.current_frame;
         let folder = self.library.selected_folder.clone();
         let asked = name.map(str::trim).filter(|n| !n.is_empty());
@@ -19088,7 +19106,7 @@ impl Editor {
         if self.selection.is_empty() {
             return;
         }
-        let ids = self.selection.ids();
+        let ids = self.selected_as_stacked();
         let frame = self.current_frame;
         let mut created = Vec::new();
         let auto = self.auto_keyframe;
@@ -19365,7 +19383,7 @@ impl Editor {
             self.status = Some("Select something to group".into());
             return;
         }
-        let ids = self.selection.ids();
+        let ids = self.selected_as_stacked();
         let frame = self.current_frame;
         let mut group_id = None;
         // On the keyframe being looked at: its objects as they stand there, the group put back on
@@ -19614,7 +19632,14 @@ impl Editor {
         if self.selection.is_empty() {
             return;
         }
-        let ids = self.selection.ids();
+        // Moved as one, keeping their order among themselves, as in Animate:
+        // the one that goes first is the one nothing else selected has to
+        // pass, and one is never moved past another that is stuck at the end.
+        let mut ids = self.selected_as_stacked();
+        if matches!(how, Reorder::Back | Reorder::Forward) {
+            ids.reverse();
+        }
+        let chosen: std::collections::HashSet<ObjectId> = ids.iter().copied().collect();
         let frame = self.current_frame;
         self.doc.edit("Arrange", |scene| {
             for id in ids {
@@ -19635,6 +19660,9 @@ impl Editor {
                         Reorder::Forward => (from + 1).min(last),
                         Reorder::Backward => from.saturating_sub(1),
                     };
+                    if matches!(how, Reorder::Forward | Reorder::Backward) && chosen.contains(&objects[to].id) {
+                        return;
+                    }
                     let item = objects.remove(from);
                     objects.insert(to, item);
                 });
@@ -20569,7 +20597,12 @@ impl Editor {
                         }
                         return;
                     }
-                    if recognise && let Some((path, _)) = as_shape(&s.path) {
+                    // Lines run together are no circle or box, however round
+                    // or square they go: as one they would be filled in.
+                    if recognise
+                        && (s.stroke.is_some() || !buzz_geom::is_ink_lines(&s.path))
+                        && let Some((path, _)) = as_shape(&s.path)
+                    {
                         s.path = path;
                         touched += 1;
                         return;
@@ -23885,6 +23918,16 @@ fn colour_in(scene: &mut Scene, layer: LayerId, frame: u32, merge: bool, shape: 
     colour_in_with_edge(scene, layer, frame, merge, shape, brush_width).map(|p| p.paint)
 }
 
+/// Whether a fill in the ink colour is as thin as a drawn line, on the whole,
+/// and not an area painted in a dark colour.
+fn thin_as_a_line(path: &BezPath) -> bool {
+    use buzz_geom::Shape as _;
+    const WIDEST: f64 = 16.0;
+    let bb = path.bounding_box();
+    let round = path.perimeter((bb.width().hypot(bb.height()) / 2000.0).max(1e-3));
+    round > 0.0 && 2.0 * path.area().abs() / round <= WIDEST
+}
+
 /// The name of a piece of paint laid over the edge of a line, where the
 /// colour it replaced had hidden it ([`colour_in`] step 4).
 const LINE_EDGE: &str = "Line edge";
@@ -23928,6 +23971,8 @@ fn colour_in_with_edge(scene: &mut Scene, layer: LayerId, frame: u32, merge: boo
     let mut line_ids: Vec<ObjectId> = Vec::new();
     // Each line's place in the stacking, beside `line_ids`.
     let mut line_index: Vec<usize> = Vec::new();
+    // Whether each hides what is under it, beside them too.
+    let mut line_solid: Vec<bool> = Vec::new();
     let mut colours: Vec<Colour> = Vec::new();
     if let Some(l) = scene.layers().get(layer) {
         let near: Vec<(usize, &Object, &ShapeData, BezPath)> = l
@@ -23957,6 +24002,14 @@ fn colour_in_with_edge(scene: &mut Scene, layer: LayerId, frame: u32, merge: boo
                 });
                 line_ids.push(o.id);
                 line_index.push(index);
+                let opaque = |p: &Paint| matches!(p, Paint::Solid(c) if c.to_rgba8().a == 255);
+                line_solid.push(
+                    s.stroke.as_ref().is_none_or(|k| opaque(&k.paint) && k.dash == Default::default())
+                        && (!line_fill || (s.fill.as_ref().is_some_and(|f| opaque(&f.paint)) && thin_as_a_line(&placed)))
+                        && s.blend == buzz_scene::PaintBlend::Normal
+                        && o.filters.is_empty()
+                        && o.blend == Default::default(),
+                );
             }
             if let Some(fill) = s.fill.as_ref().filter(|_| !line_fill) {
                 colours.push(Colour {
@@ -24082,8 +24135,33 @@ fn colour_in_with_edge(scene: &mut Scene, layer: LayerId, frame: u32, merge: boo
     // brush across closed.
     let others: Vec<BezPath> = colours.iter().filter(|c| !taken.contains(&c.id)).map(|c| c.placed.clone()).collect();
     let gaps = buzz_scene::colour_in_gaps(&paint, &lines, &others, width * 0.25);
+    let mut more: Vec<BezPath> = Vec::new();
+    // **A bucket's fill runs on under the lines round it**, as Animate's runs
+    // to the middle of a stroke (user 2026-12-25: "some spots are left"): cut
+    // off where the ink begins, it showed a strip of paper as soon as a line
+    // was straightened or moved, and pinholes where strokes cross.
+    if brush_width.is_some() {
+        // Dark paint that passes for ink is not run under: it is a colour.
+        let mut others = others;
+        let mut solid: Vec<buzz_scene::Boundary> = Vec::new();
+        for (line, is_solid) in lines.drain(..).zip(&line_solid) {
+            if *is_solid {
+                solid.push(line);
+            } else if line.filled {
+                others.push(line.path);
+            }
+        }
+        let under = buzz_scene::colour_under_lines(&[&paint, &gaps], &solid, &others);
+        if !under.elements().is_empty() {
+            more.push(under);
+        }
+    }
     if !gaps.elements().is_empty() {
-        paint = boolean(&paint, &gaps, BoolOp::Union, opts);
+        more.push(gaps);
+    }
+    if !more.is_empty() {
+        more.push(paint);
+        paint = buzz_geom::union_all(&more, opts);
     }
     if paint.elements().is_empty() {
         return None;
@@ -31709,7 +31787,12 @@ mod tests {
         let red = on_lines.iter().find(|o| colour(o) == Some([255, 0, 0, 255])).expect("the red fill");
         let ObjectKind::Shape(fill) = &red.kind else { unreachable!() };
         let bounds = buzz_geom::Shape::bounding_box(&fill.path);
-        assert!(bounds.x0 > 18.7 && bounds.x1 < 21.3 && bounds.y0 > 9.7 && bounds.y1 < 30.3, "only the slot: {bounds:?}");
+        // It runs on a little way under the ink round it, where the ink hides
+        // it (user 2026-12-25: "some spots are left"), so only the slot shows.
+        let slot = buzz_geom::Rect::new(19.0, 10.0, 21.0, 30.0);
+        assert!(bounds.contains_rect(slot.inflate(-0.3, -0.3)), "all of the slot: {bounds:?}");
+        assert!(slot.inflate(6.3, 6.3).contains_rect(bounds), "no further than the ink hides: {bounds:?}");
+        assert_eq!(on_lines.iter().position(|o| o.id == red.id), Some(0), "and under the ink");
         assert!(on_lines.iter().any(|o| colour(o) == Some([0, 0, 0, 255])), "the black is not repainted");
         assert_eq!(e.selection.active_layer(), Some(lines), "the line art's layer is the active one now");
         e

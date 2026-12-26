@@ -3891,19 +3891,17 @@ fn brush_properties(ui: &mut Ui, scene: &Scene, style: &mut DrawStyle) {
         ui.label("Smoothing");
         ui.add(egui::Slider::new(&mut style.brush.smoothing, 0.0..=1.0))
             .on_hover_text(
-                "Evens out a line after it is drawn, by pulling each point towards \
-                 its neighbours. It sees the whole stroke, so it cannot lag \u{2014} and \
-                 the ends never move.",
+                "Rounds the line, corners and small zig-zags too. The ends never \
+                 move. To take out only the shake of your hand, use Stabiliser.",
             );
         ui.end_row();
 
         ui.label("Stabiliser");
         ui.add(egui::Slider::new(&mut style.brush.stabiliser, 0.0..=1.0))
             .on_hover_text(
-                "Drags the ink along behind the pointer, the way a heavy hand-rest \
-                 does, so the shake never reaches the paper. The line catches up \
-                 when you let go. Different from Smoothing: this one is a lag, and \
-                 that is the point of it.",
+                "Takes the shake of your hand out of the line as you draw. Anything \
+                 you draw on purpose stays, down to a small zig-zag: Smoothing is \
+                 what rounds corners.",
             );
         ui.end_row();
 
